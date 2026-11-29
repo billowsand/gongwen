@@ -1,8 +1,8 @@
-﻿# 公文助手 · Pi host 本地开发设置（PowerShell 5.1）
+# 公文助手 · Pi host 本地开发设置（PowerShell 5.1）
 #
 # 用法（在当前 PowerShell 窗口里 dot-source，环境变量只影响这个窗口）：
 #   . .\scripts\pi-dev.ps1
-#   . .\scripts\pi-dev.ps1 -Run       # 设置后直接 cargo run -- --new-window
+#   . .\scripts\pi-dev.ps1 -Run       # 设置后直接 cargo run --features ai -- --new-window
 #
 # 只做三件事：校验 host 依赖已在本机、把 node 与 host 的绝对路径写进
 # GONGWEN_PI_NODE / GONGWEN_PI_RUNTIME_DIR、提示下一步。
@@ -79,13 +79,13 @@ Write-Host "  GONGWEN_PI_RUNTIME_DIR = $RuntimeDir"
 Write-Host "  GONGWEN_PI_NODE        = $Node"
 Write-Host "  host 入口              = $(Join-Path $hostLink 'main.mjs')"
 Write-Host ""
-Write-Host "下一步：cargo run -- --new-window"
+Write-Host "下一步：cargo run --features ai -- --new-window"
 Write-Host "应用使用本机已配置的 OpenAI 兼容模型；不会读取 Pi 个人配置，也不会联网安装依赖。"
 
 if ($Run) {
     Push-Location $repo
     try {
-        & cargo run -- --new-window
+        & cargo run --features ai -- --new-window
     } finally {
         Pop-Location
     }

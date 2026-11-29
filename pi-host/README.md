@@ -50,7 +50,7 @@ node --test
 
 ```powershell
 . .\scripts\pi-dev.ps1          # 只影响当前 PowerShell 窗口
-. .\scripts\pi-dev.ps1 -Run     # 设置后直接 cargo run -- --new-window
+. .\scripts\pi-dev.ps1 -Run     # 设置后直接 cargo run --features ai -- --new-window
 ```
 
 脚本会：

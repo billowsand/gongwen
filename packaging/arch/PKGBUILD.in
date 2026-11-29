@@ -20,8 +20,6 @@ optdepends=(
 )
 if [[ '@EDITION@' == ai ]]; then
   optdepends+=('ollama: 使用本机 Ollama 模型服务')
-  provides=('gongwen-assistant')
-  conflicts=('gongwen-assistant-bin')
 fi
 # 不 strip：出错时用户还能从包里的二进制拿到符号，配合 --debug 排查。
 options=('!strip')

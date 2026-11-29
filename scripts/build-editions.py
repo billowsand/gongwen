@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build both Gongwen release executables for the current host."""
+"""Build the default non-AI release executable and the separately compiled AI edition."""
 
 import argparse
 import json
@@ -54,8 +54,10 @@ def main():
     with TemporaryDirectory(prefix="gongwen-editions-", dir=output.parent) as temporary:
         staged = []
         for edition, name, features in (
-            ("no-ai", f"{BINARY}-no-ai{suffix}", common_features),
-            ("ai", f"{BINARY}{suffix}", [*common_features, "ai"]),
+            # 默认编译产物就是非 AI 版「公文助手」，沿用主二进制名；
+            # AI 版必须单独编译并带 -ai 后缀，避免和默认版混淆。
+            ("no-ai", f"{BINARY}{suffix}", common_features),
+            ("ai", f"{BINARY}-ai{suffix}", [*common_features, "ai"]),
         ):
             print(f"Building {edition}", flush=True)
             executable = build(features)

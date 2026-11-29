@@ -34,18 +34,18 @@
 bash scripts/stage-pi-runtime.sh --platform darwin-arm64 --force
 # Intel：bash scripts/stage-pi-runtime.sh --platform darwin-x64 --force
 
-# 2) 构建 release 二进制
-cargo build --release --locked
+# 2) 构建 AI 版 release 二进制（默认 `cargo build` 是非 AI 版）
+cargo build --release --locked --features ai
 
 # 3) 打成 .app + .dmg（--require-pi：没有 Pi 运行时直接失败，绝不发出残缺包）
-bash scripts/package-dmg.sh --skip-build --require-pi --output dist/macos
+bash scripts/package-dmg.sh --edition ai --skip-build --require-pi --output dist/macos
 ```
 
 产物：
 
 ```
-dist/macos/gongwen-assistant-<version>-macos-arm64.dmg
-dist/macos/gongwen-assistant-<version>-macos-arm64.dmg.sha256
+dist/macos/gongwen-assistant-ai-<version>-macos-arm64.dmg
+dist/macos/gongwen-assistant-ai-<version>-macos-arm64.dmg.sha256
 ```
 
 `package-macos.sh` 是只组装 `.app`（不出 DMG）的旧脚本，需要在本地查看界面时用：
@@ -117,8 +117,8 @@ entitlements（`packaging/macos/entitlements.plist`）固定三项：
 ### 3.2 检查命令
 
 ```bash
-APP="dist/macos/GongwenAssistant.app"      # 或挂载 DMG 后的 .app
-DMG="dist/macos/gongwen-assistant-<version>-macos-arm64.dmg"
+APP="dist/macos/GongwenAssistant.app"      # AI 版；默认版是 GongwenAssistantNoAi.app
+DMG="dist/macos/gongwen-assistant-ai-<version>-macos-arm64.dmg"
 
 # 签名信息：TeamIdentifier、Authority、Runtime 版本、entitlements
 codesign -dv --verbose=4 "$APP"
@@ -186,8 +186,9 @@ xcrun notarytool log <submission-id> --keychain-profile gongwen-notary   # 公�
 | Apple Silicon | `darwin-arm64` | CI（`macos-15`）与 release 产出 DMG |
 | Intel | `darwin-x64` | 可在 Intel Mac 上按本文手动出包，CI 未覆盖 |
 
-`package-dmg.sh` 按 `uname -m` 自动取 `darwin-arm64` / `darwin-x64`；DMG 文件名保持
-`gongwen-assistant-<version>-macos-<arch>.dmg`（`arch` 是 `uname -m` 的值）。
+`package-dmg.sh` 按 `uname -m` 自动取 `darwin-arm64` / `darwin-x64`；默认版 DMG 文件名为
+`gongwen-assistant-<version>-macos-<arch>.dmg`，AI 版为
+`gongwen-assistant-ai-<version>-macos-<arch>.dmg`（`arch` 是 `uname -m` 的值）。
 
 ## 7. CI secrets
 

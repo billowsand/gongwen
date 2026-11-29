@@ -3,7 +3,7 @@
 #
 # 用法（在当前 shell 里 source，环境变量只影响这个 shell）：
 #   source scripts/pi-dev.sh
-#   cargo run -- --new-window
+#   cargo run --features ai -- --new-window
 #
 # 只做三件事：校验本机已有 host 依赖、把 host 以符号链接放进开发运行时目录
 # （不复制 pi-host/src）、把 node 的绝对路径写进 GONGWEN_PI_NODE。不下载、不执行
@@ -94,7 +94,7 @@ echo "export GONGWEN_PI_RUNTIME_DIR=\"$GONGWEN_PI_RUNTIME_DIR\""
 echo "export GONGWEN_PI_NODE=\"$GONGWEN_PI_NODE\""
 echo ""
 echo "host 入口：$RUNTIME_DIR/host/main.mjs"
-echo "下一步：cargo run -- --new-window"
+echo "下一步：cargo run --features ai -- --new-window"
 if [ "$PI_DEV_SOURCED" -eq 1 ]; then
     echo "以上变量已在当前 shell 生效；新开终端时重新运行：source scripts/pi-dev.sh"
 else

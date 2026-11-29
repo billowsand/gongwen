@@ -1,7 +1,7 @@
 param(
     [string]$Version = "",
     [ValidateSet("ai", "no-ai")]
-    [string]$Edition = "ai",
+    [string]$Edition = "no-ai",
     [string]$SourceDir = "",
     [string]$OutputDir = "",
     [string]$CompilerPath = "",
@@ -16,8 +16,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "package-edition.ps1")
-$editionSuffix = if ($Edition -eq "ai") { "" } else { "-no-ai" }
-if ($Upgrade -and $Edition -eq "no-ai") { throw "Use the full no-ai installer for upgrades." }
+$editionSuffix = if ($Edition -eq "no-ai") { "" } else { "-ai" }
 $projectRoot = [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
 $scriptPath = Join-Path $PSScriptRoot "gongwen-assistant.iss"
 $iconPath = Join-Path $projectRoot "assets\app-icon\app-icon.ico"

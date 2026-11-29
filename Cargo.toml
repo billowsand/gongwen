@@ -6,17 +6,21 @@ description = "基于 egui 与本地 LM Studio 的离线公文写作助手"
 license = "GPL-3.0-or-later"
 
 [package.metadata.winresource]
+# 默认构建是非 AI 版「公文助手」；AI 版在 build.rs 里按特性覆盖为
+# 「公文助手 AI 版」。两处显示名与 src/version.rs 的 APP_TITLE 保持一致。
 ProductName = "公文助手"
 FileDescription = "公文助手"
 OriginalFilename = "gongwen-assistant.exe"
 
 [features]
+# 默认构建是非 AI 版「公文助手」；AI 版单独用 `--features ai` 编译，
+# 显示名为「公文助手 AI 版」。
 # Debian/麒麟等传统桌面继续使用不依赖 portal 的 GTK3 文件选择器；
 # Arch/Omarchy 发布包用 `--no-default-features --features ai,linux-portal-dialogs`
 # 构建，以便文件选择器跟随 Hyprland/Wayland 桌面。
-default = ["ai", "linux-gtk-dialogs"]
+default = ["task-assistant", "linux-gtk-dialogs"]
 
-# 产品组合与桌面后端独立选择。
+# 产品组合与桌面后端独立选择。`ai` 是显式加编译的 AI 版开关，不在默认特性里。
 ai = ["ai-workbench"]
 ai-workbench = ["task-assistant", "dep:serde_yaml", "dep:reqwest"]
 task-assistant = []

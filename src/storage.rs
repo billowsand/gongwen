@@ -300,6 +300,9 @@ pub fn push_test_config_dir_global(dir: PathBuf) -> TestConfigDirGlobalGuard {
 }
 
 // 二进制可以直接同时运行，配置、缓存与单实例端点按产品版本独立。
+// 目录名是技术标识，不随显示名变化：默认非 AI 版显示为「公文助手」，
+// 但仍沿用 GongwenAssistantNoAi，避免升级后找不到旧配置与稿件库；
+// AI 版显示为「公文助手 AI 版」，沿用 GongwenAssistant。
 const APPLICATION_DIR_NAME: &str = if cfg!(feature = "ai-workbench") {
     "GongwenAssistant"
 } else {

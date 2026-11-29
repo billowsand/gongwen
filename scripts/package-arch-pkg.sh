@@ -5,6 +5,8 @@
 #
 #   staging-dir  scripts/stage-linux-portable.sh 组装出来的便携目录
 #   output-dir   .pkg.tar.zst 与 .sha256 的输出位置
+#   edition      缺省 no-ai（默认版「公文助手」，包名 gongwen-assistant）；
+#                AI 版传 ai（包名 gongwen-assistant-ai）。
 #
 # 环境变量：
 #   GONGWEN_PKGREL  pkgrel（默认为 1）。本机重装同版本时把它加一，否则 pacman -U
@@ -23,7 +25,7 @@ OUTPUT_DIR="${3:?missing output directory}"
 ARCH="${4:-amd64}"
 PKGREL="${GONGWEN_PKGREL:-1}"
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-EDITION="${5:-ai}"
+EDITION="${5:-no-ai}"
 source "$PROJECT_ROOT/scripts/package-edition.sh"
 PACKAGE="gongwen-assistant${EDITION_SUFFIX}"
 DESKTOP_ID="cn.localtools.GongwenAssistant"

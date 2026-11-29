@@ -26,8 +26,8 @@ fi
 
 PACKAGE="$(pacman -Qp "$PKG" | awk '{print $1}')"
 case "$PACKAGE" in
-    gongwen-assistant) EDITION=ai; DESKTOP_ID=cn.localtools.GongwenAssistant ;;
-    gongwen-assistant-no-ai) EDITION=no-ai; DESKTOP_ID=cn.localtools.GongwenAssistantNoAi ;;
+    gongwen-assistant) EDITION=no-ai; DESKTOP_ID=cn.localtools.GongwenAssistantNoAi ;;
+    gongwen-assistant-ai) EDITION=ai; DESKTOP_ID=cn.localtools.GongwenAssistant ;;
     *) echo "error: unexpected Arch package: $PACKAGE" >&2; exit 1 ;;
 esac
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

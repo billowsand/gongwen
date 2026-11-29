@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
-Name=公文助手
-Name[en]=Gongwen Assistant
-Comment=离线公文写作助手
-Comment[en]=Offline official-document writing assistant
-Exec=gongwen-assistant %F
-TryExec=gongwen-assistant
+Name=公文助手 AI 版
+Name[en]=Gongwen Assistant AI Edition
+Comment=离线公文写作助手（AI 版）
+Comment[en]=Offline official-document writing assistant (AI edition)
+Exec=gongwen-assistant-ai %F
+TryExec=gongwen-assistant-ai
 Icon=cn.localtools.GongwenAssistant
 Terminal=false
 Categories=Office;WordProcessor;Utility;

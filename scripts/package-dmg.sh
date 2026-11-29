@@ -13,12 +13,13 @@
 #   --output DIR      产物目录；缺省 <仓库>/dist/macos。
 #   --staging DIR     复用现成便携目录，跳过构建与组装。
 #   --skip-build      不重新 cargo build，直接用 target/release/gongwen-assistant。
-#   --edition ai|no-ai  选择编译版本，默认 ai。
+#   --edition ai|no-ai  选择编译版本，默认 no-ai（公文助手）；AI 版为「公文助手 AI 版」。
 #   --binary FILE     使用已编译的可执行文件，跳过构建。
 #   --require-pi      必须包含 Pi 运行时（runtime/pi），缺失就失败；发布流水线用。
 #   -h, --help        显示帮助。
 #
-# 产物：dist/macos/gongwen-assistant-<版本>-macos-<架构>.dmg（附 .sha256）。
+# 产物：dist/macos/gongwen-assistant-<版本>-macos-<架构>.dmg（非 AI 版）、
+#       dist/macos/gongwen-assistant-ai-<版本>-macos-<架构>.dmg（AI 版），均附 .sha256。
 #
 # 签名 / 公证（可选，发布必备）：
 #   GONGWEN_MACOS_SIGN_IDENTITY    Developer ID Application 证书名。非空时先单独签
@@ -44,9 +45,10 @@
 set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-BUNDLE_ID="com.billowsand.gongwen"
+# 默认版是非 AI 版「公文助手」；AI 版单独编译，bundle 标识与显示名都走 AI 分支。
+BUNDLE_ID="com.billowsand.gongwen.no-ai"
 APP_NAME="公文助手"
-BUNDLE_NAME="GongwenAssistant.app"
+BUNDLE_NAME="GongwenAssistantNoAi.app"
 ENTITLEMENTS="$PROJECT_ROOT/packaging/macos/entitlements.plist"
 
 die() {
@@ -63,7 +65,7 @@ STAGING=""
 OUTPUT_DIR=""
 SKIP_BUILD=0
 REQUIRE_PI=0
-EDITION=ai
+EDITION=no-ai
 BIN=""
 
 # 旧三段式接口：<version> <staging-dir> <output-dir>（首参数不以 - 开头）。
@@ -114,11 +116,12 @@ else
 fi
 
 source "$PROJECT_ROOT/scripts/package-edition.sh"
-if [ "$EDITION" = no-ai ]; then
+if [ "$EDITION" = ai ]; then
+    BUNDLE_ID="com.billowsand.gongwen"
+    APP_NAME="公文助手 AI 版"
+    BUNDLE_NAME="GongwenAssistant.app"
+else
     [ "$REQUIRE_PI" -eq 0 ] || die "--require-pi 仅适用于 AI 版"
-    BUNDLE_ID="com.billowsand.gongwen.no-ai"
-    APP_NAME="公文助手（非 AI 版）"
-    BUNDLE_NAME="GongwenAssistantNoAi.app"
 fi
 [ -z "$STAGING" ] || [ -z "$BIN" ] || die "--staging 与 --binary 不能一起使用"
 
@@ -181,7 +184,7 @@ else
     if [ "$SKIP_BUILD" -eq 0 ]; then
         echo "==> cargo build --release --locked"
         if [ "$EDITION" = ai ]; then
-            (cd "$PROJECT_ROOT" && cargo build --release --locked)
+            (cd "$PROJECT_ROOT" && cargo build --release --locked --features ai)
         else
             (cd "$PROJECT_ROOT" && CARGO_TARGET_DIR="$PROJECT_ROOT/target/no-ai-package" cargo build --release --locked --no-default-features --features task-assistant)
             BIN="$PROJECT_ROOT/target/no-ai-package/release/gongwen-assistant"
@@ -189,7 +192,7 @@ else
     fi
     if [ -z "$BIN" ]; then
         if [ "$EDITION" = ai ]; then BIN="$PROJECT_ROOT/target/release/gongwen-assistant"
-        else BIN="$PROJECT_ROOT/dist/editions/gongwen-assistant-no-ai"; fi
+        else BIN="$PROJECT_ROOT/dist/editions/gongwen-assistant"; fi
     fi
     [ -f "$BIN" ] || die "找不到二进制：${BIN}（去掉 --skip-build 或先构建）"
     check_package_binary "$BIN"

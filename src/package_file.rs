@@ -232,7 +232,11 @@ mod tests {
 
         let desktop = include_str!("../assets/linux/cn.localtools.GongwenAssistant.desktop");
         assert!(desktop.contains(&format!("\nMimeType={mime_type};\n")));
-        assert!(desktop.contains("\nExec=gongwen-assistant %F\n"));
+        assert!(desktop.contains("\nExec=gongwen-assistant-ai %F\n"));
+        let desktop_no_ai =
+            include_str!("../assets/linux/cn.localtools.GongwenAssistantNoAi.desktop");
+        assert!(desktop_no_ai.contains(&format!("\nMimeType={mime_type};\n")));
+        assert!(desktop_no_ai.contains("\nExec=gongwen-assistant %F\n"));
 
         let iss = include_str!("../scripts/gongwen-assistant.iss");
         assert!(iss.contains(&format!(r#"Subkey: "Software\Classes\.{EXTENSION}""#)));

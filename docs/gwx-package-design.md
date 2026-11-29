@@ -278,7 +278,7 @@ Root: HKA; Subkey: "Software\Classes\GongwenAssistant.Package\shell\open\command
 已知坑：
 
 - **开发时 `cargo run` 会被转交走**：本机开着已安装的公文助手（新版）时，开发构建拿不到锁，会把请求
-  交给它后直接退出。开发运行用 `cargo run -- --new-window`。旧版程序不持锁，不受影响。
+  交给它后直接退出。开发运行用 `cargo run -- --new-window`（AI 版加 `--features ai`）。旧版程序不持锁，不受影响。
 - 转交进程恰好赶上主实例退出时，请求留在收件目录，等下次启动（10 分钟内）才处理。
 - 没有在本机跑 GUI 实测（会动到真实稿件库与标签记录），窗口唤起与排队弹框待真机验收。
 

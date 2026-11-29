@@ -1,4 +1,4 @@
-﻿# 增量升级包：只把与已安装版本不同的文件打进安装包。
+# 增量升级包：只把与已安装版本不同的文件打进安装包。
 #
 # 完整包每次都要带上字体（runtime/fonts 约 40 MB 未压缩）与许可证；这些文件没改动的
 # 时候重打一遍纯属浪费带宽和时间。本脚本按两份 SHA256SUMS.txt（基线 = 用户机器上
@@ -14,11 +14,16 @@
 #   ./scripts/package-upgrade.ps1 -Version 0.9.3 -SkipPortable   # 复用已有完整目录
 #   ./scripts/package-upgrade.ps1 -Version 0.9.3 -BaselineDir D:\旧版本目录
 #
-# 基线默认取已安装目录 %LOCALAPPDATA%\Programs\GongwenAssistant 里的 SHA256SUMS.txt；
-# 要给别的机器做包就传 -BaselineManifest 指向旧包的清单，或 -BaselineDir 指向旧包目录。
+# 基线默认取已安装目录：非 AI 版 %LOCALAPPDATA%\Programs\GongwenAssistantNoAi，
+# AI 版 %LOCALAPPDATA%\Programs\GongwenAssistant；要给别的机器做包就传
+# -BaselineManifest 指向旧包的清单，或 -BaselineDir 指向旧包目录。
 param(
     [string]$Version = "",
-    # 新版本的完整包目录（package-portable.ps1 的产物），默认 dist\win-x64-full
+    # 要升级的版本；默认非 AI 版「公文助手」，AI 版传 -Edition ai。
+    [ValidateSet("ai", "no-ai")]
+    [string]$Edition = "no-ai",
+    # 新版本的完整包目录（package-portable.ps1 的产物），默认按版本取
+    # dist\win-x64-full（非 AI）或 dist\win-x64-full-ai（AI）。
     [string]$SourceDir = "",
     # 基线：旧版本清单或旧包目录；两者都不给就用本机已安装的那份
     [string]$BaselineManifest = "",
@@ -46,7 +51,8 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 }
 
 if ([string]::IsNullOrWhiteSpace($SourceDir)) {
-    $SourceDir = Join-Path $projectRoot "dist\win-x64-full"
+    $sourceSuffix = if ($Edition -eq "no-ai") { "" } else { "-ai" }
+    $SourceDir = Join-Path $projectRoot "dist\win-x64-full$sourceSuffix"
 }
 $SourceDir = [System.IO.Path]::GetFullPath($SourceDir)
 
@@ -79,10 +85,18 @@ elseif (-not [string]::IsNullOrWhiteSpace($BaselineDir)) {
     $baselineManifestPath = Join-Path ([System.IO.Path]::GetFullPath($BaselineDir)) "SHA256SUMS.txt"
 }
 else {
-    $installedDir = if ($env:OS -eq "Windows_NT") {
-        Join-Path $env:LOCALAPPDATA "Programs\GongwenAssistant"
+    $installedDir = if ($Edition -eq "ai") {
+        if ($env:OS -eq "Windows_NT") {
+            Join-Path $env:LOCALAPPDATA "Programs\GongwenAssistant"
+        } else {
+            Join-Path $env:HOME ".local/share/GongwenAssistant"
+        }
     } else {
-        Join-Path $env:HOME ".local/share/GongwenAssistant"
+        if ($env:OS -eq "Windows_NT") {
+            Join-Path $env:LOCALAPPDATA "Programs\GongwenAssistantNoAi"
+        } else {
+            Join-Path $env:HOME ".local/share/GongwenAssistantNoAi"
+        }
     }
     $baselineManifestPath = Join-Path $installedDir "SHA256SUMS.txt"
 }
@@ -95,6 +109,7 @@ if (-not (Test-Path -LiteralPath $baselineManifestPath -PathType Leaf)) {
 if (-not $SkipPortable -or -not (Test-Path -LiteralPath (Join-Path $SourceDir "SHA256SUMS.txt") -PathType Leaf)) {
     $portableArgs = @{
         Suffix = "win-x64"
+        Edition = $Edition
         Force = $true
         OutputDir = $SourceDir
     }
@@ -190,6 +205,7 @@ foreach ($relative in $changed) {
 
 & (Join-Path $PSScriptRoot "package-installer.ps1") `
     -Version $Version `
+    -Edition $Edition `
     -SourceDir $stagingDir `
     -Upgrade `
     -StaleListInclude $staleListPath `

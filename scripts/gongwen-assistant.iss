@@ -1,4 +1,4 @@
-﻿; Gongwen Assistant Windows installer (Inno Setup 6)
+; Gongwen Assistant Windows installer (Inno Setup 6)
 ; Build: package-installer.ps1 (完整包) 或 package-upgrade.ps1 (增量升级包)。
 ; 两种模式共用同一个 AppId，共用同一份卸载日志（unins000.dat），所以升级包装完
 ; 仍由同一个卸载器清理，卸载条目也只有一条。
@@ -44,17 +44,20 @@
   #define MyNoAi "0"
 #endif
 #if MyNoAi == "1"
-  #define MyAppName "公文助手（非 AI 版）"
+  ; 默认版是非 AI 版「公文助手」；安装目录与 AppId 是技术标识，保持原值，
+  ; 这样旧版安装与本地数据都能原地升级。
+  #define MyAppName "公文助手"
   #define MyAppFolder "GongwenAssistantNoAi"
-  #define MyEditionSuffix "-no-ai"
+  #define MyEditionSuffix ""
   #define MyProgId "GongwenAssistantNoAi.Package"
   #ifndef MyAppId
     #define MyAppId "{578E5AF2-A044-426F-81E4-118357DF18F8}"
   #endif
 #else
-  #define MyAppName "公文助手"
+  ; AI 版单独编译，显示名与文件名都带 AI 标识。
+  #define MyAppName "公文助手 AI 版"
   #define MyAppFolder "GongwenAssistant"
-  #define MyEditionSuffix ""
+  #define MyEditionSuffix "-ai"
   #define MyProgId "GongwenAssistant.Package"
   #ifndef MyAppId
     #define MyAppId "{06988153-58ff-4ce5-b78d-1ffd98a796ce}"
@@ -91,9 +94,10 @@ RestartApplications=no
 ; 登记了 .gwx 文件类型（见 [Registry]），装完 / 卸完通知资源管理器刷新图标与打开方式。
 ChangesAssociations=yes
 #if MyUpgradeMode == "1"
-; 升级包覆盖的是同一份安装，沿用上一版的目录与显示名，只更新版本号
+; 升级包覆盖的是同一份安装，沿用上一版的目录，只更新版本号与显示名
+; （显示名从「公文助手（非 AI 版）」/「公文助手」调整为本版名称）。
 UsePreviousAppDir=yes
-UpdateUninstallLogAppName=no
+UpdateUninstallLogAppName=yes
 #endif
 
 [Languages]
@@ -113,6 +117,12 @@ Source: "*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubd
 #else
 Type: filesandordirs; Name: "{app}\runtime"
 Type: filesandordirs; Name: "{app}\licenses"
+; 显示名调整前留下的旧开始菜单 / 桌面快捷方式，换新名后不再带旧条目。
+; 只删非 AI 版独有的旧名；AI 版旧名与新默认版同名，避免误删同机另一版。
+#if MyNoAi == "1"
+Type: files; Name: "{autoprograms}\公文助手（非 AI 版）.lnk"
+Type: files; Name: "{autodesktop}\公文助手（非 AI 版）.lnk"
+#endif
 #endif
 
 #if MyUpgradeMode == "0"

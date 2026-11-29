@@ -3,6 +3,9 @@
 #
 # Usage: package-deb.sh <version> <staging-dir> <output-dir> [architecture] [ai|no-ai]
 #
+# edition 缺省 no-ai（默认版「公文助手」，包名 gongwen-assistant）；AI 版传 ai
+# （包名 gongwen-assistant-ai）。
+#
 # The staging directory is produced by scripts/package-portable.ps1 with
 # -ArchiveFormat none; it contains `gongwen-assistant`, `runtime/`, and the
 # README/LICENSE documents. This script lays that tree out under
@@ -16,7 +19,7 @@ OUTPUT_DIR="${3:?missing output directory}"
 
 ARCH="${4:-arm64}"
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-EDITION="${5:-ai}"
+EDITION="${5:-no-ai}"
 source "$PROJECT_ROOT/scripts/package-edition.sh"
 PACKAGE="gongwen-assistant${EDITION_SUFFIX}"
 DESKTOP_ID="cn.localtools.GongwenAssistant"

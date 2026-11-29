@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # 在 macOS 上把便携目录（二进制 + runtime 字体）组装成可双击运行的 .app bundle。
 #
+# 这是只出 AI 版「公文助手 AI 版」的旧脚本；双版本 DMG 请用
+# scripts/package-dmg.sh（默认非 AI 版，--edition ai 出 AI 版）。
+#
 # 对应 Windows 的 scripts/package-installer.ps1（Inno Setup 安装程序）：这里用
 # macOS 标准 .app 结构（Contents/MacOS + Contents/Resources + Info.plist）产出
 # GongwenAssistant.app，拖入「应用程序」即可使用，便于在 macOS 上查看/验证程序。
@@ -11,8 +14,8 @@
 #
 #   --version    版本号；缺省从 Cargo.toml 读取。
 #   --staging    复用 package-portable.ps1 -ArchiveFormat none 生成的便携目录；
-#                缺省时自动 cargo build --release 并组装（--skip-build 则用现有
-#                target/release/gongwen-assistant）。
+#                缺省时自动 cargo build --release --features ai 并组装（--skip-build
+#                则用现有 target/release/gongwen-assistant）。
 #   --output     产物目录，缺省 <仓库>/dist/macos。
 #   --force      覆盖已存在的 .app（否则报错退出）。
 #   --dmg        额外生成 .dmg 磁盘映像（需要 macOS 自带的 hdiutil 与 shasum）。
@@ -114,8 +117,8 @@ if [ -n "$STAGING" ]; then
         die "staging directory has no gongwen-assistant binary: $STAGE"
 else
     if [ "$SKIP_BUILD" -eq 0 ]; then
-        echo "==> cargo build --release"
-        (cd "$PROJECT_ROOT" && cargo build --release)
+        echo "==> cargo build --release --locked --features ai"
+        (cd "$PROJECT_ROOT" && cargo build --release --locked --features ai)
     fi
     BIN="$PROJECT_ROOT/target/release/gongwen-assistant"
     [ -f "$BIN" ] || die "built binary not found: $BIN (drop --skip-build or build first)"
@@ -226,7 +229,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh_CN</string>
 	<key>CFBundleDisplayName</key>
-	<string>公文助手</string>
+	<string>公文助手 AI 版</string>
 	<key>CFBundleExecutable</key>
 	<string>gongwen-assistant</string>
 	<key>CFBundleIdentifier</key>
@@ -234,7 +237,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>Gongwen Assistant</string>
+	<string>Gongwen Assistant AI</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -262,10 +265,10 @@ fi
 
 if [ "$BUILD_DMG" -eq 1 ]; then
     if command -v hdiutil >/dev/null 2>&1; then
-        DMG_NAME="gongwen-assistant-$VERSION-macos-$(uname -m).dmg"
+        DMG_NAME="gongwen-assistant-ai-$VERSION-macos-$(uname -m).dmg"
         DMG_PATH="$OUTPUT_DIR/$DMG_NAME"
         echo "==> Creating disk image: $DMG_PATH"
-        hdiutil create -volname "公文助手" -srcfolder "$APP_DIR" -ov -format UDZO "$DMG_PATH" >/dev/null
+        hdiutil create -volname "公文助手 AI 版" -srcfolder "$APP_DIR" -ov -format UDZO "$DMG_PATH" >/dev/null
         if command -v shasum >/dev/null 2>&1; then
             shasum -a 256 "$DMG_PATH" | awk -v name="$DMG_NAME" '{ print $1 "  " name }' > "$DMG_PATH.sha256"
         elif command -v sha256sum >/dev/null 2>&1; then

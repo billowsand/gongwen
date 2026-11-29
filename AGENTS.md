@@ -48,21 +48,26 @@
 ## 常用命令
 
 ```bash
-cargo run -- --new-window      # 开发运行（不加时，本机开着新版公文助手会把启动转交给它后退出）
+cargo run -- --new-window      # 开发运行默认版「公文助手」（非 AI）
+cargo run --features ai -- --new-window  # 开发运行 AI 版「公文助手 AI 版」
 cargo check --all-targets      # 快速基线
 cargo fmt --all -- --check     # CI 零容忍，改完必跑
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
-cargo build --release --locked
-python3 scripts/build-editions.py  # 同时产出 AI 全版与非 AI 版二进制
+cargo build --release --locked # 默认编译非 AI 版
+cargo build --release --locked --features ai   # 单独编译 AI 版
+python3 scripts/build-editions.py  # 同时产出默认非 AI 版与 AI 版二进制
 ```
 
-- 双版本构建及功能特性见 `docs/edition-build-design.md`。增加可选模块时一起处理启动、后台事件、界面导航、快捷键和内嵌资源，并检查关闭特性后的构建。
+- 双版本构建及功能特性见 `docs/edition-build-design.md`。**默认特性是非 AI 版**
+  （`task-assistant,linux-gtk-dialogs`）；AI 版用 `--features ai` 单独编译。
+  增加可选模块时一起处理启动、后台事件、界面导航、快捷键和内嵌资源，并检查关闭特性后的构建。
 
 - 开发构建给依赖开 `opt-level = 3`（见 `Cargo.toml`），首次编译依赖约需一分钟，属正常。
 - `cargo test` 有**约 5 个与沙箱环境相关的失败，是预期结果**，不要为此改动测试。
-- Linux 变体：Arch/Omarchy 包（随 Release 发布 x86_64 的 `.pkg.tar.zst`）用
-  `cargo build --release --locked --no-default-features --features ai,linux-portal-dialogs`。
+- Linux 变体：Arch/Omarchy 默认版用
+  `cargo build --release --locked --no-default-features --features task-assistant,linux-portal-dialogs`；
+  AI 版把 `task-assistant` 换成 `ai`。
 - **外部数据源与耗时任务不能占住主线程**。Wayland 合成器（Hyprland 等）每 1.5 秒给客户端发一次
   存活探测，主线程一停就弹「应用无响应」系统对话框。系统文件框一律走
   `src/app/file_dialog.rs` 的 `request_file` / `request_files`：portal 后端（Linux/Wayland
@@ -489,19 +494,19 @@ Markdown 标准的正文变成合规的正文」，所以按钮只有规范方�
 - 本机**没有 `pwsh`**，不要调用 `scripts/bump-version.ps1`，手动编辑上述两处。
 - `ci.yml` 在 push `main` 时触发：**当前只跑 Windows x64**（fmt / clippy / test），并组装
   `win-x64` 随包运行时，Pi host 测试、离线验收与
-  `cargo test --locked shipped_pi_runtime_manifest -- --ignored` 用真实运行时执行；
+  `cargo test --locked --features ai shipped_pi_runtime_manifest -- --ignored` 用真实运行时执行；
   另有一个 RustSec 依赖漏洞扫描作业（每周一自动跑一次）。macOS arm64、Linux ARM64
   （GLIBC 2.28）与 Ubuntu 20.04 ARM64 启动冒烟（`scripts/smoke-launch-linux.sh`）三个作业
   保留在 `ci.yml` 里但 `if: false` 停用，恢复时去掉那一行即可。代价是 Linux 专有代码
   （`linux-portal-dialogs` 变体等）不再随 CI 编译，改到那部分要走本地
   `cargo build --release --locked --no-default-features --features ai,linux-portal-dialogs`。
-  `release.yml` 在 push `v*` tag 时触发，**当前只产出 Windows x64 的非 AI 版安装程序**
-  （`gongwen-assistant-no-ai-<版本>-win-x64-setup.exe` + `.sha256`）；AI 全版用
-  `python scripts/build-editions.py` + `scripts/package-installer.ps1` 手工出包，不在 Release
-  里发布。Linux ARM64 deb（Debian buster 容器构建，GLIBC 锁死 2.28，兼容 Ubuntu 20.04 /
-  麒麟 V10）、Linux x86_64 的 Arch / Omarchy pacman 包（`archlinux:base` 容器构建，
-  `makepkg` 打成 `.pkg.tar.zst`，供离线机器 `pacman -U`）与 macOS arm64 的 `.dmg` 的
-  打包作业保留在 `release.yml` 里但 `if: false` 停用，恢复时改回 `release` 作业的
+  `release.yml` 在 push `v*` tag 时触发，**当前只产出 Windows x64 的默认非 AI 版安装程序**
+  （`gongwen-assistant-<版本>-win-x64-setup.exe` + `.sha256`）；AI 版「公文助手 AI 版」用
+  `python scripts/build-editions.py` + `scripts/package-installer.ps1 -Edition ai` 手工出包，
+  不在 Release 里发布。Linux ARM64 deb（Debian buster 容器构建，GLIBC 锁死 2.28，兼容
+  Ubuntu 20.04 / 麒麟 V10）、Linux x86_64 的 Arch / Omarchy pacman 包（`archlinux:base`
+  容器构建，`makepkg` 打成 `.pkg.tar.zst`，供离线机器 `pacman -U`）与 macOS arm64 的
+  `.dmg` 的打包作业保留在 `release.yml` 里但 `if: false` 停用，恢复时改回 `release` 作业的
   needs 与资产校验。
   macOS 的签名与公证只在配置 `GONGWEN_MACOS_SIGN_IDENTITY` / `GONGWEN_MACOS_NOTARY_PROFILE`
   时执行，CI 未配 secrets 时发布的是未签名包（Gatekeeper 会拦，需右键打开）；x64 dmg
@@ -519,13 +524,15 @@ Markdown 标准的正文变成合规的正文」，所以按钮只有规范方�
   `[InstallDelete]` 片段删掉已消失的文件。它与完整包共用 `scripts/gongwen-assistant.iss`
   （同一 AppId、同一卸载日志），升级模式由 `/DMyUpgradeMode=1` 打开：不整目录删除
   `{app}\runtime`、不重建快捷方式、目标目录没有已安装程序就中止。基线默认取
-  `%LOCALAPPDATA%\Programs\GongwenAssistant\SHA256SUMS.txt`，给别人做包传
+  `%LOCALAPPDATA%\Programs\GongwenAssistantNoAi\SHA256SUMS.txt`（默认版；AI 版传
+  `-Edition ai` 时取 `GongwenAssistant`），给别人做包传
   `-BaselineDir`/`-BaselineManifest`。注意 Inno 的 `#include` 与 `#if` 只认字符串，
   include 路径要正斜杠。
 - **本机打 pacman 包**（Arch / Omarchy）：`scripts/package-arch-local.sh` 在本机一次
   跑完「编译 → 组装便携目录 → makepkg 打 `.pkg.tar.zst` → `pacman -U` 安装 → 静态
   校验」，口径与 `release.yml` 的 `build-linux-x86_64-arch` + `verify-arch-pkg` 一致
-  （`--no-default-features --features ai,linux-portal-dialogs`，依赖名由 `pacman -Qoq`
+  （默认版 `--no-default-features --features task-assistant,linux-portal-dialogs`，
+  AI 版把 `task-assistant` 换成 `ai`，依赖名由 `pacman -Qoq`
   反查）。提权优先用免密 `sudo`，没有就走 `pkexec`；本机已装同版本时自动把 `pkgrel`
   加一（`GONGWEN_PKGREL` 可指定），否则 `pacman -U` 会因版本相同而跳过。字体来自
   `gongwen-runtime` 的 `runtime.zip`，解到 `runtime/`（清单用仓库里的
@@ -553,7 +560,8 @@ Markdown 标准的正文变成合规的正文」，所以按钮只有规范方�
 - **本地 post-commit 钩子**（`scripts/git-hooks/post-commit`，首次使用跑
   `scripts/install-git-hooks.sh`）每次 commit 后自动跑
   `cargo build --release --locked`，保证 `target/release/` 始终是最新二进制；
-  Linux 主机自动加 `--no-default-features --features ai,linux-portal-dialogs`。
+  Linux 主机自动加 `--no-default-features --features task-assistant,linux-portal-dialogs`
+  （默认非 AI 版；AI 版把 `task-assistant` 换成 `ai`）。
   失败仅打印告警、不阻塞提交。
 - 许可证是 **GPL-3.0-or-later**：项目继续按 GPL 分发；旧输入法内核已移除。改许可证相关的东西要同步 `LICENSE`、`Cargo.toml` 的 `license`、
   `README.md` 许可节、`THIRD_PARTY_NOTICES.md` 四处。

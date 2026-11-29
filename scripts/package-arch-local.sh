@@ -3,7 +3,7 @@
 #
 # Usage: scripts/package-arch-local.sh [options]
 #
-#   --edition ai|no-ai 选择版本，默认 ai
+#   --edition ai|no-ai 选择版本，默认 no-ai（公文助手）；AI 版为「公文助手 AI 版」
 #   --skip-build     使用已编译的对应版本
 #   --no-install     只出包，不 pacman -U 安装（只做包内容自检）
 #   --keep-staging   保留中间的便携目录（默认也保留，方便排查）
@@ -25,7 +25,7 @@ PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT_ROOT"
 
 SKIP_BUILD=0
-EDITION=ai
+EDITION=no-ai
 DO_INSTALL=1
 KEEP_STAGING=1
 
@@ -87,7 +87,9 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         BINARY="$PROJECT_ROOT/target/no-ai-package/release/gongwen-assistant"
     fi
 elif [ "$EDITION" = no-ai ]; then
-    BINARY="$PROJECT_ROOT/dist/editions/gongwen-assistant-no-ai"
+    BINARY="$PROJECT_ROOT/dist/editions/gongwen-assistant"
+else
+    BINARY="$PROJECT_ROOT/dist/editions/gongwen-assistant-ai"
 fi
 if [ ! -x "$BINARY" ]; then
     echo "error: binary not found: $BINARY" >&2

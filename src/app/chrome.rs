@@ -754,7 +754,10 @@ impl GongwenApp {
         }
         ui.separator();
         if ui
-            .add(theme::menu_item(theme::Icon::BrandMark, "关于公文助手"))
+            .add(theme::menu_item(
+                theme::Icon::BrandMark,
+                &format!("关于{}", version::APP_TITLE),
+            ))
             .clicked()
         {
             self.about_window_open = true;
@@ -910,7 +913,7 @@ impl GongwenApp {
         let mut close_clicked = false;
         #[cfg(feature = "ai-workbench")]
         let mut start_check = false;
-        let win = egui::Window::new("关于公文助手")
+        let win = egui::Window::new(format!("关于{}", version::APP_TITLE))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -919,7 +922,7 @@ impl GongwenApp {
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(8.0);
-                    ui.heading("公文助手");
+                    ui.heading(version::APP_TITLE);
                 });
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -945,9 +948,9 @@ impl GongwenApp {
                 ui.separator();
                 ui.add_space(6.0);
                 ui.label(if cfg!(feature = "ai-workbench") {
-                    "公文助手 AI 全版 · 规范排版、智能写作、知识库与稿件管理。"
+                    "公文助手 AI 版 · 规范排版、智能写作、知识库与稿件管理。"
                 } else {
-                    "公文助手非 AI 版 · 规范排版、规则校对与稿件管理。"
+                    "公文助手 · 规范排版、规则校对与稿件管理。"
                 });
                 ui.add_space(4.0);
                 ui.weak("本软件为内部使用工具，所有数据仅保存在本机。");

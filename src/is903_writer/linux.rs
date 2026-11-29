@@ -8,9 +8,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "ai-workbench")]
-const HELPER: &str = "/usr/libexec/gongwen-assistant/gongwen-is903";
+const HELPER: &str = "/usr/libexec/gongwen-assistant-ai/gongwen-is903";
 #[cfg(not(feature = "ai-workbench"))]
-const HELPER: &str = "/usr/libexec/gongwen-assistant-no-ai/gongwen-is903";
+const HELPER: &str = "/usr/libexec/gongwen-assistant/gongwen-is903";
 const DRIVER: &str = "/sys/bus/usb/drivers/usb-storage";
 
 struct Connection {

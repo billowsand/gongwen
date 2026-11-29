@@ -2,10 +2,10 @@
 
 ## 获取发布版
 
-当前版本（v0.10.17）的 GitHub Release 提供 Windows x64 的非 AI 版安装程序（`gongwen-assistant-no-ai-<版本>-win-x64-setup.exe`），附 SHA-256 校验文件；AI 全版不在 Release 里发布，需要时按下文从源码构建。macOS arm64 磁盘映像、Linux ARM64 Debian 包与 Linux x86_64 的 Arch / Omarchy 包的打包作业保留在发布工作流里但当前停用，需要时按发布工作流里的说明启用或按下文从源码构建。安装包内含应用与字体（PDF 由程序内置的 Typst 引擎排版），安装后即可离线导出 Markdown、DOCX 与 PDF。
+GitHub Release 提供 Windows x64 的默认版「公文助手」安装程序（自本次命名调整起为 `gongwen-assistant-<版本>-win-x64-setup.exe`，此前的 `gongwen-assistant-no-ai-<版本>-win-x64-setup.exe` 仍按原安装标识升级），附 SHA-256 校验文件；AI 版「公文助手 AI 版」不在 Release 里发布，需要时按下文从源码单独构建。macOS arm64 磁盘映像、Linux ARM64 Debian 包与 Linux x86_64 的 Arch / Omarchy 包的打包作业保留在发布工作流里但当前停用，需要时按发布工作流里的说明启用或按下文从源码构建。安装包内含应用与字体（PDF 由程序内置的 Typst 引擎排版），安装后即可离线导出 Markdown、DOCX 与 PDF。
 
-安装后稿件包（`.gwx`）已与本程序关联：双击直接打开导入流程，Linux 装了 deb 或 tar
-包也会注册对应的 MIME 类型与文档图标。程序已开着时，双击的稿件包交给已开的窗口
+安装后稿件包（`.gwx`）已与本程序关联：双击直接打开导入流程；Linux 上 AI 版 deb / tar
+包会注册对应的 MIME 类型与文档图标。程序已开着时，双击的稿件包交给已开的窗口
 处理，不再另开一个窗口（需要独立窗口时用启动参数 `--new-window`）。
 
 发布流水线从 `gongwen-runtime` 仓库下载平台 runtime，与 `scripts/package-portable.ps1`（Linux 用 `scripts/stage-linux-portable.sh`）一起组装为完整安装包：Windows 用 Inno Setup 打成安装程序，Debian Linux 用 `scripts/package-deb.sh` 打成 deb（安装到 `/opt/gongwen-assistant`），Arch / Omarchy 用 `scripts/package-arch-pkg.sh` 打成 `.pkg.tar.zst`（安装到 `/usr/lib/gongwen-assistant`，`pacman -U` 离线安装）。相关资产受授权和体积限制，不进入源码仓库。
@@ -22,22 +22,22 @@ Inno Setup **6.3 或更新**：`.iss` 与 `scripts/ChineseSimplified.isl` 都按
 **macOS**
 
 ```bash
-bash scripts/package-dmg.sh --binary dist/editions/gongwen-assistant --require-pi
-bash scripts/package-dmg.sh --edition no-ai --binary dist/editions/gongwen-assistant-no-ai
+bash scripts/package-dmg.sh --edition ai --binary dist/editions/gongwen-assistant-ai --require-pi
+bash scripts/package-dmg.sh --binary dist/editions/gongwen-assistant
 ```
 
 **Windows**
 
 ```powershell
+./scripts/package-dev.ps1 -Edition ai -BinaryPath dist/editions/gongwen-assistant-ai.exe
 ./scripts/package-dev.ps1 -BinaryPath dist/editions/gongwen-assistant.exe
-./scripts/package-dev.ps1 -Edition no-ai -BinaryPath dist/editions/gongwen-assistant-no-ai.exe
 ```
 
-`package-dev.ps1` 生成开发版安装程序。发布流程调用 `package-portable.ps1` 和 `package-installer.ps1` 生成正式版，非 AI 版安装包名为 `gongwen-assistant-no-ai-<版本>-win-x64-setup.exe`。
+`package-dev.ps1` 默认打非 AI 版「公文助手」，生成开发版安装程序；要 AI 版「公文助手 AI 版」传 `-Edition ai`。发布流程调用 `package-portable.ps1` 和 `package-installer.ps1` 生成正式版，默认版安装包名为 `gongwen-assistant-<版本>-win-x64-setup.exe`，AI 版为 `gongwen-assistant-ai-<版本>-win-x64-setup.exe`。
 
 **Linux**
 
-先用 `stage-linux-portable.sh <binary> <runtime-dir> <staging-dir> <ai|no-ai>` 分别组装两版。随后用 `package-deb.sh` 或 `package-arch-pkg.sh`，按 `<版本> <staging-dir> <output-dir> <架构> <ai|no-ai>` 传参。Arch 本机也可用 `bash scripts/package-arch-local.sh --edition no-ai --no-install` 打包。
+先用 `stage-linux-portable.sh <binary> <runtime-dir> <staging-dir> <ai|no-ai>` 分别组装两版（省略 edition 时为默认非 AI 版）。随后用 `package-deb.sh` 或 `package-arch-pkg.sh`，按 `<版本> <staging-dir> <output-dir> <架构> <ai|no-ai>` 传参。Arch 本机也可用 `bash scripts/package-arch-local.sh --edition no-ai --no-install` 打包。
 
 ## 在 Omarchy / Arch Linux 安装
 
@@ -47,13 +47,15 @@ Release 提供 x86_64 的 Arch 软件包（Omarchy 4 的 amd64 机器直接用�
 pacman -U ./gongwen-assistant-<版本>-1-x86_64.pkg.tar.zst
 ```
 
-包里已经带好应用与字体（PDF 由内置 Typst 引擎排版），安装后不联网也能导出 Markdown、DOCX 与 PDF；菜单项、图标与稿件包 `.gwx` 的 MIME 类型一并登记。该变体显式使用原生 Wayland、XDG Desktop Portal 与稳定的 `cn.localtools.GongwenAssistant` app id；在 Hyprland 平铺会话中会自动使用紧凑窗口控件。
+包里已经带好应用与字体（PDF 由内置 Typst 引擎排版），安装后不联网也能导出 Markdown、DOCX 与 PDF；菜单项与图标一并登记（稿件包 `.gwx` 的 MIME 类型由 AI 版包登记）。默认版使用原生 Wayland、XDG Desktop Portal 与稳定的 `cn.localtools.GongwenAssistantNoAi` app id；AI 版用 `cn.localtools.GongwenAssistant`。在 Hyprland 平铺会话中会自动使用紧凑窗口控件。
 
-要从源码构建相同变体时使用：
+要从源码构建相同变体时使用（默认非 AI 版）：
 
 ```bash
-cargo build --release --locked --no-default-features --features ai,linux-portal-dialogs
+cargo build --release --locked --no-default-features --features task-assistant,linux-portal-dialogs
 ```
+
+AI 版把 `task-assistant` 换成 `ai`。
 
 文件选择依赖 `xdg-desktop-portal-gtk`；应用内直接打印还需要可提供 `lp` 命令的 CUPS
 （Windows 与 macOS 无此依赖）。三平台用同一个应用内打印对话框：Windows 由应用自行
@@ -120,7 +122,8 @@ fcitx5 自己画候选窗。LibreOffice 之类不受影响的程序，是因为�
 - 可选：本地模型服务（LM Studio 或 Ollama）。
 
 ```powershell
-cargo run
+cargo run                              # 默认版「公文助手」
+cargo run --features ai                # AI 版「公文助手 AI 版」
 ```
 
-首次使用：在“设置”中配置本地模型服务接口并选择模型；在“标准词库”维护单位与人员；在“起草”页选择文种、填写要素并生成草稿；审校后导出。
+首次使用：在“标准词库”维护单位与人员；在“起草”页选择文种、填写要素并生成草稿；审校后导出。AI 版另在“AI 管理”中配置本地模型服务接口并选择模型。

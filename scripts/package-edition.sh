@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Sourced by the native packaging scripts after setting EDITION.
+# 默认版是非 AI 版（无后缀）；AI 版单独编译并使用 -ai 后缀。
 case "$EDITION" in
-    ai) EDITION_SUFFIX="" ;;
-    no-ai) EDITION_SUFFIX="-no-ai" ;;
+    no-ai) EDITION_SUFFIX="" ;;
+    ai) EDITION_SUFFIX="-ai" ;;
     *) echo "error: invalid edition: $EDITION (expected ai or no-ai)" >&2; exit 1 ;;
 esac
 

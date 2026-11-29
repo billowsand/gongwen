@@ -1,9 +1,9 @@
-﻿param(
+param(
     [string]$Suffix = "",
     [string]$BinaryName = "",
     [string]$BinaryPath = "",
     [ValidateSet("ai", "no-ai")]
-    [string]$Edition = "ai",
+    [string]$Edition = "no-ai",
     [string]$RuntimeManifest = "",
     [string]$OutputDir = "",
     [ValidateSet("none", "zip", "tar.gz")]
@@ -18,7 +18,7 @@ $projectRoot = [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
 $runtimeRoot = [System.IO.Path]::Combine($projectRoot, "runtime")
 $isWindowsHost = $env:OS -eq "Windows_NT"
 . (Join-Path $PSScriptRoot "package-edition.ps1")
-$editionSuffix = if ($Edition -eq "ai") { "" } else { "-no-ai" }
+$editionSuffix = if ($Edition -eq "no-ai") { "" } else { "-ai" }
 
 # Get-FileHash 是 PowerShell 4.0+ 的内置 cmdlet（位于 Microsoft.PowerShell.Utility）。
 # 极少数精简过的 Windows 镜像（特别是 LTSC 去掉 PSReadLine + 删了一些内置 cmdlet 的
@@ -174,7 +174,8 @@ if (-not $SkipBuild -and -not $BinaryPath) {
     Push-Location $projectRoot
     try {
         if ($Edition -eq "ai") {
-            cargo build --release --locked
+            # AI 版不再走默认特性，必须显式加 ai 单独编译。
+            cargo build --release --locked --no-default-features --features ai,linux-gtk-dialogs
         }
         else {
             $targetDir = Join-Path $projectRoot "target/no-ai-package"
@@ -193,7 +194,7 @@ if (-not $SkipBuild -and -not $BinaryPath) {
 $binarySource = if ($BinaryPath) {
     [System.IO.Path]::GetFullPath($BinaryPath)
 } elseif ($Edition -eq "no-ai") {
-    $file = if ($Suffix -eq "win-x64") { "gongwen-assistant-no-ai.exe" } else { "gongwen-assistant-no-ai" }
+    $file = if ($Suffix -eq "win-x64") { "gongwen-assistant.exe" } else { "gongwen-assistant" }
     Join-Path $projectRoot "dist/editions/$file"
 } else {
     Join-Path $projectRoot "target/release/$BinaryName"

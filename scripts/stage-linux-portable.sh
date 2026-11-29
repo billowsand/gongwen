@@ -6,6 +6,7 @@
 #   binary      编译好的 gongwen-assistant
 #   runtime-dir 解开后的 runtime 目录（里面有 SHA256SUMS.txt）
 #   output-dir  便携目录的输出位置（不存在就建）
+#   edition     缺省 no-ai（默认版「公文助手」）；AI 版传 ai
 #
 # 与 scripts/package-portable.ps1 保持同一份口径：按 runtime/SHA256SUMS.txt
 # 清单取文件并核对校验值，跳过已经下线的 tectonic/ texbundle/ 与旧拼音词库，
@@ -27,7 +28,7 @@ BINARY="${1:?usage: stage-linux-portable.sh <binary> <runtime-dir> <output-dir> 
 RUNTIME_DIR="${2:?missing runtime directory}"
 OUTPUT_DIR="${3:?missing output directory}"
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-EDITION="${4:-ai}"
+EDITION="${4:-no-ai}"
 source "$PROJECT_ROOT/scripts/package-edition.sh"
 
 # 打技能包时要 cd 到 skills/ 再引用输出目录，传进来的相对路径先转绝对；
