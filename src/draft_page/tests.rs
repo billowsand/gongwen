@@ -1046,3 +1046,84 @@ fn ribbon_tab_row_height_stays_put_across_frames() {
         );
     }
 }
+
+/// 回归测试：输出分区的右对齐组不能把功能区撑出横向滚动条。
+///
+/// 「PDF 预览 / 最近成品」用 `right_to_left` 贴右缘，内容会一路铺到滚动视口
+/// 右边；egui 把控件位置四舍五入到物理像素，嵌套的 Frame / scope 各舍入一次，
+/// 内容很容易比视口宽出半个像素。窗口宽度带半像素（125% 缩放下很常见）时，
+/// 明明排得下也会冒横向滚动条（2026-11-29 真机）。这里在几种缩放与半像素窗宽下
+/// 连画三帧，断言功能区滚动区没有横向溢出。
+#[test]
+fn ribbon_output_does_not_scroll_when_the_row_fits() {
+    for ppp in [1.0f32, 1.25, 1.75] {
+        let ctx = egui::Context::default();
+        crate::theme::configure_icons(&ctx);
+        crate::theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+        let mut config = AppConfig {
+            ribbon_tab: crate::models::RibbonTab::Output,
+            ribbon_collapsed: false,
+            ..AppConfig::default()
+        };
+        let markdown = "# 测试标题\n\n正文内容。".to_string();
+        let mut doc = DraftSession::with_markdown(1, &config, markdown);
+        doc.form_collapsed = true;
+        let (sender, _keep) = std::sync::mpsc::channel();
+        let mut status = String::new();
+        let mut version_switch = None;
+        let mut revert_confirm = None;
+        let mut actions = Vec::new();
+        let mut export_links = ExportLinks::default();
+        let mut metrics = crate::metrics::Metrics::default();
+        let mut frame = |ctx: &egui::Context, width: f32| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 800.0),
+                )),
+                ..Default::default()
+            };
+            crate::test_support::run_ui(ctx, raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut page = DraftPage {
+                        doc: &mut doc,
+                        config: &mut config,
+                        store: None,
+                        sender: &sender,
+                        status: &mut status,
+                        version_switch: &mut version_switch,
+                        revert_confirm: &mut revert_confirm,
+                        actions: &mut actions,
+                        export_links: &mut export_links,
+                        metrics: &mut metrics,
+                    };
+                    page.create_ui(ui);
+                });
+            })
+        };
+        // 先按默认缩放画一帧，再把缩放定到要测的值（首帧前设会改变输入坐标换算）。
+        let _ = frame(&ctx, 1200.0);
+        ctx.set_pixels_per_point(ppp);
+        for width in (760..=1400).step_by(40).flat_map(|w| {
+            let w = w as f32;
+            [w, w + 0.5]
+        }) {
+            // 滚动区首帧还没量到内容宽度，会画临时的滚动提示；第二帧才是稳态。
+            let _ = frame(&ctx, width);
+            let _ = frame(&ctx, width);
+            let output = frame(&ctx, width);
+            assert!(
+                !output.shapes.is_empty(),
+                "ppp={ppp} 宽 {width}：界面没有画出来"
+            );
+            let overflow = super::ribbon::RIBBON_OVERFLOW
+                .with(|slot| slot.get())
+                .expect("功能区应已绘制，才能量到滚动区溢出");
+            assert!(
+                overflow.x <= 0.001,
+                "ppp={ppp} 宽 {width}：功能区横向溢出 {} 点，明明排得下却出了滚动条",
+                overflow.x
+            );
+        }
+    }
+}

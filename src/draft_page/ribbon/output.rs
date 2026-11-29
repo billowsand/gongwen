@@ -17,10 +17,23 @@ impl DraftPage<'_> {
         self.ribbon_print(ui);
         // 看与找贴右缘；窄窗放不下时退回行内顺序，由功能区的横向滚动接住。
         if ui.available_width() >= 300.0 {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.ribbon_recent_output(ui);
-                self.ribbon_pdf_preview(ui);
-            });
+            // 右对齐组贴着滚动区右缘排，但右端要留出取整的余量：egui 的
+            // right_to_left 子布局以 max_rect 的右边界为起点，控件位置会
+            // 四舍五入到物理像素（嵌套的 Frame / scope 各舍入一次），内容宽度
+            // 便可能比滚动视口多出半个像素。功能区明明是排得下的，右侧却会冒出
+            // 一条横向滚动条（2026-11-29 真机，125% 缩放与半像素窗宽尤甚）。
+            // 缩进两个物理像素，把这点误差留在视口之内。
+            let mut rect = ui.available_rect_before_wrap();
+            rect.max.x -= right_edge_inset(ui.ctx().pixels_per_point());
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                |ui| {
+                    self.ribbon_recent_output(ui);
+                    self.ribbon_pdf_preview(ui);
+                },
+            );
             return;
         }
         toolbar_separator(ui);
@@ -168,6 +181,16 @@ impl DraftPage<'_> {
             *self.status = "正在导出 Markdown 源码包…".into();
         }
     }
+}
+
+/// 右对齐组右端相对滚动视口右缘的缩进（点）。
+///
+/// egui 的 `right_to_left` 子布局把第一个控件钉在 `max_rect` 右边界，控件位置
+/// 再四舍五入到物理像素；滚动区按内容宽度判断是否出滚动条，内容宽出半个像素
+/// 就会冒出一条横向滚动条。缩进两个物理像素（至少 1 点），把这部分取整误差
+/// 留在视口以内。视觉上只是贴右缘的按钮让开不到 1 毫米，看不出来。
+fn right_edge_inset(pixels_per_point: f32) -> f32 {
+    (2.0 / pixels_per_point.max(1.0)).max(1.0)
 }
 
 /// 输出分区里的一格：三种能打开或定位的成品，加上只能出源码包的 Markdown。

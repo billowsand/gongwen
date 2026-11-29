@@ -25,6 +25,17 @@ use egui::AtomExt;
 mod citation;
 mod output;
 
+#[cfg(test)]
+thread_local! {
+    /// 最近一帧功能区横向滚动区比视口宽出的量。
+    ///
+    /// 输出分区把「PDF 预览 / 最近成品」贴右缘排，内容会一直铺到视口右边；
+    /// 一旦取整让内容多出半个像素，滚动条就会在明明放得下的时候冒出来。
+    /// 回归测试读这个值断言功能区没有这类溢出。
+    pub(crate) static RIBBON_OVERFLOW: std::cell::Cell<Option<egui::Vec2>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// 「研报」分区里选中的插入动作：区段标记、锚点、交叉引用、文献引用、脚注、
 /// 表题、引文与文框。
 ///
@@ -116,7 +127,7 @@ impl DraftPage<'_> {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 // 窗口窄下来时横向滚动，而不是折行：折行会把编辑区一路挤矮，
                 // 而功能区的高度应当始终是固定的两行。
-                egui::ScrollArea::horizontal()
+                let scrolled = egui::ScrollArea::horizontal()
                     .id_salt("ribbon_items")
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
@@ -130,6 +141,13 @@ impl DraftPage<'_> {
                             RibbonTab::Output => self.ribbon_output(ui),
                         });
                     });
+                #[cfg(test)]
+                RIBBON_OVERFLOW.with(|slot| {
+                    slot.set(Some(scrolled.content_size - scrolled.inner_rect.size()))
+                });
+                // 量测结果只在测试里读；非测试构建显式忽略，避免未使用变量警告。
+                #[cfg(not(test))]
+                let _ = scrolled;
             });
         });
         if let Some(tab_rect) = selected_tab_rect {
