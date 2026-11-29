@@ -9,7 +9,7 @@ use crate::draft_page::{DocKey, DraftSession};
 use crate::models::{
     AppConfig, DiagramTheme, DraftInput, FontConfig, NumberingConfig, VocabularyEntry,
 };
-use crate::pdf_viewer::{PdfKey, PdfSession};
+use crate::pdf_viewer::{PdfKey, PdfSession, ReadingChrome};
 use crate::{export, mermaid, storage, theme, typst_engine::TypstOutcome};
 use eframe::egui;
 use std::collections::HashMap;
@@ -84,6 +84,60 @@ impl PdfInput {
             &self.numbering,
             base_dir,
         )
+    }
+}
+
+/// 起草页补在 PDF 阅读界面里的按钮与排版状态。
+///
+/// 有成品时「返回稿件」「刷新预览」「查找」并进查看器工具栏，排版进度、错误、
+/// 提示与查找栏落到工具栏下方，不再单独占一层只有几个按钮的顶栏。
+struct PreviewChrome<'a> {
+    back: &'a mut bool,
+    refresh: &'a mut bool,
+    can_refresh: bool,
+    ready: bool,
+    compiling: bool,
+    stale: bool,
+    search: &'a mut search::Search,
+    error: &'a Option<String>,
+    warnings: &'a [String],
+    source: Option<(PdfKey, Arc<Vec<u8>>)>,
+    results: &'a std::sync::mpsc::Sender<WorkerResult>,
+    /// 查找栏要求跳页时写到这里，由调用方交给查看器。
+    jump: &'a mut Option<usize>,
+}
+
+impl ReadingChrome for PreviewChrome<'_> {
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        *self.back = ui.button("返回稿件").clicked();
+        *self.refresh = ui
+            .add_enabled(
+                self.can_refresh,
+                theme::icon_text_button(theme::Icon::Refresh, "刷新预览"),
+            )
+            .clicked();
+        self.search.button(ui, self.ready);
+        ui.separator();
+    }
+
+    fn status(&mut self, ui: &mut egui::Ui) {
+        if self.compiling {
+            ui.spinner();
+            ui.label("正在排版 PDF…");
+        } else if self.stale {
+            ui.colored_label(theme::text_muted(), "稿件已修改，请刷新预览");
+        }
+        if let Some(error) = self.error {
+            ui.colored_label(theme::danger(), format!("PDF 排版失败：{error}"));
+        }
+        if !self.warnings.is_empty() {
+            egui::CollapsingHeader::new("排版提示").show(ui, |ui| {
+                for warning in self.warnings {
+                    ui.label(warning);
+                }
+            });
+        }
+        *self.jump = self.search.ui(ui, self.source.clone(), self.results);
     }
 }
 
@@ -234,43 +288,69 @@ impl GongwenApp {
             !compiling && !source.busy && !source.generated_markdown.trim().is_empty();
         let mut back = false;
         let mut refresh = false;
-        egui::Panel::top(egui::Id::unique("draft_pdf_actions").with(doc))
-            .frame(theme::panel(theme::surface(), 10))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    back = ui.button("返回稿件").clicked();
-                    refresh = ui
-                        .add_enabled(
-                            can_refresh,
-                            theme::icon_text_button(theme::Icon::Refresh, "刷新预览"),
-                        )
-                        .clicked();
-                    if let Some(pdf) = &preview.pdf {
-                        preview.search.button(ui, pdf);
-                    }
-                    if compiling {
-                        ui.spinner();
-                        ui.label("正在排版 PDF…");
-                    } else if stale {
-                        ui.colored_label(theme::text_muted(), "稿件已修改，请刷新预览");
-                    }
-                });
-                if let Some(error) = &preview.error {
-                    ui.colored_label(theme::danger(), format!("PDF 排版失败：{error}"));
-                }
-                if !preview.warnings.is_empty() {
-                    egui::CollapsingHeader::new("排版提示").show(ui, |ui| {
-                        for warning in &preview.warnings {
-                            ui.label(warning);
+        if preview.pdf.is_none() {
+            // 还没有成品可挂按钮：保留一层小顶栏兜底，返回入口与失败原因都还在。
+            egui::Panel::top(egui::Id::unique("draft_pdf_actions").with(doc))
+                .frame(theme::panel(theme::surface(), 10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        back = ui.button("返回稿件").clicked();
+                        refresh = ui
+                            .add_enabled(
+                                can_refresh,
+                                theme::icon_text_button(theme::Icon::Refresh, "刷新预览"),
+                            )
+                            .clicked();
+                        if compiling {
+                            ui.spinner();
+                            ui.label("正在排版 PDF…");
+                        } else if stale {
+                            ui.colored_label(theme::text_muted(), "稿件已修改，请刷新预览");
                         }
                     });
+                    if let Some(error) = &preview.error {
+                        ui.colored_label(theme::danger(), format!("PDF 排版失败：{error}"));
+                    }
+                    if !preview.warnings.is_empty() {
+                        egui::CollapsingHeader::new("排版提示").show(ui, |ui| {
+                            for warning in &preview.warnings {
+                                ui.label(warning);
+                            }
+                        });
+                    }
+                });
+        } else {
+            // PDF 就绪后按钮并进查看器工具栏，排版状态与查找栏落在工具栏下方，
+            // 不再单独占一层只有几个按钮的顶栏。
+            let ready = preview
+                .pdf
+                .as_ref()
+                .is_some_and(|pdf| pdf.page_size_pt(0).is_some());
+            let source = preview
+                .pdf
+                .as_ref()
+                .and_then(|pdf| pdf.memory_bytes().map(|bytes| (pdf.key, bytes)));
+            let mut jump = None;
+            let mut chrome = PreviewChrome {
+                back: &mut back,
+                refresh: &mut refresh,
+                can_refresh,
+                ready,
+                compiling,
+                stale,
+                search: &mut preview.search,
+                error: &preview.error,
+                warnings: &preview.warnings,
+                source,
+                results: &self.sender,
+                jump: &mut jump,
+            };
+            if let Some(pdf) = &mut preview.pdf {
+                pdf.reading_ui(ui, &mut chrome);
+                if let Some(page) = jump {
+                    pdf.go_to_page(page);
                 }
-                if let Some(pdf) = &mut preview.pdf {
-                    preview.search.ui(ui, pdf, &self.sender);
-                }
-            });
-        if let Some(pdf) = &mut preview.pdf {
-            pdf.reading_ui(ui);
+            }
         }
         if back {
             self.activate_doc(index);

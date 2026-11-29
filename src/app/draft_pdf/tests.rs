@@ -201,6 +201,14 @@ fn draft_pdf_ribbon_click_opens_preview_instead_of_export() {
         }
         assert!(harness.query_by_label("打印").is_none());
         assert!(harness.query_by_label("另存并系统打开").is_none());
+        // 返回稿件与翻页/缩放控件在同一行，不再单独占一层顶栏。
+        let back_row = harness.get_by_label("返回稿件").rect().center().y;
+        let toolbar_row = harness.get_by_label("连续").rect().center().y;
+        // 同一行里控件高矮不同，纵向中心会差几像素；差出一整行（约 30px）才算没并进去。
+        assert!(
+            (back_row - toolbar_row).abs() < 10.0,
+            "返回稿件与 PDF 工具栏不在同一行：{back_row} / {toolbar_row}"
+        );
     }
     harness.get_by_label("返回稿件").click();
     harness.step();

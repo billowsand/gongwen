@@ -1,7 +1,7 @@
 //! 从内存 PDF 的文字层查找命中页。放在后台扫描，翻页不等检索。
 
 use crate::app::WorkerResult;
-use crate::pdf_viewer::PdfSession;
+use crate::pdf_viewer::PdfKey;
 use crate::{pdf_text, theme};
 use eframe::egui;
 use hayro::hayro_interpret::{InterpreterCache, hayro_syntax::Pdf};
@@ -27,8 +27,7 @@ pub(in crate::app) struct Search {
 }
 
 impl Search {
-    pub(super) fn button(&mut self, ui: &mut egui::Ui, pdf: &PdfSession) {
-        let ready = pdf.page_size_pt(0).is_some();
+    pub(super) fn button(&mut self, ui: &mut egui::Ui, ready: bool) {
         let clicked = theme::icon_button_enabled(ui, ready, theme::Icon::Search, "在 PDF 中查找")
             .on_hover_text(format!(
                 "在 PDF 中查找（{}）",
@@ -44,14 +43,16 @@ impl Search {
         }
     }
 
+    /// 画查找栏；需要跳页时返回目标页，由调用方交给查看器。
+    /// `source` 是查看器的标识与内存 PDF；查找栏本身不借查看器，跳页交给调用方。
     pub(super) fn ui(
         &mut self,
         ui: &mut egui::Ui,
-        pdf: &mut PdfSession,
+        source: Option<(PdfKey, Arc<Vec<u8>>)>,
         results: &Sender<WorkerResult>,
-    ) {
+    ) -> Option<usize> {
         if !self.open {
-            return;
+            return None;
         }
         let mut submit = false;
         let mut close = false;
@@ -85,14 +86,15 @@ impl Search {
             self.open = false;
             self.clear_results();
         } else if submit {
-            self.start(pdf, ui.ctx(), results);
+            self.start(source, ui.ctx(), results);
         }
-        if std::mem::take(&mut self.jump)
-            && let Some(Ok(pages)) = &self.result
-            && let Some(&page) = pages.get(self.selected)
-        {
-            pdf.go_to_page(page);
+        if !std::mem::take(&mut self.jump) {
+            return None;
         }
+        let Some(Ok(pages)) = &self.result else {
+            return None;
+        };
+        pages.get(self.selected).copied()
     }
 
     fn navigation(&mut self, ui: &mut egui::Ui) {
@@ -137,15 +139,19 @@ impl Search {
         }
     }
 
-    fn start(&mut self, pdf: &PdfSession, ctx: &egui::Context, results: &Sender<WorkerResult>) {
+    fn start(
+        &mut self,
+        source: Option<(PdfKey, Arc<Vec<u8>>)>,
+        ctx: &egui::Context,
+        results: &Sender<WorkerResult>,
+    ) {
         let query = normalize(&self.query);
-        let Some(bytes) = pdf.memory_bytes().filter(|_| !query.is_empty()) else {
+        let Some((key, bytes)) = source.filter(|_| !query.is_empty()) else {
             return;
         };
         self.clear_results();
         self.scan += 1;
         let scan = self.scan;
-        let key = pdf.key;
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(Arc::clone(&cancel));
         let tx = results.clone();

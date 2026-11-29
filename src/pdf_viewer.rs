@@ -82,6 +82,24 @@ pub(crate) enum PdfMessage {
     Failed(String),
 }
 
+/// 宿主（起草页稿件预览）补在阅读界面里的按钮与状态行。
+///
+/// 查看器只关心「工具栏最前面画什么」「工具栏下面画什么」，不引入起草页的类型。
+pub(crate) trait ReadingChrome {
+    /// 画在阅读工具栏横向行的最前面；收尾（例如分隔线）由实现自己负责。
+    fn toolbar(&mut self, ui: &mut egui::Ui);
+    /// 画在工具栏下方的状态行；没有内容就什么都不画。
+    fn status(&mut self, ui: &mut egui::Ui);
+}
+
+/// 普通 PDF 标签没有宿主附加界面。
+struct PlainChrome;
+
+impl ReadingChrome for PlainChrome {
+    fn toolbar(&mut self, _ui: &mut egui::Ui) {}
+    fn status(&mut self, _ui: &mut egui::Ui) {}
+}
+
 /// PDF 标签要交给应用外壳执行的动作。渲染请求不走这里——会话自己有渲染队列。
 pub(crate) enum PdfAction {
     OpenExternal(PathBuf),
@@ -543,15 +561,23 @@ impl PdfSession {
 
     /// 绘制查看器并返回需要外壳执行的动作。
     pub(crate) fn ui(&mut self, ui: &mut egui::Ui) -> Vec<PdfAction> {
-        self.show(ui, true)
+        self.show(ui, true, &mut PlainChrome)
     }
 
     /// 稿件预览只提供阅读操作；打印和导出从稿件入口发起。
-    pub(crate) fn reading_ui(&mut self, ui: &mut egui::Ui) {
-        self.show(ui, false);
+    ///
+    /// `chrome` 是起草页补在工具栏最前面与工具栏下方状态行里的界面，
+    /// 让「返回稿件」「刷新预览」「查找」和排版状态不必再单独占一层顶栏。
+    pub(crate) fn reading_ui(&mut self, ui: &mut egui::Ui, chrome: &mut dyn ReadingChrome) {
+        self.show(ui, false, chrome);
     }
 
-    fn show(&mut self, ui: &mut egui::Ui, allow_output: bool) -> Vec<PdfAction> {
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        allow_output: bool,
+        chrome: &mut dyn ReadingChrome,
+    ) -> Vec<PdfAction> {
         let mut actions = Vec::new();
         self.frame += 1;
         self.ensure_worker(ui.ctx());
@@ -563,7 +589,8 @@ impl PdfSession {
         egui::Panel::top(egui::Id::unique("pdf_toolbar").with(self.key))
             .frame(theme::panel(theme::surface(), 10))
             .show(ui, |ui| {
-                self.toolbar(ui, allow_output.then_some(&mut actions))
+                self.toolbar(ui, allow_output.then_some(&mut actions), &mut *chrome);
+                chrome.status(ui);
             });
 
         egui::CentralPanel::default()
@@ -635,8 +662,14 @@ impl PdfSession {
         (sizes, tops, y)
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui, actions: Option<&mut Vec<PdfAction>>) {
+    fn toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        actions: Option<&mut Vec<PdfAction>>,
+        chrome: &mut dyn ReadingChrome,
+    ) {
         ui.horizontal(|ui| {
+            chrome.toolbar(ui);
             let count = self.page_count();
             let previous = self.step_target(false);
             if theme::icon_button_enabled(
