@@ -106,17 +106,21 @@ pub(crate) use table::{
 pub(crate) enum ExportKind {
     Pdf,
     Word,
+    Wps,
+    Ofd,
     Typst,
 }
 
 impl ExportKind {
-    pub(crate) const ALL: [Self; 3] = [Self::Pdf, Self::Word, Self::Typst];
+    pub(crate) const ALL: [Self; 5] = [Self::Pdf, Self::Word, Self::Wps, Self::Ofd, Self::Typst];
 
     /// 悬停说明里用的格式名。
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Pdf => "PDF",
             Self::Word => "Word",
+            Self::Wps => "WPS",
+            Self::Ofd => "OFD",
             Self::Typst => "Typst 包",
         }
     }
@@ -125,6 +129,8 @@ impl ExportKind {
         match self {
             Self::Pdf => theme::Icon::FileTypePdf,
             Self::Word => theme::Icon::FileTypeDoc,
+            Self::Wps => theme::Icon::FileTypeDoc,
+            Self::Ofd => theme::Icon::FileTypePdf,
             Self::Typst => theme::Icon::Package,
         }
     }
@@ -133,6 +139,8 @@ impl ExportKind {
         match self {
             Self::Pdf => "pdf",
             Self::Word => "docx",
+            Self::Wps => "wps",
+            Self::Ofd => "ofd",
             Self::Typst => "zip",
         }
     }
@@ -146,7 +154,9 @@ impl ExportKind {
             print_trace: Default::default(),
             markdown: false,
             docx: self == Self::Word,
+            wps: self == Self::Wps,
             pdf: self == Self::Pdf,
+            ofd: self == Self::Ofd,
             typst: self == Self::Typst,
             receipt: receipt && matches!(self, Self::Pdf | Self::Word),
             referenced_vocabulary: false,
@@ -168,6 +178,9 @@ impl ExportKind {
             .is_some_and(|ext| {
                 ext.eq_ignore_ascii_case(self.extension())
                     || (self == Self::Typst && ext.eq_ignore_ascii_case("7z"))
+                    || (self == Self::Ofd
+                        && ext.eq_ignore_ascii_case("7z")
+                        && name.is_some_and(|name| name.ends_with(".ofd.7z")))
             });
         extension_matches
             && (self != Self::Typst
@@ -192,6 +205,8 @@ pub(crate) struct ExportLinks {
     scanned_at: Option<Instant>,
     pdf: Option<PathBuf>,
     docx: Option<PathBuf>,
+    wps: Option<PathBuf>,
+    ofd: Option<PathBuf>,
     typst: Option<PathBuf>,
 }
 
@@ -208,6 +223,8 @@ impl ExportLinks {
         match kind {
             ExportKind::Pdf => self.pdf.as_deref(),
             ExportKind::Word => self.docx.as_deref(),
+            ExportKind::Wps => self.wps.as_deref(),
+            ExportKind::Ofd => self.ofd.as_deref(),
             ExportKind::Typst => self.typst.as_deref(),
         }
     }
@@ -327,7 +344,11 @@ impl ExportLinks {
     }
 
     fn complete(&self) -> bool {
-        self.pdf.is_some() && self.docx.is_some() && self.typst.is_some()
+        self.pdf.is_some()
+            && self.docx.is_some()
+            && self.wps.is_some()
+            && self.ofd.is_some()
+            && self.typst.is_some()
     }
 
     /// 先到先得：调用顺序已经保证是从新到旧。
@@ -341,6 +362,8 @@ impl ExportLinks {
         let slot = match kind {
             ExportKind::Pdf => &mut self.pdf,
             ExportKind::Word => &mut self.docx,
+            ExportKind::Wps => &mut self.wps,
+            ExportKind::Ofd => &mut self.ofd,
             ExportKind::Typst => &mut self.typst,
         };
         if slot.is_none() {

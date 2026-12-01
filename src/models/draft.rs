@@ -334,9 +334,17 @@ impl DraftInput {
 pub struct ExportSelection {
     pub markdown: bool,
     pub docx: bool,
+    /// WPS 兼容文件：内容就是 OOXML（与 `.docx` 完全相同），只把扩展名写成
+    /// `.wps`。WPS Office 按内容识别，能正常打开；不是金山私有二进制格式。
+    #[serde(default)]
+    pub wps: bool,
     /// PDF（Typst 排版）。旧配置里这一栏叫 `tex`（当年出的是 TeX 源文件与 PDF）。
     #[serde(alias = "tex")]
     pub pdf: bool,
+    /// OFD 版式文件：由本次排出的 PDF 转成 GB/T 33190-2016 的 OFD 1.0。
+    /// 研究报告的 OFD 用方正书宋西文字面替代 TeX Gyre Termes，见导出实现。
+    #[serde(default)]
+    pub ofd: bool,
     /// Typst 包：模板、数据与插图打成 zip，装有常见中文字体的机器可用 typst CLI 编译。
     /// 与 PDF 分开勾选——它只准备数据，不依赖本机字体。
     pub typst: bool,
@@ -392,7 +400,9 @@ impl Default for ExportSelection {
         Self {
             markdown: true,
             docx: true,
+            wps: false,
             pdf: true,
+            ofd: false,
             typst: false,
             receipt: false,
             referenced_vocabulary: false,
@@ -406,7 +416,7 @@ impl ExportSelection {
     /// 有没有要产出的格式。签收记录单不算一种格式：它只是随 PDF / Word 附带出来的
     /// 附属件，只勾它不导出任何东西。
     pub(crate) fn any(&self) -> bool {
-        self.markdown || self.docx || self.pdf || self.typst
+        self.markdown || self.docx || self.wps || self.pdf || self.ofd || self.typst
     }
 }
 

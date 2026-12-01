@@ -210,7 +210,22 @@ impl Protection {
             .to_ascii_lowercase();
         match ext.as_str() {
             "pdf" => Ok((path.into(), encrypt_pdf(bytes, &self.password)?)),
-            "docx" | "xlsx" => Ok((path.into(), encrypt_office(bytes, &self.password)?)),
+            // .wps 的内容与 .docx 完全相同（OOXML），按 Office 加密；
+            // OFD 见下，走独立密码 7z。
+            "docx" | "xlsx" | "wps" => Ok((path.into(), encrypt_office(bytes, &self.password)?)),
+            // OFD 原生加密（GM/T 0099）在 WPS 等常用阅读器上打不开，按
+            // 源码包同样处理：OFD 放进独立密码 7z，解压后再用阅读器打开。
+            "ofd" => {
+                let name = path
+                    .file_name()
+                    .context("缺少输出文件名")?
+                    .to_string_lossy()
+                    .into_owned();
+                Ok((
+                    path.with_extension("ofd.7z"),
+                    encrypt_archive(vec![(name, bytes.to_vec())], &self.password)?,
+                ))
+            }
             "zip" => {
                 // 输入是程序刚生成的 ZIP；逐项转入 7z，不先解压到磁盘。
                 let mut zip = zip::ZipArchive::new(Cursor::new(bytes))?;
@@ -704,6 +719,8 @@ mod tests {
             referenced_vocabulary: false,
             overwrite: true,
             print_trace: Default::default(),
+            wps: false,
+            ofd: false,
         };
         let export = |selection: &ExportSelection| {
             crate::export::export_artifacts(
@@ -943,6 +960,81 @@ mod tests {
             assert_eq!(archive.files.len(), 1);
         }
         assert_eq!(std::fs::read_dir(root).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn ofd_export_is_wrapped_in_password_encrypted_7z() {
+        let workspace = Workspace::new();
+        workspace.configure();
+        let path = workspace.0.path().join("正文.ofd");
+        let (target, bytes) = Protection::current()
+            .unwrap()
+            .unwrap()
+            .encode(&path, b"PK-OFD-PAYLOAD")
+            .unwrap();
+        assert_eq!(target, path.with_extension("ofd.7z"));
+        let mut wrong = Cursor::new(&bytes);
+        assert!(
+            sevenz_rust2::Archive::read(&mut wrong, &sevenz_rust2::Password::from("wrong"))
+                .is_err()
+        );
+        let mut right = Cursor::new(&bytes);
+        let archive =
+            sevenz_rust2::Archive::read(&mut right, &sevenz_rust2::Password::from(PASSWORD))
+                .unwrap();
+        assert_eq!(archive.files.len(), 1);
+        assert_eq!(archive.files[0].name, "正文.ofd");
+    }
+
+    #[test]
+    fn encrypted_ofd_export_is_a_password_protected_archive() {
+        if crate::portable_runtime::find_font_dir().is_none() {
+            return;
+        }
+        use crate::models::{DraftInput, ExportSelection, TemplateKind};
+        let workspace = Workspace::new();
+        workspace.configure();
+        let output_dir = workspace.0.path().join("ofd-export");
+        let input = DraftInput {
+            kind: TemplateKind::OfficialLetter,
+            ..Default::default()
+        };
+        let selection = ExportSelection {
+            markdown: false,
+            docx: false,
+            wps: false,
+            pdf: false,
+            ofd: true,
+            typst: false,
+            receipt: false,
+            referenced_vocabulary: false,
+            overwrite: true,
+            print_trace: Default::default(),
+        };
+        let artifacts = crate::export::export_artifacts(
+            &output_dir,
+            &input,
+            "# 关于 OFD 加密导出的通知\n\n正文。",
+            &selection,
+            &crate::units::UnitDisplay::new(&[]),
+            &Default::default(),
+            &Default::default(),
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        let path = artifacts
+            .files
+            .iter()
+            .find(|path| path.to_string_lossy().ends_with(".ofd.7z"))
+            .expect("加密工作区应输出 .ofd.7z");
+        let bytes = std::fs::read(path).unwrap();
+        let mut cursor = Cursor::new(&bytes);
+        let archive =
+            sevenz_rust2::Archive::read(&mut cursor, &sevenz_rust2::Password::from(PASSWORD))
+                .unwrap();
+        assert_eq!(archive.files.len(), 1);
+        assert!(archive.files[0].name.ends_with(".ofd"));
     }
 
     #[test]

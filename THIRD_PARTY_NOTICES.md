@@ -87,6 +87,16 @@ Research-report bibliographies are formatted by Typst's `hayagriva` crate
 styles and locales in hayagriva's archive are licensed under Creative Commons
 BY-SA 3.0 (<https://creativecommons.org/licenses/by-sa/3.0/>).
 
+## OFDBox（OFD 导出）
+
+OFD 导出由 `ofdbox-folio-pdf` 0.0.1、`ofdbox-folio-ofd` 0.0.1、
+`ofdbox-folio-ir` 0.0.1 与 `ofdbox-crypto` 0.0.2 完成：读取 Typst 排出的
+PDF（`lopdf`）为 Fixed IR，再写出 GB/T 33190-2016 的 OFD 1.0。以上 crate
+均按 MIT OR Apache-2.0 双许可发布，本项目按 MIT 条款使用。
+
+- 项目：<https://github.com/ofdbox/ofdbox-folio>、<https://github.com/ofdbox/ofdbox>
+- 版本：`ofdbox-folio-*@0.0.1`、`ofdbox-crypto@0.0.2`
+
 ## Hayro and Vello CPU
 
 The application uses Hayro 0.7.1 and Vello CPU to parse and rasterize PDF

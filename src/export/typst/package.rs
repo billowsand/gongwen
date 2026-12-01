@@ -600,6 +600,8 @@ mod tests {
             receipt: false,
             referenced_vocabulary: false,
             overwrite: true,
+            wps: false,
+            ofd: false,
         };
         let artifacts = crate::export::export_artifacts(
             temp.path(),
@@ -649,6 +651,8 @@ mod tests {
             receipt: false,
             referenced_vocabulary: false,
             overwrite: true,
+            wps: false,
+            ofd: false,
         };
         let first = crate::export::export_artifacts(
             temp.path(),

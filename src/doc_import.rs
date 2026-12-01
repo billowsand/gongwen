@@ -23,7 +23,7 @@ use std::sync::OnceLock;
 /// 走 `anydoc` 转换的二进制文档格式，全部小写。
 const CONVERTED: &[&str] = &[
     // Word
-    "docx", "doc", "docm", //
+    "docx", "doc", "docm", "wps", //
     // Excel
     "xlsx", "xls", "xlsm", "xlsb", //
     // PowerPoint
@@ -39,7 +39,7 @@ const PLAIN: &[&str] = &["md", "markdown", "txt"];
 
 /// 文件对话框里的分组过滤器。第一组是"所有支持的格式"，由下面几组拼出来。
 const FILTER_GROUPS: &[(&str, &[&str])] = &[
-    ("Word 文档", &["docx", "doc", "docm"]),
+    ("Word 文档", &["docx", "doc", "docm", "wps"]),
     ("Excel 工作簿", &["xlsx", "xls", "xlsm", "xlsb"]),
     (
         "PowerPoint 演示文稿",
@@ -664,10 +664,25 @@ mod tests {
     }
 
     #[test]
+    fn wps_extension_with_ooxml_content_is_imported() {
+        use docx_rs::{Docx, Paragraph, Run};
+        let document = Docx::new()
+            .add_paragraph(Paragraph::new().add_run(Run::new().add_text("关于测试的通知")))
+            .build();
+        let mut package = std::io::Cursor::new(Vec::new());
+        document.pack(&mut package).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("样例.wps");
+        std::fs::write(&path, package.into_inner()).unwrap();
+        let markdown = to_markdown(&path).unwrap();
+        assert!(markdown.contains("关于测试的通知"), "{markdown}");
+    }
+
+    #[test]
     fn unknown_extension_is_rejected() {
-        let error = to_markdown(&PathBuf::from("样例.wps")).unwrap_err();
+        let error = to_markdown(&PathBuf::from("样例.xyz")).unwrap_err();
         let message = format!("{error:#}");
-        assert!(message.contains("不支持的文件格式 .wps"), "{message}");
+        assert!(message.contains("不支持的文件格式 .xyz"), "{message}");
     }
 
     #[test]

@@ -11,6 +11,7 @@ mod docx;
 pub(crate) mod element_display;
 pub(crate) mod issue_register;
 pub(crate) mod minutes;
+mod ofd;
 pub(crate) mod print_trace;
 pub(crate) mod protection;
 pub(crate) mod research;
@@ -411,6 +412,8 @@ pub(crate) fn suggested_file_name(
     let suffix = match kind {
         crate::draft_page::ExportKind::Pdf => ".pdf",
         crate::draft_page::ExportKind::Word => ".docx",
+        crate::draft_page::ExportKind::Wps => ".wps",
+        crate::draft_page::ExportKind::Ofd => ".ofd",
         crate::draft_page::ExportKind::Typst => "-Typst包.zip",
     };
     Ok(format!("{stem}{suffix}"))
@@ -538,13 +541,20 @@ pub(crate) fn export_artifacts(
     }
     // 公函的《公文签收记录单》：独立文件，随本次选中的 Word / PDF 各出一份，
     // 与原公函同目录，绝不拼进公函正文。别的文种一律忽略。
-    if selection.docx {
-        let path = document_dir.join(format!("{file_stem}.docx"));
+    if selection.docx || selection.wps {
+        let docx_path = document_dir.join(format!("{file_stem}.docx"));
+        let wps_path = document_dir.join(format!("{file_stem}.wps"));
+        // 只勾 WPS 时直接把 DOCX 字节写到 .wps，不先写一份 .docx 再复制。
+        let primary = if selection.docx {
+            &docx_path
+        } else {
+            &wps_path
+        };
         if input.kind.is_research() {
-            research::write_docx(&path, input, markdown, numbering)?;
+            research::write_docx(primary, input, markdown, numbering)?;
         } else {
             docx::write_docx_with_numbering(
-                &path,
+                primary,
                 input,
                 markdown,
                 display,
@@ -553,7 +563,19 @@ pub(crate) fn export_artifacts(
                 &crate::visual_diff::ElementMarks::default(),
             )?;
         }
-        files.push(path);
+        if selection.docx {
+            files.push(docx_path.clone());
+        }
+        if selection.wps {
+            if selection.docx {
+                // 内容就是同一个 OOXML 包；WPS Office 按内容识别，不认扩展名。
+                let bytes = mdx::memory_files::read_output(&docx_path)
+                    .with_context(|| format!("无法读取 Word 成品：{}", docx_path.display()))?;
+                mdx::memory_files::write_output(&wps_path, &bytes)
+                    .with_context(|| format!("无法写入 WPS 成品：{}", wps_path.display()))?;
+            }
+            files.push(wps_path);
+        }
     }
     let mut typst = None;
     let mut compile_error = None;
@@ -574,6 +596,40 @@ pub(crate) fn export_artifacts(
                 typst = Some(outcome);
             }
             Err(error) => compile_error = Some(format!("{error:#}")),
+        }
+    }
+    if selection.ofd {
+        let path = document_dir.join(format!("{file_stem}.ofd"));
+        match compile_pdf_for_ofd(
+            input,
+            markdown,
+            display,
+            fonts,
+            numbering,
+            &Default::default(),
+        ) {
+            Ok(mut outcome) => {
+                let pdf = std::mem::take(&mut outcome.pdf);
+                match ofd::convert_pdf(pdf) {
+                    Ok(bytes) => match mdx::memory_files::write_output(&path, &bytes) {
+                        Ok(()) => files.push(path),
+                        Err(error) => {
+                            append_error(&mut compile_error, format!("写入 OFD 失败：{error}"))
+                        }
+                    },
+                    Err(error) => {
+                        append_error(&mut compile_error, format!("OFD 导出失败：{error:#}"))
+                    }
+                }
+                match &mut typst {
+                    Some(main) => main.warnings.extend(outcome.warnings),
+                    None => typst = Some(outcome),
+                }
+            }
+            Err(error) => append_error(
+                &mut compile_error,
+                format!("排版 OFD 用 PDF 失败：{error:#}"),
+            ),
         }
     }
     if selection.typst {
@@ -759,6 +815,25 @@ pub(crate) fn compile_pdf(
 ) -> Result<typst_engine::TypstOutcome> {
     if input.kind.is_research() {
         self::typst::research::compile_pdf(input, markdown, numbering)
+    } else {
+        self::typst::compile_pdf(input, markdown, display, fonts, numbering, elements)
+    }
+}
+
+/// OFD 专用的内存 PDF。研究报告把 TeX Gyre Termes（CFF）换成方正书宋西文字面
+/// （TTF），否则 `ofdbox-folio-ofd` 写出的裸 CFF 字体会让 OFD 阅读器缺字。
+/// 正式 PDF 仍用原字体，只有 OFD 这一路做替换。
+#[allow(clippy::too_many_arguments)]
+fn compile_pdf_for_ofd(
+    input: &DraftInput,
+    markdown: &str,
+    display: &UnitDisplay,
+    fonts: &FontConfig,
+    numbering: &NumberingConfig,
+    elements: &crate::visual_diff::ElementMarks,
+) -> Result<typst_engine::TypstOutcome> {
+    if input.kind.is_research() {
+        self::typst::research::compile_pdf_for_ofd(input, markdown, numbering)
     } else {
         self::typst::compile_pdf(input, markdown, display, fonts, numbering, elements)
     }
@@ -2042,6 +2117,8 @@ mod tests {
             receipt: false,
             referenced_vocabulary: false,
             overwrite: true,
+            wps: false,
+            ofd: false,
         };
         let files = export_all(
             temp.path(),
@@ -2087,6 +2164,8 @@ mod tests {
             receipt: false,
             referenced_vocabulary: false,
             overwrite: true,
+            wps: false,
+            ofd: false,
         };
         let markdown = format!("# 标题\n\n正文。\n\n![图](images/{name})");
         let files = export_all(
@@ -2124,6 +2203,8 @@ mod tests {
             receipt: false,
             referenced_vocabulary: false,
             overwrite: true,
+            wps: false,
+            ofd: false,
         };
         let files = export_all(
             temp.path(),
@@ -2165,6 +2246,8 @@ mod tests {
             receipt: false,
             referenced_vocabulary: false,
             overwrite: true,
+            wps: false,
+            ofd: false,
         };
         let first = export_all(
             temp.path(),
@@ -2287,6 +2370,8 @@ mod tests {
             receipt: false,
             referenced_vocabulary: false,
             overwrite: false,
+            wps: false,
+            ofd: false,
         };
         let run = |input: &DraftInput, body: &str| {
             export_artifacts(
@@ -2345,6 +2430,8 @@ mod tests {
             receipt: true,
             referenced_vocabulary: false,
             overwrite: true,
+            wps: false,
+            ofd: false,
         };
         let artifacts = export_artifacts(
             temp.path(),
@@ -2376,6 +2463,63 @@ mod tests {
     }
 
     #[test]
+    fn wps_export_is_a_docx_package_with_wps_suffix() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = DraftInput {
+            kind: TemplateKind::OfficialLetter,
+            ..Default::default()
+        };
+        let selection = ExportSelection {
+            print_trace: Default::default(),
+            markdown: false,
+            docx: true,
+            wps: true,
+            pdf: false,
+            ofd: false,
+            typst: false,
+            receipt: false,
+            referenced_vocabulary: false,
+            overwrite: true,
+        };
+        let artifacts = export_artifacts(
+            temp.path(),
+            &input,
+            "# 关于 WPS 导出的通知\n\n正文。\n",
+            &selection,
+            &UnitDisplay::new(&[]),
+            &FontConfig::default(),
+            &NumberingConfig::default(),
+            None,
+            &TransmitDefaults::default(),
+        )
+        .unwrap();
+        let wps = artifacts
+            .files
+            .iter()
+            .find(|path| path.extension().is_some_and(|ext| ext == "wps"))
+            .expect("应生成 .wps");
+        let docx = artifacts
+            .files
+            .iter()
+            .find(|path| path.extension().is_some_and(|ext| ext == "docx"))
+            .expect("应同时生成 .docx");
+        assert_eq!(
+            std::fs::read(wps).unwrap(),
+            std::fs::read(docx).unwrap(),
+            "WPS 兼容文件必须与 DOCX 字节完全相同"
+        );
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(wps).unwrap()).unwrap();
+        let mut xml = String::new();
+        use std::io::Read as _;
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        assert!(xml.contains("关于 WPS 导出的通知"));
+    }
+
+    #[test]
     fn long_title_export_keeps_contents_and_limits_every_filename() {
         let temp = tempfile::tempdir().unwrap();
         let title = "关于开展A计划、持续推进重点事项（第一阶段）并做好后续工作的通知".repeat(3);
@@ -2393,6 +2537,8 @@ mod tests {
             receipt: true,
             referenced_vocabulary: false,
             overwrite: true,
+            wps: false,
+            ofd: false,
         };
         let artifacts = export_artifacts(
             temp.path(),
@@ -2457,6 +2603,8 @@ mod tests {
             receipt: false,
             referenced_vocabulary: false,
             overwrite: false,
+            wps: false,
+            ofd: false,
         };
         let result = export_artifacts(
             &output,
@@ -2670,6 +2818,8 @@ mod tests {
             receipt: false,
             referenced_vocabulary: false,
             overwrite: true,
+            wps: false,
+            ofd: false,
         };
         let files = run(&selection);
         assert!(!has_receipt(&files));
@@ -2698,6 +2848,8 @@ mod tests {
             receipt: true,
             referenced_vocabulary: false,
             overwrite: true,
+            wps: false,
+            ofd: false,
         };
         assert!(!only_receipt.any());
     }
@@ -2719,6 +2871,8 @@ mod tests {
             receipt: true,
             referenced_vocabulary: false,
             overwrite: true,
+            wps: false,
+            ofd: false,
         };
         let files = export_all(
             temp.path(),
@@ -2758,6 +2912,8 @@ mod tests {
             receipt: true,
             referenced_vocabulary: false,
             overwrite: true,
+            wps: false,
+            ofd: false,
         };
         let files = export_all(
             temp.path(),
@@ -2799,6 +2955,8 @@ mod tests {
             receipt: true,
             referenced_vocabulary: false,
             overwrite: true,
+            wps: false,
+            ofd: false,
         };
         let files = export_all(
             temp.path(),
@@ -2867,6 +3025,8 @@ mod tests {
             receipt: true,
             referenced_vocabulary: false,
             overwrite: true,
+            wps: false,
+            ofd: false,
         };
         let artifacts = export_artifacts(
             temp.path(),
@@ -2925,6 +3085,8 @@ mod tests {
             receipt: true,
             referenced_vocabulary: false,
             overwrite: true,
+            wps: false,
+            ofd: false,
         };
         let files = export_all(
             temp.path(),

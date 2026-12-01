@@ -214,7 +214,7 @@ fn draft_pdf_ribbon_click_opens_preview_instead_of_export() {
     harness.step();
     harness.step();
     // 输出分区不再有统一导出与格式勾选：点哪种格式就导出哪一种。
-    for label in ["PDF", "Word", "Markdown", "Typst 包"] {
+    for label in ["PDF", "Word", "WPS", "OFD", "源码", "Typst"] {
         assert!(
             harness.query_by_label(label).is_some(),
             "缺少格式按钮：{label}"

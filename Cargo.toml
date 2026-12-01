@@ -53,6 +53,12 @@ chrono = { version = "0.4", features = ["serde"] }
 data-url = "0.3.2"
 directories = "6.0"
 docx-rs = "0.4.22"
+# OFD 导出：把 Typst 排出的 PDF 读成 Fixed IR，再写成 OFD 1.0。
+# 选择 PDF→OFD 而不是重排一套 OFD 布局，是为了让 OFD 与 PDF 的版式完全一致。
+# 0.0.1 仍是早期版本，升级前先跑 `cargo test --locked ofd` 并目视比对样本。
+ofdbox-folio-ofd = "0.0.1"
+ofdbox-folio-pdf = "0.0.1"
+ofdbox-folio-ir = "0.0.1"
 # Word 里的 EMF / WMF 矢量图转 SVG（再经 resvg 出 PNG），见 src/metafile.rs。
 emf-core = { version = "0.1.1", default-features = false, features = ["svg"] }
 # 不启用 accesskit：公文助手不做屏幕阅读器等无障碍支持（2026-11-20 产品确认）。

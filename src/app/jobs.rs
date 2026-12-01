@@ -2363,9 +2363,9 @@ impl GongwenApp {
                 self.reopen_exported_pdf(path, hints);
                 Ok("已在应用内打开。")
             }
-            ExportKind::Word => {
+            ExportKind::Word | ExportKind::Wps | ExportKind::Ofd => {
                 self.request_output_with_warning(
-                    format!("用系统程序打开 Word：{}", path.display()),
+                    format!("用系统程序打开 {}：{}", kind.label(), path.display()),
                     super::output_guard::EXTERNAL_OPEN_WARNING,
                     move |app| match crate::app::open_in_os(&path) {
                         Ok(()) => app.status.push_str(" 已用系统程序打开。"),

@@ -206,10 +206,12 @@ fn export_links_only_open_latest_dir_of_current_stem() {
     for folder in [&a_old, &a_new, &b_latest] {
         std::fs::create_dir_all(folder).unwrap();
     }
-    // 当前文稿旧导出只产 pdf；新导出两种格式齐全。
+    // 当前文稿旧导出只产 pdf；新导出各格式齐全。
     touch_export(&a_old, "pdf");
     touch_export(&a_new, "pdf");
     touch_export(&a_new, "docx");
+    touch_export(&a_new, "wps");
+    touch_export(&a_new, "ofd");
     std::fs::write(
         a_new.join(format!(
             "{}-Typst包.zip",
@@ -256,6 +258,14 @@ fn export_links_distinguishes_typst_package_from_markdown_archive() {
     // 切换到别的稿件后，不能沿用先前的包入口。
     links.refresh(root.path().to_str().unwrap(), Some("普通公文-其他"));
     assert!(links.path(ExportKind::Typst).is_none());
+}
+
+#[test]
+fn encrypted_ofd_archive_is_recognized_as_ofd() {
+    assert!(ExportKind::Ofd.matches_file(Path::new("正文.ofd")));
+    assert!(ExportKind::Ofd.matches_file(Path::new("正文.ofd.7z")));
+    assert!(!ExportKind::Ofd.matches_file(Path::new("正文.7z")));
+    assert!(!ExportKind::Ofd.matches_file(Path::new("正文-源码包.7z")));
 }
 
 #[test]

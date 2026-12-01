@@ -213,7 +213,9 @@
   "export": {
     "markdown": true,
     "docx": true,
+    "wps": false,
     "pdf": true,
+    "ofd": false,
     "overwrite": false
   },
   "auto_export": false,

@@ -41,8 +41,8 @@ impl DraftPage<'_> {
         self.ribbon_recent_output(ui);
     }
 
-    /// 四个格式按钮：点谁就出谁。PDF / Word 导完打开，Typst 包定位，
-    /// Markdown 只出源码包；右键另存、复制、定位。
+    /// 六个格式按钮：点谁就出谁。PDF / Word / WPS / OFD 导完打开，
+    /// Typst 包定位，Markdown 只出源码包；右键另存、复制、定位。
     fn ribbon_export_formats(&mut self, ui: &mut egui::Ui) {
         let ready = !self.doc.busy && !self.doc.generated_markdown.trim().is_empty();
         // 右键菜单里的「复制 / 定位」要指向导出目录里属于本篇的最近成品。
@@ -170,7 +170,9 @@ impl DraftPage<'_> {
             print_trace: Default::default(),
             markdown: true,
             docx: false,
+            wps: false,
             pdf: false,
+            ofd: false,
             typst: false,
             // 源码包只有正文，不带签收记录单。
             receipt: false,
@@ -193,7 +195,7 @@ fn right_edge_inset(pixels_per_point: f32) -> f32 {
     (2.0 / pixels_per_point.max(1.0)).max(1.0)
 }
 
-/// 输出分区里的一格：三种能打开或定位的成品，加上只能出源码包的 Markdown。
+/// 输出分区里的一格：五种能打开或定位的成品，加上只能出源码包的 Markdown。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputFormat {
     Markdown,
@@ -201,10 +203,12 @@ enum OutputFormat {
 }
 
 impl OutputFormat {
-    /// 顺序按公文里的常见程度排：PDF、Word 是成品，Markdown、Typst 包是源码包。
-    const ALL: [Self; 4] = [
+    /// 顺序按公文里的常见程度排：PDF、Word、WPS、OFD 是成品，Markdown、Typst 包是源码包。
+    const ALL: [Self; 6] = [
         Self::Artifact(ExportKind::Pdf),
         Self::Artifact(ExportKind::Word),
+        Self::Artifact(ExportKind::Wps),
+        Self::Artifact(ExportKind::Ofd),
         Self::Markdown,
         Self::Artifact(ExportKind::Typst),
     ];
@@ -218,7 +222,8 @@ impl OutputFormat {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Markdown => "Markdown",
+            Self::Markdown => "源码",
+            Self::Artifact(ExportKind::Typst) => "Typst",
             Self::Artifact(kind) => kind.label(),
         }
     }
@@ -230,6 +235,13 @@ impl OutputFormat {
             }
             Self::Artifact(ExportKind::Pdf) => "导出 PDF 并在应用内打开",
             Self::Artifact(ExportKind::Word) => "导出 Word 并用系统程序打开",
+            Self::Artifact(ExportKind::Wps) => {
+                "导出 WPS 兼容文件（.wps）：内容与 .docx 相同，WPS Office 按内容识别打开"
+            }
+            Self::Artifact(ExportKind::Ofd) => {
+                "导出 OFD 版式文件；研究报告的西文/数字改用方正书宋字面，分页可能与 PDF 略有差异；\
+                 终端模板的网格底纹暂不写入 OFD，加密工作区输出 .ofd.7z"
+            }
             Self::Artifact(ExportKind::Typst) => "导出 Typst 包并在文件管理器中定位",
         }
     }

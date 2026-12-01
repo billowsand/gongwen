@@ -33,6 +33,15 @@ fn fonts() -> Result<Value> {
     }))
 }
 
+/// OFD 用的字体表：研究报告正文西文/数字默认是 TeX Gyre Termes（CFF），
+/// `ofdbox-folio-ofd` 不能正确嵌入，改用方正书宋自带的西文字面（TTF）。
+/// 只影响 OFD 这一路；正式 PDF 与 Word 仍用 Termes。
+fn ofd_fonts() -> Result<Value> {
+    let mut fonts = fonts()?;
+    fonts["latin"] = typst_engine::bundled_family("FZShuSong.ttf")?.into();
+    Ok(fonts)
+}
+
 /// 模板数据（JSON）、只在内存里的文件（公式 SVG）与提示。
 type Prepared = (String, HashMap<String, Vec<u8>>, Vec<String>);
 
@@ -147,6 +156,31 @@ pub(crate) fn compile_pdf_with_base(
     numbering: &NumberingConfig,
     base_dir: &Path,
 ) -> Result<TypstOutcome> {
+    compile_pdf_with_base_using(input, markdown, numbering, base_dir, None)
+}
+
+/// OFD 专用：用方正书宋西文字面替代 Termes，其余排版与正式 PDF 相同。
+pub(crate) fn compile_pdf_for_ofd(
+    input: &DraftInput,
+    markdown: &str,
+    numbering: &NumberingConfig,
+) -> Result<TypstOutcome> {
+    compile_pdf_with_base_using(
+        input,
+        markdown,
+        numbering,
+        &crate::storage::config_dir()?,
+        Some(ofd_fonts()?),
+    )
+}
+
+fn compile_pdf_with_base_using(
+    input: &DraftInput,
+    markdown: &str,
+    numbering: &NumberingConfig,
+    base_dir: &Path,
+    fonts: Option<Value>,
+) -> Result<TypstOutcome> {
     let bundle = ResearchSourceBundle::create(
         input,
         markdown,
@@ -154,8 +188,10 @@ pub(crate) fn compile_pdf_with_base(
         crate::mermaid::Format::Pdf,
         base_dir,
     )?;
-    let (data, files, warnings) =
-        bundle.with_mdx(|| document(&bundle.markdown, input, numbering, markdown))?;
+    let (data, files, warnings) = bundle.with_mdx(|| match fonts {
+        Some(fonts) => document_with_fonts(&bundle.markdown, input, numbering, markdown, fonts),
+        None => document(&bundle.markdown, input, numbering, markdown),
+    })?;
     let set = typst_engine::font_set(&crate::models::FontConfig::default())?;
     let mut outcome = typst_engine::compile(
         &TypstJob {
@@ -521,6 +557,23 @@ mod tests {
             "章必须起在奇数页：{pages:?}"
         );
         assert!(pages.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn ofd_compile_replaces_cff_latin_with_truetype() {
+        if crate::portable_runtime::find_font_dir().is_none() {
+            return;
+        }
+        let input = DraftInput {
+            kind: crate::models::TemplateKind::ResearchReport,
+            ..Default::default()
+        };
+        let markdown = "# 研究报告\n\n<!-- [目录] -->\n\n# 现状与问题\n\n2026 年 ABC 公司 GDP 增长 5.2%。\n\n$$x=\\frac{1}{2}$$\n\n## 研究背景\n\n正文。\n";
+        let outcome = compile_pdf_for_ofd(&input, markdown, &NumberingConfig::default()).unwrap();
+        assert!(outcome.pdf.starts_with(b"%PDF"));
+        // 如果 Termes 仍是 CFF，convert_pdf 会在字体检查处失败。
+        let ofd = crate::export::ofd::convert_pdf(outcome.pdf).unwrap();
+        assert!(ofd.starts_with(b"PK"));
     }
 
     fn build_str(markdown: &str) -> Doc {

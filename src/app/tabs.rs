@@ -680,6 +680,9 @@ impl GongwenApp {
                     let extension = if encrypted && kind == crate::draft_page::ExportKind::Typst {
                         name = name.trim_end_matches(".zip").to_owned() + ".7z";
                         "7z"
+                    } else if encrypted && kind == crate::draft_page::ExportKind::Ofd {
+                        name = name.trim_end_matches(".ofd").to_owned() + ".ofd.7z";
+                        "7z"
                     } else {
                         kind.extension()
                     };
