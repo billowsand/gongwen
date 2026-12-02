@@ -112,10 +112,13 @@ fn render_export_to(
     let bytes = files
         .remove(source)
         .ok_or_else(|| anyhow::anyhow!("内存中未生成所选格式"))?;
-    let logical_target = if kind == ExportKind::Typst {
-        target.with_extension("zip")
-    } else {
-        target.to_path_buf()
+    // 加密时写哪个文件由逻辑名的扩展名决定（见 `protection::encode`），而保存框
+    // 里填的是最终的加密文件名：Typst 包是 `.7z`、OFD 是 `.ofd.7z`。先折回明文的
+    // `.zip` / `.ofd`，加密后的落盘路径才与用户选的一致。
+    let logical_target = match kind {
+        ExportKind::Typst => target.with_extension("zip"),
+        ExportKind::Ofd if protection.is_some() => ofd_plaintext_target(target),
+        _ => target.to_path_buf(),
     };
     let workbook = files.into_iter().find_map(|(path, bytes)| {
         path.extension()
@@ -130,6 +133,25 @@ fn render_export_to(
     )?;
     outcome.files = std::iter::once(document).chain(workbook).collect();
     Ok(outcome)
+}
+
+/// 加密工作区另存 OFD 时，保存框里的名字已经是最终的 `.ofd.7z`；加密按扩展名
+/// 决定做法，所以先去掉 `.7z` 还原成明文的 `.ofd` 逻辑名。名字没带 `.ofd` 的
+/// 补上后缀，免得加密后落在一个陌生扩展名的文件上。
+fn ofd_plaintext_target(target: &Path) -> PathBuf {
+    let stripped = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".7z"))
+        .map_or_else(|| target.to_path_buf(), |stem| target.with_file_name(stem));
+    if stripped
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ofd"))
+    {
+        stripped
+    } else {
+        stripped.with_extension("ofd")
+    }
 }
 
 impl DraftPage<'_> {
@@ -782,6 +804,25 @@ impl DraftPage<'_> {
 mod delivery_tests {
     use super::*;
     use crate::models::TemplateKind;
+
+    /// 加密工作区「另存为 OFD」：保存框里的 `.ofd.7z` 要折回 `.ofd` 再加密，
+    /// 否则加密按 `.7z` 判断会直接报「该文件格式尚不支持加密导出」。
+    #[test]
+    fn encrypted_ofd_save_as_keeps_the_chosen_ofd_7z_name() {
+        assert_eq!(
+            ofd_plaintext_target(Path::new("C:/out/正文.ofd.7z")),
+            PathBuf::from("C:/out/正文.ofd")
+        );
+        assert_eq!(
+            ofd_plaintext_target(Path::new("C:/out/正文.ofd")),
+            PathBuf::from("C:/out/正文.ofd")
+        );
+        // 只填名字时补上 .ofd，加密后就是保存框里那个「名字.ofd.7z」。
+        assert_eq!(
+            ofd_plaintext_target(Path::new("C:/out/正文")),
+            PathBuf::from("C:/out/正文.ofd")
+        );
+    }
 
     #[test]
     fn captured_exports_leave_no_document_directory_or_hidden_export_manifest() {

@@ -256,8 +256,12 @@ impl ExportLinks {
         self.dir = dir.to_owned();
         self.stem = stem.map(str::to_owned);
         self.scanned_at = Some(Instant::now());
+        // 每种成品都要清：漏掉哪一格，右键「复制 / 定位」就会指向上一次
+        // 扫描或别的稿件的文件。
         self.pdf = None;
         self.docx = None;
+        self.wps = None;
+        self.ofd = None;
         self.typst = None;
 
         let root = Path::new(dir.trim());

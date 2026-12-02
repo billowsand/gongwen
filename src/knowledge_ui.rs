@@ -254,7 +254,7 @@ fn toolbar(app: &mut GongwenApp, ui: &mut egui::Ui) {
                     theme::icon_text_button(theme::Icon::FileUp, "导入文档"),
                 )
                 .on_hover_text(
-                    "选择本机公文加入资料库：Markdown、Word、WPS 另存的 docx、PDF（电子版）等；扫描版 PDF 无法导入",
+                    "选择本机公文加入资料库：Markdown、Word（.docx/.doc）、WPS（.wps）、PDF（电子版）等；扫描版 PDF 无法导入",
                 )
                 .clicked()
             {

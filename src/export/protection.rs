@@ -213,8 +213,11 @@ impl Protection {
             // .wps 的内容与 .docx 完全相同（OOXML），按 Office 加密；
             // OFD 见下，走独立密码 7z。
             "docx" | "xlsx" | "wps" => Ok((path.into(), encrypt_office(bytes, &self.password)?)),
-            // OFD 原生加密（GM/T 0099）在 WPS 等常用阅读器上打不开，按
-            // 源码包同样处理：OFD 放进独立密码 7z，解压后再用阅读器打开。
+            // OFD 原生加密（GM/T 0099 口令方案）用现成的 ofdbox-crypto 就能做，
+            // 但 WPS / 数科 / 福昕 能不能打开这种包还没有真机验证；交付物打不开
+            // 的代价太大，按源码包同样处理：OFD 放进独立密码 7z，解压后再用
+            // 阅读器打开（2026-12-02 用户确认暂不改，见 docs/encrypted-export-design.md
+            // 「OFD 原生加密的现状」）。
             "ofd" => {
                 let name = path
                     .file_name()

@@ -2192,8 +2192,8 @@ impl GongwenApp {
             }
             DocJob::Exported(Ok(outcome)) => {
                 self.docs[index].output_files = outcome.files;
-                // 编译失败也走 export_error：审校抽屉顶部的红色框会高亮显示，区别于
-                // 审校提示里的样式警告。md/docx/tex 仍然成功导出，只缺 PDF。
+                // 排版 / 转换失败也走 export_error：审校抽屉顶部的红色框会高亮显示，
+                // 区别于审校提示里的样式警告。其余格式仍然成功导出，只缺失败的那一种。
                 self.docs[index].export_error = outcome.compile_error;
                 // 先落孤行实测结果，再 revalidate——它会把这批提示并进审校列表。
                 if outcome.proof_measured {
@@ -2236,8 +2236,9 @@ impl GongwenApp {
                     self.docs[index].result_drawer_open = true;
                 }
                 self.status = if self.docs[index].export_error.is_some() {
+                    // 失败的可能不只是 PDF：OFD 转换失败也走这里，所以不点名格式。
                     format!(
-                        "{prefix}当前审校稿已导出 {} 个文件{sheets_tail}；PDF 编译失败，请查看审校提示。",
+                        "{prefix}当前审校稿已导出 {} 个文件{sheets_tail}；有成品未能生成，请查看审校提示。",
                         self.docs[index].output_files.len()
                     )
                 } else if orphans > 0 {
