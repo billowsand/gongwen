@@ -681,16 +681,19 @@ pub(crate) fn export_artifacts(
     // 两者都与原公函分开成文件，绝不拼进公函正文。
     if receipt {
         let mut sheets = SheetOutputs::default();
-        if selection.docx {
+        // WPS 的内容就是 Word，按 Word 侧成品对待：不再因为没勾 .docx 就把签收单
+        // 当成「没有 Word」只出一份 PDF，与只勾 Word 的口径保持一致。
+        let word_like = selection.docx || selection.wps;
+        if word_like {
             let path = document_dir.join(format!("{file_stem}_签收记录单.docx"));
             docx::write_receipt_docx(&path, input, markdown, display)
                 .context("生成《公文签收记录单》Word 失败")?;
             files.push(path);
             sheets.receipt += 1;
         }
-        // 纸单至少要有一份：Word 与 PDF 都没选时也出一份 PDF，
+        // 纸单至少要有一份：Word（含 WPS）与 PDF 都没选时也出一份 PDF，
         // 免得勾了这一项却看不到纸单。
-        if selection.pdf || !selection.docx {
+        if selection.pdf || !word_like {
             let path = document_dir.join(format!("{file_stem}_签收记录单.pdf"));
             match typst::receipt::write_pdf(&path, input, markdown, display, fonts) {
                 Ok(outcome) => {
@@ -2592,6 +2595,56 @@ mod tests {
                 "缺少 .{ext}"
             );
         }
+    }
+
+    /// 只勾 WPS 时，签收记录单按 Word 侧出一份 .docx，不再因为没勾 .docx
+    /// 就误判成「没有 Word」而只出一份 PDF 纸单。
+    #[test]
+    fn wps_only_export_keeps_receipt_on_the_word_side() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = DraftInput {
+            kind: TemplateKind::OfficialLetter,
+            ..Default::default()
+        };
+        let selection = ExportSelection {
+            print_trace: Default::default(),
+            markdown: false,
+            docx: false,
+            wps: true,
+            pdf: false,
+            ofd: false,
+            typst: false,
+            receipt: true,
+            referenced_vocabulary: false,
+            overwrite: true,
+        };
+        let artifacts = export_artifacts(
+            temp.path(),
+            &input,
+            "# 关于 WPS 签收单的通知\n\n正文。\n",
+            &selection,
+            &UnitDisplay::new(&[]),
+            &FontConfig::default(),
+            &NumberingConfig::default(),
+            None,
+            &TransmitDefaults::default(),
+        )
+        .unwrap();
+        let names = artifacts
+            .files
+            .iter()
+            .filter_map(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(names.iter().any(|name| name.ends_with(".wps")), "{names:?}");
+        assert!(
+            names.iter().any(|name| name.ends_with("_签收记录单.docx")),
+            "WPS 属于 Word 侧，签收单应出 .docx：{names:?}"
+        );
+        assert!(
+            !names.iter().any(|name| name.ends_with("_签收记录单.pdf")),
+            "只勾 WPS 不该出 PDF 签收单：{names:?}"
+        );
     }
 
     #[test]

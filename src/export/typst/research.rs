@@ -34,12 +34,27 @@ fn fonts() -> Result<Value> {
 }
 
 /// OFD 用的字体表：研究报告正文西文/数字默认是 TeX Gyre Termes（CFF），
-/// `ofdbox-folio-ofd` 不能正确嵌入，改用方正书宋自带的西文字面（TTF）。
-/// 只影响 OFD 这一路；正式 PDF 与 Word 仍用 Termes。
+/// `ofdbox-folio-ofd` 不能正确嵌入，统一改用方正书宋自带的西文字面（TTF）。
+/// 其他字体缺失或读不出来时同样回落方正书宋，不让 OFD 因为某一支字体缺席而失败；
+/// 正式 PDF 与 Word 仍用 Termes。
 fn ofd_fonts() -> Result<Value> {
-    let mut fonts = fonts()?;
-    fonts["latin"] = typst_engine::bundled_family("FZShuSong.ttf")?.into();
-    Ok(fonts)
+    let song = typst_engine::bundled_family("FZShuSong.ttf")?;
+    Ok(ofd_font_table(&song, typst_engine::bundled_family))
+}
+
+/// 字体表本身与文件读取解耦：缺失/读不出的字面一律用方正书宋顶上，
+/// 这样没有研究专用字体（Termes、JetBrains Mono）的机器也能出 OFD。
+fn ofd_font_table(song: &str, load: impl Fn(&str) -> Result<String>) -> Value {
+    let pick = |file: &str| load(file).unwrap_or_else(|_| song.to_owned());
+    serde_json::json!({
+        "song": song,
+        "hei": pick("FZHei.ttf"),
+        "kai": pick("GWKai.ttf"),
+        "xbs": pick("XiaoBiaoSong.ttf"),
+        "latin": song,
+        "mono": pick("JetBrainsMono-Regular.ttf"),
+        "fallback": song,
+    })
 }
 
 /// 模板数据（JSON）、只在内存里的文件（公式 SVG）与提示。
@@ -559,11 +574,27 @@ mod tests {
         assert!(pages.windows(2).all(|w| w[0] < w[1]));
     }
 
+    /// 研究报告的 OFD 只依赖官方字体：Termes 等研究专用字体缺失时回落方正书宋，
+    /// 不再静默跳过或直接失败。
     #[test]
+    fn ofd_fonts_fall_back_to_song_when_missing() {
+        let table = ofd_font_table("方正书宋", |file| {
+            if file == "FZHei.ttf" {
+                Ok("方正黑体".to_string())
+            } else {
+                Err(anyhow::anyhow!("缺少字体 {file}"))
+            }
+        });
+        assert_eq!(table["latin"], "方正书宋", "西文必须改用方正书宋（TTF）");
+        assert_eq!(table["fallback"], "方正书宋");
+        assert_eq!(table["hei"], "方正黑体", "存在的字体保留原样");
+        assert_eq!(table["mono"], "方正书宋", "缺失的字体回落方正书宋");
+        assert_eq!(table["kai"], "方正书宋");
+    }
+
+    #[test]
+    #[ignore = "依赖本机 runtime 字体，手动运行"]
     fn ofd_compile_replaces_cff_latin_with_truetype() {
-        if crate::portable_runtime::find_font_dir().is_none() {
-            return;
-        }
         let input = DraftInput {
             kind: crate::models::TemplateKind::ResearchReport,
             ..Default::default()
