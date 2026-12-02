@@ -2364,7 +2364,28 @@ impl GongwenApp {
                 self.reopen_exported_pdf(path, hints);
                 Ok("已在应用内打开。")
             }
-            ExportKind::Word | ExportKind::Wps | ExportKind::Ofd => {
+            ExportKind::Word | ExportKind::Wps => {
+                self.request_output_with_warning(
+                    format!("用系统程序打开 {}：{}", kind.label(), path.display()),
+                    super::output_guard::EXTERNAL_OPEN_WARNING,
+                    move |app| match crate::app::open_in_os(&path) {
+                        Ok(()) => app.status.push_str(" 已用系统程序打开。"),
+                        Err(error) => app.status.push_str(&format!(" 打开失败：{error}")),
+                    },
+                );
+                return;
+            }
+            // 加密工作区把 OFD 收在独立密码 7z 里，系统程序只会打开归档工具，
+            // 不是文档本身；改为在文件管理器定位，用户解压后自行打开。
+            ExportKind::Ofd
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("7z")) =>
+            {
+                crate::app::reveal_in_os(&path)
+                    .map(|()| "已在文件管理器里定位（OFD 在独立密码 7z 内，请解压后打开）。")
+            }
+            ExportKind::Ofd => {
                 self.request_output_with_warning(
                     format!("用系统程序打开 {}：{}", kind.label(), path.display()),
                     super::output_guard::EXTERNAL_OPEN_WARNING,

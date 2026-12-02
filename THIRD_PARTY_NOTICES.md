@@ -177,7 +177,9 @@ segmentation, revision and CLI/GUI layers of that project are not used.
 
 ## Lucide Icons
 
-The SVG interface icons under `assets/icons/` are from Lucide 1.28.0.
+Most SVG interface icons under `assets/icons/` are from Lucide 1.28.0.
+The file-type icons (`file-type-doc`, `file-type-pdf`) and their WPS/OFD
+variants follow Tabler Icons, listed below.
 
 - Source: <https://lucide.dev/>
 - License: ISC
@@ -202,6 +204,16 @@ LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
 OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
 PERFORMANCE OF THIS SOFTWARE.
 ```
+
+## Tabler Icons
+
+`assets/icons/file-type-doc.svg` and `file-type-pdf.svg` are from Tabler Icons
+3.46.0. The dedicated `file-type-wps.svg` and `file-type-ofd.svg` reuse Tabler's
+file-type drawing style with project-drawn letters.
+
+- Source: <https://tabler.io/icons>
+- License: MIT
+- Copyright: Paweł Kuna
 
 ## Inno Setup Simplified Chinese translation
 

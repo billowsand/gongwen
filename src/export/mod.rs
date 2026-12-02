@@ -600,16 +600,41 @@ pub(crate) fn export_artifacts(
     }
     if selection.ofd {
         let path = document_dir.join(format!("{file_stem}.ofd"));
-        match compile_pdf_for_ofd(
-            input,
-            markdown,
-            display,
-            fonts,
-            numbering,
-            &Default::default(),
-        ) {
-            Ok(mut outcome) => {
-                let pdf = std::mem::take(&mut outcome.pdf);
+        // 已经排好的 PDF 若字体都是 TrueType，直接拿来转 OFD，省一次排版。
+        // 研究报告要换西文字体、设置里选了 OTF 字体要回落 TTF，这两种情况按
+        // OFD 口径重排一次。
+        let reuse_pdf = !input.kind.is_research()
+            && ofd::fonts_are_truetype(fonts)
+            && typst.as_ref().is_some_and(|main| !main.pdf.is_empty());
+        let compiled = if reuse_pdf {
+            Ok(None)
+        } else {
+            compile_pdf_for_ofd(
+                input,
+                markdown,
+                display,
+                fonts,
+                numbering,
+                &Default::default(),
+            )
+            .map(Some)
+        };
+        match compiled {
+            Ok(outcome) => {
+                let pdf = match outcome {
+                    Some(mut outcome) => {
+                        let pdf = std::mem::take(&mut outcome.pdf);
+                        match &mut typst {
+                            Some(main) => main.warnings.extend(outcome.warnings),
+                            None => typst = Some(outcome),
+                        }
+                        pdf
+                    }
+                    None => typst
+                        .as_ref()
+                        .map(|main| main.pdf.clone())
+                        .unwrap_or_default(),
+                };
                 match ofd::convert_pdf(pdf) {
                     Ok(bytes) => match mdx::memory_files::write_output(&path, &bytes) {
                         Ok(()) => files.push(path),
@@ -620,10 +645,6 @@ pub(crate) fn export_artifacts(
                     Err(error) => {
                         append_error(&mut compile_error, format!("OFD 导出失败：{error:#}"))
                     }
-                }
-                match &mut typst {
-                    Some(main) => main.warnings.extend(outcome.warnings),
-                    None => typst = Some(outcome),
                 }
             }
             Err(error) => append_error(
@@ -822,6 +843,7 @@ pub(crate) fn compile_pdf(
 
 /// OFD 专用的内存 PDF。研究报告把 TeX Gyre Termes（CFF）换成方正书宋西文字面
 /// （TTF），否则 `ofdbox-folio-ofd` 写出的裸 CFF 字体会让 OFD 阅读器缺字。
+/// 公文等文种若在设置里选了 OTF 字体，也清空成内置方正 TTF 再排。
 /// 正式 PDF 仍用原字体，只有 OFD 这一路做替换。
 #[allow(clippy::too_many_arguments)]
 fn compile_pdf_for_ofd(
@@ -835,7 +857,8 @@ fn compile_pdf_for_ofd(
     if input.kind.is_research() {
         self::typst::research::compile_pdf_for_ofd(input, markdown, numbering)
     } else {
-        self::typst::compile_pdf(input, markdown, display, fonts, numbering, elements)
+        let fonts = ofd::truetype_font_config(fonts);
+        self::typst::compile_pdf(input, markdown, display, &fonts, numbering, elements)
     }
 }
 
@@ -2517,6 +2540,58 @@ mod tests {
             .read_to_string(&mut xml)
             .unwrap();
         assert!(xml.contains("关于 WPS 导出的通知"));
+    }
+
+    /// PDF 与 OFD 同选时，OFD 复用已排好的 PDF（内置字体都是 TTF），
+    /// 两种成品都要出、且不能因为复用路径出错。
+    #[test]
+    fn ofd_and_pdf_export_together() {
+        if crate::portable_runtime::find_font_dir().is_none() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let input = DraftInput {
+            kind: TemplateKind::OfficialLetter,
+            ..Default::default()
+        };
+        let selection = ExportSelection {
+            print_trace: Default::default(),
+            markdown: false,
+            docx: false,
+            wps: false,
+            pdf: true,
+            ofd: true,
+            typst: false,
+            receipt: false,
+            referenced_vocabulary: false,
+            overwrite: true,
+        };
+        let artifacts = export_artifacts(
+            temp.path(),
+            &input,
+            "# 关于同时导出 PDF 与 OFD 的通知\n\n正文。\n",
+            &selection,
+            &UnitDisplay::new(&[]),
+            &FontConfig::default(),
+            &NumberingConfig::default(),
+            None,
+            &TransmitDefaults::default(),
+        )
+        .unwrap();
+        assert!(
+            artifacts.compile_error.is_none(),
+            "{:?}",
+            artifacts.compile_error
+        );
+        for ext in ["pdf", "ofd"] {
+            assert!(
+                artifacts
+                    .files
+                    .iter()
+                    .any(|path| path.extension().is_some_and(|e| e == ext)),
+                "缺少 .{ext}"
+            );
+        }
     }
 
     #[test]

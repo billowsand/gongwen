@@ -129,8 +129,8 @@ impl ExportKind {
         match self {
             Self::Pdf => theme::Icon::FileTypePdf,
             Self::Word => theme::Icon::FileTypeDoc,
-            Self::Wps => theme::Icon::FileTypeDoc,
-            Self::Ofd => theme::Icon::FileTypePdf,
+            Self::Wps => theme::Icon::FileTypeWps,
+            Self::Ofd => theme::Icon::FileTypeOfd,
             Self::Typst => theme::Icon::Package,
         }
     }

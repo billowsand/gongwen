@@ -239,8 +239,9 @@ impl OutputFormat {
                 "导出 WPS 兼容文件（.wps）：内容与 .docx 相同，WPS Office 按内容识别打开"
             }
             Self::Artifact(ExportKind::Ofd) => {
-                "导出 OFD 版式文件；研究报告的西文/数字改用方正书宋字面，分页可能与 PDF 略有差异；\
-                 终端模板的网格底纹暂不写入 OFD，加密工作区输出 .ofd.7z"
+                "导出 OFD 版式文件；本机选的 OTF 字体自动回落内置方正 TTF，研究报告的西文/数字\
+                 改用方正书宋字面，分页可能与 PDF 略有差异；终端模板的网格底纹暂不写入 OFD，\
+                 加密工作区输出 .ofd.7z"
             }
             Self::Artifact(ExportKind::Typst) => "导出 Typst 包并在文件管理器中定位",
         }

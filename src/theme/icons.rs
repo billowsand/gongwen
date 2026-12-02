@@ -43,7 +43,9 @@ pub enum Icon {
     FileDown,
     FilePlus,
     FileTypeDoc,
+    FileTypeOfd,
     FileTypePdf,
+    FileTypeWps,
     FileUp,
     FitWidth,
     Folder,
@@ -197,9 +199,17 @@ impl Icon {
                 "file-type-doc",
                 include_bytes!("../../assets/icons/file-type-doc.svg"),
             ),
+            Self::FileTypeOfd => (
+                "file-type-ofd",
+                include_bytes!("../../assets/icons/file-type-ofd.svg"),
+            ),
             Self::FileTypePdf => (
                 "file-type-pdf",
                 include_bytes!("../../assets/icons/file-type-pdf.svg"),
+            ),
+            Self::FileTypeWps => (
+                "file-type-wps",
+                include_bytes!("../../assets/icons/file-type-wps.svg"),
             ),
             Self::FileUp => ("file-up", include_bytes!("../../assets/icons/file-up.svg")),
             Self::FitWidth => (
