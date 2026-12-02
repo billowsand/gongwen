@@ -2,7 +2,7 @@
 
 ## 获取发布版
 
-GitHub Release 提供 Windows x64 的默认版「公文助手」安装程序（自本次命名调整起为 `gongwen-assistant-<版本>-win-x64-setup.exe`，此前的 `gongwen-assistant-no-ai-<版本>-win-x64-setup.exe` 仍按原安装标识升级），附 SHA-256 校验文件；AI 版「公文助手 AI 版」不在 Release 里发布，需要时按下文从源码单独构建。macOS arm64 磁盘映像、Linux ARM64 Debian 包与 Linux x86_64 的 Arch / Omarchy 包的打包作业保留在发布工作流里但当前停用，需要时按发布工作流里的说明启用或按下文从源码构建。安装包内含应用与字体（PDF 由程序内置的 Typst 引擎排版），安装后即可离线导出 Markdown、DOCX 与 PDF。
+GitHub Release 提供 Windows x64 的默认版「公文助手」安装程序（自本次命名调整起为 `gongwen-assistant-<版本>-win-x64-setup.exe`，此前的 `gongwen-assistant-no-ai-<版本>-win-x64-setup.exe` 仍按原安装标识升级），附 SHA-256 校验文件；AI 版「公文助手 AI 版」不在 Release 里发布，需要时按下文从源码单独构建。macOS arm64 磁盘映像、Linux ARM64 Debian 包与 Linux x86_64 的 Arch / Omarchy 包的打包作业保留在发布工作流里但当前停用，需要时按发布工作流里的说明启用或按下文从源码构建。安装包内含应用与字体（PDF 由程序内置的 Typst 引擎排版），安装后即可离线导出 Markdown、Word（DOCX）/ WPS、PDF 与 OFD。
 
 安装后稿件包（`.gwx`）已与本程序关联：双击直接打开导入流程；Linux 上 AI 版 deb / tar
 包会注册对应的 MIME 类型与文档图标。程序已开着时，双击的稿件包交给已开的窗口
@@ -47,7 +47,7 @@ Release 提供 x86_64 的 Arch 软件包（Omarchy 4 的 amd64 机器直接用�
 pacman -U ./gongwen-assistant-<版本>-1-x86_64.pkg.tar.zst
 ```
 
-包里已经带好应用与字体（PDF 由内置 Typst 引擎排版），安装后不联网也能导出 Markdown、DOCX 与 PDF；菜单项与图标一并登记（稿件包 `.gwx` 的 MIME 类型由 AI 版包登记）。默认版使用原生 Wayland、XDG Desktop Portal 与稳定的 `cn.localtools.GongwenAssistantNoAi` app id；AI 版用 `cn.localtools.GongwenAssistant`。在 Hyprland 平铺会话中会自动使用紧凑窗口控件。
+包里已经带好应用与字体（PDF 由内置 Typst 引擎排版），安装后不联网也能导出 Markdown、Word（DOCX）/ WPS、PDF 与 OFD；菜单项与图标一并登记（稿件包 `.gwx` 的 MIME 类型由 AI 版包登记）。默认版使用原生 Wayland、XDG Desktop Portal 与稳定的 `cn.localtools.GongwenAssistantNoAi` app id；AI 版用 `cn.localtools.GongwenAssistant`。在 Hyprland 平铺会话中会自动使用紧凑窗口控件。
 
 要从源码构建相同变体时使用（默认非 AI 版）：
 

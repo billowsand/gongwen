@@ -299,7 +299,7 @@ python3 scripts/build-editions.py
 ## 项目结构与开发
 
 ```text
-src/                应用代码（约 35.9 万行 Rust，3277 项自动化测试）
+src/                应用代码（约 35.9 万行 Rust；默认版 2245 项、AI 版 3298 项自动化测试）
 assets/             图标与界面资源
 examples/           示例公文
 skills/             gongwen-markdown 技能包（Agent Skill，随安装包分发）
