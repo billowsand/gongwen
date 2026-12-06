@@ -49,6 +49,11 @@ pub struct VocabularyEntry {
     /// `office_phone`（见 `units::normalize`）。只对 `VocabularyCategory::Person` 有意义。
     pub phone: String,
     /// 办公电话；可以有区号、短号或不带区号，和手机分开维护。
+    ///
+    /// 这个词条会随稿件快照进入版本哈希。0.10.13 及更早没有这个字段，旧包里的
+    /// 版本按不含它的 JSON 计算；这里没有 `skip_serializing_if`，导入旧包时由
+    /// `manuscript::sync::LEGACY_VOCABULARY_FIELDS` 按旧写法兼容。新增字段若要
+    /// 保持旧包可导入，要么加 `skip_serializing_if`，要么同步登记到那份清单。
     pub office_phone: String,
     /// 人员专属：职务。姓名与职务分开维护，便于白头件按职务合并呈报称谓。
     pub position: String,
@@ -67,7 +72,7 @@ pub struct VocabularyEntry {
     /// 单位专属：呈批代字，红头呈批件选中发文单位时自动带出。
     pub approval_department_code: String,
     /// 单位专属：纪要代字。一个单位要么有、要么没有；有就所有纪要都带，
-    /// 没有就都排成「〔2026〕3号」。
+    /// 没有就都排成「〔2026〕3号」。与 `office_phone` 同日加入，旧包兼容规则见上方。
     pub minutes_department_code: String,
     /// 单位专属：职能任务（主要职责、分管事项）。智能体分配任务、推荐责任单位时按它对号。
     pub duties: String,

@@ -641,11 +641,17 @@ impl ManuscriptStore {
     pub fn send_package_item_state(&self, id: i64) -> Result<PackageItemState> {
         let (snapshot, markdown) = self.snapshot_of(id)?.context("稿件不存在")?;
         let notes = self.notes_of(id)?.unwrap_or_default();
-        let live_hash = super::sync::payload_hash(&snapshot, &markdown, &notes)?;
         let latest = self.latest_committed_revision(id)?;
-        let has_uncommitted = latest
-            .as_ref()
-            .is_none_or(|revision| revision.payload_hash != live_hash);
+        let has_uncommitted = match &latest {
+            None => true,
+            // 旧版程序提交的版本按 0.10.13 的写法算哈希，这里同样认旧写法。
+            Some(revision) => !super::sync::content_hash_matches(
+                &revision.payload_hash,
+                &snapshot,
+                &markdown,
+                &notes,
+            )?,
+        };
         Ok(PackageItemState {
             latest,
             has_uncommitted,
