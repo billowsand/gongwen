@@ -56,7 +56,7 @@ bash scripts/package-dmg.sh --binary dist/editions/gongwen-assistant
 
 ## 在 Omarchy / Arch Linux 安装
 
-Release 提供 x86_64 的 Arch 软件包（Omarchy 4 的 amd64 机器直接用）。下载后离线安装：
+Release 目前不提供 Arch 软件包（该打包作业在发布工作流里停用），Omarchy 4 的 amd64 机器按下文从源码构建或自行用 `scripts/package-arch-pkg.sh` 打包。包打好后离线安装：
 
 ```bash
 pacman -U ./gongwen-assistant-<版本>-1-x86_64.pkg.tar.zst
