@@ -2,7 +2,22 @@
 
 ## 获取发布版
 
-GitHub Release 提供 Windows x64 的默认版「公文助手」安装程序（自本次命名调整起为 `gongwen-assistant-<版本>-win-x64-setup.exe`，此前的 `gongwen-assistant-no-ai-<版本>-win-x64-setup.exe` 仍按原安装标识升级），附 SHA-256 校验文件；AI 版「公文助手 AI 版」不在 Release 里发布，需要时按下文从源码单独构建。macOS arm64 磁盘映像、Linux ARM64 Debian 包与 Linux x86_64 的 Arch / Omarchy 包的打包作业保留在发布工作流里但当前停用，需要时按发布工作流里的说明启用或按下文从源码构建。安装包内含应用与字体（PDF 由程序内置的 Typst 引擎排版），安装后即可离线导出 Markdown、Word（DOCX）/ WPS、PDF 与 OFD。
+GitHub Release 当前提供 Linux ARM64 的默认版「公文助手」Debian 包：`gongwen-assistant_<版本>_arm64.deb`，附同名 `.sha256` 校验文件。Windows x64 安装程序、macOS arm64 磁盘映像与 Linux x86_64 的 Arch / Omarchy 包的打包作业保留在发布工作流里但当前停用，需要时按发布工作流里的说明启用或按下文从源码构建；AI 版「公文助手 AI 版」不在 Release 里发布，需要时按下文从源码单独构建。安装包内含应用与字体（PDF 由程序内置的 Typst 引擎排版），安装后即可离线导出 Markdown、Word（DOCX）/ WPS、PDF 与 OFD。
+
+## 在银河麒麟 V10 上安装（Linux ARM64）
+
+本版 deb 按 **GLIBC 2.28** 基线构建，在银河麒麟 V10（ARM64）与 Ubuntu 20.04 上均可安装。包名、依赖与压缩格式都按老系统的实际情形处理：依赖里的改名包按「新名 | 旧名」两种写法都声明（如 `libgdk-pixbuf-2.0-0 | libgdk-pixbuf2.0-0`），软件渲染兜底所需的 `libgl1-mesa-dri` 是硬依赖，deb 固定用 xz 压缩（老 dpkg 不认 zstd）。
+
+离线机器上用本地文件安装：
+
+```bash
+sha256sum -c gongwen-assistant_<版本>_arm64.deb.sha256   # 先验完整性
+sudo apt install ./gongwen-assistant_<版本>_arm64.deb       # 依赖从本地源或离线包补齐
+```
+
+装到 `/opt/gongwen-assistant`，命令行入口是 `gongwen-assistant`，菜单项与图标一并登记。
+
+**图形环境不可用时**：麒麟 V10 自带的老 Mesa 常常给不出应用申请的 OpenGL 3.3 核心上下文。程序会在建窗口之前先探测图形能力，确认建不出上下文就退回 Mesa 的 llvmpipe 软件渲染；这一步依赖 `libgl1-mesa-dri`（已在 Depends 里），若仍启动失败，按提示装上该包即可。探测结论与降级过程写在配置目录的 `logs/gl-boot.log`。
 
 安装后稿件包（`.gwx`）已与本程序关联：双击直接打开导入流程；Linux 上 AI 版 deb / tar
 包会注册对应的 MIME 类型与文档图标。程序已开着时，双击的稿件包交给已开的窗口

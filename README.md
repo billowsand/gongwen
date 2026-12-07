@@ -264,7 +264,7 @@ AI 的形态是**右侧 AI 侧栏**：起草页点「智能写作」就开一格
 | 导出 | Markdown、DOCX（Word）、WPS 兼容文件（`.wps`，内容为 OOXML）、PDF（内置 Typst 排版，公文与研究报告）、OFD（由同一份 PDF 转成，公文可靠；研究报告西文改用方正书宋字面）、Typst 包（模板 + 数据 + 资源，用 typst CLI 编译）、公函签收记录单、花脸稿、送批材料合并 PDF、文件 / 光盘销毁审批表、稿件包（.gwx） |
 | 校对 | 内置 155 条校对词表（错别字 / 近义混淆 / 语病 / 套话虚词 / 称谓规范 / 公文用语六组，必错一键替换）+ 21 条文档级规则（文号 / 日期 / 标题 / 附件 / 称谓 / 句末 / 行文语体），规则按文类收紧并在「校对词表」页可查编号、依据与适用范围 |
 | 导入 | 25 种格式文件新建文档（Word / WPS / Excel / PPT / ODF / RTF / EPUB / CSV / PDF 电子版…）；标准词库与词库模板可导出为带打开密码的 Excel 并回导，校对词表支持 Excel 导入导出 |
-| 平台 | 当前发布 Windows x64 的默认版「公文助手」安装程序（`gongwen-assistant-<版本>-win-x64-setup.exe`，附 SHA-256）；AI 版「公文助手 AI 版」可从源码单独构建，不在 Release 里发布。macOS arm64 磁盘映像、Linux ARM64 deb（GLIBC 2.28，兼容 Ubuntu 20.04 / 麒麟 V10）与 Arch / Omarchy pacman 包的打包作业保留在发布工作流里，当前停用，需要时再启用 |
+| 平台 | 当前发布 Linux ARM64 的默认版「公文助手」deb（`gongwen-assistant_<版本>_arm64.deb`，附 SHA-256），按 GLIBC 2.28 基线构建，面向银河麒麟 V10 与 Ubuntu 20.04；Windows x64 安装程序与 AI 版「公文助手 AI 版」不在本版 Release 里，AI 版可从源码单独构建 |
 
 ## 快速开始
 
@@ -299,7 +299,7 @@ python3 scripts/build-editions.py
 ## 项目结构与开发
 
 ```text
-src/                应用代码（约 35.9 万行 Rust；默认版 2245 项、AI 版 3298 项自动化测试）
+src/                应用代码（约 34.3 万行 Rust；默认版 2225 项、AI 版 3278 项自动化测试）
 assets/             图标与界面资源
 examples/           示例公文
 skills/             gongwen-markdown 技能包（Agent Skill，随安装包分发）
@@ -321,7 +321,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
 
-GitHub Actions：CI 只在 Windows x64 上执行格式、静态检查与测试——除整套用例，还包括随包 Pi 运行时的组装、Pi host 测试、离线验收与运行时 manifest 端到端校验；每次推 main 都会跑一遍 RustSec 依赖漏洞扫描，另有每周一次的定时补扫（数据库持续更新，依赖不变也可能有新披露）。推送 `v*` 标签后自动构建 Windows x64 的默认版「公文助手」安装程序，连同 SHA-256 校验和创建 Release。macOS arm64、Linux ARM64 deb 与 Arch / Omarchy pacman 包的作业以及它们的 CI 门禁都保留在仓库里（当前停用），需要时再启用。
+GitHub Actions：CI 在 Windows x64 上执行格式、静态检查与测试——除整套用例，还包括随包 Pi 运行时的组装、Pi host 测试、离线验收与运行时 manifest 端到端校验；每次推 main 都会跑一遍 RustSec 依赖漏洞扫描，另有每周一次的定时补扫（数据库持续更新，依赖不变也可能有新披露）。另有 Linux ARM64 的麒麟 V10 验证链路：在 Debian buster（GLIBC 2.28，与麒麟基线一致）容器里编译两版二进制、做麒麟兼容基线审计并打成 deb，再在 buster 与 Ubuntu 20.04 两个容器里各装一次、只装 Depends，然后用虚拟显示真起一次窗口。推送 `v*` 标签后自动构建 Linux ARM64 的默认版 deb，连同 SHA-256 校验和创建 Release。Windows x64 安装程序、macOS arm64 磁盘映像与 Arch / Omarchy pacman 包的作业保留在仓库里（当前停用），需要时再启用。
 
 ## 许可
 

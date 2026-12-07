@@ -2743,7 +2743,7 @@ dependencies = [
 
 [[package]]
 name = "gongwen-assistant"
-version = "0.10.18"
+version = "0.10.19"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
