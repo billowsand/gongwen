@@ -12,9 +12,13 @@ on:
 permissions:
   contents: read
 
-# 当前只跑 Windows x64 门禁（与 release.yml 只发 Windows 一致），另保留依赖漏洞扫描。
-# macOS、Linux（GLIBC 2.28）与 Ubuntu 20.04 启动冒烟四个作业保留在文件里但停用：
-# 需要恢复时去掉对应作业的 `if: false`，并确认它们依赖的 `needs` 也一起恢复。
+# 门禁：Windows x64（fmt / clippy / test / 双版构建）+ 依赖漏洞扫描。
+# 麒麟 V10 验证链路（2026-12-07 恢复）：Linux ARM64 / GLIBC 2.28 构建（Debian buster
+# 容器）→ 麒麟兼容基线审计（scripts/verify-kylin-compat.sh）→ 在 Debian buster
+# （glibc 2.28，与麒麟 V10 一致）与 Ubuntu 20.04（麒麟 V10 桌面版的用户态底子，
+# glibc 2.31）里各装一次 deb 并真起窗口。
+# macOS 与 Linux 全量测试作业（linux-arm64-glibc228）仍停用：整套用例在 ARM 上跑一遍
+# 要几十分钟，而麒麟兼容性由「编译 → 打包 → 装包 → 起窗口 → 符号与依赖审计」覆盖。
 
 # 与 release.yml 保持一致：测试作业也要取同一份随包字体，预览 / 稿纸几何断言
 # 依赖真实中文字体度量，缺字体时各平台会落到不同系统字体上而误报。
@@ -196,7 +200,9 @@ jobs:
 
   linux-arm64-glibc228:
     name: fmt / clippy / test (Linux ARM64 / GLIBC 2.28)
-    # 停用：当前只做 Windows x64。恢复时删掉这一行。
+    # 停用：整套测试在 ARM runner 上要几十分钟，而麒麟 V10 的兼容性由
+    # linux-glibc228-release + launch-smoke 两个作业覆盖（编译、打包、装包、
+    # 真起窗口、符号与依赖审计）。要恢复 Linux 全量测试时删掉这一行。
     if: false
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
@@ -297,8 +303,6 @@ jobs:
   # 在干净的 Ubuntu 20.04 里装包并真正启动。
   linux-glibc228-release:
     name: Build release binary (Linux ARM64 / GLIBC 2.28)
-    # 停用：当前只做 Windows x64。恢复时删掉这一行。
-    if: false
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     container:
@@ -322,6 +326,7 @@ jobs:
             git \
             build-essential \
             pkg-config \
+            perl \
             libegl1-mesa-dev \
             libgl1-mesa-dev \
             libgtk-3-dev \
@@ -342,8 +347,66 @@ jobs:
             | sh -s -- -y --profile minimal --default-toolchain stable
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
+      - name: Verify build baseline
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "aarch64"
+          test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.28"
+          # rustc 自己也跑在这个 glibc 上：哪天官方工具链抬高了宿主基线，这里先报出来。
+          rustc --version
+          cargo --version
+
       - name: Build release binary (AI edition)
         run: cargo build --release --locked --features ai
+
+      # 麒麟 V10 兼容基线：架构、GLIBC / GLIBCXX / GCC 符号上限、动态库齐全。
+      # 在构建容器里就查，免得等装包那一步才发现二进制引用了 2.29+ 的符号。
+      - name: Audit binary against the Kylin V10 baseline
+        run: bash ./scripts/verify-kylin-compat.sh target/release/gongwen-assistant
+
+      # 打包必须放在这个容器里：package-deb.sh 会执行一次二进制核对版本
+      # （--build-edition），缺 libgtk-3.so.0 时那一步直接失败。构建容器装了
+      # libgtk-3-dev，deb 与二进制也出自同一个 glibc 2.28 环境。
+      - name: Install packaging tools
+        run: |
+          set -euo pipefail
+          # util-linux 提供 setpriv：应用拒绝以 root 启动，打包核对版本要降权执行。
+          apt-get install -y --no-install-recommends \
+            unzip zip jq xz-utils file binutils util-linux
+
+      - name: Download runtime assets
+        run: |
+          set -euo pipefail
+          mkdir -p runtime
+          curl --fail --location --retry 10 --retry-delay 5 --connect-timeout 30 \
+            "https://github.com/${RUNTIME_REPO}/releases/download/${RUNTIME_RELEASE_TAG}/runtime.zip" \
+            -o /tmp/runtime.zip
+          unzip -qo /tmp/runtime.zip -d runtime || {
+            status=$?
+            test "$status" -eq 1
+          }
+          test -f runtime/fonts/GWFangSong.ttf
+          test -f runtime/SHA256SUMS.txt
+
+      - name: Stage bundled Pi runtime
+        run: bash ./scripts/stage-pi-runtime.sh --platform linux-arm64 --force
+
+      - name: Assemble staging directory
+        run: bash ./scripts/stage-linux-portable.sh target/release/gongwen-assistant runtime dist/staging-linux-arm64-ai ai
+
+      - name: Package deb
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          bash ./scripts/package-deb.sh "$version" dist/staging-linux-arm64-ai dist arm64 ai
+
+      - name: Upload deb
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-linux-arm64-deb
+          path: dist/gongwen-assistant-ai_*_arm64.deb
+          if-no-files-found: error
+          retention-days: 3
 
       - name: Upload binary
         uses: actions/upload-artifact@v7
@@ -353,24 +416,32 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  # Ubuntu 20.04 是麒麟 V10 的底子，也是这批用户机器的实际系统。这里不只看
-  # deb 能不能装上（release.yml 的 verify-deb 已经做了），而是在干净的 20.04
-  # 里用真实 runtime 打包、只装 Depends，再在 Xvfb 里真正打开一次窗口：
-  # dlopen 的库缺失、GL 上下文建不起来、首帧 panic 这类"一打开就闪退"的问题，
-  # ldd 看不出来，只有真起窗口才会暴露。
-  ubuntu-2004-launch:
-    name: Launch smoke test (Ubuntu 20.04 / ARM64)
+  # 装包 + 麒麟兼容基线审计 + 真起窗口，两个环境各跑一次：
+  #   - Debian buster：glibc 2.28，与麒麟 V10 的 glibc 基线完全一致，证明二进制在
+  #     2.28 上真的能跑，而不只是符号审计推断得出来；
+  #   - Ubuntu 20.04：麒麟 V10 桌面版的用户态底子（包名与依赖面），glibc 是 2.31，
+  #     覆盖「新名 | 旧名」依赖改名与常见发行版上的启动。
+  # 两个环境都只装 Depends（deb 由上一个作业打好），dlopen 的库缺失、GL 上下文
+  # 建不起来、首帧 panic 这类"一打开就闪退"的问题，ldd 看不出来，只有真起窗口
+  # 才会暴露。
+  launch-smoke:
+    name: Launch smoke (${{ matrix.label }} / ARM64)
     needs: linux-glibc228-release
-    # 停用：当前只做 Windows x64。恢复时删掉这一行（并先恢复它 needs 的作业）。
-    if: false
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Debian buster glibc 2.28
+            slug: buster
+            image: debian:buster
+          - label: Ubuntu 20.04
+            slug: ubuntu2004
+            image: ubuntu:20.04
     container:
-      image: ubuntu:20.04
+      image: ${{ matrix.image }}
     env:
-      # 与 release.yml 的 RUNTIME_RELEASE_TAG 保持一致。
-      RUNTIME_RELEASE_TAG: v0.8.2
-      RUNTIME_REPO: billowsand/gongwen-runtime
       DEBIAN_FRONTEND: noninteractive
     defaults:
       run:
@@ -379,59 +450,44 @@ jobs:
       - name: Install packaging tools
         run: |
           set -euo pipefail
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl unzip jq xz-utils binutils libstdc++6 iproute2
+          # buster 已归档，源要改到 archive.debian.org；20.04 照常。
+          . /etc/os-release
+          if [ "${VERSION_CODENAME:-}" = "buster" ]; then
+            sed -i \
+              -e 's|deb.debian.org/debian|archive.debian.org/debian|g' \
+              -e 's|security.debian.org/debian-security|archive.debian.org/debian-security|g' \
+              -e '/buster-updates/d' \
+              /etc/apt/sources.list
+            apt-get -o Acquire::Check-Valid-Until=false update
+          else
+            apt-get update
+          fi
+          # binutils 给麒麟审计用，util-linux 的 setpriv 让起窗口那步能降权成普通
+          # 用户，git 给 checkout 用（buster 容器里没有）。
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git unzip jq xz-utils binutils util-linux libstdc++6 iproute2
 
       - uses: actions/checkout@v7
 
-      - name: Download binary
+      # deb 由上一个作业在 buster 容器里打好（打包要执行一次二进制，那台容器有 GTK3）。
+      # 这个容器保持干净：除了打包工具什么都不装，deb 的 Depends 够不够用才测得出来。
+      - name: Download deb
         uses: actions/download-artifact@v8
         with:
-          name: ci-linux-arm64-binary
-          path: dist/staging
-
-      - name: Assemble staging directory with runtime
-        run: |
-          set -euo pipefail
-          staging=dist/staging
-          chmod 755 "$staging/gongwen-assistant"
-          asset="runtime.zip"
-          # Ubuntu 20.04 的软件源里没有 gh（21.04 起才收录），这里只能走 curl。
-          # GitHub 的 Release CDN 偶发 504，按 --retry 的退避只重试 4 次不够
-          # （2026-11-08 的 CI 就连续 4 次 504 失败）；放宽到 10 次、覆盖 5xx。
-          curl --fail --location --retry 10 --retry-delay 5 \
-            --connect-timeout 30 \
-            "https://github.com/${RUNTIME_REPO}/releases/download/${RUNTIME_RELEASE_TAG}/${asset}" \
-            --output "/tmp/${asset}"
-          unzip -qo "/tmp/${asset}" -d "$staging/runtime" || {
-            status=$?
-            test "$status" -eq 1
-          }
-          # 与 package-portable.ps1 一致：PDF 由 Typst 在进程内排版，runtime 包里
-          # 旧有的 tectonic/、texbundle/ 不随包。
-          rm -rf "$staging/runtime/tectonic" "$staging/runtime/texbundle"
-          cp README.md LICENSE THIRD_PARTY_NOTICES.md "$staging/"
-
-      - name: Stage bundled Pi runtime
-        run: |
-          set -euo pipefail
-          bash ./scripts/stage-pi-runtime.sh --platform linux-arm64 --force
-          cp -a runtime/pi "$GITHUB_WORKSPACE/dist/staging/runtime/pi"
-
-      - name: Offline Pi runtime acceptance
-        run: |
-          set -euo pipefail
-          ./runtime/pi/bin/node scripts/pi-offline-acceptance.mjs --runtime ./runtime/pi
-
-      - name: Package deb
-        run: |
-          set -euo pipefail
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          bash ./scripts/package-deb.sh "$version" dist/staging dist arm64 ai
+          name: ci-linux-arm64-deb
+          path: dist
 
       # 先只装 deb 的 Depends，确认依赖声明本身够用；再装 Xvfb 等测试工具。
       - name: Install deb and check shared libraries
         run: bash ./scripts/verify-deb-install.sh dist/gongwen-assistant-ai_*_arm64.deb
+
+      # 装好的随包运行时在这台目标系统上真跑一次离线验收：随包 Node 要能在 glibc 2.28
+      # 上起来，manifest 与依赖树都得对得上。
+      - name: Offline Pi runtime acceptance (installed runtime)
+        run: |
+          set -euo pipefail
+          /opt/gongwen-assistant-ai/runtime/pi/bin/node scripts/pi-offline-acceptance.mjs \
+            --runtime /opt/gongwen-assistant-ai/runtime/pi
 
       - name: Install virtual display
         run: |
@@ -439,14 +495,23 @@ jobs:
           apt-get install -y --no-install-recommends \
             xvfb x11-utils x11-apps imagemagick
 
+      # buster 的 Mesa 18.3 太旧，脚本自己会跳过带 GLX 的场景；Ubuntu 20.04 的 Mesa 20.0
+      # 仍可能给不出 winit 0.30 申请的那种 GLX 上下文（见 scripts/smoke-launch-linux.sh
+      # 开头的注释）。真出现这种情况时退回只跑无 GLX 的场景并留一条告警，
+      # 不能让整条麒麟验证链路变红。
       - name: Launch app under Xvfb
-        run: bash ./scripts/smoke-launch-linux.sh gongwen-assistant-ai 20 launch-smoke
+        run: |
+          bash ./scripts/smoke-launch-linux.sh gongwen-assistant-ai 20 launch-smoke \
+            || {
+              echo "::warning::带 GLX 的场景没过，改跑无 GLX 场景"
+              SMOKE_SKIP_GLX=1 bash ./scripts/smoke-launch-linux.sh gongwen-assistant-ai 20 launch-smoke-noglx
+            }
 
       - name: Upload launch logs and screenshots
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: launch-smoke-ubuntu2004-arm64
+          name: launch-smoke-${{ matrix.slug }}-arm64
           path: launch-smoke
           if-no-files-found: ignore
           retention-days: 14

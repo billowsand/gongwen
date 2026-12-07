@@ -99,21 +99,134 @@ impl SyncRevision {
         {
             bail!("版本父子关系无效");
         }
-        if payload_hash(&self.snapshot, &self.content_markdown, &self.notes)? != self.payload_hash {
+        if !self.matches_content(&self.snapshot, &self.content_markdown, &self.notes)? {
             bail!("版本内容校验失败：{}", self.revision_uuid);
         }
         Ok(())
+    }
+
+    /// 记录里的 `payload_hash` 是否就是这份要素、正文与备注的校验值。
+    ///
+    /// 除了当前写法，还认 0.10.13 及更早版本的写法：那两个版本还没有
+    /// `VocabularyEntry::office_phone` 与 `minutes_department_code`，旧包里的版本
+    /// 哈希是按不含这两个字段的 JSON 算出来的。导入旧包时若只按当前写法重算，
+    /// 整包会被判成「版本内容校验失败」。
+    pub fn matches_content(
+        &self,
+        snapshot: &DraftInput,
+        markdown: &str,
+        notes: &str,
+    ) -> Result<bool> {
+        content_hash_matches(&self.payload_hash, snapshot, markdown, notes)
     }
 }
 
 pub fn payload_hash(snapshot: &DraftInput, markdown: &str, notes: &str) -> Result<String> {
     let json = serde_json::to_vec(snapshot).context("序列化稿件要素失败")?;
+    Ok(hash_parts(&json, markdown, notes))
+}
+
+/// 0.10.13 及更早版本的 `payload_hash`。
+///
+/// 2026-11-20 给 `VocabularyEntry` 加了 `office_phone`（办公电话）和
+/// `minutes_department_code`（纪要代字），两个字段没有 `skip_serializing_if`，
+/// 旧快照反序列化后补成空串、再序列化就会多出 `"office_phone":""` 与
+/// `"minutes_department_code":""`，按当前写法重算的哈希因此与旧记录不一致。
+/// 这里还原旧写法（删掉值为空的这两个键）再算一次，用于识别旧版程序导出的版本。
+pub(crate) fn legacy_payload_hash(
+    snapshot: &DraftInput,
+    markdown: &str,
+    notes: &str,
+) -> Result<String> {
+    let json = serde_json::to_vec(snapshot).context("序列化稿件要素失败")?;
+    Ok(hash_parts(
+        &strip_legacy_vocabulary_fields(&json),
+        markdown,
+        notes,
+    ))
+}
+
+/// 记录里的哈希是否与这份内容一致：当前写法与 0.10.13 旧写法都算一致。
+pub fn content_hash_matches(
+    recorded: &str,
+    snapshot: &DraftInput,
+    markdown: &str,
+    notes: &str,
+) -> Result<bool> {
+    if payload_hash(snapshot, markdown, notes)? == recorded {
+        return Ok(true);
+    }
+    Ok(legacy_payload_hash(snapshot, markdown, notes)? == recorded)
+}
+
+fn hash_parts(json: &[u8], markdown: &str, notes: &str) -> String {
     let mut hash = Sha256::new();
-    for part in [json.as_slice(), markdown.as_bytes(), notes.as_bytes()] {
+    for part in [json, markdown.as_bytes(), notes.as_bytes()] {
         hash.update((part.len() as u64).to_le_bytes());
         hash.update(part);
     }
-    Ok(hex(&hash.finalize()))
+    hex(&hash.finalize())
+}
+
+/// 两个 0.10.13 之后才出现的词条字段。旧版程序的 `VocabularyEntry` 里没有它们，
+/// 这里只在值为空串时删除，非空说明是本机新填的内容，不能动。
+const LEGACY_VOCABULARY_FIELDS: [&str; 2] = ["office_phone", "minutes_department_code"];
+
+/// 把当前序列化结果还原成 0.10.13 的写法：扫描 JSON 结构，删掉
+/// `"office_phone":""` / `"minutes_department_code":""` 这两对键值（连同相邻逗号）。
+///
+/// 只识别字符串之外的结构性键，不会误删正文、备注里恰好出现同样文字的字符串；
+/// 这两个字段都不是对象首字段，旧写法里仍在原位置，删掉后其余字段顺序与旧版一致。
+fn strip_legacy_vocabulary_fields(json: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(json.len());
+    let mut index = 0;
+    let mut in_string = false;
+    while index < json.len() {
+        let byte = json[index];
+        if in_string {
+            out.push(byte);
+            match byte {
+                b'\\' => {
+                    // 转义序列的下一个字节原样复制，不能当结束引号处理。
+                    if let Some(&next) = json.get(index + 1) {
+                        out.push(next);
+                        index += 2;
+                        continue;
+                    }
+                }
+                b'"' => in_string = false,
+                _ => {}
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'"' {
+            let matched = LEGACY_VOCABULARY_FIELDS.iter().find_map(|field| {
+                let pattern = format!("\"{field}\":\"\"");
+                json[index..]
+                    .starts_with(pattern.as_bytes())
+                    .then_some(pattern.len())
+            });
+            if let Some(len) = matched {
+                // 只删一侧逗号，保留另一侧做相邻字段的分隔；这两个字段都不是对象
+                // 首字段，正常情况下删前导逗号。
+                let mut removed_leading = false;
+                if out.last() == Some(&b',') {
+                    out.pop();
+                    removed_leading = true;
+                }
+                index += len;
+                if !removed_leading && json.get(index) == Some(&b',') {
+                    index += 1;
+                }
+                continue;
+            }
+            in_string = true;
+        }
+        out.push(byte);
+        index += 1;
+    }
+    out
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -466,13 +579,12 @@ impl ManuscriptStore {
         let (snapshot, content) = self.snapshot_of(id)?.context("稿件不存在")?;
         let notes = self.notes_of(id)?.context("稿件不存在")?;
         let (_, head) = self.document_identity(id)?;
-        let hash = payload_hash(&snapshot, &content, &notes)?;
         if let Some(ref uuid) = head
             && let Some(revision) = self
                 .sync_revisions(id)?
                 .into_iter()
                 .find(|revision| &revision.revision_uuid == uuid)
-            && revision.payload_hash == hash
+            && revision.matches_content(&snapshot, &content, &notes)?
         {
             return Ok((revision, true));
         }
@@ -541,7 +653,13 @@ impl ManuscriptStore {
                 .optional()?
             {
                 let parents = parent1.into_iter().chain(parent2).collect::<Vec<_>>();
-                if owner != id || hash != revision.payload_hash || parents != revision.parents {
+                let same_content = content_hash_matches(
+                    &hash,
+                    &revision.snapshot,
+                    &revision.content_markdown,
+                    &revision.notes,
+                )?;
+                if owner != id || !same_content || parents != revision.parents {
                     bail!(
                         "相同版本身份对应不同稿件、内容或父版本：{}",
                         revision.revision_uuid
@@ -760,5 +878,117 @@ impl ManuscriptStore {
             params![id, head, status, Local::now().to_rfc3339()],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{TemplateKind, TemplateProfile, VocabularyCategory, VocabularyEntry};
+
+    fn snapshot_with_vocabulary(office_phone: &str) -> DraftInput {
+        DraftInput {
+            kind: TemplateKind::OfficialLetter,
+            profile: TemplateProfile {
+                vocabulary_snapshot: vec![VocabularyEntry {
+                    identity: "unit-1".into(),
+                    category: VocabularyCategory::Unit,
+                    canonical: "办公室".into(),
+                    office_phone: office_phone.into(),
+                    ..Default::default()
+                }],
+                ..TemplateProfile::default()
+            },
+            ..DraftInput::default()
+        }
+    }
+
+    fn revision(
+        snapshot: DraftInput,
+        markdown: &str,
+        notes: &str,
+        payload_hash: String,
+    ) -> SyncRevision {
+        SyncRevision {
+            revision_uuid: Uuid::new_v4().to_string(),
+            parents: Vec::new(),
+            payload_hash,
+            snapshot,
+            content_markdown: markdown.into(),
+            notes: notes.into(),
+            name: String::new(),
+            comment: String::new(),
+            created_at: Local::now().to_rfc3339(),
+            visible_number: None,
+        }
+    }
+
+    /// 0.10.13 及更早的稿件包没有 `office_phone` / `minutes_department_code`：
+    /// 版本哈希按旧写法算，导入时也必须能通过校验（否则报「版本内容校验失败」）。
+    #[test]
+    fn revisions_hashed_before_office_phone_and_minutes_code_still_verify() {
+        let snapshot = snapshot_with_vocabulary("");
+        let markdown = "# 通知\n\n正文。";
+        let notes = "备注";
+        let current = payload_hash(&snapshot, markdown, notes).unwrap();
+        let legacy = legacy_payload_hash(&snapshot, markdown, notes).unwrap();
+        assert_ne!(current, legacy, "新写法应多出两个空字段，哈希不同");
+        revision(snapshot, markdown, notes, legacy)
+            .verify()
+            .expect("旧写法算出的版本哈希应能通过校验");
+    }
+
+    /// 两个字段确实有值时不能被当成旧写法删掉，否则会放过被改过的内容。
+    #[test]
+    fn non_empty_office_phone_is_not_stripped_as_legacy() {
+        let mut snapshot = snapshot_with_vocabulary("010-12345678");
+        snapshot.profile.vocabulary_snapshot[0].minutes_department_code = "某纪".into();
+        let markdown = "# 通知\n\n正文。";
+        let notes = "";
+        assert_eq!(
+            payload_hash(&snapshot, markdown, notes).unwrap(),
+            legacy_payload_hash(&snapshot, markdown, notes).unwrap(),
+            "非空字段说明不是旧写法，不能被删"
+        );
+    }
+
+    /// 旧哈希只能证明旧内容，正文改动后仍必须拒绝。
+    #[test]
+    fn legacy_hash_still_rejects_changed_content() {
+        let snapshot = snapshot_with_vocabulary("");
+        let legacy = legacy_payload_hash(&snapshot, "# 通知\n\n正文。", "备注").unwrap();
+        let mut revision = revision(snapshot, "# 通知\n\n正文。", "备注", legacy);
+        revision.content_markdown.push_str("改过");
+        assert!(revision.verify().is_err());
+    }
+
+    /// 删除只认字符串之外的结构性键：结果仍是合法 JSON，且不会碰正文里的同名字面量。
+    #[test]
+    fn legacy_stripping_removes_fields_without_touching_text() {
+        let snapshot = DraftInput {
+            title_hint: "\"office_phone\":\"\"".into(),
+            profile: TemplateProfile {
+                vocabulary_snapshot: vec![VocabularyEntry {
+                    canonical: "办公室".into(),
+                    ..Default::default()
+                }],
+                ..TemplateProfile::default()
+            },
+            ..DraftInput::default()
+        };
+        let json = serde_json::to_vec(&snapshot).unwrap();
+        let stripped = strip_legacy_vocabulary_fields(&json);
+        let value: serde_json::Value = serde_json::from_slice(&stripped).unwrap();
+        assert!(
+            value["profile"]["vocabulary_snapshot"][0]
+                .get("office_phone")
+                .is_none()
+        );
+        assert!(
+            value["profile"]["vocabulary_snapshot"][0]
+                .get("minutes_department_code")
+                .is_none()
+        );
+        assert_eq!(value["title_hint"], "\"office_phone\":\"\"");
     }
 }

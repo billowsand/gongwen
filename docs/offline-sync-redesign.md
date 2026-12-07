@@ -177,3 +177,26 @@ PDF 内容去重只增不删同名改名、仅空白 + 仅标记变化的干净�
 
 导出摘要显示包内单位和人员计数。导出和导入共用词库 JSON 的体积上限。
 导入预览区分词库缺失和读取失败。读取失败时说明原因，用户可以选择仅导入稿件。
+
+
+### 2026-12-06 旧版词条字段与版本哈希兼容
+
+现象：最后一个 AI 全版 v0.10.13（2026-11-19）导出的加密稿件包，在 v0.10.14 及
+以后（含当前非 AI 版）导入时报「读取稿件包失败：版本内容校验失败」，整包无法预览。
+
+原因不是 AI/非 AI 功能差异，而是 `VocabularyEntry` 在 2026-11-20 增加了
+`office_phone`（办公电话）和 `minutes_department_code`（纪要代字）两个字段，且
+没有 `skip_serializing_if`。旧包里的不可变版本按不含这两个字段的 JSON 计算
+`payload_hash`；新版反序列化时补成空串，`SyncRevision::verify()` 再按当前写法
+重算就多出 `"office_phone":""`、`"minutes_department_code":""`，哈希必然不一致。
+含 `vocabulary_snapshot`（2026-10-30 起）的旧版本都会命中，与是否 AI 版无关。
+
+修复：`manuscript::sync` 增加旧写法哈希（删掉值为空的这两个键后再算一次），
+`verify()`、暂存检查点、导入关系判定、版本去重、送批材料「有无未提交修改」统一改走
+`content_hash_matches()` / `SyncRevision::matches_content()`，两种写法都认；不改当前
+序列化格式，避免新版包又被旧版程序读不了。后续给快照里的词条加字段时，要么加
+`skip_serializing_if`，要么同步登记到 `LEGACY_VOCABULARY_FIELDS`。
+
+回归：`manuscript::sync::tests` 覆盖旧哈希通过、非空字段不删、正文改动仍拒绝、
+删除后仍是合法 JSON；`manuscript_io::tests::packages_with_pre_0_10_14_vocabulary_hashes_still_import`
+用改写为旧写法哈希的整包走完清单校验、预览与落库。

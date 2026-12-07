@@ -1243,6 +1243,64 @@ mod tests {
         );
     }
 
+    /// 0.10.13 及更早（最后一个 AI 全版）导出的稿件包：`VocabularyEntry` 里没有
+    /// `office_phone` / `minutes_department_code`，版本哈希按旧写法算。新版导入
+    /// 不能因此整包报「版本内容校验失败」，仍要能预览并落库。
+    #[test]
+    fn packages_with_pre_0_10_14_vocabulary_hashes_still_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old-ai.gwx");
+        let mut source = mem_store();
+        let mut snapshot = sample_snapshot(TemplateKind::OfficialLetter);
+        snapshot.profile.vocabulary_snapshot = vec![VocabularyEntry {
+            identity: "unit-1".into(),
+            category: VocabularyCategory::Unit,
+            canonical: "某省教育厅".into(),
+            ..Default::default()
+        }];
+        let id = source
+            .create(
+                &NewManuscript {
+                    snapshot,
+                    content_markdown: "# 旧版 AI 导出的稿子\n\n正文。".into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let mut prepared = prepare_package(&mut source, &[id], &[]).unwrap();
+        // 把每个版本改写成旧写法算出的哈希，模拟 0.10.13 导出的包。
+        for record in &mut prepared.manifest.records {
+            for revision in &mut record.revisions {
+                revision.payload_hash = crate::manuscript::sync::legacy_payload_hash(
+                    &revision.snapshot,
+                    &revision.content_markdown,
+                    &revision.notes,
+                )
+                .unwrap();
+            }
+        }
+        prepared.write(&path, TEST_PASSWORD).unwrap();
+
+        let manifest =
+            read_manifest(&path, TEST_PASSWORD).expect("旧写法哈希的稿件包应能通过清单校验");
+        let mut target = mem_store();
+        let previews = sync::inspect(&mut target, &manifest).unwrap();
+        let hash = bytes_hash(&serde_json::to_vec(&manifest).unwrap());
+        let actions = vec![sync::ImportAction::New];
+        let result = sync::import_with_actions(
+            &mut target,
+            &path,
+            TEST_PASSWORD,
+            &hash,
+            &actions,
+            &previews,
+        )
+        .expect("旧写法哈希的稿件包应能导入");
+        assert_eq!(result.created, 1);
+        assert_eq!(target.list(&Default::default()).unwrap().len(), 1);
+    }
+
     #[test]
     fn prepared_export_freezes_body_and_failed_write_preserves_existing_package() {
         let dir = tempfile::tempdir().unwrap();

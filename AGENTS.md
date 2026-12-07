@@ -492,22 +492,34 @@ Markdown 标准的正文变成合规的正文」，所以按钮只有规范方�
 - 版本号只维护在两处：`Cargo.toml` 的根包 `version` 和 `Cargo.lock` 里
   `name = "gongwen-assistant"` 的 `version`。
 - 本机**没有 `pwsh`**，不要调用 `scripts/bump-version.ps1`，手动编辑上述两处。
-- `ci.yml` 在 push `main` 时触发：**当前只跑 Windows x64**（fmt / clippy / test），并组装
+- `ci.yml` 在 push `main` 时触发：Windows x64 门禁（fmt / clippy / test、双版构建），并组装
   `win-x64` 随包运行时，Pi host 测试、离线验收与
   `cargo test --locked --features ai shipped_pi_runtime_manifest -- --ignored` 用真实运行时执行；
-  另有一个 RustSec 依赖漏洞扫描作业（每周一自动跑一次）。macOS arm64、Linux ARM64
-  （GLIBC 2.28）与 Ubuntu 20.04 ARM64 启动冒烟（`scripts/smoke-launch-linux.sh`）三个作业
-  保留在 `ci.yml` 里但 `if: false` 停用，恢复时去掉那一行即可。代价是 Linux 专有代码
-  （`linux-portal-dialogs` 变体等）不再随 CI 编译，改到那部分要走本地
+  另有一个 RustSec 依赖漏洞扫描作业（每周一自动跑一次）。**麒麟 V10 验证链路（2026-12-07
+  恢复）**：`linux-glibc228-release`（Debian buster 容器 / GLIBC 2.28 编出 ARM64 二进制、
+  做麒麟兼容基线审计并打包 deb）→ `launch-smoke`（矩阵：Debian buster 与 Ubuntu 20.04 各
+  装一次 deb、只装 Depends，再用 `scripts/smoke-launch-linux.sh` 在 Xvfb 里真起一次窗口）。
+  注意 **Ubuntu 20.04 的 glibc 是 2.31**，与麒麟 V10 的 2.28 不同：2.28 的保证来自 buster
+  构建容器与符号审计，buster 那一格才是「在 2.28 上真跑」；审计脚本是
+  `scripts/verify-kylin-compat.sh`（架构、GLIBC / GLIBCXX / GCC 符号上限、已知改名依赖、deb
+  压缩格式、随包 Node 的 glibc 上限），`scripts/verify-deb-install.sh` 装完包也会跑一遍。
+  macOS arm64 与 Linux 全量测试（`linux-arm64-glibc228`）仍 `if: false` 停用；代价是 Linux
+  专有代码（`linux-portal-dialogs` 变体等）不随 CI 编译，改到那部分要走本地
   `cargo build --release --locked --no-default-features --features ai,linux-portal-dialogs`。
-  `release.yml` 在 push `v*` tag 时触发，**当前只产出 Windows x64 的默认非 AI 版安装程序**
-  （`gongwen-assistant-<版本>-win-x64-setup.exe` + `.sha256`）；AI 版「公文助手 AI 版」用
-  `python scripts/build-editions.py` + `scripts/package-installer.ps1 -Edition ai` 手工出包，
-  不在 Release 里发布。Linux ARM64 deb（Debian buster 容器构建，GLIBC 锁死 2.28，兼容
-  Ubuntu 20.04 / 麒麟 V10）、Linux x86_64 的 Arch / Omarchy pacman 包（`archlinux:base`
+  `release.yml` 在 push `v*` tag 时触发，产出 Windows x64 默认非 AI 版安装程序
+  （`gongwen-assistant-<版本>-win-x64-setup.exe` + `.sha256`）与 **Linux ARM64 的两个 deb**
+  （`gongwen-assistant_<版本>_arm64.deb`、`gongwen-assistant-ai_<版本>_arm64.deb` + `.sha256`；
+  Debian buster 容器构建、GLIBC 锁死 2.28，面向 Ubuntu 20.04 / 麒麟 V10）；`release` 作业的
+  needs 与资产校验已把 Linux 链路算进去，缺任一资产就不发。AI 版「公文助手 AI 版」的 Windows
+  安装程序仍用 `python scripts/build-editions.py` + `scripts/package-installer.ps1 -Edition ai`
+  手工出包，不在 Release 里发布。Linux x86_64 的 Arch / Omarchy pacman 包（`archlinux:base`
   容器构建，`makepkg` 打成 `.pkg.tar.zst`，供离线机器 `pacman -U`）与 macOS arm64 的
   `.dmg` 的打包作业保留在 `release.yml` 里但 `if: false` 停用，恢复时改回 `release` 作业的
   needs 与资产校验。
+- **麒麟 V10 的打包契约**（`packaging/debian/depends.sh`）：`libc6 (>= 2.28)`；三处改名依赖
+  必须「新名 | 旧名」二选一（gdk-pixbuf、libgcc、libburn），只写新名时麒麟的 dpkg 直接拒装；
+  `libgl1-mesa-dri` 是硬依赖——老 Mesa 给不出 GLX 上下文时 `src/gl_boot/` 要退回 llvmpipe，
+  缺这个包就没有软件渲染可退；deb 固定 xz 压缩（老 dpkg 不认 zstd）。
   macOS 的签名与公证只在配置 `GONGWEN_MACOS_SIGN_IDENTITY` / `GONGWEN_MACOS_NOTARY_PROFILE`
   时执行，CI 未配 secrets 时发布的是未签名包（Gatekeeper 会拦，需右键打开）；x64 dmg
   可同法出包、暂不发布。Linux AMD64 的 deb 不再发布。

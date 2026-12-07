@@ -146,7 +146,12 @@ pub fn inspect_one(
         .chain(record.revisions.iter().cloned())
     {
         if let Some(old) = graph.insert(revision.revision_uuid.clone(), revision.clone())
-            && (old.payload_hash != revision.payload_hash || old.parents != revision.parents)
+            && (old.parents != revision.parents
+                || !old.matches_content(
+                    &revision.snapshot,
+                    &revision.content_markdown,
+                    &revision.notes,
+                )?)
         {
             bail!(
                 "相同版本身份对应不同内容或父版本：{}",
@@ -158,10 +163,14 @@ pub fn inspect_one(
     let Some(remote_head) = record.head_revision_uuid.as_deref() else {
         bail!("同步包缺少头版本标识，无法合并");
     };
-    let clean = local_head
-        .as_ref()
-        .and_then(|head| graph.get(head))
-        .is_some_and(|revision| revision.payload_hash == local_hash);
+    // 本机头版本可能是旧版程序写入的（哈希按 0.10.13 的写法算），不能直接与
+    // 当前写法的 `local_hash` 比较。
+    let clean = match local_head.as_ref().and_then(|head| graph.get(head)) {
+        Some(revision) => {
+            revision.matches_content(&local.snapshot, &local.content_markdown, &local.notes)?
+        }
+        None => false,
+    };
     let relationship = if local.status == crate::models::ManuscriptStatus::Archived {
         Relationship::Archived
     } else if local_hash == incoming_hash {
