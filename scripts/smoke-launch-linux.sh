@@ -25,7 +25,18 @@ SECONDS_ALIVE="${2:-20}"
 OUT_DIR="${3:-launch-smoke}"
 # 按 WM_CLASS 找窗口：它就是 APP_ID，纯 ASCII，不受容器里 locale 的影响
 # （标题是中文，C locale 下 xwininfo 打不出来）。
-WINDOW_CLASS="cn.localtools.GongwenAssistant"
+#
+# 两版的 APP_ID 不一样（src/version.rs）：非 AI 版是 ...GongwenAssistantNoAi，
+# AI 版是 ...GongwenAssistant。xwininfo 打印的是 "class"（带引号），所以拿 AI 版
+# 的 class 去 grep 非 AI 版窗口必然匹配不上——窗口确实起来了，脚本却会等到超时
+# 再报「没有出现窗口」。这里按被测命令名推断，环境变量可显式覆盖。
+if [ -n "${SMOKE_WINDOW_CLASS:-}" ]; then
+    WINDOW_CLASS="$SMOKE_WINDOW_CLASS"
+elif [ "${BIN%-ai}" != "$BIN" ]; then
+    WINDOW_CLASS="cn.localtools.GongwenAssistant"
+else
+    WINDOW_CLASS="cn.localtools.GongwenAssistantNoAi"
+fi
 # 窗口最多等这么久出现；软件渲染下首帧装字体、词库要几秒。
 WINDOW_TIMEOUT=60
 
@@ -90,7 +101,10 @@ run_scenario() {
 
     local failed=0 waited=0
     # 1) 窗口必须出现。
-    until DISPLAY="$display" xwininfo -root -tree 2>/dev/null | grep -qF "\"$WINDOW_CLASS\")"; do
+    # 匹配带引号的类名本身即可：xwininfo 打印的 WM_CLASS 形如
+    # ("instance" "class")，class 就是 APP_ID。带上结尾引号才不会把另一版
+    # （cn.localtools.GongwenAssistantNoAi）误当成 cn.localtools.GongwenAssistant。
+    until DISPLAY="$display" xwininfo -root -tree 2>/dev/null | grep -qF "\"$WINDOW_CLASS\""; do
         if ! kill -0 "$app_pid" 2>/dev/null; then
             echo "error: [$name] 窗口出现之前进程就退出了" >&2
             failed=1
