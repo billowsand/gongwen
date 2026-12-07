@@ -564,7 +564,7 @@ jobs:
         run: |
           set -euo pipefail
           apt-get update
-          apt-get install -y --no-install-recommends binutils
+          apt-get install -y --no-install-recommends binutils util-linux
 
       - name: Install deb and check shared libraries
         run: |

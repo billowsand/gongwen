@@ -369,8 +369,9 @@ jobs:
       - name: Install packaging tools
         run: |
           set -euo pipefail
+          # util-linux 提供 setpriv：应用拒绝以 root 启动，打包核对版本要降权执行。
           apt-get install -y --no-install-recommends \
-            unzip zip jq xz-utils file binutils
+            unzip zip jq xz-utils file binutils util-linux
 
       - name: Download runtime assets
         run: |
@@ -436,7 +437,8 @@ jobs:
         run: |
           set -euo pipefail
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl unzip jq xz-utils binutils libstdc++6 iproute2
+          # binutils 给麒麟审计用，util-linux 的 setpriv 让起窗口那步能降权成普通用户。
+          apt-get install -y --no-install-recommends ca-certificates curl unzip jq xz-utils binutils util-linux libstdc++6 iproute2
 
       - uses: actions/checkout@v7
 

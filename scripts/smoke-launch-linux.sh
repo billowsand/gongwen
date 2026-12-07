@@ -70,9 +70,22 @@ run_scenario() {
         return 1
     }
 
+    # 应用拒绝以 root 启动（src/is903_writer/helper.rs），而容器里默认就是 root：
+    # 这里降权成普通用户再起，并把 HOME 交给它，否则一启动就被应用自己挡下。
+    run_as_user=()
+    if [ "$(id -u)" -eq 0 ]; then
+        if ! command -v setpriv >/dev/null 2>&1; then
+            echo "error: [$name] 以 root 运行时需要 setpriv（util-linux）降权启动应用" >&2
+            rm -rf "$home"
+            return 1
+        fi
+        chown 65534:65534 "$home"
+        run_as_user=(setpriv --reuid=65534 --regid=65534 --clear-groups --)
+    fi
+
     # 从 HOME 启动，与桌面图标双击时的工作目录一致。
     (cd "$home" && exec env -u WAYLAND_DISPLAY HOME="$home" DISPLAY="$display" \
-        RUST_BACKTRACE=1 "$BIN") >"$log" 2>&1 &
+        RUST_BACKTRACE=1 ${run_as_user[@]+"${run_as_user[@]}"} "$BIN") >"$log" 2>&1 &
     app_pid=$!
 
     local failed=0 waited=0
