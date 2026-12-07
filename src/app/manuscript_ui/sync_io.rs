@@ -1073,9 +1073,21 @@ impl GongwenApp {
         let Some((file_name, bytes)) = self.read_detail_pdf(id) else {
             return;
         };
-        self.request_document_output(format!("另存 PDF 附件：{file_name}"), move |app| {
-            let protection = match crate::export::protection::Protection::current() {
-                Ok(protection) => protection,
+        // 附件跟着所属稿件的密级走；认不出所属稿件时按涉密处理。
+        let marking = self
+            .manuscript_detail
+            .as_ref()
+            .filter(|detail| detail.pdfs.iter().any(|pdf| pdf.id == id))
+            .map(|detail| detail.snapshot.profile.security_level.clone());
+        let operation = format!("另存 PDF 附件：{file_name}");
+        let file_marking = marking.clone();
+        let action = move |app: &mut Self| {
+            let guard = match file_marking.as_deref() {
+                Some(marking) => crate::export::protection::DocumentGuard::for_marking(marking),
+                None => crate::export::protection::DocumentGuard::classified(),
+            };
+            let guard = match guard {
+                Ok(guard) => guard,
                 Err(error) => {
                     app.status = format!("无法导出：{error:#}");
                     return;
@@ -1089,17 +1101,17 @@ impl GongwenApp {
                     let Some(path) = path else {
                         return;
                     };
-                    match crate::export::protection::write_final_with(
-                        protection.as_ref(),
-                        &path,
-                        &bytes,
-                    ) {
+                    match guard.write(&path, &bytes) {
                         Ok(_) => app.status = format!("已保存附件到 {}。", path.display()),
                         Err(error) => app.status = format!("保存附件失败：{error}"),
                     }
                 },
             );
-        });
+        };
+        match marking.as_deref() {
+            Some(marking) => self.request_document_output_for([marking], operation, action),
+            None => self.request_document_output(operation, action),
+        }
     }
 }
 

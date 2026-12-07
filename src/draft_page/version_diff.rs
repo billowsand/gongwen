@@ -1115,6 +1115,7 @@ impl DraftPage<'_> {
                 .push(crate::app::DraftAction::ConfirmPlaintextOutput {
                     operation: format!("导出花脸稿（含删除和新增的内容）\n输出位置：{location}"),
                     warning: crate::app::output_guard::DOCUMENT_WARNING,
+                    marking: Some(input.profile.security_level.clone()),
                     action: Box::new(move |app| {
                         if let Some(index) = app.doc_index_of_key(key) {
                             app.draft_page_at(index).export_redline_confirmed(
@@ -1145,11 +1146,13 @@ impl DraftPage<'_> {
             *self.status = "当前修订与基准版一致，没有可出的花脸稿。".into();
             return;
         }
-        let protection = if print_preview {
+        let guard = if print_preview {
             None
         } else {
-            match crate::export::protection::Protection::current() {
-                Ok(protection) => protection,
+            match crate::export::protection::DocumentGuard::for_marking(
+                &input.profile.security_level,
+            ) {
+                Ok(guard) => Some(guard),
                 Err(error) => {
                     *self.status = format!("无法导出：{error:#}");
                     return;
@@ -1196,10 +1199,10 @@ impl DraftPage<'_> {
                         &numbering,
                     )
                 };
-                let result = if let Some(protection) = protection {
+                let result = if let Some(guard) = guard.filter(|guard| guard.captures()) {
                     let (result, files) = mdx::memory_files::capture_outputs(render);
                     result.and_then(|_| {
-                        protection
+                        guard
                             .persist(files)
                             .map(|paths| paths.into_values().collect())
                     })

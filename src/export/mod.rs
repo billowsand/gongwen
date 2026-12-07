@@ -440,9 +440,11 @@ pub(crate) fn export_artifacts(
     if crate::storage::writes_blocked() {
         anyhow::bail!("工作区正在锁定或切换，已取消导出");
     }
-    // 捕获整批成品后再加密，附属清单也不能绕过；预览/打印的内存捕获不落盘。
+    // 捕获整批成品后再写出（加密或获准明文），附属清单也不能绕过；预览/打印的
+    // 内存捕获不落盘。密级为「内部」或未标密时不加密，也就不需要导出密码。
     if !mdx::memory_files::output_is_captured()
-        && let Some(protection) = protection::Protection::current()?
+        && let guard = protection::DocumentGuard::for_marking(&input.profile.security_level)?
+        && guard.captures()
     {
         let (result, outputs) = mdx::memory_files::capture_outputs(|| {
             export_artifacts(
@@ -458,7 +460,7 @@ pub(crate) fn export_artifacts(
             )
         });
         let mut artifacts = result?;
-        let paths = protection.persist(outputs)?;
+        let paths = guard.persist(outputs)?;
         artifacts.files = artifacts
             .files
             .into_iter()

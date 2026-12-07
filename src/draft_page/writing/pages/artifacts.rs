@@ -67,6 +67,7 @@ impl DraftPage<'_> {
                     if ui.button("导出 Markdown…").clicked() {
                         self.actions
                             .push(crate::app::DraftAction::ExportWritingArtifact {
+                                key: self.doc.key,
                                 name: if style { "style.md" } else { "framework.md" }.into(),
                                 text: text.clone(),
                             });

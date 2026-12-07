@@ -10,7 +10,7 @@ use crate::app::file_dialog::FileDialogSpec;
 use crate::app::jobs::WorkerResult;
 use crate::app::output_guard::PII_EXPORT_WARNING;
 use crate::app::widgets::{SelectOption, single_select};
-use crate::export::protection::{self, Protection};
+use crate::export::protection::{self, DocumentGuard};
 use crate::manuscript::ManuscriptStore;
 use crate::manuscript::ledger::{
     self, DuplicateGroup, GapGroup, IssueEntry, IssueFilter, NewIssue,
@@ -583,9 +583,16 @@ impl GongwenApp {
         entries: Vec<IssueEntry>,
         vocabulary: Vec<VocabularyEntry>,
     ) {
+        // 台账里任一行涉密就整份加密；全是「内部」或未标密时按明文导出并确认风险。
+        let classified = entries
+            .iter()
+            .any(|entry| protection::marking_requires_password(&entry.security));
+        let file_entries = entries.clone();
         let save = move |app: &mut Self| {
-            let protection = match Protection::current() {
-                Ok(protection) => protection,
+            let guard = match DocumentGuard::for_markings(
+                file_entries.iter().map(|entry| entry.security.as_str()),
+            ) {
+                Ok(guard) => guard,
                 Err(error) => {
                     app.status = format!("无法导出发文登记簿：{error:#}");
                     return;
@@ -602,13 +609,13 @@ impl GongwenApp {
                             entries.clone(),
                             vocabulary.clone(),
                             path.with_extension("xlsx"),
-                            protection,
+                            guard,
                         );
                     }
                 },
             );
         };
-        if protection::encryption_enabled() {
+        if protection::encryption_enabled() && classified {
             save(self);
         } else {
             self.request_output_with_warning("导出发文登记簿 Excel", PII_EXPORT_WARNING, save);
@@ -621,14 +628,14 @@ impl GongwenApp {
         entries: Vec<IssueEntry>,
         vocabulary: Vec<VocabularyEntry>,
         path: std::path::PathBuf,
-        protection: Option<Protection>,
+        guard: DocumentGuard,
     ) {
         self.status = "正在生成发文登记簿…".into();
         let tx = self.sender.clone();
         std::thread::spawn(move || {
             let result = (|| {
                 let bytes = crate::export::issue_register::xlsx_bytes(&entries, &vocabulary)?;
-                let path = protection::write_final_with(protection.as_ref(), &path, &bytes)?;
+                let path = guard.write(&path, &bytes)?;
                 Ok::<_, anyhow::Error>(format!("发文登记簿已导出到 {}。", path.display()))
             })()
             .map_err(|error| format!("{error:#}"));

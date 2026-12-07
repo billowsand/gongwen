@@ -3,7 +3,7 @@
 use crate::app::file_dialog::FileDialogSpec;
 use crate::app::manuscript_ui::large_dialog_size;
 use crate::app::{GongwenApp, WorkerResult, centered_cell_text, centered_header, warn};
-use crate::export::protection::{self, Protection};
+use crate::export::protection::DocumentGuard;
 use crate::manuscript::ManuscriptStore;
 use crate::manuscript::disposal::{DisposalBatch, FormKind};
 use crate::modal::{self, Dismiss};
@@ -123,35 +123,52 @@ impl GongwenApp {
     }
 
     fn choose_disposal_output(&mut self) {
-        self.request_document_output("导出销毁审批表（Word）", |app| {
-            let settings = Protection::current()
-                .and_then(|protection| Ok((protection, storage::manuscript_db_path()?)));
-            let (protection, db_path) = match settings {
-                Ok(settings) => settings,
-                Err(error) => {
-                    if let Some(DisposalDialog::Review(review)) = app.manuscript_disposal.as_mut() {
-                        review.notice = Some(format!("无法导出：{error:#}"));
+        // 表里的密级可以改，导出时按当前值判定：任一行涉密就整份加密。
+        let markings = match self.manuscript_disposal.as_ref() {
+            Some(DisposalDialog::Review(review)) => review.markings(),
+            _ => Vec::new(),
+        };
+        let file_markings = markings.clone();
+        self.request_document_output_for(
+            markings.iter().map(String::as_str),
+            "导出销毁审批表（Word）",
+            move |app| {
+                let settings =
+                    DocumentGuard::for_markings(file_markings.iter().map(String::as_str))
+                        .and_then(|guard| Ok((guard, storage::manuscript_db_path()?)));
+                let (guard, db_path) = match settings {
+                    Ok(settings) => settings,
+                    Err(error) => {
+                        if let Some(DisposalDialog::Review(review)) =
+                            app.manuscript_disposal.as_mut()
+                        {
+                            review.notice = Some(format!("无法导出：{error:#}"));
+                        }
+                        return;
                     }
-                    return;
-                }
-            };
-            app.request_file_with_context(FileDialogSpec::pick_folder(), move |app, path, ctx| {
-                let Some(directory) = path else { return };
-                let Some(DisposalDialog::Review(mut review)) = app.manuscript_disposal.take()
-                else {
-                    return;
                 };
-                app.manuscript_disposal = Some(DisposalDialog::Exporting);
-                let tx = app.sender.clone();
-                std::thread::spawn(move || {
-                    let result = review
-                        .export(&db_path, &directory, protection.as_ref())
-                        .map_err(|error| (review, format!("{error:#}")));
-                    let _ = tx.send(WorkerResult::DisposalFormsExported(result));
-                    ctx.request_repaint();
-                });
-            });
-        });
+                app.request_file_with_context(
+                    FileDialogSpec::pick_folder(),
+                    move |app, path, ctx| {
+                        let Some(directory) = path else { return };
+                        let Some(DisposalDialog::Review(mut review)) =
+                            app.manuscript_disposal.take()
+                        else {
+                            return;
+                        };
+                        app.manuscript_disposal = Some(DisposalDialog::Exporting);
+                        let tx = app.sender.clone();
+                        std::thread::spawn(move || {
+                            let result = review
+                                .export(&db_path, &directory, &guard)
+                                .map_err(|error| (review, format!("{error:#}")));
+                            let _ = tx.send(WorkerResult::DisposalFormsExported(result));
+                            ctx.request_repaint();
+                        });
+                    },
+                );
+            },
+        );
         if self.pending_output.is_none()
             && let Some(DisposalDialog::Review(review)) = self.manuscript_disposal.as_mut()
         {
@@ -264,11 +281,25 @@ impl DisposalReview {
             });
     }
 
+    /// 审批表里各行的密级（表内可改，导出按改后的值判定）。
+    fn markings(&self) -> Vec<String> {
+        FormKind::ALL
+            .into_iter()
+            .flat_map(|kind| {
+                self.batch
+                    .rows(kind)
+                    .iter()
+                    .map(|row| row.security.clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
     fn export(
         &mut self,
         db_path: &Path,
         directory: &Path,
-        protection: Option<&Protection>,
+        guard: &DocumentGuard,
     ) -> Result<PathBuf> {
         ensure!(!storage::writes_blocked(), "工作区正在锁定，已取消导出");
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
@@ -292,7 +323,8 @@ impl DisposalReview {
                     kind,
                     self.batch.rows(kind),
                 )?);
-                protection::write_final_with(protection, &path, &docx)
+                guard
+                    .write(&path, &docx)
                     .with_context(|| format!("无法保存《{}》", kind.title()))?;
             }
         }
@@ -338,13 +370,15 @@ mod tests {
             active_form: FormKind::File,
             notice: None,
         };
-        let first = review.export(&db, directory.path(), None).unwrap();
+        // 明文凭据：审批表按普通文件写出（密级闸门另有测试）。
+        let guard = DocumentGuard::for_marking("内部").unwrap();
+        let first = review.export(&db, directory.path(), &guard).unwrap();
         assert!(first.join("文件销毁审批表.docx").is_file());
         assert!(!first.join("光盘销毁审批表.docx").exists());
         assert_eq!(store.disposal_batch(&[id]).unwrap().last_disc_serial, 0);
 
         review.disc = true;
-        let both = review.export(&db, directory.path(), None).unwrap();
+        let both = review.export(&db, directory.path(), &guard).unwrap();
         assert_ne!(first, both);
         assert!(both.join("文件销毁审批表.docx").is_file());
         assert!(both.join("光盘销毁审批表.docx").is_file());

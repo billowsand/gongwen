@@ -57,6 +57,8 @@ pub(super) struct Chooser {
     key: KeyHandle,
     operation: String,
     file_label: &'static str,
+    /// 本次文档出口涉及的密级；`None` 表示密级无从判断，一律按涉密处理。
+    markings: Option<Vec<String>>,
     file: OutputAction,
     burn: BurnAction,
     chosen: Option<Medium>,
@@ -93,6 +95,19 @@ fn start_scan(ctx: &egui::Context, key: Option<KeyHandle>) -> Receiver<MediaScan
     receiver
 }
 
+/// 交付方式对话框里文件按钮的文案：整批都不涉密就照实写明文。
+pub(super) fn delivery_file_label(markings: Option<&[String]>) -> &'static str {
+    if markings.is_some_and(|markings| {
+        !markings
+            .iter()
+            .any(|marking| crate::export::protection::marking_requires_password(marking))
+    }) {
+        "明文导出文件…"
+    } else {
+        "导出密码加密文件…"
+    }
+}
+
 impl GongwenApp {
     pub(super) fn choose_draft_delivery(
         &mut self,
@@ -116,9 +131,15 @@ impl GongwenApp {
         } else {
             "导出当前稿件"
         };
+        // 密级为「内部」或未标密时不加密，按钮照实写成明文。
+        let markings = self
+            .doc_index_of_key(document)
+            .map(|index| vec![self.docs[index].draft.profile.security_level.clone()]);
+        let file_label = delivery_file_label(markings.as_deref());
         self.choose_document_delivery(
             ctx,
-            "导出密码加密文件…",
+            file_label,
+            markings,
             operation.into(),
             file,
             move |app, medium, key, ctx| {
@@ -136,6 +157,7 @@ impl GongwenApp {
         &mut self,
         ctx: &egui::Context,
         file_label: &'static str,
+        markings: Option<Vec<String>>,
         operation: String,
         file: OutputAction,
         burn: impl FnOnce(&mut Self, Medium, KeyHandle, egui::Context) + 'static,
@@ -153,6 +175,7 @@ impl GongwenApp {
             key,
             operation,
             file_label,
+            markings,
             file,
             burn: Box::new(burn),
             chosen: None,
@@ -233,7 +256,14 @@ impl GongwenApp {
                 return;
             };
             if encrypted {
-                self.request_document_output(chooser.operation, chooser.file);
+                match chooser.markings.as_deref() {
+                    Some(markings) => self.request_document_output_for(
+                        markings.iter().map(String::as_str),
+                        chooser.operation,
+                        chooser.file,
+                    ),
+                    None => self.request_document_output(chooser.operation, chooser.file),
+                }
             } else if let Some(target) = chooser.chosen {
                 if self.any_busy() {
                     self.status = "请等待当前任务结束后再刻录。".into();

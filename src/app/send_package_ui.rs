@@ -12,7 +12,7 @@ use super::media_export::{Medium, require_workspace};
 use crate::app::{
     GongwenApp, VersionDiffState, VersionScope, WorkerResult, short_date, status_color, summarize,
 };
-use crate::export::protection::Protection;
+use crate::export::protection::DocumentGuard;
 use crate::manuscript::send_package::{
     AddBlock, ExportRecord, ManuscriptBrief, PackageItemState, SendPackagePlan,
 };
@@ -84,7 +84,7 @@ struct SortUndo {
 }
 
 enum Destination {
-    File(PathBuf, Option<Protection>),
+    File(PathBuf, DocumentGuard),
     Medium(Medium, KeyHandle),
 }
 
@@ -1518,10 +1518,13 @@ impl GongwenApp {
         let file_confirm = confirm.clone();
         let wake = ctx.clone();
         let file = Box::new(move |app: &mut Self| app.choose_send_package_file(file_confirm, wake));
+        // 任一件涉密就整份加密；全是「内部」或未标密时按明文导出。
+        let markings = send_package_markings(&confirm.plan);
         if crate::export::protection::encryption_enabled() {
             self.choose_document_delivery(
                 ctx,
-                "导出密码加密文件…",
+                super::media_export::delivery_file_label(markings.as_deref()),
+                markings,
                 operation,
                 file,
                 move |app, medium, key, wake| {
@@ -1538,8 +1541,8 @@ impl GongwenApp {
     }
 
     fn choose_send_package_file(&mut self, confirm: ExportConfirm, wake: egui::Context) {
-        let protection = match Protection::current() {
-            Ok(protection) => protection,
+        let guard = match send_package_guard(&confirm.plan) {
+            Ok(guard) => guard,
             Err(error) => {
                 self.status = format!("无法导出：{error:#}");
                 return;
@@ -1561,7 +1564,7 @@ impl GongwenApp {
                     };
                     app.run_confirmed_send_package_export(
                         confirm,
-                        Destination::File(path, protection),
+                        Destination::File(path, guard),
                         wake,
                     );
                 }
@@ -1641,13 +1644,10 @@ impl GongwenApp {
                     progress,
                     |pdf| {
                         Ok(match destination {
-                            Destination::File(path, protection) => {
+                            Destination::File(path, guard) => {
                                 let (document, workbook) =
                                     references::write_document_with_workbook(
-                                        protection.as_ref(),
-                                        &path,
-                                        pdf,
-                                        workbook,
+                                        &guard, &path, pdf, workbook,
                                     )?;
                                 DeliveryReceipt::File(document, workbook)
                             }
@@ -1779,6 +1779,27 @@ impl GongwenApp {
     /// 送批材料正在后台导出。
     pub(crate) fn send_package_exporting(&self) -> bool {
         self.send_package_export.is_some()
+    }
+}
+
+/// 送批材料里各件的密级；取不到版本的件（本来也导不出）返回 `None`，按涉密处理。
+fn send_package_markings(plan: &SendPackagePlan) -> Option<Vec<String>> {
+    plan.entries
+        .iter()
+        .map(|entry| {
+            entry
+                .revision
+                .as_ref()
+                .map(|revision| revision.snapshot.profile.security_level.clone())
+        })
+        .collect()
+}
+
+/// 送批材料的写出方式：任一件涉密就整份用导出密码加密。
+fn send_package_guard(plan: &SendPackagePlan) -> anyhow::Result<DocumentGuard> {
+    match send_package_markings(plan) {
+        Some(markings) => DocumentGuard::for_markings(markings.iter().map(String::as_str)),
+        None => DocumentGuard::classified(),
     }
 }
 
