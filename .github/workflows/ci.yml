@@ -304,7 +304,8 @@ jobs:
   linux-glibc228-release:
     name: Build release binary (Linux ARM64 / GLIBC 2.28)
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+    # 两版各编一次（特性不同），比只编一版多一轮编译时间。
+    timeout-minutes: 90
     container:
       image: debian:buster
     defaults:
@@ -356,13 +357,26 @@ jobs:
           rustc --version
           cargo --version
 
+      # 两版都要编：非 AI 版是本次发布的产物，AI 版也仍在 Linux 上出包（从源码构建
+      # 的用户会用到），两版都得在麒麟基线上编译通过并各自装包起窗口。
+      # 两版是两次独立编译（特性不同），产物先各自拷走，再打各自的 deb。
+      - name: Build release binary (non-AI edition)
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --no-default-features --features task-assistant,linux-gtk-dialogs
+          mkdir -p dist/editions
+          cp target/release/gongwen-assistant dist/editions/gongwen-assistant
+
       - name: Build release binary (AI edition)
-        run: cargo build --release --locked --features ai
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --no-default-features --features ai,linux-gtk-dialogs
+          cp target/release/gongwen-assistant dist/editions/gongwen-assistant-ai
 
       # 麒麟 V10 兼容基线：架构、GLIBC / GLIBCXX / GCC 符号上限、动态库齐全。
       # 在构建容器里就查，免得等装包那一步才发现二进制引用了 2.29+ 的符号。
-      - name: Audit binary against the Kylin V10 baseline
-        run: bash ./scripts/verify-kylin-compat.sh target/release/gongwen-assistant
+      - name: Audit binaries against the Kylin V10 baseline
+        run: bash ./scripts/verify-kylin-compat.sh dist/editions/gongwen-assistant dist/editions/gongwen-assistant-ai
 
       # 打包必须放在这个容器里：package-deb.sh 会执行一次二进制核对版本
       # （--build-edition），缺 libgtk-3.so.0 时那一步直接失败。构建容器装了
@@ -391,20 +405,26 @@ jobs:
       - name: Stage bundled Pi runtime
         run: bash ./scripts/stage-pi-runtime.sh --platform linux-arm64 --force
 
-      - name: Assemble staging directory
-        run: bash ./scripts/stage-linux-portable.sh target/release/gongwen-assistant runtime dist/staging-linux-arm64-ai ai
+      - name: Assemble staging directories
+        run: |
+          set -euo pipefail
+          bash ./scripts/stage-linux-portable.sh dist/editions/gongwen-assistant-ai runtime dist/staging-linux-arm64-ai ai
+          bash ./scripts/stage-linux-portable.sh dist/editions/gongwen-assistant runtime dist/staging-linux-arm64 no-ai
 
       - name: Package deb
         run: |
           set -euo pipefail
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           bash ./scripts/package-deb.sh "$version" dist/staging-linux-arm64-ai dist arm64 ai
+          bash ./scripts/package-deb.sh "$version" dist/staging-linux-arm64 dist arm64 no-ai
 
       - name: Upload deb
         uses: actions/upload-artifact@v7
         with:
           name: ci-linux-arm64-deb
-          path: dist/gongwen-assistant-ai_*_arm64.deb
+          path: |
+            dist/gongwen-assistant-ai_[0-9]*_arm64.deb
+            dist/gongwen-assistant_[0-9]*_arm64.deb
           if-no-files-found: error
           retention-days: 3
 
@@ -412,7 +432,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: ci-linux-arm64-binary
-          path: target/release/gongwen-assistant
+          path: dist/editions/gongwen-assistant
           if-no-files-found: error
           retention-days: 3
 
@@ -479,7 +499,10 @@ jobs:
 
       # 先只装 deb 的 Depends，确认依赖声明本身够用；再装 Xvfb 等测试工具。
       - name: Install deb and check shared libraries
-        run: bash ./scripts/verify-deb-install.sh dist/gongwen-assistant-ai_*_arm64.deb
+        run: |
+          set -euo pipefail
+          bash ./scripts/verify-deb-install.sh dist/gongwen-assistant-ai_[0-9]*_arm64.deb
+          bash ./scripts/verify-deb-install.sh dist/gongwen-assistant_[0-9]*_arm64.deb
 
       # 装好的随包运行时在这台目标系统上真跑一次离线验收：随包 Node 要能在 glibc 2.28
       # 上起来，manifest 与依赖树都得对得上。
@@ -499,20 +522,26 @@ jobs:
       # 仍可能给不出 winit 0.30 申请的那种 GLX 上下文（见 scripts/smoke-launch-linux.sh
       # 开头的注释）。真出现这种情况时退回只跑无 GLX 的场景并留一条告警，
       # 不能让整条麒麟验证链路变红。
+      # 两版各起一次窗口：非 AI 版是本次发布的产物，AI 版也仍在 Linux 上分发。
+      # 窗口类按命令名自动判断（见 scripts/smoke-launch-linux.sh），两版的 APP_ID
+      # 不同，拿错 class 会等到超时才报「窗口没出现」。
       - name: Launch app under Xvfb
         run: |
-          bash ./scripts/smoke-launch-linux.sh gongwen-assistant-ai 20 launch-smoke \
-            || {
-              echo "::warning::带 GLX 的场景没过，改跑无 GLX 场景"
-              SMOKE_SKIP_GLX=1 bash ./scripts/smoke-launch-linux.sh gongwen-assistant-ai 20 launch-smoke-noglx
-            }
+          set -euo pipefail
+          for binary in gongwen-assistant gongwen-assistant-ai; do
+            bash ./scripts/smoke-launch-linux.sh "$binary" 20 "launch-smoke-$binary" \
+              || {
+                echo "::warning::$binary 带 GLX 的场景没过，改跑无 GLX 场景"
+                SMOKE_SKIP_GLX=1 bash ./scripts/smoke-launch-linux.sh "$binary" 20 "launch-smoke-$binary-noglx"
+              }
+          done
 
       - name: Upload launch logs and screenshots
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: launch-smoke-${{ matrix.slug }}-arm64
-          path: launch-smoke
+          path: launch-smoke*
           if-no-files-found: ignore
           retention-days: 14
 

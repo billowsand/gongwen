@@ -496,9 +496,10 @@ Markdown 标准的正文变成合规的正文」，所以按钮只有规范方�
   `win-x64` 随包运行时，Pi host 测试、离线验收与
   `cargo test --locked --features ai shipped_pi_runtime_manifest -- --ignored` 用真实运行时执行；
   另有一个 RustSec 依赖漏洞扫描作业（每周一自动跑一次）。**麒麟 V10 验证链路（2026-12-07
-  恢复）**：`linux-glibc228-release`（Debian buster 容器 / GLIBC 2.28 编出 ARM64 二进制、
-  做麒麟兼容基线审计并打包 deb）→ `launch-smoke`（矩阵：Debian buster 与 Ubuntu 20.04 各
-  装一次 deb、只装 Depends，再用 `scripts/smoke-launch-linux.sh` 在 Xvfb 里真起一次窗口）。
+  恢复）**：`linux-glibc228-release`（Debian buster 容器 / GLIBC 2.28 编出**两版** ARM64
+  二进制、做麒麟兼容基线审计并各打一个 deb）→ `launch-smoke`（矩阵：Debian buster 与
+  Ubuntu 20.04 各装一次 deb、只装 Depends，再用 `scripts/smoke-launch-linux.sh` 在 Xvfb 里
+  真起一次窗口，**两版各起一次**）。
   注意 **Ubuntu 20.04 的 glibc 是 2.31**，与麒麟 V10 的 2.28 不同：2.28 的保证来自 buster
   构建容器与符号审计，buster 那一格才是「在 2.28 上真跑」；审计脚本是
   `scripts/verify-kylin-compat.sh`（架构、GLIBC / GLIBCXX / GCC 符号上限、已知改名依赖、deb
@@ -506,16 +507,16 @@ Markdown 标准的正文变成合规的正文」，所以按钮只有规范方�
   macOS arm64 与 Linux 全量测试（`linux-arm64-glibc228`）仍 `if: false` 停用；代价是 Linux
   专有代码（`linux-portal-dialogs` 变体等）不随 CI 编译，改到那部分要走本地
   `cargo build --release --locked --no-default-features --features ai,linux-portal-dialogs`。
-  `release.yml` 在 push `v*` tag 时触发，产出 Windows x64 默认非 AI 版安装程序
-  （`gongwen-assistant-<版本>-win-x64-setup.exe` + `.sha256`）与 **Linux ARM64 的两个 deb**
-  （`gongwen-assistant_<版本>_arm64.deb`、`gongwen-assistant-ai_<版本>_arm64.deb` + `.sha256`；
-  Debian buster 容器构建、GLIBC 锁死 2.28，面向 Ubuntu 20.04 / 麒麟 V10）；`release` 作业的
-  needs 与资产校验已把 Linux 链路算进去，缺任一资产就不发。AI 版「公文助手 AI 版」的 Windows
-  安装程序仍用 `python scripts/build-editions.py` + `scripts/package-installer.ps1 -Edition ai`
-  手工出包，不在 Release 里发布。Linux x86_64 的 Arch / Omarchy pacman 包（`archlinux:base`
+  `release.yml` 在 push `v*` tag 时触发，**本次只产出 Linux ARM64 非 AI 版 deb**
+  （`gongwen-assistant_<版本>_arm64.deb` + `.sha256`）。整条 Linux 链路都在 Debian buster
+  （GLIBC 2.28）容器里跑：编译与打包同环境，装包验证再在 buster 与 Ubuntu 20.04 两个容器里
+  各做一次（buster 证明在 2.28 上真能跑，Ubuntu 20.04 是麒麟 V10 桌面版的用户态底子），
+  最后真起一次窗口；`release` 作业的 needs 与资产校验已收窄到这条链路，缺资产就不发。
+  Windows x64 安装程序、AI 版 deb、Linux x86_64 的 Arch / Omarchy pacman 包（`archlinux:base`
   容器构建，`makepkg` 打成 `.pkg.tar.zst`，供离线机器 `pacman -U`）与 macOS arm64 的
   `.dmg` 的打包作业保留在 `release.yml` 里但 `if: false` 停用，恢复时改回 `release` 作业的
-  needs 与资产校验。
+  needs 与资产校验。AI 版「公文助手 AI 版」仍用 `python scripts/build-editions.py` +
+  `scripts/package-installer.ps1 -Edition ai` 手工出包，不在 Release 里发布。
 - **麒麟 V10 的打包契约**（`packaging/debian/depends.sh`）：`libc6 (>= 2.28)`；三处改名依赖
   必须「新名 | 旧名」二选一（gdk-pixbuf、libgcc、libburn），只写新名时麒麟的 dpkg 直接拒装；
   `libgl1-mesa-dri` 是硬依赖——老 Mesa 给不出 GLX 上下文时 `src/gl_boot/` 要退回 llvmpipe，
