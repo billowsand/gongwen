@@ -363,6 +363,49 @@ jobs:
       - name: Audit binary against the Kylin V10 baseline
         run: bash ./scripts/verify-kylin-compat.sh target/release/gongwen-assistant
 
+      # 打包必须放在这个容器里：package-deb.sh 会执行一次二进制核对版本
+      # （--build-edition），缺 libgtk-3.so.0 时那一步直接失败。构建容器装了
+      # libgtk-3-dev，deb 与二进制也出自同一个 glibc 2.28 环境。
+      - name: Install packaging tools
+        run: |
+          set -euo pipefail
+          apt-get install -y --no-install-recommends \
+            unzip zip jq xz-utils file binutils
+
+      - name: Download runtime assets
+        run: |
+          set -euo pipefail
+          mkdir -p runtime
+          curl --fail --location --retry 10 --retry-delay 5 --connect-timeout 30 \
+            "https://github.com/${RUNTIME_REPO}/releases/download/${RUNTIME_RELEASE_TAG}/runtime.zip" \
+            -o /tmp/runtime.zip
+          unzip -qo /tmp/runtime.zip -d runtime || {
+            status=$?
+            test "$status" -eq 1
+          }
+          test -f runtime/fonts/GWFangSong.ttf
+          test -f runtime/SHA256SUMS.txt
+
+      - name: Stage bundled Pi runtime
+        run: bash ./scripts/stage-pi-runtime.sh --platform linux-arm64 --force
+
+      - name: Assemble staging directory
+        run: bash ./scripts/stage-linux-portable.sh target/release/gongwen-assistant runtime dist/staging-linux-arm64-ai ai
+
+      - name: Package deb
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          bash ./scripts/package-deb.sh "$version" dist/staging-linux-arm64-ai dist arm64 ai
+
+      - name: Upload deb
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-linux-arm64-deb
+          path: dist/gongwen-assistant-ai_*_arm64.deb
+          if-no-files-found: error
+          retention-days: 3
+
       - name: Upload binary
         uses: actions/upload-artifact@v7
         with:
@@ -373,9 +416,9 @@ jobs:
 
   # Ubuntu 20.04 是麒麟 V10 的底子，也是这批用户机器的实际系统。这里不只看
   # deb 能不能装上（release.yml 的 verify-deb 已经做了），而是在干净的 20.04
-  # 里用真实 runtime 打包、只装 Depends，再在 Xvfb 里真正打开一次窗口：
-  # dlopen 的库缺失、GL 上下文建不起来、首帧 panic 这类"一打开就闪退"的问题，
-  # ldd 看不出来，只有真起窗口才会暴露。
+  # 里只装 Depends（deb 由上一个作业打好），跑一遍麒麟兼容基线审计，再在 Xvfb
+  # 里真正打开一次窗口：dlopen 的库缺失、GL 上下文建不起来、首帧 panic 这类
+  # "一打开就闪退"的问题，ldd 看不出来，只有真起窗口才会暴露。
   ubuntu-2004-launch:
     name: Launch smoke test (Ubuntu 20.04 / ARM64)
     needs: linux-glibc228-release
@@ -384,9 +427,6 @@ jobs:
     container:
       image: ubuntu:20.04
     env:
-      # 与 release.yml 的 RUNTIME_RELEASE_TAG 保持一致。
-      RUNTIME_RELEASE_TAG: v0.8.2
-      RUNTIME_REPO: billowsand/gongwen-runtime
       DEBIAN_FRONTEND: noninteractive
     defaults:
       run:
@@ -400,54 +440,25 @@ jobs:
 
       - uses: actions/checkout@v7
 
-      - name: Download binary
+      # deb 由上一个作业在 buster 容器里打好（打包要执行一次二进制，那台容器有 GTK3）。
+      # 这个容器保持干净：除了打包工具什么都不装，deb 的 Depends 够不够用才测得出来。
+      - name: Download deb
         uses: actions/download-artifact@v8
         with:
-          name: ci-linux-arm64-binary
-          path: dist/staging
-
-      - name: Assemble staging directory with runtime
-        run: |
-          set -euo pipefail
-          staging=dist/staging
-          chmod 755 "$staging/gongwen-assistant"
-          asset="runtime.zip"
-          # Ubuntu 20.04 的软件源里没有 gh（21.04 起才收录），这里只能走 curl。
-          # GitHub 的 Release CDN 偶发 504，按 --retry 的退避只重试 4 次不够
-          # （2026-11-08 的 CI 就连续 4 次 504 失败）；放宽到 10 次、覆盖 5xx。
-          curl --fail --location --retry 10 --retry-delay 5 \
-            --connect-timeout 30 \
-            "https://github.com/${RUNTIME_REPO}/releases/download/${RUNTIME_RELEASE_TAG}/${asset}" \
-            --output "/tmp/${asset}"
-          unzip -qo "/tmp/${asset}" -d "$staging/runtime" || {
-            status=$?
-            test "$status" -eq 1
-          }
-          # 与 package-portable.ps1 一致：PDF 由 Typst 在进程内排版，runtime 包里
-          # 旧有的 tectonic/、texbundle/ 不随包。
-          rm -rf "$staging/runtime/tectonic" "$staging/runtime/texbundle"
-          cp README.md LICENSE THIRD_PARTY_NOTICES.md "$staging/"
-
-      - name: Stage bundled Pi runtime
-        run: |
-          set -euo pipefail
-          bash ./scripts/stage-pi-runtime.sh --platform linux-arm64 --force
-          cp -a runtime/pi "$GITHUB_WORKSPACE/dist/staging/runtime/pi"
-
-      - name: Offline Pi runtime acceptance
-        run: |
-          set -euo pipefail
-          ./runtime/pi/bin/node scripts/pi-offline-acceptance.mjs --runtime ./runtime/pi
-
-      - name: Package deb
-        run: |
-          set -euo pipefail
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          bash ./scripts/package-deb.sh "$version" dist/staging dist arm64 ai
+          name: ci-linux-arm64-deb
+          path: dist
 
       # 先只装 deb 的 Depends，确认依赖声明本身够用；再装 Xvfb 等测试工具。
       - name: Install deb and check shared libraries
         run: bash ./scripts/verify-deb-install.sh dist/gongwen-assistant-ai_*_arm64.deb
+
+      # 装好的随包运行时在这台目标系统上真跑一次离线验收：随包 Node 要能在 glibc 2.28
+      # 上起来，manifest 与依赖树都得对得上。
+      - name: Offline Pi runtime acceptance (installed runtime)
+        run: |
+          set -euo pipefail
+          /opt/gongwen-assistant-ai/runtime/pi/bin/node scripts/pi-offline-acceptance.mjs \
+            --runtime /opt/gongwen-assistant-ai/runtime/pi
 
       - name: Install virtual display
         run: |
