@@ -76,6 +76,18 @@ for bin in "${binaries[@]}"; do
         failed=1
     fi
 done
+# 麒麟 V10 兼容基线审计：架构、GLIBC / GLIBCXX / GCC 符号上限、依赖改名与压缩格式。
+# 随包 Node 的 glibc / libstdc++ 上限也在这里查：Rust 二进制按 2.28 编出来不代表 Node
+# 也是，麒麟 V10 只有 glibc 2.28，Node 版本一抬就要在这里报出来，而不是等用户点 AI 才崩。
+audit_args=(--deb "$DEB")
+for bin in "${binaries[@]}"; do
+    audit_args+=("$bin")
+done
+if [ "$EDITION" = ai ]; then
+    audit_args+=(--node "$APP_DIR/runtime/pi/bin/node")
+fi
+bash "$PROJECT_ROOT/scripts/verify-kylin-compat.sh" "${audit_args[@]}"
+
 test -L "/usr/bin/$PACKAGE"
 test -f "$APP_DIR/runtime/fonts/GWFangSong.ttf"
 test -f "$APP_DIR/runtime/ime/base.txt"
