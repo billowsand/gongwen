@@ -108,7 +108,10 @@ rfd = { version = "0.17.2", default-features = false }
 rusqlite = { version = "0.42", features = ["bundled-sqlcipher-vendored-openssl"] }
 rust_xlsxwriter = "0.102"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# 下界锁到修复 RUSTSEC-2026-0650 / RUSTSEC-2026-0649 的版本：解析不可信输入
+# 可能栈溢出，且从 Map 反序列化 RawValue 会跳过 JSON 校验。下界写死是为了不让
+# 将来某次 cargo update 把 serde_json 带回有漏洞的版本。
+serde_json = ">= 1.0.157"
 # 技能文件（SKILL.md）的 YAML 开头。已经是 hayagriva 的依赖，不新增下载。
 serde_yaml = { version = "0.9", optional = true }
 sha2 = "0.11"
