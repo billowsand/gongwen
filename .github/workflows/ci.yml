@@ -13,9 +13,10 @@ permissions:
   contents: read
 
 # 门禁：Windows x64（fmt / clippy / test / 双版构建）+ 依赖漏洞扫描。
-# 麒麟 V10 验证链路（2026-12-07 恢复）：Linux ARM64 / GLIBC 2.28 构建 → Ubuntu 20.04
-# 装 deb、真起窗口并做麒麟兼容基线审计（scripts/verify-kylin-compat.sh）。麒麟 V10 的
-# 用户态与 Ubuntu 20.04 同基线、glibc 也是 2.28，所以这套就是麒麟的验证基线。
+# 麒麟 V10 验证链路（2026-12-07 恢复）：Linux ARM64 / GLIBC 2.28 构建（Debian buster
+# 容器）→ 麒麟兼容基线审计（scripts/verify-kylin-compat.sh）→ 在 Debian buster
+# （glibc 2.28，与麒麟 V10 一致）与 Ubuntu 20.04（麒麟 V10 桌面版的用户态底子，
+# glibc 2.31）里各装一次 deb 并真起窗口。
 # macOS 与 Linux 全量测试作业（linux-arm64-glibc228）仍停用：整套用例在 ARM 上跑一遍
 # 要几十分钟，而麒麟兼容性由「编译 → 打包 → 装包 → 起窗口 → 符号与依赖审计」覆盖。
 
@@ -200,7 +201,7 @@ jobs:
   linux-arm64-glibc228:
     name: fmt / clippy / test (Linux ARM64 / GLIBC 2.28)
     # 停用：整套测试在 ARM runner 上要几十分钟，而麒麟 V10 的兼容性由
-    # linux-glibc228-release + ubuntu-2004-launch 两个作业覆盖（编译、打包、装包、
+    # linux-glibc228-release + launch-smoke 两个作业覆盖（编译、打包、装包、
     # 真起窗口、符号与依赖审计）。要恢复 Linux 全量测试时删掉这一行。
     if: false
     runs-on: ubuntu-24.04-arm
@@ -415,18 +416,31 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  # Ubuntu 20.04 是麒麟 V10 的底子，也是这批用户机器的实际系统。这里不只看
-  # deb 能不能装上（release.yml 的 verify-deb 已经做了），而是在干净的 20.04
-  # 里只装 Depends（deb 由上一个作业打好），跑一遍麒麟兼容基线审计，再在 Xvfb
-  # 里真正打开一次窗口：dlopen 的库缺失、GL 上下文建不起来、首帧 panic 这类
-  # "一打开就闪退"的问题，ldd 看不出来，只有真起窗口才会暴露。
-  ubuntu-2004-launch:
-    name: Launch smoke test (Ubuntu 20.04 / ARM64)
+  # 装包 + 麒麟兼容基线审计 + 真起窗口，两个环境各跑一次：
+  #   - Debian buster：glibc 2.28，与麒麟 V10 的 glibc 基线完全一致，证明二进制在
+  #     2.28 上真的能跑，而不只是符号审计推断得出来；
+  #   - Ubuntu 20.04：麒麟 V10 桌面版的用户态底子（包名与依赖面），glibc 是 2.31，
+  #     覆盖「新名 | 旧名」依赖改名与常见发行版上的启动。
+  # 两个环境都只装 Depends（deb 由上一个作业打好），dlopen 的库缺失、GL 上下文
+  # 建不起来、首帧 panic 这类"一打开就闪退"的问题，ldd 看不出来，只有真起窗口
+  # 才会暴露。
+  launch-smoke:
+    name: Launch smoke (${{ matrix.label }} / ARM64)
     needs: linux-glibc228-release
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Debian buster glibc 2.28
+            slug: buster
+            image: debian:buster
+          - label: Ubuntu 20.04
+            slug: ubuntu2004
+            image: ubuntu:20.04
     container:
-      image: ubuntu:20.04
+      image: ${{ matrix.image }}
     env:
       DEBIAN_FRONTEND: noninteractive
     defaults:
@@ -436,9 +450,22 @@ jobs:
       - name: Install packaging tools
         run: |
           set -euo pipefail
-          apt-get update
-          # binutils 给麒麟审计用，util-linux 的 setpriv 让起窗口那步能降权成普通用户。
-          apt-get install -y --no-install-recommends ca-certificates curl unzip jq xz-utils binutils util-linux libstdc++6 iproute2
+          # buster 已归档，源要改到 archive.debian.org；20.04 照常。
+          . /etc/os-release
+          if [ "${VERSION_CODENAME:-}" = "buster" ]; then
+            sed -i \
+              -e 's|deb.debian.org/debian|archive.debian.org/debian|g' \
+              -e 's|security.debian.org/debian-security|archive.debian.org/debian-security|g' \
+              -e '/buster-updates/d' \
+              /etc/apt/sources.list
+            apt-get -o Acquire::Check-Valid-Until=false update
+          else
+            apt-get update
+          fi
+          # binutils 给麒麟审计用，util-linux 的 setpriv 让起窗口那步能降权成普通
+          # 用户，git 给 checkout 用（buster 容器里没有）。
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git unzip jq xz-utils binutils util-linux libstdc++6 iproute2
 
       - uses: actions/checkout@v7
 
@@ -468,9 +495,10 @@ jobs:
           apt-get install -y --no-install-recommends \
             xvfb x11-utils x11-apps imagemagick
 
-      # Ubuntu 20.04 带的是 Mesa 20.0：比 buster 的 18.3 新，但仍可能给不出 winit 0.30
-      # 申请的那种 GLX 上下文（见 scripts/smoke-launch-linux.sh 开头的注释）。真出现这种
-      # 情况时退回只跑无 GLX 的场景并留一条告警，不能让整条麒麟验证链路变红。
+      # buster 的 Mesa 18.3 太旧，脚本自己会跳过带 GLX 的场景；Ubuntu 20.04 的 Mesa 20.0
+      # 仍可能给不出 winit 0.30 申请的那种 GLX 上下文（见 scripts/smoke-launch-linux.sh
+      # 开头的注释）。真出现这种情况时退回只跑无 GLX 的场景并留一条告警，
+      # 不能让整条麒麟验证链路变红。
       - name: Launch app under Xvfb
         run: |
           bash ./scripts/smoke-launch-linux.sh gongwen-assistant-ai 20 launch-smoke \
@@ -483,7 +511,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: launch-smoke-ubuntu2004-arm64
+          name: launch-smoke-${{ matrix.slug }}-arm64
           path: launch-smoke
           if-no-files-found: ignore
           retention-days: 14
