@@ -43,6 +43,25 @@ impl GongwenApp {
         self.request_sensitive_output(operation.into(), DOCUMENT_WARNING, Box::new(action));
     }
 
+    /// 密级已知的文档出口：任一密级涉密就按加密文档走（加密工作区直接用已保存的
+    /// 导出密码）；「内部」与未标密按明文出口处理，每次先确认风险（2026-12-06 口径）。
+    pub(crate) fn request_document_output_for<'a>(
+        &mut self,
+        markings: impl IntoIterator<Item = &'a str>,
+        operation: impl Into<String>,
+        action: impl FnOnce(&mut Self) + 'static,
+    ) {
+        let classified = markings
+            .into_iter()
+            .any(crate::export::protection::marking_requires_password);
+        self.request_sensitive_output_with(
+            operation.into(),
+            DOCUMENT_WARNING,
+            Box::new(action),
+            classified,
+        );
+    }
+
     pub(crate) fn request_pdf_archive_output(
         &mut self,
         operation: impl Into<String>,
@@ -78,6 +97,19 @@ impl GongwenApp {
         action: OutputAction,
     ) {
         let document = warning == DOCUMENT_WARNING;
+        self.request_sensitive_output_with(operation, warning, action, document);
+    }
+
+    /// `encrypted_document`：加密工作区里是否按加密文档直接导出；为假时（内部件、
+    /// 未标密）按明文出口走一次风险确认。
+    fn request_sensitive_output_with(
+        &mut self,
+        operation: String,
+        warning: &'static str,
+        action: OutputAction,
+        encrypted_document: bool,
+    ) {
+        let document = warning == DOCUMENT_WARNING;
         let unlock = crate::vault::key_handle();
         let has_key = unlock.is_some();
         if self.vault_locked && !has_key {
@@ -92,7 +124,7 @@ impl GongwenApp {
             action(self);
             return;
         }
-        if document && has_key {
+        if document && has_key && encrypted_document {
             match crate::export::protection::Protection::current() {
                 // 导出密码已在设置里保存，导出直接用它，不再逐次输入。
                 Ok(Some(_)) => {
@@ -539,6 +571,34 @@ mod tests {
             assert!(h.app.pending_output.is_none());
             assert_eq!(h.app.status, "已继续导出加密包");
         }
+    }
+
+    /// 密级闸门：加密工作区里「内部」与未标密按明文出口走一次风险确认；涉密件仍直接
+    /// 用已保存的导出密码，缺密码就拒绝。
+    #[test]
+    fn internal_documents_wait_for_plaintext_confirmation_in_an_encrypted_workspace() {
+        let mut h = Harness::new(true);
+        h.app
+            .request_document_output_for(["秘密"], "导出", |app| app.status = "已执行".into());
+        assert!(h.app.pending_output.is_none());
+        assert!(h.app.status.contains("导出密码"), "{}", h.app.status);
+
+        for marking in ["内部", ""] {
+            h.app.request_document_output_for([marking], "导出", |app| {
+                app.status = "已执行".into()
+            });
+            assert!(
+                h.app.pending_output.is_some(),
+                "{marking:?} 应先确认明文风险"
+            );
+            h.app.pending_output = None;
+        }
+
+        h.app
+            .request_document_output_for(["内部"], "导出", |app| app.status = "已执行".into());
+        h.click("确认风险并继续");
+        assert_eq!(h.app.status, "已执行");
+        assert!(h.app.pending_output.is_none());
     }
 
     #[test]

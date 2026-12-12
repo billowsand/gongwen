@@ -25,6 +25,60 @@ fn tiny_png() -> Vec<u8> {
     cursor.into_inner()
 }
 
+/// 动态生成一份 `pages` 页的最小 PDF：第 i 页宽 100 + 50*i pt、高 100 pt，
+/// 各页宽窄不同，用来验证「按页取图」取到的确实是那一页。测试不依赖系统 PDF 程序。
+fn minimal_pdf(pages: usize) -> Vec<u8> {
+    assert!(pages >= 1, "至少要有一页");
+    let mut bytes = b"%PDF-1.4\n".to_vec();
+    let mut objects: Vec<Vec<u8>> = vec![b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(), {
+        let kids = (0..pages)
+            .map(|index| format!("{} 0 R", 3 + index * 2))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("<< /Type /Pages /Kids [{kids}] /Count {pages} >>").into_bytes()
+    }];
+    for index in 0..pages {
+        let page_id = 3 + index * 2;
+        let content_id = page_id + 1;
+        let width = 100 + 50 * index;
+        let content = format!("0 0 1 rg 10 10 {} 80 re f", width - 20);
+        objects.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} 100] /Contents {content_id} 0 R >>"
+            )
+            .into_bytes(),
+        );
+        objects.push(
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            )
+            .into_bytes(),
+        );
+    }
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(bytes.len());
+        bytes.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        bytes.extend_from_slice(object);
+        bytes.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = bytes.len();
+    bytes.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+    bytes.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in &offsets {
+        bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    bytes.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    bytes
+}
+
 /// 正文流里的每一段都两端对齐（Word 的 `w:jc=both`），与 TeX 的默认对齐
 /// 和预览一致；不是靠 Word 的默认左对齐凑合。
 #[test]
@@ -274,14 +328,8 @@ fn bold_run<'a>(xml: &'a str, needle: &str) -> &'a str {
 #[test]
 fn image_paragraph_embeds_bitmap_and_docx_contains_media() {
     let temp = tempfile::tempdir().unwrap();
-    let paragraph = image_paragraph_from_bytes(
-        "示意图",
-        "示意图.png",
-        false,
-        &tiny_png(),
-        TABLE_CONTENT_WIDTH_TWIPS,
-    )
-    .expect("有效 PNG 应生成图片段落");
+    let paragraph = image_paragraph_from_bytes(&tiny_png(), false, None, TABLE_CONTENT_WIDTH_TWIPS)
+        .expect("有效 PNG 应生成图片段落");
     let mut doc = Docx::new();
     doc = doc.add_paragraph(paragraph);
     let docx_path = temp.path().join("with-image.docx");
@@ -299,46 +347,110 @@ fn image_paragraph_embeds_bitmap_and_docx_contains_media() {
     assert!(xml.contains("<w:drawing>"), "图片段落应含 drawing 元素");
 }
 
+/// PDF 插图在 Word 里光栅化成 PNG 嵌进去（不再是「【附件】…」一行字），
+/// 排法与位图一致：整幅居中、宽度不超过版心。
 #[test]
-fn image_paragraph_renders_pdf_as_attachment_note() {
+fn pdf_figures_are_rasterized_and_embedded_like_bitmaps() {
     let temp = tempfile::tempdir().unwrap();
-    let paragraph = image_paragraph_from_bytes(
-        "",
-        "扫描件.pdf",
-        true,
-        b"%PDF-1.4",
-        TABLE_CONTENT_WIDTH_TWIPS,
-    )
-    .expect("PDF 应生成附件说明段落");
+    let paragraph =
+        image_paragraph_from_bytes(&minimal_pdf(1), true, None, TABLE_CONTENT_WIDTH_TWIPS)
+            .expect("PDF 应光栅化后生成图片段落");
     let mut doc = Docx::new();
     doc = doc.add_paragraph(paragraph);
     let docx_path = temp.path().join("with-pdf.docx");
     doc.build().pack(File::create(&docx_path).unwrap()).unwrap();
-    let xml = zip_text(&docx_path, "word/document.xml");
-    assert!(xml.contains("【附件】扫描件.pdf"));
-    // PDF 不产生媒体文件。
+    // 媒体目录本身也是一个 zip 条目（`word/media/`），只认其中的 .png 文件。
     let file = File::open(&docx_path).unwrap();
-    let archive = zip::ZipArchive::new(file).unwrap();
+    let mut archive = zip::ZipArchive::new(file).unwrap();
+    let name = archive
+        .file_names()
+        .filter_map(Result::ok)
+        .find(|name| name.starts_with("word/media/") && name.ends_with(".png"))
+        .expect("PDF 应转成 PNG 嵌进 word/media/")
+        .to_string();
+    let mut bytes = Vec::new();
+    archive
+        .by_name(&name)
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    let decoded = image::load_from_memory(&bytes).expect("嵌进 docx 的应是可解码的 PNG");
     assert!(
-        archive
+        image::GenericImageView::dimensions(&decoded).0 > 1,
+        "光栅化后的页面不应只有 1 像素宽"
+    );
+    let xml = zip_text(&docx_path, "word/document.xml");
+    assert!(xml.contains("<w:drawing>"), "PDF 插图应作为图片嵌入");
+    assert!(!xml.contains("【附件】"), "不再写附件说明");
+}
+
+/// `#page=N` 取到的是那一页：第二页比第一页宽，嵌进 docx 的 PNG 跟着变宽；
+/// 页码越界或写成 0 时回落到第一页，不 panic、也不丢整张图。
+#[test]
+fn pdf_page_anchor_picks_the_requested_page() {
+    let temp = tempfile::tempdir().unwrap();
+    let pdf = minimal_pdf(2);
+    let embedded_width = |page: u32| {
+        let paragraph =
+            image_paragraph_from_bytes(&pdf, true, Some(page), TABLE_CONTENT_WIDTH_TWIPS).unwrap();
+        let mut doc = Docx::new();
+        doc = doc.add_paragraph(paragraph);
+        let path = temp.path().join(format!("page-{page}.docx"));
+        doc.build().pack(File::create(&path).unwrap()).unwrap();
+        let file = File::open(&path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let name = archive
             .file_names()
             .filter_map(Result::ok)
-            .all(|name| !name.starts_with("word/media/")),
-        "PDF 附件说明不应产生媒体文件"
+            .find(|name| name.starts_with("word/media/") && name.ends_with(".png"))
+            .expect("应嵌入媒体文件")
+            .to_string();
+        let mut bytes = Vec::new();
+        archive
+            .by_name(&name)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        image::GenericImageView::dimensions(&decoded).0
+    };
+    let first = embedded_width(1);
+    let second = embedded_width(2);
+    assert!(
+        second > first,
+        "第二页更宽，取到的应是第二页（{first} / {second}）"
     );
+    assert_eq!(
+        embedded_width(3),
+        first,
+        "页码越界应回落到第一页，不留下有题无图"
+    );
+    assert_eq!(embedded_width(0), first, "页码 0 也回落到第一页");
+}
+
+#[test]
+fn a_missing_image_does_not_leave_a_caption_without_a_figure() {
+    // 图题只跟真正写进 Word 的图片一起出；坏 PDF / 缺资源时不能留下
+    // 一条没有图的「图 1」。
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("missing-pdf.docx");
+    write_docx(
+        &path,
+        &DraftInput::default(),
+        "# 标题\n\n正文。\n\n![坏图](images/不存在.pdf)\n",
+        &UnitDisplay::new(&[]),
+    )
+    .unwrap();
+    let xml = zip_text(&path, "word/document.xml");
+    assert!(!xml.contains("图 1"), "{xml}");
+    assert!(!xml.contains("坏图"), "{xml}");
 }
 
 #[test]
 fn image_paragraph_ignores_undecodable_bytes() {
     assert!(
-        image_paragraph_from_bytes(
-            "",
-            "坏图.png",
-            false,
-            b"not an image",
-            TABLE_CONTENT_WIDTH_TWIPS
-        )
-        .is_none(),
+        image_paragraph_from_bytes(b"not an image", false, None, TABLE_CONTENT_WIDTH_TWIPS)
+            .is_none(),
         "无法解码的字节应跳过而不是 panic"
     );
 }
@@ -346,7 +458,7 @@ fn image_paragraph_ignores_undecodable_bytes() {
 #[test]
 fn image_paragraph_skips_unresolvable_src() {
     // 非法路径（穿越）解析失败时跳过，不 panic。
-    assert!(image_paragraph("", "../etc/passwd", TABLE_CONTENT_WIDTH_TWIPS).is_none());
+    assert!(image_paragraph("../etc/passwd", TABLE_CONTENT_WIDTH_TWIPS).is_none());
 }
 
 #[test]

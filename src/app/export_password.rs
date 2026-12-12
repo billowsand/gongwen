@@ -36,7 +36,10 @@ impl PasswordSettings {
         }
         match crate::export::protection::ExportPolicy::load() {
             Ok(_) => {
-                ui.weak("加密工作区导出到普通文件时，直接使用已保存的导出密码，不再逐次输入。");
+                ui.weak(
+                    "加密工作区导出到普通文件时，秘密、机密、绝密件直接使用已保存的导出密码，不再逐次输入；\
+                     密级为「内部」或未标密的稿件不加密，导出前只确认一次明文风险。",
+                );
             }
             Err(error) => {
                 self.revealed = None;

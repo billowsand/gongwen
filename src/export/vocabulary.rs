@@ -60,16 +60,13 @@ pub(crate) fn write_workbook(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 
 /// 另存与送批材料均以用户指定的成品名称生成同目录的 Excel。
 pub(crate) fn write_document_with_workbook(
-    protection: Option<&super::protection::Protection>,
+    guard: &super::protection::DocumentGuard,
     document_path: &Path,
     document: Vec<u8>,
     workbook: Option<Vec<u8>>,
 ) -> anyhow::Result<(PathBuf, Option<PathBuf>)> {
     let Some(workbook) = workbook else {
-        return Ok((
-            super::protection::write_final_with(protection, document_path, &document)?,
-            None,
-        ));
+        return Ok((guard.write(document_path, &document)?, None));
     };
     let stem = document_path
         .file_stem()
@@ -77,24 +74,18 @@ pub(crate) fn write_document_with_workbook(
         .unwrap_or("公文");
     let xlsx = document_path.with_file_name(format!("{stem}{FILE_SUFFIX}"));
     anyhow::ensure!(!xlsx.is_dir(), "引用词库输出位置是目录：{}", xlsx.display());
-    if let Some(protection) = protection {
-        let mut paths = protection.persist(
-            [
-                (document_path.to_owned(), document),
-                (xlsx.clone(), workbook),
-            ]
-            .into(),
-        )?;
-        let document = paths
-            .remove(document_path)
-            .ok_or_else(|| anyhow::anyhow!("加密成品路径缺失"))?;
-        let workbook = paths
-            .remove(&xlsx)
-            .ok_or_else(|| anyhow::anyhow!("加密引用词库路径缺失"))?;
-        Ok((document, Some(workbook)))
-    } else {
-        let document = super::protection::write_final_with(None, document_path, &document)?;
-        let workbook = super::protection::write_final_with(None, &xlsx, &workbook)?;
-        Ok((document, Some(workbook)))
-    }
+    let mut paths = guard.persist(
+        [
+            (document_path.to_owned(), document),
+            (xlsx.clone(), workbook),
+        ]
+        .into(),
+    )?;
+    let document = paths
+        .remove(document_path)
+        .ok_or_else(|| anyhow::anyhow!("成品路径缺失"))?;
+    let workbook = paths
+        .remove(&xlsx)
+        .ok_or_else(|| anyhow::anyhow!("引用词库路径缺失"))?;
+    Ok((document, Some(workbook)))
 }

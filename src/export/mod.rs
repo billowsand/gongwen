@@ -289,12 +289,20 @@ fn write_markdown_archive(
     // 引用不用改就能用。图片可能已在稿件库的资源表里，存在性与字节都走图片
     // 资源层；引用缺失时跳过，与从前复制到导出目录的行为一致：少一张图不该让
     // 整次导出失败。
+    //
+    // 同一张 PDF 可能被两页引用（`#page=1` / `#page=2`），剥掉页码锚后是同一个
+    // 文件；zip 不允许重名，先按规范化路径去重，只写一次。
+    let mut written = std::collections::HashSet::new();
     for src in crate::images::image_refs(&document) {
+        let name = crate::images::normalize_ref(&src);
+        if !written.insert(name.clone()) {
+            continue;
+        }
         if !crate::images::exists(&src) {
             continue;
         }
         let bytes = crate::images::read(&src).with_context(|| format!("无法读取图片 {src}"))?;
-        zip.start_file(crate::images::normalize_ref(&src), options)?;
+        zip.start_file(name, options)?;
         zip.write_all(&bytes)?;
     }
 
@@ -440,9 +448,11 @@ pub(crate) fn export_artifacts(
     if crate::storage::writes_blocked() {
         anyhow::bail!("工作区正在锁定或切换，已取消导出");
     }
-    // 捕获整批成品后再加密，附属清单也不能绕过；预览/打印的内存捕获不落盘。
+    // 捕获整批成品后再写出（加密或获准明文），附属清单也不能绕过；预览/打印的
+    // 内存捕获不落盘。密级为「内部」或未标密时不加密，也就不需要导出密码。
     if !mdx::memory_files::output_is_captured()
-        && let Some(protection) = protection::Protection::current()?
+        && let guard = protection::DocumentGuard::for_marking(&input.profile.security_level)?
+        && guard.captures()
     {
         let (result, outputs) = mdx::memory_files::capture_outputs(|| {
             export_artifacts(
@@ -458,7 +468,7 @@ pub(crate) fn export_artifacts(
             )
         });
         let mut artifacts = result?;
-        let paths = protection.persist(outputs)?;
+        let paths = guard.persist(outputs)?;
         artifacts.files = artifacts
             .files
             .into_iter()
@@ -2206,6 +2216,45 @@ mod tests {
         let entry = archive_entry(&files[0], &format!("images/{name}"));
         let _ = std::fs::remove_file(dir.join(&name));
         assert_eq!(entry.as_deref(), Some("fake-png"), "源码包应包含引用的图片");
+    }
+
+    /// 同一张 PDF 的两页引用剥掉页码锚后是同一个文件；源码包只能写一份，
+    /// 否则 zip 的重复条目会让整次导出失败。
+    #[test]
+    fn markdown_archive_writes_one_copy_for_two_pages_of_the_same_pdf() {
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_config_dir(Some(temp.path().to_path_buf()));
+        let dir = crate::images::image_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("scan.pdf"), b"%PDF-1.4 scan").unwrap();
+
+        let selection = ExportSelection {
+            print_trace: Default::default(),
+            markdown: true,
+            docx: false,
+            pdf: false,
+            typst: false,
+            receipt: false,
+            referenced_vocabulary: false,
+            overwrite: true,
+            wps: false,
+            ofd: false,
+        };
+        let files = export_all(
+            temp.path(),
+            &DraftInput::default(),
+            "# 标题\n\n正文。\n\n![第一页](images/scan.pdf#page=1)\n\n![第二页](images/scan.pdf#page=2)\n",
+            &selection,
+            &UnitDisplay::new(&[]),
+            &FontConfig::default(),
+        )
+        .unwrap();
+        let entry = archive_entry(&files[0], "images/scan.pdf");
+        assert_eq!(
+            entry.as_deref(),
+            Some("%PDF-1.4 scan"),
+            "同一 PDF 的多个页码在源码包里只写一份"
+        );
     }
 
     /// 研究报告的源码包额外带 frontmatter 与 references.bib，解压后能直接再

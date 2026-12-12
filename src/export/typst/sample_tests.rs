@@ -480,6 +480,56 @@ fn sample_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tmp/typst-samples")
 }
 
+/// 两页的最小 PDF（每页一块蓝底矩形），供「按页取图」的用例使用；测试不依赖
+/// 系统 PDF 程序。
+fn two_page_pdf() -> Vec<u8> {
+    let mut bytes = b"%PDF-1.4\n".to_vec();
+    let mut objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>".to_vec(),
+    ];
+    for index in 0..2 {
+        let page_id = 3 + index * 2;
+        let content_id = page_id + 1;
+        let width = 100 + 50 * index;
+        let content = format!("0 0 1 rg 10 10 {} 80 re f", width - 20);
+        objects.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} 100] /Contents {content_id} 0 R >>"
+            )
+            .into_bytes(),
+        );
+        objects.push(
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            )
+            .into_bytes(),
+        );
+    }
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(bytes.len());
+        bytes.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        bytes.extend_from_slice(object);
+        bytes.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = bytes.len();
+    bytes.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+    bytes.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in &offsets {
+        bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    bytes.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    bytes
+}
+
 /// letter-captions 用例的位图插图：纯色小图，写进指定 base 的 images/。
 fn caption_sample_image(dir: &Path) {
     std::fs::create_dir_all(dir.join("images")).unwrap();
@@ -525,6 +575,76 @@ fn every_kind_compiles_with_typst() {
         );
         assert!(outcome.proof.is_some(), "{} 没有探针报告", case.name);
     }
+}
+
+/// PDF 插图带 `#page=N` 锚时按那一页嵌图：模板数据带页码，资源按剥掉锚的路径读。
+/// 读不到资源时 `drop_missing_images` 会略过并报「插图文件不存在」，这里断言没有警告。
+#[test]
+fn a_pdf_figure_with_a_page_anchor_compiles_without_warnings() {
+    if crate::portable_runtime::find_font_dir().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("images")).unwrap();
+    std::fs::write(dir.path().join("images/figure.pdf"), two_page_pdf()).unwrap();
+    let input = base_input(TemplateKind::OfficialLetter);
+    let markdown = "# 关于开展测试工作的通知\n\n<!-- [正文] -->\n\n正文。\n\n![示意图](images/figure.pdf#page=2)\n";
+    // 先确认页码真的进了模板数据：只断言「能编译」的话，模板忽略 page 也会通过。
+    let (_, data, warnings) = super::prepare_package(
+        &input,
+        markdown,
+        &UnitDisplay::new(&[]),
+        &NumberingConfig::default(),
+        &ElementMarks::default(),
+        dir.path(),
+    )
+    .expect("带页码锚的 PDF 插图应能准备模板数据");
+    assert!(data.contains(r#""page":2"#), "{data}");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let outcome = super::write_pdf_with_base(
+        &dir.path().join("pdf-figure.pdf"),
+        &input,
+        markdown,
+        &UnitDisplay::new(&[]),
+        &FontConfig::default(),
+        &NumberingConfig::default(),
+        &ElementMarks::default(),
+        dir.path(),
+    )
+    .expect("带页码锚的 PDF 插图应能排版");
+    assert!(outcome.pdf.starts_with(b"%PDF"));
+    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+}
+
+/// 页码越过 PDF 实际页数时回落到第一页，并给一条警告；不能让整份 PDF 排版失败。
+#[test]
+fn an_out_of_range_pdf_page_falls_back_to_the_first_page_with_a_warning() {
+    if crate::portable_runtime::find_font_dir().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("images")).unwrap();
+    std::fs::write(dir.path().join("images/figure.pdf"), two_page_pdf()).unwrap();
+    let outcome = super::write_pdf_with_base(
+        &dir.path().join("pdf-figure-out-of-range.pdf"),
+        &base_input(TemplateKind::OfficialLetter),
+        "# 关于开展测试工作的通知\n\n<!-- [正文] -->\n\n正文。\n\n![示意图](images/figure.pdf#page=9)\n",
+        &UnitDisplay::new(&[]),
+        &FontConfig::default(),
+        &NumberingConfig::default(),
+        &ElementMarks::default(),
+        dir.path(),
+    )
+    .expect("越界页码应回落，不应让整份排版失败");
+    assert!(outcome.pdf.starts_with(b"%PDF"));
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("页码超出范围")),
+        "{:?}",
+        outcome.warnings
+    );
 }
 
 /// 普通公文勾了横页：每一页（含附件）都是横页，按横向附件同一种结构落盘——竖向

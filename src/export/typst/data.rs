@@ -91,6 +91,10 @@ pub(crate) enum Block {
     Table(Table),
     Image {
         src: String,
+        /// PDF 插图的页码（引用里的 `#page=N`，从 1 起）；位图与没带锚的引用
+        /// 不出这个字段，模板按第一页处理。
+        #[serde(skip_serializing_if = "Option::is_none")]
+        page: Option<u32>,
         /// 图题（图 1 题名）：排在图下方；没有图题（alt 为空）时不编号。
         #[serde(skip_serializing_if = "Option::is_none")]
         caption: Option<Caption>,

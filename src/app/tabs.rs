@@ -354,50 +354,55 @@ impl GongwenApp {
                     } else {
                         format!("{name}.pdf")
                     };
-                    self.request_document_output(
-                        format!("另存并系统打开 PDF 附件：{}", request.title),
-                        move |app| {
-                            let protection = match crate::export::protection::Protection::current()
-                            {
-                                Ok(protection) => protection,
-                                Err(error) => {
-                                    app.status = format!("无法导出：{error:#}");
+                    // 附件跟着所属稿件的密级走；认不出所属稿件时按涉密处理。
+                    let marking = memory_pdf_marking(self, request.pdf_key);
+                    let operation = format!("另存并系统打开 PDF 附件：{}", request.title);
+                    let file_marking = marking.clone();
+                    let action = move |app: &mut Self| {
+                        let guard = match file_marking.as_deref() {
+                            Some(marking) => {
+                                crate::export::protection::DocumentGuard::for_marking(marking)
+                            }
+                            None => crate::export::protection::DocumentGuard::classified(),
+                        };
+                        let guard = match guard {
+                            Ok(guard) => guard,
+                            Err(error) => {
+                                app.status = format!("无法导出：{error:#}");
+                                return;
+                            }
+                        };
+                        app.request_file(
+                            super::file_dialog::FileDialogSpec::save_file()
+                                .filter("PDF", &["pdf"])
+                                .file_name(name),
+                            move |app, path| {
+                                let Some(path) = path else { return };
+                                if let Err(error) = guard.write(&path, &bytes) {
+                                    app.status = format!("保存 PDF 附件失败：{error:#}");
                                     return;
                                 }
-                            };
-                            app.request_file(
-                                super::file_dialog::FileDialogSpec::save_file()
-                                    .filter("PDF", &["pdf"])
-                                    .file_name(name),
-                                move |app, path| {
-                                    let Some(path) = path else { return };
-                                    let result = crate::export::protection::write_final_with(
-                                        protection.as_ref(),
-                                        &path,
-                                        &bytes,
-                                    );
-                                    if let Err(error) = result {
-                                        app.status = format!("保存 PDF 附件失败：{error:#}");
-                                        return;
-                                    }
-                                    app.request_output_with_warning(
-                                        format!("用系统程序打开 PDF 附件：{}", path.display()),
-                                        super::output_guard::EXTERNAL_OPEN_WARNING,
-                                        move |app| {
-                                            app.status = match open_in_os(&path) {
-                                                Ok(()) => {
-                                                    "已保存 PDF 附件并用系统程序打开。".into()
-                                                }
-                                                Err(error) => {
-                                                    format!("PDF 已保存，但系统打开失败：{error}")
-                                                }
-                                            };
-                                        },
-                                    );
-                                },
-                            );
-                        },
-                    );
+                                app.request_output_with_warning(
+                                    format!("用系统程序打开 PDF 附件：{}", path.display()),
+                                    super::output_guard::EXTERNAL_OPEN_WARNING,
+                                    move |app| {
+                                        app.status = match open_in_os(&path) {
+                                            Ok(()) => "已保存 PDF 附件并用系统程序打开。".into(),
+                                            Err(error) => {
+                                                format!("PDF 已保存，但系统打开失败：{error}")
+                                            }
+                                        };
+                                    },
+                                );
+                            },
+                        );
+                    };
+                    match marking.as_deref() {
+                        Some(marking) => {
+                            self.request_document_output_for([marking], operation, action)
+                        }
+                        None => self.request_document_output(operation, action),
+                    }
                 }
             }
         }
@@ -561,10 +566,15 @@ impl GongwenApp {
                 DraftAction::ConfirmPlaintextOutput {
                     operation,
                     warning,
+                    marking,
                     action,
-                } => {
-                    self.request_output_with_warning(operation, warning, action);
-                }
+                } => match marking {
+                    // 有密级的文档出口按密级分流：涉密件加密，内部与未标密走明文确认。
+                    Some(marking) => {
+                        self.request_document_output_for([marking.as_str()], operation, action)
+                    }
+                    None => self.request_output_with_warning(operation, warning, action),
+                },
                 DraftAction::ChooseDraftDelivery {
                     key,
                     selection,
@@ -617,47 +627,64 @@ impl GongwenApp {
                     );
                 }
                 #[cfg(feature = "ai-workbench")]
-                DraftAction::ExportWritingArtifact { name, text } => {
-                    let encrypted = crate::export::protection::encryption_enabled();
-                    let name = if encrypted {
-                        std::path::Path::new(&name)
-                            .with_extension("7z")
-                            .to_string_lossy()
-                            .into_owned()
-                    } else {
-                        name
-                    };
-                    let spec = super::file_dialog::FileDialogSpec::save_file()
-                        .file_name(name)
-                        .filter(
-                            if encrypted { "加密 7z" } else { "Markdown" },
-                            &[if encrypted { "7z" } else { "md" }],
-                        );
-                    self.request_document_output("导出写作成果 Markdown", move |app| {
-                        let protection = match crate::export::protection::Protection::current() {
-                            Ok(protection) => protection,
+                DraftAction::ExportWritingArtifact { key, name, text } => {
+                    // 写作成果按所属稿件的密级走：涉密件加密，「内部」与未标密明文。
+                    let marking = self
+                        .doc_index_of_key(key)
+                        .map(|index| self.docs[index].draft.profile.security_level.clone());
+                    let file_marking = marking.clone();
+                    let save = move |app: &mut Self| {
+                        let guard = match file_marking.as_deref() {
+                            Some(marking) => {
+                                crate::export::protection::DocumentGuard::for_marking(marking)
+                            }
+                            None => crate::export::protection::DocumentGuard::classified(),
+                        };
+                        let guard = match guard {
+                            Ok(guard) => guard,
                             Err(error) => {
                                 app.status = format!("无法导出：{error:#}");
                                 return;
                             }
                         };
+                        let encrypted = guard.encrypts();
+                        let name = if encrypted {
+                            std::path::Path::new(&name)
+                                .with_extension("7z")
+                                .to_string_lossy()
+                                .into_owned()
+                        } else {
+                            name
+                        };
+                        let spec = super::file_dialog::FileDialogSpec::save_file()
+                            .file_name(name)
+                            .filter(
+                                if encrypted { "加密 7z" } else { "Markdown" },
+                                &[if encrypted { "7z" } else { "md" }],
+                            );
                         app.request_file(spec, move |app, path| {
                             if let Some(path) = path {
-                                app.status = match crate::export::protection::write_final_with(
-                                    protection.as_ref(),
-                                    &if encrypted {
-                                        path.with_extension("md")
-                                    } else {
-                                        path.clone()
-                                    },
-                                    text.as_bytes(),
-                                ) {
+                                // 加密按逻辑名的扩展名决定做法：先折回明文的 .md。
+                                let target = if encrypted {
+                                    path.with_extension("md")
+                                } else {
+                                    path.clone()
+                                };
+                                app.status = match guard.write(&target, text.as_bytes()) {
                                     Ok(target) => format!("写作成果已导出到 {}", target.display()),
                                     Err(error) => format!("导出写作成果失败：{error}"),
                                 };
                             }
                         });
-                    });
+                    };
+                    match marking.as_deref() {
+                        Some(marking) => self.request_document_output_for(
+                            [marking],
+                            "导出写作成果 Markdown",
+                            save,
+                        ),
+                        None => self.request_document_output("导出写作成果 Markdown", save),
+                    }
                 }
                 DraftAction::InsertImages { key } => {
                     let ctx = ctx.clone();
@@ -671,33 +698,27 @@ impl GongwenApp {
                         app.draft_page_at(index).insert_images_from(&ctx, &files);
                     });
                 }
-                DraftAction::SaveExportCopy {
-                    key,
-                    kind,
-                    mut name,
-                } => {
-                    let encrypted = crate::export::protection::encryption_enabled();
-                    let extension = if encrypted && kind == crate::draft_page::ExportKind::Typst {
-                        name = name.trim_end_matches(".zip").to_owned() + ".7z";
-                        "7z"
-                    } else if encrypted && kind == crate::draft_page::ExportKind::Ofd {
-                        name = name.trim_end_matches(".ofd").to_owned() + ".ofd.7z";
-                        "7z"
-                    } else {
-                        kind.extension()
-                    };
-                    let spec = super::file_dialog::FileDialogSpec::save_file()
-                        .file_name(name)
-                        .filter(kind.label(), &[extension]);
+                DraftAction::SaveExportCopy { key, kind, name } => {
                     let referenced_vocabulary = self.config.export.referenced_vocabulary;
                     let save: super::output_guard::OutputAction = Box::new(move |app| {
-                        let protection = match crate::export::protection::Protection::current() {
-                            Ok(protection) => protection,
+                        let Some(index) = app.doc_index_of_key(key) else {
+                            app.status = "稿件已关闭，已取消导出。".into();
+                            return;
+                        };
+                        // 密级决定加密还是明文；保存框的默认文件名跟着落盘扩展名走。
+                        let guard = match crate::export::protection::DocumentGuard::for_marking(
+                            &app.docs[index].draft.profile.security_level,
+                        ) {
+                            Ok(guard) => guard,
                             Err(error) => {
                                 app.status = format!("无法导出：{error:#}");
                                 return;
                             }
                         };
+                        let (name, extension) = save_copy_name(guard.encrypts(), &name, kind);
+                        let spec = super::file_dialog::FileDialogSpec::save_file()
+                            .file_name(name)
+                            .filter(kind.label(), &[extension]);
                         app.request_file(spec, move |app, target| {
                             let Some(target) = target else { return };
                             if let Some(index) = app.doc_index_of_key(key) {
@@ -705,14 +726,14 @@ impl GongwenApp {
                                     kind,
                                     target,
                                     referenced_vocabulary,
-                                    protection,
+                                    guard,
                                 );
                             }
                         });
                     });
                     let mut selection = kind.selection(true, false);
                     selection.referenced_vocabulary = referenced_vocabulary;
-                    if encrypted {
+                    if crate::vault::key_handle().is_some() {
                         self.choose_draft_delivery(ctx, key, selection, None, Some(save));
                     } else {
                         let operation = if selection.referenced_vocabulary {
@@ -741,6 +762,44 @@ impl GongwenApp {
             }
         }
     }
+}
+
+/// 保存框里的默认文件名与扩展名：加密时 Typst 包与 OFD 的落盘扩展名会变
+/// （见 `protection::encode`），明文沿用成品自己的扩展名。
+fn save_copy_name(
+    encrypted: bool,
+    name: &str,
+    kind: crate::draft_page::ExportKind,
+) -> (String, &'static str) {
+    if encrypted && kind == crate::draft_page::ExportKind::Typst {
+        (name.trim_end_matches(".zip").to_owned() + ".7z", "7z")
+    } else if encrypted && kind == crate::draft_page::ExportKind::Ofd {
+        (name.trim_end_matches(".ofd").to_owned() + ".ofd.7z", "7z")
+    } else {
+        (name.to_owned(), kind.extension())
+    }
+}
+
+/// 内存 PDF 会话所属稿件的密级；认不出（外来 PDF、详情已切到别的稿件）时返回
+/// `None`，调用方按涉密处理。
+fn memory_pdf_marking(app: &GongwenApp, key: Option<PdfKey>) -> Option<String> {
+    let pdf = app
+        .pdfs
+        .iter()
+        .find(|pdf| Some(pdf.key) == key && pdf.is_memory())?;
+    let id: i64 = pdf
+        .path()
+        .file_name()?
+        .to_str()?
+        .strip_prefix("attachment-")?
+        .parse()
+        .ok()?;
+    let detail = app.manuscript_detail.as_ref()?;
+    detail
+        .pdfs
+        .iter()
+        .any(|attachment| attachment.id == id)
+        .then(|| detail.snapshot.profile.security_level.clone())
 }
 
 #[cfg(test)]

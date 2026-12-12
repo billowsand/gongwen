@@ -7,6 +7,8 @@ use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::models::SecurityLevel;
+use crate::storage::DataSlot;
 use anyhow::{Context, Result, ensure};
 use lopdf::encryption::crypt_filters::{Aes256CryptFilter, CryptFilter};
 use lopdf::{Document, EncryptionState, EncryptionVersion, Permissions};
@@ -299,6 +301,157 @@ pub(crate) fn write_final_with(
         Ok(())
     })?;
     Ok(path.to_path_buf())
+}
+
+/// 文档出口的密级闸门（2026-12-06 用户确认）：只有秘密、机密、绝密必须用导出密码
+/// 加密；「内部」与未标密直接明文导出，不需要密码。
+///
+/// 认不出的非空写法（如「商密」）按涉密处理：拿不准时偏向加密，不能因为写法
+/// 不规范就把涉密件放成明文。
+pub(crate) fn marking_requires_password(marking: &str) -> bool {
+    let marking = marking.trim();
+    !marking.is_empty() && SecurityLevel::from_marking(marking) != SecurityLevel::Internal
+}
+
+/// 加密工作区里获准明文写出的凭据。
+///
+/// 只能由 [`DocumentGuard`] 构造；写出前仍要核对槽位与解锁状态，锁定、切槽或
+/// 解锁身份变了就整批取消，不会把明文写进另一个工作区。
+pub(crate) struct PlaintextGrant {
+    handle: Option<crate::vault::KeyHandle>,
+    slot: DataSlot,
+}
+
+impl PlaintextGrant {
+    fn new() -> Result<Self> {
+        let handle = crate::vault::key_handle();
+        if handle.is_none() {
+            ensure!(
+                plaintext_workspace(),
+                "工作区已锁定或加密设置异常，已取消明文导出"
+            );
+        }
+        Ok(Self {
+            handle,
+            slot: crate::storage::current_slot(),
+        })
+    }
+
+    fn check(&self) -> Result<()> {
+        ensure!(
+            crate::storage::current_slot() == self.slot,
+            "工作区已变化，已取消导出"
+        );
+        match (&self.handle, crate::vault::key_handle()) {
+            (Some(expected), Some(current)) => {
+                ensure!(current.same_unlock(expected), "加密状态已变化，已取消导出")
+            }
+            (None, None) => ensure!(
+                plaintext_workspace(),
+                "工作区已锁定或加密设置异常，已取消明文导出"
+            ),
+            _ => anyhow::bail!("加密状态已变化，已取消导出"),
+        }
+        Ok(())
+    }
+
+    /// 明文不改名：逻辑名就是落盘名。
+    pub(crate) fn persist(
+        &self,
+        files: HashMap<PathBuf, Vec<u8>>,
+    ) -> Result<HashMap<PathBuf, PathBuf>> {
+        let mut targets = std::collections::HashSet::new();
+        for path in files.keys() {
+            ensure!(
+                targets.insert(path.clone()),
+                "输出文件名冲突：{}",
+                path.display()
+            );
+        }
+        self.check()?;
+        for (path, bytes) in files {
+            self.check()?;
+            crate::storage::atomic_write(&path, |file| {
+                file.write_all(&bytes)?;
+                Ok(())
+            })?;
+        }
+        Ok(targets
+            .into_iter()
+            .map(|path| (path.clone(), path))
+            .collect())
+    }
+
+    pub(crate) fn write(&self, path: &Path, bytes: &[u8]) -> Result<PathBuf> {
+        self.check()?;
+        crate::storage::atomic_write(path, |file| {
+            file.write_all(bytes)?;
+            Ok(())
+        })?;
+        Ok(path.to_path_buf())
+    }
+}
+
+/// 一次文档出口的写出方式：按密级在「导出密码加密」与「明文」之间选一种。
+pub(crate) enum DocumentGuard {
+    Encrypted(Protection),
+    Plaintext(PlaintextGrant),
+}
+
+impl DocumentGuard {
+    pub(crate) fn for_marking(marking: &str) -> Result<Self> {
+        Self::for_markings([marking])
+    }
+
+    /// 多件合成一份成品（送批材料、销毁审批表、发文登记簿）：任一件涉密就整份加密。
+    pub(crate) fn for_markings<'a>(markings: impl IntoIterator<Item = &'a str>) -> Result<Self> {
+        if markings.into_iter().any(marking_requires_password) {
+            return Self::classified();
+        }
+        Ok(Self::Plaintext(PlaintextGrant::new()?))
+    }
+
+    /// 密级无从判断的出口（外来 PDF、附件所属稿件已关闭）：按涉密处理，必须加密。
+    pub(crate) fn classified() -> Result<Self> {
+        Ok(match Protection::current()? {
+            Some(protection) => Self::Encrypted(protection),
+            None => Self::Plaintext(PlaintextGrant::new()?),
+        })
+    }
+
+    pub(crate) fn encrypts(&self) -> bool {
+        matches!(self, Self::Encrypted(_))
+    }
+
+    /// 加密工作区里的出口一律先在内存里收齐成品再写出：锁定或切槽能整批取消，
+    /// 不会留下半批文件。普通工作区沿用直接写盘。
+    pub(crate) fn captures(&self) -> bool {
+        match self {
+            Self::Encrypted(_) => true,
+            Self::Plaintext(grant) => grant.handle.is_some(),
+        }
+    }
+
+    pub(crate) fn persist(
+        &self,
+        files: HashMap<PathBuf, Vec<u8>>,
+    ) -> Result<HashMap<PathBuf, PathBuf>> {
+        match self {
+            Self::Encrypted(protection) => protection.persist(files),
+            Self::Plaintext(grant) => grant.persist(files),
+        }
+    }
+
+    pub(crate) fn write(&self, path: &Path, bytes: &[u8]) -> Result<PathBuf> {
+        match self {
+            Self::Encrypted(protection) => {
+                let paths =
+                    protection.persist(HashMap::from([(path.to_path_buf(), bytes.to_vec())]))?;
+                paths.get(path).cloned().context("加密输出未生成")
+            }
+            Self::Plaintext(grant) => grant.write(path, bytes),
+        }
+    }
 }
 
 fn encrypt_office(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
@@ -1166,5 +1319,130 @@ mod tests {
         let protection = Protection::current().unwrap().unwrap();
         crate::vault::clear_key_handle();
         assert!(protection.encode(Path::new("x.pdf"), &pdf()).is_err());
+    }
+
+    /// 密级闸门：只有秘密、机密、绝密（以及认不出的写法）必须用导出密码。
+    #[test]
+    fn only_classified_markings_require_the_export_password() {
+        for marking in ["", "   ", "内部", "内部资料", "工作秘密"] {
+            assert!(
+                !marking_requires_password(marking),
+                "{marking:?} 应可明文导出"
+            );
+        }
+        for marking in ["秘密", "机密", "绝密", "秘密级", "商密"] {
+            assert!(marking_requires_password(marking), "{marking:?} 必须加密");
+        }
+    }
+
+    /// 加密工作区里，「内部」与未标密不需要导出密码，直接出普通文件。
+    #[test]
+    fn internal_and_unmarked_documents_export_plaintext_without_a_saved_password() {
+        let workspace = Workspace::new();
+        // 没设导出密码：涉密件依旧导不出去，内部件不受影响。
+        assert!(Protection::current().is_err());
+        for (marking, stem) in [("内部", "内部件"), ("", "未标密")] {
+            let guard = DocumentGuard::for_marking(marking).unwrap();
+            assert!(!guard.encrypts(), "{marking:?}");
+            assert!(guard.captures(), "加密工作区先在内存收齐再写出");
+            let path = workspace.0.path().join(format!("{stem}.pdf"));
+            assert_eq!(guard.write(&path, &pdf()).unwrap(), path);
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(!Document::load_metadata_mem(&bytes).unwrap().encrypted);
+            // 源码包、份号清单这类逻辑名不再改扩展名。
+            let zip = workspace.0.path().join(format!("{stem}-源码包.zip"));
+            assert_eq!(guard.write(&zip, b"PK-plain").unwrap(), zip);
+        }
+    }
+
+    /// 涉密件照旧加密：没有导出密码就失败，不降级为明文。
+    #[test]
+    fn classified_documents_still_need_the_saved_password() {
+        let workspace = Workspace::new();
+        for marking in ["秘密", "机密", "绝密", "商密"] {
+            assert!(
+                DocumentGuard::for_marking(marking).is_err(),
+                "{marking} 缺密码时不能导出"
+            );
+        }
+        workspace.configure();
+        let guard = DocumentGuard::for_marking("机密").unwrap();
+        assert!(guard.encrypts());
+        let path = workspace.0.path().join("正文.pdf");
+        let written = guard.write(&path, &pdf()).unwrap();
+        assert!(
+            Document::load_metadata_mem(&std::fs::read(&written).unwrap())
+                .unwrap()
+                .encrypted
+        );
+    }
+
+    /// 明文凭据只在本次解锁里有效：锁定或切槽后整批取消，不留半批明文。
+    #[test]
+    fn plaintext_grant_is_cancelled_when_the_workspace_locks() {
+        let workspace = Workspace::new();
+        let guard = DocumentGuard::for_marking("内部").unwrap();
+        crate::vault::clear_key_handle();
+        let path = workspace.0.path().join("锁定.pdf");
+        let error = guard.write(&path, &pdf()).unwrap_err();
+        assert!(format!("{error:#}").contains("已取消"), "{error:#}");
+        assert!(!path.exists());
+    }
+
+    /// 端到端：加密工作区里内部件出普通文件，秘密件缺密码直接失败。
+    #[test]
+    fn internal_document_exports_plaintext_artifacts_and_secret_one_is_refused() {
+        use crate::models::{DraftInput, ExportSelection, TemplateKind};
+        let workspace = Workspace::new();
+        let output_dir = workspace.0.path().join("out");
+        let mut input = DraftInput {
+            kind: TemplateKind::OfficialLetter,
+            ..Default::default()
+        };
+        input.profile.security_level = "内部".into();
+        input.profile.security_period.clear();
+        let selection = ExportSelection {
+            markdown: true,
+            docx: true,
+            ..Default::default()
+        };
+        let export = |input: &DraftInput| {
+            crate::export::export_artifacts(
+                &output_dir,
+                input,
+                "# 内部通知\n\n正文。",
+                &selection,
+                &crate::units::UnitDisplay::new(&[]),
+                &Default::default(),
+                &Default::default(),
+                None,
+                &Default::default(),
+            )
+        };
+        let artifacts = export(&input).unwrap();
+        assert!(
+            artifacts
+                .files
+                .iter()
+                .any(|path| path.extension().is_some_and(|ext| ext == "zip")),
+            "源码包应保持明文 zip：{:?}",
+            artifacts.files
+        );
+        for path in &artifacts.files {
+            let bytes = std::fs::read(path).unwrap();
+            match path.extension().unwrap().to_str().unwrap() {
+                "docx" | "zip" => assert!(bytes.starts_with(b"PK"), "{path:?}"),
+                "pdf" => assert!(!Document::load_metadata_mem(&bytes).unwrap().encrypted),
+                ext => panic!("不得生成加密产物：{ext}"),
+            }
+        }
+
+        let mut secret = input.clone();
+        secret.profile.security_level = "秘密".into();
+        secret.profile.security_period = "10年".into();
+        let Err(error) = export(&secret) else {
+            panic!("秘密件缺导出密码时不得导出");
+        };
+        assert!(format!("{error:#}").contains("导出密码"), "{error:#}");
     }
 }

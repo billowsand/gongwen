@@ -58,6 +58,8 @@ pub(crate) enum DraftAction {
         operation: String,
         /// 与本次操作匹配的风险文案（打印前导出用合并文案，普通导出用默认明文文案）。
         warning: &'static str,
+        /// 本次文档出口的密级；有值时按密级决定加密还是明文（见 `output_guard`）。
+        marking: Option<String>,
         action: super::output_guard::OutputAction,
     },
     ChooseDraftDelivery {
@@ -78,7 +80,11 @@ pub(crate) enum DraftAction {
     },
     /// 导出本次任务的风格或框架 Markdown，文件框仍在应用层打开。
     #[cfg(feature = "ai-workbench")]
-    ExportWritingArtifact { name: String, text: String },
+    ExportWritingArtifact {
+        key: DocKey,
+        name: String,
+        text: String,
+    },
     /// 插入图片：应用层开文件框，选好后把图片插进这篇稿件。
     InsertImages { key: DocKey },
     /// 重新导出当前成品：应用层开保存框，选好后后台生成。

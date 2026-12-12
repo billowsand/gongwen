@@ -1,4 +1,4 @@
-//! 预览里的 PDF 插图：把第一页光栅化成一张纹理，画在版心里。
+//! 预览里的 PDF 插图：把引用指定的那一页光栅化成一张纹理，画在版心里。
 //!
 //! 插进公文和研究报告的图片可以是 PDF（矢量图从 Visio、matplotlib、draw.io 导
 //! 出来大多是这个格式），导出时 `\includegraphics` 按原矢量嵌进去，预览这边却
@@ -42,10 +42,11 @@ pub(crate) enum PdfPage {
     Failed(String),
 }
 
-/// 取这份 PDF 第一页的纹理；没有就地渲染，只登记一次后台任务。
+/// 取这份 PDF 第 `page_no` 页的纹理；没有就地渲染，只登记一次后台任务。
 ///
 /// `src` 是 Markdown 里的逻辑引用，`stamp` 是资源内容指纹（库里是内容 SHA
 /// 前缀，旧文件是修改时间）：同一个路径换了对象就是另一张纹理，不必手动清缓存。
+/// 页码从 1 起，同一份 PDF 的不同页各是一张纹理。
 ///
 /// `load` 只在缓存未命中时被后台线程调用一次，负责把字节读出来（资源库优先，
 /// 旧文件回退由 `images::read` 处理）；缓存命中时闭包直接丢弃。
@@ -53,14 +54,15 @@ pub(crate) fn page(
     ctx: &egui::Context,
     src: &str,
     stamp: u64,
+    page_no: u32,
     load: impl FnOnce() -> Result<Arc<Vec<u8>>, String> + Send + 'static,
 ) -> PdfPage {
-    let id = egui::Id::unique(("gw_pdf_figure", src, stamp));
+    let id = egui::Id::unique(("gw_pdf_figure", src, stamp, page_no));
 
     match ctx.data(|data| data.get_temp::<Thumb>(id)) {
         None => {
             let slot: Slot = Arc::new(Mutex::new(None));
-            spawn(load, slot.clone(), ctx.clone());
+            spawn(load, slot.clone(), ctx.clone(), page_no);
             ctx.data_mut(|data| data.insert_temp(id, Thumb::Rendering(slot)));
             PdfPage::Rendering
         }
@@ -73,7 +75,7 @@ pub(crate) fn page(
                 None => PdfPage::Rendering,
                 Some(Ok(image)) => {
                     let texture = ctx.load_texture(
-                        format!("gw_pdf_figure/{src}@{stamp}"),
+                        format!("gw_pdf_figure/{src}@{stamp}#{page_no}"),
                         image,
                         egui::TextureOptions::LINEAR,
                     );
@@ -95,10 +97,11 @@ fn spawn(
     load: impl FnOnce() -> Result<Arc<Vec<u8>>, String> + Send + 'static,
     slot: Slot,
     ctx: egui::Context,
+    page_no: u32,
 ) {
     std::thread::spawn(move || {
         // 读字节（库里可能还要解密）与光栅化都留在后台线程。
-        let result = load().and_then(|bytes| rasterize(&bytes));
+        let result = load().and_then(|bytes| rasterize(&bytes, page_no));
         if let Ok(mut done) = slot.lock() {
             *done = Some(result);
         }
@@ -107,11 +110,17 @@ fn spawn(
     });
 }
 
-fn rasterize(bytes: &[u8]) -> Result<egui::ColorImage, String> {
+fn rasterize(bytes: &[u8], page_no: u32) -> Result<egui::ColorImage, String> {
     let pdf =
         Pdf::new(bytes.to_vec()).map_err(|error| format!("PDF 文件结构无法解析：{error:?}"))?;
     let pages = pdf.pages();
-    let Some(page) = pages.first() else {
+    if pages.is_empty() {
+        return Err("PDF 中没有可显示的页面".into());
+    }
+    // 页码写错或越界都回落到第一页：与 Word、Typst 出口同一口径，不因为
+    // 一个笔误让整份成品失败。
+    let index = crate::pdf_image::clamp_page(pages.len(), page_no);
+    let Some(page) = pages.get(index) else {
         return Err("PDF 中没有可显示的页面".into());
     };
     let (page_width, page_height) = page.render_dimensions();
@@ -189,11 +198,24 @@ mod tests {
 
     #[test]
     fn the_first_page_is_rasterized_at_the_target_width() {
-        let image = rasterize(&minimal_pdf()).expect("最小 PDF 应能光栅化");
+        let image = rasterize(&minimal_pdf(), 1).expect("最小 PDF 应能光栅化");
 
         assert_eq!(image.width(), RENDER_WIDTH as usize);
         // 200×300 的页面，高宽比要保住。
         assert_eq!(image.height(), (RENDER_WIDTH * 1.5) as usize);
+    }
+
+    /// 页码越界或写成 0 时回落到第一页，不 panic，也不因为一个笔误丢掉整张图。
+    #[test]
+    fn a_page_outside_the_document_falls_back_to_the_first_page() {
+        let first = rasterize(&minimal_pdf(), 1).expect("第一页应能光栅化");
+        let second = rasterize(&minimal_pdf(), 2).expect("越界页应回落到第一页");
+        assert_eq!(second.width(), first.width());
+        assert_eq!(second.height(), first.height());
+        assert!(
+            rasterize(&minimal_pdf(), 0).is_ok(),
+            "页码 0 也回落到第一页"
+        );
     }
 
     /// 首帧只登记后台任务，纹理在随后的某一帧才到位——界面不会卡在这上面。
@@ -205,7 +227,7 @@ mod tests {
 
         assert!(
             matches!(
-                page(&ctx, "images/图.pdf", stamp, fixture_load(calls.clone())),
+                page(&ctx, "images/图.pdf", stamp, 1, fixture_load(calls.clone())),
                 PdfPage::Rendering
             ),
             "首帧不该就地读取或光栅化"
@@ -214,7 +236,7 @@ mod tests {
         let texture = (0..200)
             .find_map(|_| {
                 std::thread::sleep(std::time::Duration::from_millis(10));
-                match page(&ctx, "images/图.pdf", stamp, fixture_load(calls.clone())) {
+                match page(&ctx, "images/图.pdf", stamp, 1, fixture_load(calls.clone())) {
                     PdfPage::Ready(texture) => Some(texture),
                     PdfPage::Failed(error) => panic!("光栅化失败：{error}"),
                     PdfPage::Rendering => None,
@@ -228,7 +250,7 @@ mod tests {
         );
         // 第二次要命中缓存，不再重渲，也不再调用加载闭包。
         assert!(matches!(
-            page(&ctx, "images/图.pdf", stamp, fixture_load(calls.clone())),
+            page(&ctx, "images/图.pdf", stamp, 1, fixture_load(calls.clone())),
             PdfPage::Ready(_)
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 1, "同一个对象只加载一次");
@@ -238,6 +260,7 @@ mod tests {
                 &ctx,
                 "images/图.pdf",
                 stamp + 1,
+                1,
                 fixture_load(calls.clone())
             ),
             PdfPage::Rendering
@@ -246,20 +269,20 @@ mod tests {
 
     #[test]
     fn a_broken_file_reports_instead_of_panicking() {
-        let error = rasterize(b"not a pdf at all").expect_err("坏文件应当报错");
+        let error = rasterize(b"not a pdf at all", 1).expect_err("坏文件应当报错");
         assert!(error.contains("PDF"), "{error}");
 
         // 加载闭包失败也要变成 Failed，而不是 panic 或永远渲染中。
         let ctx = egui::Context::default();
         assert!(matches!(
-            page(&ctx, "images/坏.pdf", 1, || Err(
+            page(&ctx, "images/坏.pdf", 1, 1, || Err(
                 "无法读取：文件缺失".into()
             )),
             PdfPage::Rendering
         ));
         let failed = (0..200).find_map(|_| {
             std::thread::sleep(std::time::Duration::from_millis(10));
-            match page(&ctx, "images/坏.pdf", 1, || Err("无法读取".into())) {
+            match page(&ctx, "images/坏.pdf", 1, 1, || Err("无法读取".into())) {
                 PdfPage::Failed(error) => Some(error),
                 PdfPage::Ready(_) => panic!("坏文件不应渲染成功"),
                 PdfPage::Rendering => None,

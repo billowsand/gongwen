@@ -82,7 +82,7 @@ fn render_export_to(
     config: &crate::models::AppConfig,
     kind: ExportKind,
     target: &Path,
-    protection: Option<&export::protection::Protection>,
+    guard: &export::protection::DocumentGuard,
 ) -> anyhow::Result<crate::app::widgets::ExportOutcome> {
     let memory_root = Path::new("memory-export");
     let mut selection = kind.selection(true, false);
@@ -117,7 +117,7 @@ fn render_export_to(
     // `.zip` / `.ofd`，加密后的落盘路径才与用户选的一致。
     let logical_target = match kind {
         ExportKind::Typst => target.with_extension("zip"),
-        ExportKind::Ofd if protection.is_some() => ofd_plaintext_target(target),
+        ExportKind::Ofd if guard.encrypts() => ofd_plaintext_target(target),
         _ => target.to_path_buf(),
     };
     let workbook = files.into_iter().find_map(|(path, bytes)| {
@@ -125,12 +125,8 @@ fn render_export_to(
             .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"))
             .then_some(bytes)
     });
-    let (document, workbook) = export::vocabulary::write_document_with_workbook(
-        protection,
-        &logical_target,
-        bytes,
-        workbook,
-    )?;
+    let (document, workbook) =
+        export::vocabulary::write_document_with_workbook(guard, &logical_target, bytes, workbook)?;
     outcome.files = std::iter::once(document).chain(workbook).collect();
     Ok(outcome)
 }
@@ -260,6 +256,7 @@ impl DraftPage<'_> {
             self.actions.push(DraftAction::ConfirmPlaintextOutput {
                 operation,
                 warning,
+                marking: None,
                 action: Box::new(move |app| {
                     if let Some(index) = app.doc_index_of_key(key) {
                         app.draft_page_at(index)
@@ -317,11 +314,15 @@ impl DraftPage<'_> {
             self.doc.result_drawer_open = true;
         }
 
-        let protection = if print {
+        // 按密级决定加密还是明文：秘密/机密/绝密必须用导出密码，「内部」与未标密直接
+        // 明文。打印只在内存里排版，不走这里。
+        let guard = if print {
             None
         } else {
-            match export::protection::Protection::current() {
-                Ok(protection) => protection,
+            match export::protection::DocumentGuard::for_marking(
+                &self.doc.draft.profile.security_level,
+            ) {
+                Ok(guard) => Some(guard),
                 Err(error) => {
                     *self.status = format!("无法导出：{error:#}");
                     return;
@@ -403,10 +404,10 @@ impl DraftPage<'_> {
                     },
                 )
             };
-            let result = if let Some(protection) = protection {
+            let result = if let Some(guard) = guard.filter(|guard| guard.captures()) {
                 let (result, files) = mdx::memory_files::capture_outputs(render);
                 result.and_then(|mut outcome| {
-                    let paths = protection.persist(files)?;
+                    let paths = guard.persist(files)?;
                     for path in &mut outcome.files {
                         *path = paths
                             .get(path)
@@ -669,7 +670,7 @@ impl DraftPage<'_> {
         kind: ExportKind,
         target: PathBuf,
         referenced_vocabulary: bool,
-        protection: Option<export::protection::Protection>,
+        guard: export::protection::DocumentGuard,
     ) {
         if self.doc.busy || self.doc.generated_markdown.trim().is_empty() {
             return;
@@ -688,15 +689,8 @@ impl DraftPage<'_> {
         *self.status = "正在按当前内容重新导出…".into();
         let tx = self.sender.clone();
         thread::spawn(move || {
-            let result = render_export_to(
-                &input,
-                &markdown,
-                &config,
-                kind,
-                &target,
-                protection.as_ref(),
-            )
-            .map_err(|error| format!("{error:#}"));
+            let result = render_export_to(&input, &markdown, &config, kind, &target, &guard)
+                .map_err(|error| format!("{error:#}"));
             let _ = tx.send(WorkerResult::Doc {
                 key,
                 seq,
@@ -885,7 +879,7 @@ mod delivery_tests {
             &crate::models::AppConfig::default(),
             ExportKind::Word,
             &target,
-            None,
+            &export::protection::DocumentGuard::for_marking("内部").unwrap(),
         )
         .unwrap();
         assert_eq!(outcome.files, vec![target.clone()]);

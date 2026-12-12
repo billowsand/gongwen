@@ -285,6 +285,7 @@ impl GongwenApp {
             self.choose_document_delivery(
                 ctx,
                 "导出密码加密 Excel…",
+                None,
                 operation.into(),
                 save,
                 move |app, medium, key, ctx| {

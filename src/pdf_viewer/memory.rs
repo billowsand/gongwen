@@ -69,8 +69,9 @@ mod tests {
         let pdf = minimal_pdf();
         let rendered = crate::pdf_image::png(&pdf, 1).unwrap();
         assert!(rendered.starts_with(b"\x89PNG\r\n\x1a\n"));
-        assert!(crate::pdf_image::png(&pdf, 0).is_err());
-        assert!(crate::pdf_image::png(&pdf, 2).is_err());
+        // 页码 0 或越界都回落到第一页，不让一个笔误让 Word 导出失败。
+        assert_eq!(crate::pdf_image::png_with_page(&pdf, 0).unwrap().1, 1);
+        assert_eq!(crate::pdf_image::png_with_page(&pdf, 2).unwrap().1, 1);
         let files = mdx::memory_files::MemoryFiles::new(
             std::collections::HashMap::from([
                 (

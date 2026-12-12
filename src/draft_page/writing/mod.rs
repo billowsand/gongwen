@@ -957,12 +957,20 @@ impl DraftPage<'_> {
                             })
                             .collect::<Vec<_>>()
                             .join("\n\n");
-                        history_artifact(ui, self.actions, "全部摘记", "legacy-notes.md", &text);
+                        history_artifact(
+                            ui,
+                            self.doc.key,
+                            self.actions,
+                            "全部摘记",
+                            "legacy-notes.md",
+                            &text,
+                        );
                     });
                 }
                 for (index, source) in task.sources.iter().enumerate() {
                     history_artifact(
                         ui,
+                        self.doc.key,
                         self.actions,
                         &format!("材料 {} · {}", index + 1, source.title),
                         &format!("legacy-source-{}.md", index + 1),
@@ -971,6 +979,7 @@ impl DraftPage<'_> {
                 }
                 history_artifact(
                     ui,
+                    self.doc.key,
                     self.actions,
                     "归纳的写法",
                     "legacy-style.md",
@@ -978,6 +987,7 @@ impl DraftPage<'_> {
                 );
                 history_artifact(
                     ui,
+                    self.doc.key,
                     self.actions,
                     "归纳的结构",
                     "legacy-framework.md",
@@ -990,6 +1000,7 @@ impl DraftPage<'_> {
                     );
                     history_artifact(
                         ui,
+                        self.doc.key,
                         self.actions,
                         &format!("章节 {} · {}", index + 1, section.title),
                         &format!("legacy-section-{}.md", index + 1),
@@ -998,6 +1009,7 @@ impl DraftPage<'_> {
                     for (version, previous) in section.revision_history.iter().enumerate() {
                         history_artifact(
                             ui,
+                            self.doc.key,
                             self.actions,
                             &format!("章节 {} 历史 {}", index + 1, version + 1),
                             &format!("legacy-section-{}-{}.md", index + 1, version + 1),
@@ -1007,6 +1019,7 @@ impl DraftPage<'_> {
                 }
                 history_artifact(
                     ui,
+                    self.doc.key,
                     self.actions,
                     "统稿成果",
                     "legacy-final.md",
@@ -1015,6 +1028,7 @@ impl DraftPage<'_> {
                 for (index, previous) in task.final_history.iter().enumerate() {
                     history_artifact(
                         ui,
+                        self.doc.key,
                         self.actions,
                         &format!("统稿历史 {}", index + 1),
                         &format!("legacy-final-{}.md", index + 1),
@@ -1056,6 +1070,7 @@ impl DraftPage<'_> {
 
 fn history_artifact(
     ui: &mut egui::Ui,
+    key: crate::draft_page::DocKey,
     actions: &mut Vec<crate::app::DraftAction>,
     title: &str,
     name: &str,
@@ -1073,6 +1088,7 @@ fn history_artifact(
                 }
                 if ui.button("导出 Markdown…").clicked() {
                     actions.push(crate::app::DraftAction::ExportWritingArtifact {
+                        key,
                         name: name.to_string(),
                         text: text.to_string(),
                     });

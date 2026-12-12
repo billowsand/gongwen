@@ -107,13 +107,15 @@ pub fn export_files(
         anyhow::bail!("工作区正在锁定或切换，已取消导出");
     }
     if !mdx::memory_files::output_is_captured()
-        && let Some(protection) = export::protection::Protection::current()?
+        && let guard =
+            export::protection::DocumentGuard::for_marking(&input.profile.security_level)?
+        && guard.captures()
     {
         let (result, outputs) = mdx::memory_files::capture_outputs(|| {
             export_files(output_dir, input, doc, formats, display, fonts, numbering)
         });
         result?;
-        let paths = protection.persist(outputs)?;
+        let paths = guard.persist(outputs)?;
         return Ok(paths.into_values().collect());
     }
     let markdown = &doc.markdown;

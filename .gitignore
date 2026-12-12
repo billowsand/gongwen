@@ -58,8 +58,9 @@ $RECYCLE.BIN/
 
 # Tool-local state
 .claude/*
-!.claude/skills/
-!.claude/skills/**
+.agents/*
+!.agents/skills/
+!.agents/skills/**
 .codex-tmp/
 .reasonix
 reasonix.toml

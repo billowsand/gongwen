@@ -252,8 +252,11 @@ pub(crate) fn sections(
                 if section == MarkdownSection::Body && std::mem::take(&mut body_barrier) {
                     body.push(Block::Barrier);
                 }
+                let (_, page) = crate::images::split_page_anchor(src);
                 target(section, &mut body, &mut attachments).push(Block::Image {
+                    // 页码锚只选页，资源按剥掉锚的引用读。
                     src: crate::images::normalize_ref(src),
+                    page,
                     caption: caption_data(captions.figures.get(&index)),
                 });
             }

@@ -146,13 +146,12 @@ pub(crate) fn official_captions<B: BlockRef>(blocks: &[B]) -> OfficialCaptions {
                     captions.caption_paragraphs.insert(caption_index);
                 }
             }
-            MarkdownBlock::Image { alt, src } => {
+            MarkdownBlock::Image { alt, .. } => {
                 let alt = alt.trim();
-                // 用户的 PDF 扫描件在 Word 里只能写成附件说明，三端一致不编号、
-                // 不占号；Mermaid 物化图（mermaid-cache/）导出 PDF 时是矢量 .pdf，
-                // 仍是正文插图，正常编号（与预览的 Diagram、Word 的 PNG 一致）。
-                let mermaid = src.replace('\\', "/").contains("mermaid-cache/");
-                if !alt.is_empty() && (!is_pdf_source(src) || mermaid) {
+                // 位图、PDF 插图与 Mermaid 物化图（mermaid-cache/ 下的 .pdf）三端
+                // 都出图——Word 把 PDF 光栅化成 PNG、PDF 按矢量嵌、预览光栅化——
+                // 所以有题注就正常编号、占号。
+                if !alt.is_empty() {
                     figure += 1;
                     captions.figures.insert(index, (figure, alt.to_string()));
                 }
@@ -170,15 +169,6 @@ pub(crate) fn official_captions<B: BlockRef>(blocks: &[B]) -> OfficialCaptions {
         }
     }
     captions
-}
-
-/// 插图路径是不是 PDF 附件（可带 `#page=…` 之类的页码锚）。
-///
-/// 新数据的逻辑引用是 `images/<uuid>`，没有扩展名，只能按资源库里的媒体类型
-/// 判断；旧文件与外部基准目录仍按扩展名回退。页码锚不是文件名的一部分，先剥掉。
-pub(crate) fn is_pdf_source(src: &str) -> bool {
-    let path = src.split('#').next().unwrap_or(src);
-    crate::images::is_pdf(path)
 }
 
 impl OfficialCaptions {
@@ -258,24 +248,16 @@ mod tests {
         ));
         let mut figures: Vec<_> = captions.figures.values().collect();
         figures.sort();
+        // PDF 插图（丁图）现在与位图一样出图、一样编号。
         assert_eq!(
             figures,
             vec![
                 &(1, "甲图".to_string()),
                 &(2, "丙图".to_string()),
-                &(3, "戊图".to_string())
+                &(3, "丁图".to_string()),
+                &(4, "戊图".to_string())
             ]
         );
-    }
-
-    #[test]
-    fn pdf_sources_are_recognized_with_page_anchors() {
-        // 旧文件（迁移前/外部样张目录）按扩展名回退；页码锚先剥掉再判断。
-        assert!(is_pdf_source("images/scan.pdf"));
-        assert!(is_pdf_source("images/scan.PDF"));
-        assert!(is_pdf_source("images/scan.pdf#page=3"));
-        assert!(!is_pdf_source("images/photo.png"));
-        assert!(!is_pdf_source("images/photo.png#page=1"));
     }
 
     #[test]
