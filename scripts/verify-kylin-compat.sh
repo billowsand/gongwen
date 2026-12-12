@@ -24,6 +24,10 @@
 # 依赖：binutils（readelf / objdump / ar）、coreutils；查 deb 还需要 dpkg-deb。
 set -euo pipefail
 
+# readelf / objdump 的输出随 locale 变（中文环境下 “Machine:” 变成「机器:」），
+# 下面的解析按英文关键字匹配，所以统一按 C locale 输出。
+export LC_ALL=C
+
 MAX_GLIBC="2.28"
 MAX_GLIBCXX="3.4.25"
 MAX_GCC="8.0"

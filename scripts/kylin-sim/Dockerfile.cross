@@ -1,0 +1,52 @@
+# 麒麟 V10（ARM64 / glibc 2.28）交叉编译环境。
+#
+# 与 Dockerfile（纯 qemu 模拟执行）互补：这个镜像在 x86_64 上原生跑编译，
+# 但产物是 aarch64，且链接用的 glibc 与开发库全部来自 Debian buster 的 arm64
+# multiarch 源——也就是麒麟 V10 的 2.28 基线。速度接近原生，不再被 qemu 拖成小时级。
+#
+# 关键点：
+#   * libc6-dev-arm64-cross 提供 aarch64 的 crt / libc（buster = glibc 2.28）；
+#   * arm64 multiarch 提供 GTK3 / OpenSSL / Mesa / Wayland / XCB 等开发库，
+#     装在 /usr/lib/aarch64-linux-gnu 下；
+#   * 链接时用 aarch64-linux-gnu-gcc，并把 /usr/lib/aarch64-linux-gnu 加进 -L。
+FROM debian:buster
+
+RUN set -eux; \
+    dpkg --add-architecture arm64; \
+    sed -i \
+        -e 's|deb.debian.org/debian|archive.debian.org/debian|g' \
+        -e 's|security.debian.org/debian-security|archive.debian.org/debian-security|g' \
+        -e '/buster-updates/d' \
+        /etc/apt/sources.list; \
+    echo 'deb [arch=arm64] http://archive.debian.org/debian buster main' \
+        > /etc/apt/sources.list.d/arm64.list; \
+    apt-get -o Acquire::Check-Valid-Until=false update; \
+    apt-get install -y --no-install-recommends \
+        ca-certificates curl git unzip zip jq xz-utils file binutils util-linux \
+        build-essential pkg-config perl \
+        gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross \
+        libgtk-3-dev:arm64 \
+        libegl1-mesa-dev:arm64 libgl1-mesa-dev:arm64 \
+        libwayland-dev:arm64 \
+        libxcb-render0-dev:arm64 libxcb-shape0-dev:arm64 libxcb-xfixes0-dev:arm64 \
+        libxcb1-dev:arm64 libxkbcommon-dev:arm64; \
+    rm -rf /var/lib/apt/lists/*
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+        | sh -s -- -y --profile minimal --default-toolchain stable \
+              --target aarch64-unknown-linux-gnu
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+ENV CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+ENV CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
+ENV AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
+ENV RANLIB_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ranlib
+ENV PKG_CONFIG_ALLOW_CROSS=1
+ENV PKG_CONFIG_LIBDIR="/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig"
+ENV PKG_CONFIG_PATH="/usr/lib/aarch64-linux-gnu/pkgconfig"
+ENV RUSTFLAGS="-L/usr/lib/aarch64-linux-gnu"
+
+WORKDIR /work
+CMD ["bash"]

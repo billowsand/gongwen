@@ -517,6 +517,16 @@ Markdown 标准的正文变成合规的正文」，所以按钮只有规范方�
   `.dmg` 的打包作业保留在 `release.yml` 里但 `if: false` 停用，恢复时改回 `release` 作业的
   needs 与资产校验。AI 版「公文助手 AI 版」仍用 `python scripts/build-editions.py` +
   `scripts/package-installer.ps1 -Edition ai` 手工出包，不在 Release 里发布。
+- **麒麟 V10 的本地模拟环境**（没有真机时自测，2026-12-11 加上）：`scripts/kylin-sim.sh`
+  在本机把 CI 那条 Linux ARM64 链路（编译 → 符号审计 → 打 deb → 装包 → 真起窗口）
+  跑一遍。两个镜像：`gongwen-kylin-cross:amd64`（x86_64 容器装 buster 的 arm64 multiarch
+  开发库，**交叉编译**出 aarch64 产物，两版各约 2–3 分钟）与 `gongwen-kylin-sim:arm64`
+  （arm64 buster 容器，靠 qemu 模拟执行，与 CI 同构但慢一个数量级）。脚本子命令：
+  `image / build / emulated / audit / sync / pi / package / smoke / all`。
+  **坑**：交叉编译镜像里**不要**装 `libssl-dev:arm64`，系统 OpenSSL 1.1.1 会盖掉
+  `bundled-sqlcipher-vendored-openssl` 自带的 OpenSSL 3，链接时 `EVP_MAC_fetch` 等
+  全部变成未定义符号。打包在 `dist/kylin-sim/work` 工作副本里做，别动主仓库的
+  `runtime/pi`（那是本机开发用的 x64 那份）。方案与实测见 `docs/kylin-sim-design.md`。
 - **麒麟 V10 的打包契约**（`packaging/debian/depends.sh`）：`libc6 (>= 2.28)`；三处改名依赖
   必须「新名 | 旧名」二选一（gdk-pixbuf、libgcc、libburn），只写新名时麒麟的 dpkg 直接拒装；
   `libgl1-mesa-dri` 是硬依赖——老 Mesa 给不出 GLX 上下文时 `src/gl_boot/` 要退回 llvmpipe，
