@@ -139,10 +139,11 @@ pub struct ManifestRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManifestAsset {
-    /// 逻辑引用（`images/<uuid>` 或旧包的 `images/<原文件名>`），正文里原样使用。
+    /// 逻辑引用（`images/<uuid>` 或旧包的 `images/<原文件名>`），**不含**
+    /// `#page=N` 页码锚；正文里的页码锚在读取时按同一逻辑路径解析。
     pub path: String,
     pub sha256: String,
-    /// 资源在库里记录的原文件名，导入时写回资源库，导出 DOCX/附件说明仍给人类看的名字。
+    /// 资源在库里记录的原文件名，导入时写回资源库，Word/预览展示仍给人类看的名字。
     /// 旧版程序导出的包没有这个字段，导入时按 `path` 末段兜底。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_name: Option<String>,
@@ -591,10 +592,19 @@ pub(crate) fn compile_snapshot_pdf(
     .map(|outcome| outcome.pdf)
 }
 
+/// 稿件包里的图片逻辑路径：剥掉 `#page=N` 页码锚并统一分隔符，只收 `images/`。
+///
+/// 页码锚是正文的显示参数，不是资源路径。导出、校验与导入都按这个函数收口，
+/// 否则同一张 PDF 的两个页码会变成两个别名，导入后读取反而找不到图。
+pub(super) fn image_asset_path(src: &str) -> Option<String> {
+    let path = crate::images::normalize_ref(src);
+    path.starts_with("images/").then_some(path)
+}
+
 /// 新格式必须完整携带活稿和历史版本引用的资源，缺一张图就拒绝导出。
 ///
 /// 资源已进 SQLCipher 资源库（旧数据回退磁盘文件），这里按逻辑引用取明文字节；
-/// manifest 里的 `path` 仍是正文使用的逻辑引用，不随物理位置变化。
+/// manifest 里的 `path` 是资源逻辑路径（不含 `#page=N`），正文里的页码锚原样保留。
 fn collect_sync_images(records: &[ManifestRecord]) -> Result<(Vec<ManifestAsset>, Vec<Blob>)> {
     let mut paths = std::collections::BTreeSet::new();
     for record in records {
@@ -605,8 +615,8 @@ fn collect_sync_images(records: &[ManifestRecord]) -> Result<(Vec<ManifestAsset>
                 .map(|revision| &revision.content_markdown),
         ) {
             for src in crate::images::image_refs(markdown) {
-                if src.starts_with("images/") {
-                    paths.insert(src);
+                if let Some(path) = image_asset_path(&src) {
+                    paths.insert(path);
                 }
             }
         }
@@ -711,7 +721,12 @@ fn validate_manifest(manifest: &Manifest) -> Result<()> {
                 .map(|revision| &revision.content_markdown),
         ) {
             for src in crate::images::image_refs(markdown) {
-                if src.starts_with("images/") && !assets.contains_key(&src) {
+                // 新包存剥掉页码锚后的逻辑路径；旧包（含此前带锚导出的包）
+                // 仍按原始引用查找，导入时再统一规范化。
+                if let Some(path) = image_asset_path(&src)
+                    && !assets.contains_key(&path)
+                    && !assets.contains_key(&src)
+                {
                     bail!("稿件包缺少图片资源：{src}");
                 }
             }
@@ -1240,6 +1255,65 @@ mod tests {
                 },
             )
             .is_err()
+        );
+    }
+
+    /// 同一张 PDF 的不同页码在稿件包里只能占一条资源；导出时剥掉页码锚，
+    /// 导入后按无锚逻辑路径仍能读回原图。
+    #[test]
+    fn page_anchors_stay_one_resource_across_package_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::set_test_config_dir(Some(dir.path().to_path_buf()));
+        let image_dir = crate::images::image_dir().unwrap();
+        std::fs::create_dir_all(&image_dir).unwrap();
+        const PDF: &[u8] = b"%PDF-1.4 scan";
+        std::fs::write(image_dir.join("scan.pdf"), PDF).unwrap();
+
+        let mut source = mem_store();
+        source
+            .create(
+                &NewManuscript {
+                    snapshot: sample_snapshot(TemplateKind::OfficialLetter),
+                    content_markdown:
+                        "# 标题\n\n![第一页](images/scan.pdf#page=1)\n\n![第二页](images/scan.pdf#page=2)\n"
+                            .into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let zip_path = dir.path().join("页锚.gwx");
+        export_zip(
+            &mut source,
+            &ManuscriptFilter::default(),
+            &[],
+            &zip_path,
+            TEST_PASSWORD,
+            false,
+        )
+        .unwrap();
+
+        let manifest = read_manifest(&zip_path, TEST_PASSWORD).unwrap();
+        assert_eq!(manifest.assets.len(), 1, "同一 PDF 只应有一条资源");
+        assert_eq!(manifest.assets[0].path, "images/scan.pdf");
+
+        let mut dest = mem_store();
+        let previews = sync::inspect(&mut dest, &manifest).unwrap();
+        let hash = bytes_hash(&serde_json::to_vec(&manifest).unwrap());
+        let actions = vec![sync::ImportAction::New];
+        sync::import_with_actions(
+            &mut dest,
+            &zip_path,
+            TEST_PASSWORD,
+            &hash,
+            &actions,
+            &previews,
+        )
+        .unwrap();
+        assert_eq!(
+            dest.resource_bytes("images/scan.pdf").unwrap().as_deref(),
+            Some(PDF),
+            "导入后按剥掉页码锚的逻辑路径应能读回原图"
         );
     }
 

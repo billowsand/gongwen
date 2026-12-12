@@ -70,6 +70,51 @@ fn drop_missing_images(doc: &mut Doc, exists: impl Fn(&str) -> bool) -> Vec<Stri
     missing
 }
 
+/// 页码越界的 PDF 插图回落到第一页并回报；位图没有页的概念，交给模板忽略。
+///
+/// Typst 的 `image(page:)` 对越界页会直接让整份排版失败，这里在交给模板前
+/// 先按实际页数把它改回第一页，和预览、Word 保持同一口径。
+fn clamp_image_pages(doc: &mut Doc, mut load: impl FnMut(&str) -> Option<Vec<u8>>) -> Vec<String> {
+    fn clamp_block(
+        block: &mut Block,
+        load: &mut impl FnMut(&str) -> Option<Vec<u8>>,
+        warnings: &mut Vec<String>,
+    ) {
+        let Block::Image { src, page, .. } = block else {
+            return;
+        };
+        let Some(requested) = *page else {
+            return;
+        };
+        let Some(bytes) = load(src.as_str()) else {
+            return;
+        };
+        if !bytes.starts_with(b"%PDF-") {
+            return;
+        }
+        let Ok(count) = crate::pdf_image::page_count(&bytes) else {
+            return;
+        };
+        if requested > count {
+            warnings.push(format!(
+                "PDF 插图页码超出范围，已按第一页排版：{src}（#page={requested}，共 {count} 页）"
+            ));
+            *page = None;
+        }
+    }
+
+    let mut warnings = Vec::new();
+    for block in &mut doc.body {
+        clamp_block(block, &mut load, &mut warnings);
+    }
+    for attachment in &mut doc.attachments {
+        for block in &mut attachment.blocks {
+            clamp_block(block, &mut load, &mut warnings);
+        }
+    }
+    warnings
+}
+
 /// 在内存中排版 PDF。插图按 `base_dir` 解析（正常是用户配置目录），不创建正文临时文件。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_pdf_with_base(
@@ -88,7 +133,7 @@ pub(crate) fn compile_pdf_with_base(
 }
 
 fn compile_prepared(
-    (doc, set, missing): (Doc, typst_engine::FontSet, Vec<String>),
+    (doc, set, warnings): (Doc, typst_engine::FontSet, Vec<String>),
     base_dir: &Path,
     files: HashMap<String, Vec<u8>>,
 ) -> Result<TypstOutcome> {
@@ -96,11 +141,7 @@ fn compile_prepared(
     let mut job = TypstJob::official(data, base_dir);
     job.files = files;
     let mut outcome = typst_engine::compile(&job, &set)?;
-    for src in missing {
-        outcome
-            .warnings
-            .insert(0, format!("插图文件不存在，已略过：{src}"));
-    }
+    outcome.warnings.splice(0..0, warnings);
     Ok(outcome)
 }
 
@@ -163,7 +204,7 @@ fn page_count_with_base(
 mod page_count_tests;
 
 /// 导出 Typst 包用的模板数据。不装本机字体集（省掉上百兆字体读取）：字体角色先填
-/// 占位名，打包时整体替换成便携字体表；缺图与 PDF 导出同口径地剔掉并回报。
+/// 占位名，打包时整体替换成便携字体表；缺图与越界页码按 PDF 导出口径处理并回报。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_package(
     input: &DraftInput,
@@ -187,8 +228,15 @@ pub(crate) fn prepare_package(
     let missing = drop_missing_images(&mut doc, |src| {
         crate::images::exists_from_base(base_dir, src)
     });
+    let mut warnings = missing
+        .into_iter()
+        .map(|src| format!("插图文件不存在，已略过：{src}"))
+        .collect::<Vec<_>>();
+    warnings.extend(clamp_image_pages(&mut doc, |src| {
+        crate::images::read_from_base(base_dir, src).ok()
+    }));
     let data = serde_json::to_string(&doc).context("无法序列化 Typst 文档数据")?;
-    Ok((rendered, data, missing))
+    Ok((rendered, data, warnings))
 }
 
 fn materialize_diagrams(base_dir: &Path, markdown: &str) -> Result<String> {
@@ -223,6 +271,7 @@ fn prepare(
         numbering,
         elements,
         |src| crate::images::exists_from_base(base_dir, src),
+        |src| crate::images::read_from_base(base_dir, src).ok(),
     )
 }
 
@@ -235,6 +284,7 @@ fn prepare_document(
     numbering: &NumberingConfig,
     elements: &ElementMarks,
     image_exists: impl Fn(&str) -> bool,
+    image_bytes: impl FnMut(&str) -> Option<Vec<u8>>,
 ) -> Result<(Doc, typst_engine::FontSet, Vec<String>)> {
     let set = typst_engine::font_set(fonts)?;
     let mut doc = frame::document(
@@ -246,7 +296,12 @@ fn prepare_document(
         set.families.clone(),
     );
     let missing = drop_missing_images(&mut doc, image_exists);
-    Ok((doc, set, missing))
+    let mut warnings = missing
+        .into_iter()
+        .map(|src| format!("插图文件不存在，已略过：{src}"))
+        .collect::<Vec<_>>();
+    warnings.extend(clamp_image_pages(&mut doc, image_bytes));
+    Ok((doc, set, warnings))
 }
 
 /// 同上，插图按用户配置目录解析，结果只保存在内存。
@@ -292,6 +347,12 @@ pub(super) fn compile_preview(
         numbering,
         &Default::default(),
         |src| files.contains_key(src) || crate::images::exists_from_base(base_dir, src),
+        |src| {
+            files
+                .get(src)
+                .cloned()
+                .or_else(|| crate::images::read_from_base(base_dir, src).ok())
+        },
     )?;
     compile_prepared(prepared, base_dir, files)
 }

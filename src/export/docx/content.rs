@@ -248,13 +248,14 @@ pub(crate) fn add_official_content_block(
                 width_twips,
             )
         }
-        MarkdownBlock::Image { alt, src } => {
-            if let Some(paragraph) = image_paragraph(alt, src, width_twips) {
+        MarkdownBlock::Image { src, .. } => {
+            if let Some(paragraph) = image_paragraph(src, width_twips) {
                 doc = doc.add_paragraph(paragraph);
-            }
-            // 图题排在图下方；PDF 附件说明分支不编号（official_captions 已排除）。
-            if let Some((number, text)) = captions.figures.get(&index) {
-                doc = doc.add_paragraph(caption_paragraph("图", *number, text, false));
+                // 图题只跟真正写进 Word 的图一起出；坏 PDF / 缺页时不留下
+                // 一条没有图的「图 N」。
+                if let Some((number, text)) = captions.figures.get(&index) {
+                    doc = doc.add_paragraph(caption_paragraph("图", *number, text, false));
+                }
             }
         }
         _ => {}

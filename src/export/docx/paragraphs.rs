@@ -494,41 +494,40 @@ pub(crate) fn red_record_paragraph(
     paragraph
 }
 
-/// 图片段落：位图嵌入为 Word 图片（宽度不超过版心 `max_width_twips`，等比缩放，
-/// 小图保持原尺寸）；PDF 输出附件说明段落——docx-rs 无法把 PDF 作为图片嵌入。
+/// 图片段落：位图与 PDF 插图都嵌成 Word 图片——整幅居中、宽度不超过版心
+/// `max_width_twips`、等比缩放，小图保持原尺寸。
 ///
-/// 新数据的引用是 `images/<uuid>`，既没有扩展名也没有原文件名：字节、格式与
-/// 展示用文件名都从图片资源层取（库里存原名），DOCX 里仍显示
-/// 「【附件】扫描件.pdf」，不能把随机 ID 印给用户看。
-pub(crate) fn image_paragraph(alt: &str, src: &str, max_width_twips: usize) -> Option<Paragraph> {
-    let bytes = images::read(src).ok()?;
-    let file_name = images::display_name(src);
-    let is_pdf = images::is_pdf(src);
-    image_paragraph_from_bytes(alt, &file_name, is_pdf, &bytes, max_width_twips)
+/// Word 嵌不了 PDF 本身，所以 PDF 插图先在进程内光栅化成 PNG
+/// （[`crate::pdf_image`]，200 DPI、白底、不落盘），再与位图走同一条排版路径。
+/// 早先这里只写一行「【附件】xxx.pdf」说明，等于把图整个丢了。
+///
+/// 新数据的引用是 `images/<uuid>`，没有扩展名也没有原文件名：格式先看资源层
+/// 的媒体类型，认不出再按字节魔数兜底；引用可带 `#page=N` 页码锚（默认第一页，
+/// 越界回落到第一页），页码锚不是文件名的一部分，读资源前先剥掉。
+pub(crate) fn image_paragraph(src: &str, max_width_twips: usize) -> Option<Paragraph> {
+    let (path, page) = images::split_page_anchor(src);
+    let bytes = images::read(path).ok()?;
+    let is_pdf = images::meta(src).is_some_and(|meta| meta.media_type == "application/pdf");
+    image_paragraph_from_bytes(&bytes, is_pdf, page, max_width_twips)
 }
 
+/// 按字节出图片段落：PDF 光栅化成 PNG，位图原样嵌入。
+///
+/// `is_pdf` 来自资源层媒体类型；字节魔数只作兜底，两者任一成立就按 PDF 处理。
 pub(crate) fn image_paragraph_from_bytes(
-    alt: &str,
-    file_name: &str,
-    is_pdf: bool,
     bytes: &[u8],
+    is_pdf: bool,
+    page: Option<u32>,
     max_width_twips: usize,
 ) -> Option<Paragraph> {
-    if is_pdf {
-        let label = if alt.trim().is_empty() {
-            format!("【附件】{file_name}（PDF 附件，请见原文）")
-        } else {
-            format!("【附件】{file_name}（{alt}，PDF 附件，请见原文）")
-        };
-        return Some(
-            Paragraph::new()
-                .add_run(body_run(label))
-                .align(AlignmentType::Both),
-        );
-    }
+    let png = if is_pdf || bytes.starts_with(b"%PDF-") {
+        std::borrow::Cow::Owned(crate::pdf_image::png(bytes, page.unwrap_or(1)).ok()?)
+    } else {
+        std::borrow::Cow::Borrowed(bytes)
+    };
     // 先完整解码一次：既取像素尺寸算缩放，也验证文件可被 docx-rs 的 Pic::new 转 PNG，
     // 避免 Pic::new 内部的 expect 在坏文件上 panic。
-    let Ok(image) = image::load_from_memory(bytes) else {
+    let Ok(image) = image::load_from_memory(&png) else {
         return None;
     };
     let (width_px, height_px) = image.dimensions();
@@ -541,7 +540,7 @@ pub(crate) fn image_paragraph_from_bytes(
     let natural_height_emu = (height_px as u64) * 9525;
     let width_emu = natural_width_emu.min(max_width_emu);
     let height_emu = (natural_height_emu * width_emu / natural_width_emu) as u32;
-    let pic = Pic::new(bytes).size(width_emu as u32, height_emu);
+    let pic = Pic::new(&png).size(width_emu as u32, height_emu);
     // TeX 用 \begin{center}\includegraphics...\end{center}：图片整幅居中。
     Some(
         Paragraph::new()

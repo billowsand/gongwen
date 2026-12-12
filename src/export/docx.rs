@@ -643,12 +643,14 @@ pub fn write_docx_with_numbering(
                 | MarkdownBlock::Diagram { .. }
                 | MarkdownBlock::Code { .. }
                 | MarkdownBlock::Quote { .. } => {}
-                MarkdownBlock::Image { alt, src } => {
-                    if let Some(paragraph) = image_paragraph(alt, src, content_width) {
+                MarkdownBlock::Image { src, .. } => {
+                    if let Some(paragraph) = image_paragraph(src, content_width) {
                         doc = doc.add_paragraph(paragraph);
-                    }
-                    if let Some((number, text)) = captions.figures.get(&index) {
-                        doc = doc.add_paragraph(caption_paragraph("图", *number, text, false));
+                        // 图题跟图一起出：图没写进去（坏文件、缺资源）时不要
+                        // 留下一条没有图的「图 N」。
+                        if let Some((number, text)) = captions.figures.get(&index) {
+                            doc = doc.add_paragraph(caption_paragraph("图", *number, text, false));
+                        }
                     }
                 }
                 MarkdownBlock::Heading(level, text) => {

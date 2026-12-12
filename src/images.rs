@@ -293,7 +293,7 @@ pub(crate) fn meta(src: &str) -> Option<ImageMeta> {
     })
 }
 
-/// 导出时给人类看的文件名（DOCX 里「【附件】扫描件.pdf」）。库里存原名；
+/// 给人类看的原文件名（稿件包清单、导入确认等处展示）。库里存原名；
 /// 旧文件用路径末段。
 pub(crate) fn display_name(src: &str) -> String {
     meta(src).map_or_else(
@@ -302,20 +302,31 @@ pub(crate) fn display_name(src: &str) -> String {
     )
 }
 
-/// 这张图是不是 PDF 附件/插图（决定预览光栅化还是位图渲染、DOCX 附件说明）。
-pub(crate) fn is_pdf(src: &str) -> bool {
-    meta(src).is_some_and(|meta| meta.media_type == "application/pdf")
+/// 拆出插图引用里的 `#page=N` 页码锚，返回（资源路径，页码）。
+///
+/// 页码锚不是文件名的一部分：读资源、判存在、取元数据、算内容指纹与孤儿清理
+/// 都必须按**剥掉锚**的路径比较，否则同一张 PDF 的两种写法会被当成两个引用——
+/// 带锚的那个查不到资源，删稿清理时还可能把仍被引用的对象当孤儿回收。
+/// 页码从 1 起；写错、写成 0 或不是数字时按没有锚处理（照第一页出图），
+/// 不因此丢掉整张图。页码超出 PDF 实际页数时，预览、Word 与 Typst 出口都
+/// 回落到第一页，Typst 导出另给一条警告。
+pub(crate) fn split_page_anchor(src: &str) -> (&str, Option<u32>) {
+    let Some((path, page)) = src.rsplit_once("#page=") else {
+        return (src, None);
+    };
+    (path, page.parse::<u32>().ok().filter(|page| *page >= 1))
 }
 
 /// 资源内容指纹：资源库用内容 SHA-256 前 64 位，旧文件用修改时间纳秒。
 /// 预览缓存按它失效（同一路径换了对象就换纹理）。
 pub(crate) fn stamp(src: &str) -> u64 {
-    if let Ok(Some(meta)) = resources::meta(&normalize_ref(src))
+    let logical = normalize_ref(src);
+    if let Ok(Some(meta)) = resources::meta(&logical)
         && let Ok(value) = u64::from_str_radix(&meta.sha256[..meta.sha256.len().min(16)], 16)
     {
         return value;
     }
-    resolve(src)
+    resolve(&logical)
         .ok()
         .and_then(|path| fs::metadata(path).ok())
         .and_then(|meta| meta.modified().ok())
@@ -836,11 +847,13 @@ pub(crate) fn is_supported(path: &Path) -> bool {
         .is_some_and(|e| SUPPORTED_EXTENSIONS.contains(&e.as_str()))
 }
 
-/// 规范化 markdown 图片引用：统一分隔符为 `/`、去掉 `./` 前缀，让手写引用
-/// （`images\a.png`、`./images/a.png`）与库引用可以互相比较，避免孤儿清理时
-/// 把同义的引用误判为不同而漏删对象。
+/// 规范化 markdown 图片引用：剥掉 `#page=N` 页码锚、统一分隔符为 `/`、去掉
+/// `./` 前缀，让手写引用（`images\a.png`、`./images/a.png`、
+/// `images/a.pdf#page=2`）与库引用可以互相比较，避免孤儿清理时把同义的引用
+/// 误判为不同而漏删（或误删）对象。
 pub(crate) fn normalize_ref(src: &str) -> String {
-    let src = src.replace('\\', "/");
+    let (path, _) = split_page_anchor(src);
+    let src = path.replace('\\', "/");
     let src = src.strip_prefix("./").unwrap_or(&src);
     src.to_string()
 }
@@ -992,7 +1005,6 @@ mod tests {
         let meta = meta(logical).unwrap();
         assert_eq!(meta.media_type, "image/png");
         assert_eq!(meta.original_name, "关于XX的请示_图1.png");
-        assert!(!is_pdf(logical));
         assert!(display_name(logical).contains("请示"));
         drop(fixture);
     }
@@ -1002,7 +1014,11 @@ mod tests {
         let fixture = Fixture::new();
         let pdf = b"%PDF-1.7 illustration".to_vec();
         let logical = store_import("插图.pdf", &pdf).unwrap();
-        assert!(is_pdf(&logical), "库里按魔数认 PDF");
+        assert_eq!(
+            meta(&logical).unwrap().media_type,
+            "application/pdf",
+            "库里按魔数认 PDF"
+        );
         assert_eq!(read(&logical).unwrap(), pdf);
         drop(fixture);
     }
@@ -1122,6 +1138,26 @@ mod tests {
         assert_eq!(normalize_ref("./images/a.png"), "images/a.png");
         assert_eq!(normalize_ref(".\\images\\a.png"), "images/a.png");
         assert_eq!(normalize_ref("a.png"), "a.png");
+    }
+
+    /// `#page=N` 只选页，不是文件名的一部分：读资源与孤儿清理都按剥掉锚的路径算。
+    #[test]
+    fn page_anchors_are_split_off_and_never_part_of_the_resource_path() {
+        assert_eq!(split_page_anchor("images/a.pdf"), ("images/a.pdf", None));
+        assert_eq!(
+            split_page_anchor("images/a.pdf#page=3"),
+            ("images/a.pdf", Some(3))
+        );
+        // 写错的锚按没有锚处理，照第一页出图，不因此丢图。
+        assert_eq!(
+            split_page_anchor("images/a.pdf#page=0"),
+            ("images/a.pdf", None)
+        );
+        assert_eq!(
+            split_page_anchor("images/a.pdf#page=x"),
+            ("images/a.pdf", None)
+        );
+        assert_eq!(normalize_ref("images/a.pdf#page=3"), "images/a.pdf");
     }
 
     #[test]

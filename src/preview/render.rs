@@ -1102,9 +1102,10 @@ pub(crate) fn content_block(
     }
 }
 
-/// 图片块：位图按原始尺寸画、最宽到版心宽，加载失败显示占位卡片；PDF 取第一页
-/// 光栅化后按版心宽度画（见 `preview::pdf_figure`）。图片与 PDF 都从资源库读
-/// （`images::read`，旧数据回退文件），层里只拿逻辑引用，不看磁盘路径与扩展名。
+/// 图片块：位图按原始尺寸画、最宽到版心宽，加载失败显示占位卡片；PDF 取引用
+/// 指定的那一页（`#page=N`，默认第一页）光栅化后按版心宽度画（见
+/// `preview::pdf_figure`）。图片与 PDF 都从资源库读（`images::read`，旧数据
+/// 回退文件），层里只拿逻辑引用，不看磁盘路径与扩展名。
 /// 外层已由 clickable 包装。
 pub(crate) fn image_block(ui: &mut egui::Ui, metrics: &Metrics, alt: &str, src: &str) {
     figure_block(ui, metrics, alt, src, false);
@@ -1156,9 +1157,12 @@ fn figure_block(ui: &mut egui::Ui, metrics: &Metrics, alt: &str, src: &str, rese
     // 一次 meta 查询拿全：原名、MIME 与内容指纹。这个函数每帧都跑，
     // 分开调 display_name/is_pdf/stamp 会让每张图每帧多查好几次资源库。
     let meta = images::meta(src);
+    // 引用里的 `#page=N`（从 1 起）；没带锚或写错时按第一页。占位卡片上的文件名
+    // 也不该带锚。
+    let (path, page) = images::split_page_anchor(src);
     // 导出与版面用的是资源库里的原名；新引用 `images/<uuid>` 本身没有语义。
     let file_name = meta.as_ref().map_or_else(
-        || src.rsplit('/').next().unwrap_or(src).to_string(),
+        || path.rsplit('/').next().unwrap_or(path).to_string(),
         |meta| meta.original_name.clone(),
     );
     // 格式按库里的 MIME（旧文件按扩展名回退）判断，不再看路径后缀。
@@ -1170,7 +1174,16 @@ fn figure_block(ui: &mut egui::Ui, metrics: &Metrics, alt: &str, src: &str, rese
             .as_ref()
             .and_then(images::stamp_of)
             .unwrap_or_else(|| images::stamp(src));
-        return pdf_block(ui, metrics, alt, src, &file_name, stamp, research);
+        return pdf_block(
+            ui,
+            metrics,
+            alt,
+            src,
+            &file_name,
+            stamp,
+            page.unwrap_or(1),
+            research,
+        );
     }
     let bytes = match images::read(src) {
         Ok(bytes) => bytes,
@@ -1235,8 +1248,10 @@ fn centered_figure(
     paint(ui, rect);
 }
 
-/// PDF 插图：第一页占满版心宽，与导出的 `\includegraphics[width=\textwidth]`
-/// 一致。首帧还在后台读取/渲染，先画占位卡片顶上。
+/// PDF 插图：引用指定的那一页（`#page=N`，默认第一页）占满版心宽，与导出的
+/// `\includegraphics[width=\textwidth]` 一致。首帧还在后台读取/渲染，先画占位
+/// 卡片顶上。
+#[allow(clippy::too_many_arguments)]
 fn pdf_block(
     ui: &mut egui::Ui,
     metrics: &Metrics,
@@ -1244,18 +1259,18 @@ fn pdf_block(
     src: &str,
     file_name: &str,
     stamp: u64,
+    page: u32,
     research: bool,
 ) {
     // 缓存键带内容指纹；未命中时后台线程才读字节（资源库优先，旧数据回退文件），
     // 主线程不碰 IO，也不把路径传进光栅化。
     let logical = src.to_string();
-    match pdf_figure::page(ui.ctx(), src, stamp, move || {
+    match pdf_figure::page(ui.ctx(), src, stamp, page, move || {
         let bytes = images::read(&logical).map_err(|error| format!("无法读取：{error:#}"))?;
         Ok(std::sync::Arc::new(bytes))
     }) {
         pdf_figure::PdfPage::Ready(texture) if research => {
-            // 预览只光栅化第一页，纹理的宽高比就是页面的宽高比；PDF 是矢量图，
-            // 不受分辨率上限约束。
+            // 纹理的宽高比就是所选页面的宽高比；PDF 是矢量图，不受分辨率上限约束。
             let size = texture.size_vec2();
             let source = mdx::figure_size::FigureSource::Vector {
                 width: f64::from(size.x),
@@ -1275,7 +1290,13 @@ fn pdf_block(
             );
         }
         pdf_figure::PdfPage::Rendering => {
-            image_placeholder(ui, metrics, alt, file_name, "PDF 附件：正在渲染第一页…");
+            image_placeholder(
+                ui,
+                metrics,
+                alt,
+                file_name,
+                &format!("PDF 插图：正在渲染第 {page} 页…"),
+            );
         }
         pdf_figure::PdfPage::Failed(error) => {
             image_placeholder(ui, metrics, alt, file_name, &error);

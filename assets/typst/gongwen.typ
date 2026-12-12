@@ -181,7 +181,8 @@
 #let image-block(b) = {
   v(3.75mm, weak: false)
   block(above: 0pt, below: 8.9mm, width: 100%, {
-    align(center, image(read(b.src, encoding: none), width: 100%))
+    // page 只对 PDF 插图生效；越界页在 Rust 侧已回落到第一页，这里收到的是有效页。
+    align(center, image(read(b.src, encoding: none), width: 100%, page: b.at("page", default: 1)))
     if "caption" in b {
       v(2.5mm)
       caption-line([图], b.caption)

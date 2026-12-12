@@ -989,6 +989,8 @@ fn read_images(
     let mut out = Vec::new();
     // 全部图片的解压总量上限：单张有上限还不够，成百上千张照样能吃光内存。
     let mut total: u64 = 0;
+    // 同一逻辑路径只落一条别名；旧包里同一 PDF 的不同页码可能各占一条资源。
+    let mut seen: HashMap<String, String> = HashMap::new();
     if manifest.schema >= 2 {
         let mut needed = HashSet::new();
         for (record, action) in manifest.records.iter().zip(actions) {
@@ -1002,14 +1004,21 @@ fn read_images(
                     .map(|revision| &revision.content_markdown),
             ) {
                 for src in crate::images::image_refs(markdown) {
-                    if src.starts_with("images/") {
-                        needed.insert(src);
+                    if let Some(path) = super::image_asset_path(&src) {
+                        needed.insert(path);
                     }
                 }
             }
         }
         for asset in &manifest.assets {
-            if !needed.contains(&asset.path) {
+            let path = crate::images::normalize_ref(&asset.path);
+            if !needed.contains(&path) {
+                continue;
+            }
+            if let Some(existing) = seen.get(&path) {
+                if existing != &asset.sha256 {
+                    bail!("稿件包图片路径重复且内容不同：{path}");
+                }
                 continue;
             }
             let bytes = read_blob(archive, &asset.path, password, super::MAX_IMAGE_BYTES)?;
@@ -1022,7 +1031,8 @@ fn read_images(
                 "包里的图片合计超过 {} MB",
                 super::MAX_IMAGES_TOTAL_BYTES / 1024 / 1024
             );
-            out.push((asset.path.clone(), image_original_name(asset), bytes));
+            seen.insert(path.clone(), asset.sha256.clone());
+            out.push((path, image_original_name(asset), bytes));
         }
     } else {
         let names = archive
@@ -1042,11 +1052,9 @@ fn read_images(
                 super::MAX_IMAGES_TOTAL_BYTES / 1024 / 1024
             );
             // 旧包（schema 1）asset 路径就是 `images/<原文件名>`，末段即原名。
-            out.push((
-                path.clone(),
-                path.rsplit('/').next().unwrap_or("图片").to_string(),
-                bytes,
-            ));
+            let logical = crate::images::normalize_ref(&path);
+            let original_name = logical.rsplit('/').next().unwrap_or("图片").to_string();
+            out.push((logical, original_name, bytes));
         }
     }
     Ok(out)
@@ -1058,7 +1066,13 @@ fn image_original_name(asset: &super::ManifestAsset) -> String {
         .original_name
         .clone()
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| asset.path.rsplit('/').next().unwrap_or("图片").to_string())
+        .unwrap_or_else(|| {
+            crate::images::normalize_ref(&asset.path)
+                .rsplit('/')
+                .next()
+                .unwrap_or("图片")
+                .to_string()
+        })
 }
 
 fn safe_image_path(path: &str) -> bool {

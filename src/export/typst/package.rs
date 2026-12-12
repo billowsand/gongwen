@@ -201,7 +201,7 @@ fn prepare_official(
     elements: &ElementMarks,
     base_dir: &Path,
 ) -> Result<Prepared> {
-    let (rendered, data, missing) =
+    let (rendered, data, warnings) =
         super::prepare_package(input, markdown, display, numbering, elements, base_dir)?;
     let data = rewrite_fonts(&data, portable_official_fonts())?;
     let mut resources = Vec::new();
@@ -221,10 +221,6 @@ fn prepare_official(
         // 包内条目名沿用正文里的逻辑引用，解压后不用改 Markdown。
         resources.push((name, bytes));
     }
-    let warnings = missing
-        .into_iter()
-        .map(|src| format!("插图文件不存在，已略过：{src}"))
-        .collect();
     Ok(Prepared {
         template_name: "gongwen.typ",
         template: typst_engine::TEMPLATE,
