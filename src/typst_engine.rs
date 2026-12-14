@@ -910,19 +910,24 @@ mod glyph_probe {
     fn print_punct_bounds() {
         let dir = crate::portable_runtime::find_font_dir().unwrap();
         for file in ["GWFangSong.ttf", "GWKai.ttf", "FZHei.ttf"] {
+            use skrifa::MetadataProvider;
             let bytes = std::fs::read(dir.join(file)).unwrap();
-            let face = ttf_parser::Face::parse(&bytes, 0).unwrap();
-            let upem = face.units_per_em() as f32;
+            let font = skrifa::FontRef::new(&bytes).unwrap();
+            let size = skrifa::instance::Size::unscaled();
+            let location = skrifa::instance::LocationRef::default();
+            let metrics = font.metrics(size, location);
+            let upem = f32::from(metrics.units_per_em);
+            let glyph_metrics = font.glyph_metrics(size, location);
             for ch in "，。、；：！？）」』》（「『《“”".chars() {
-                let id = face.glyph_index(ch).unwrap();
-                let adv = face.glyph_hor_advance(id).unwrap() as f32 / upem;
-                let b = face.glyph_bounding_box(id).unwrap();
+                let id = font.charmap().map(ch).unwrap();
+                let adv = glyph_metrics.advance_width(id).unwrap() / upem;
+                let b = glyph_metrics.bounds(id).unwrap();
                 eprintln!(
                     "{file} {ch} 宽 {adv:.3} 墨迹 {:.3}..{:.3} 左空 {:.3} 右空 {:.3}",
-                    b.x_min as f32 / upem,
-                    b.x_max as f32 / upem,
-                    b.x_min as f32 / upem,
-                    adv - b.x_max as f32 / upem
+                    b.x_min / upem,
+                    b.x_max / upem,
+                    b.x_min / upem,
+                    adv - b.x_max / upem
                 );
             }
         }

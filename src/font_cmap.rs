@@ -5,6 +5,7 @@
 //! 没有覆盖范围的说法，Termes 排在中文字体前面就会把这些符号抢走。把这几个码位从
 //! cmap 里拿掉，预览与 PDF 的取字就一致了。
 
+use skrifa::{FontRef, MetadataProvider};
 use std::collections::BTreeMap;
 
 /// Typst `covers: "latin-in-cjk"` 让给中文字体的码位（typst-library
@@ -26,20 +27,14 @@ pub fn is_shared_with_cjk(ch: char) -> bool {
 /// 只保留 `keep` 认可的码位，返回改写后的字体文件。cmap 换成单个 (3,10) format 12
 /// 子表，其余表逐字节照抄。字体集合（TTC）与解析不了的文件返回 `None`。
 pub fn restrict(data: &[u8], keep: impl Fn(char) -> bool) -> Option<Vec<u8>> {
-    let face = ttf_parser::Face::parse(data, 0).ok()?;
+    let font = FontRef::new(data).ok()?;
     let mut map: BTreeMap<u32, u16> = BTreeMap::new();
-    for subtable in face.tables().cmap?.subtables {
-        if !subtable.is_unicode() {
-            continue;
+    for (cp, glyph) in font.charmap().mappings() {
+        if let Some(ch) = char::from_u32(cp)
+            && keep(ch)
+        {
+            map.entry(cp).or_insert(glyph.to_u32() as u16);
         }
-        subtable.codepoints(|cp| {
-            if let Some(ch) = char::from_u32(cp)
-                && keep(ch)
-                && let Some(glyph) = subtable.glyph_index(cp)
-            {
-                map.entry(cp).or_insert(glyph.0);
-            }
-        });
     }
     let cmap = format12_cmap(&map);
     rebuild(data, |tag, body| {
@@ -54,7 +49,7 @@ pub fn restrict(data: &[u8], keep: impl Fn(char) -> bool) -> Option<Vec<u8>> {
 /// 去掉 `drop` 里列出的表，其余逐字节照抄。代码字体用它摘掉 GSUB：egui 会照 GSUB
 /// 排编程连字，`-->` 就成了一支箭头。字体集合（TTC）与解析不了的文件返回 `None`。
 pub fn without_tables(data: &[u8], drop: &[[u8; 4]]) -> Option<Vec<u8>> {
-    ttf_parser::Face::parse(data, 0).ok()?;
+    FontRef::new(data).ok()?;
     rebuild(data, |tag, body| {
         (!drop.contains(tag)).then(|| body.to_vec())
     })
@@ -178,6 +173,7 @@ fn assemble(version: u32, tables: &mut [([u8; 4], Vec<u8>)]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use skrifa::raw::TableProvider;
 
     #[test]
     fn termes_gives_shared_punctuation_back_to_cjk() {
@@ -187,20 +183,39 @@ mod tests {
         let Ok(data) = std::fs::read(dir.join("texgyretermes-regular.otf")) else {
             return;
         };
-        let original = ttf_parser::Face::parse(&data, 0).expect("Termes 应能解析");
+        let original = FontRef::new(&data).expect("Termes 应能解析");
         let restricted = restrict(&data, |ch| !is_shared_with_cjk(ch)).expect("应能改写 cmap");
-        let face = ttf_parser::Face::parse(&restricted, 0).expect("改写后的字体应能解析");
+        let face = FontRef::new(&restricted).expect("改写后的字体应能解析");
         for ch in "“”‘’—–…·".chars() {
-            assert!(original.glyph_index(ch).is_some(), "Termes 本来有 {ch}");
-            assert!(face.glyph_index(ch).is_none(), "{ch} 应让给中文字体");
+            assert!(original.charmap().map(ch).is_some(), "Termes 本来有 {ch}");
+            assert!(face.charmap().map(ch).is_none(), "{ch} 应让给中文字体");
         }
         for ch in "Az09%é(".chars() {
-            assert_eq!(face.glyph_index(ch), original.glyph_index(ch), "{ch}");
+            assert_eq!(face.charmap().map(ch), original.charmap().map(ch), "{ch}");
         }
-        assert_eq!(face.units_per_em(), original.units_per_em());
-        assert_eq!(face.number_of_glyphs(), original.number_of_glyphs());
-        let a = original.glyph_index('A').unwrap();
-        assert_eq!(face.glyph_hor_advance(a), original.glyph_hor_advance(a));
+        let original_metrics = original.metrics(
+            skrifa::instance::Size::unscaled(),
+            skrifa::instance::LocationRef::default(),
+        );
+        let face_metrics = face.metrics(
+            skrifa::instance::Size::unscaled(),
+            skrifa::instance::LocationRef::default(),
+        );
+        assert_eq!(face_metrics.units_per_em, original_metrics.units_per_em);
+        assert_eq!(face_metrics.glyph_count, original_metrics.glyph_count);
+        let a = original.charmap().map('A').unwrap();
+        let original_glyphs = original.glyph_metrics(
+            skrifa::instance::Size::unscaled(),
+            skrifa::instance::LocationRef::default(),
+        );
+        let face_glyphs = face.glyph_metrics(
+            skrifa::instance::Size::unscaled(),
+            skrifa::instance::LocationRef::default(),
+        );
+        assert_eq!(
+            face_glyphs.advance_width(a),
+            original_glyphs.advance_width(a)
+        );
     }
 
     #[test]
@@ -211,13 +226,13 @@ mod tests {
         let Ok(data) = std::fs::read(dir.join("JetBrainsMono-Regular.ttf")) else {
             return;
         };
-        let original = ttf_parser::Face::parse(&data, 0).expect("JetBrains Mono 应能解析");
-        assert!(original.tables().gsub.is_some(), "原字体带连字表");
+        let original = FontRef::new(&data).expect("JetBrains Mono 应能解析");
+        assert!(original.gsub().is_ok(), "原字体带连字表");
         let stripped = without_tables(&data, &[*b"GSUB"]).expect("应能去掉 GSUB");
-        let face = ttf_parser::Face::parse(&stripped, 0).expect("改写后的字体应能解析");
-        assert!(face.tables().gsub.is_none());
+        let face = FontRef::new(&stripped).expect("改写后的字体应能解析");
+        assert!(face.gsub().is_err());
         for ch in "<!-->[]".chars() {
-            assert_eq!(face.glyph_index(ch), original.glyph_index(ch), "{ch}");
+            assert_eq!(face.charmap().map(ch), original.charmap().map(ch), "{ch}");
         }
     }
 }

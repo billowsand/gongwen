@@ -8,6 +8,10 @@
 //! 按文件加载时必须额外指定字面序号，因此直接排除，不让用户选到含糊的字体。
 
 use crate::models::{FontChoice, FontConfig, FontRole};
+use skrifa::attribute::{Attributes, Style};
+use skrifa::raw::TableProvider;
+use skrifa::string::StringId;
+use skrifa::{FontRef, MetadataProvider};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -16,10 +20,6 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &["ttf", "otf"];
 
 /// 目录递归深度上限。Linux 的字体目录按厂商分层，Windows 则是平铺的。
 const MAX_DEPTH: usize = 4;
-
-/// Windows `name` 表的语言 ID：用来在多语言字体名里挑出想要的那条。
-const LANGUAGE_SIMPLIFIED_CHINESE: u16 = 0x0804;
-const LANGUAGE_ENGLISH_US: u16 = 0x0409;
 
 /// 一个可供选择的本机字体。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,20 +141,17 @@ fn collect_dir(dir: &Path, depth: usize, found: &mut BTreeMap<String, (bool, Sys
 /// 解析字体，返回字体信息与“是不是常规字面”。同一家族有多个文件时靠后者
 /// 挑出适合正文的那个。字体文件很大，解析只做这一遍。
 fn parse_font(data: &[u8], path: &Path) -> Option<(SystemFont, bool)> {
-    let face = ttf_parser::Face::parse(data, 0).ok()?;
-    let names: Vec<ttf_parser::name::Name<'_>> = face.names().into_iter().collect();
-    let family = pick_name(
-        &names,
-        ttf_parser::name::name_id::FAMILY,
-        LANGUAGE_ENGLISH_US,
-    )?;
-    let display = pick_name(
-        &names,
-        ttf_parser::name::name_id::FAMILY,
-        LANGUAGE_SIMPLIFIED_CHINESE,
-    )
-    .unwrap_or_else(|| family.clone());
-    let regular = face.is_regular() && !face.is_italic() && !face.is_oblique();
+    let font = FontRef::new(data).ok()?;
+    let family = pick_name(&font, StringId::FAMILY_NAME, |language| language == "en-US")?;
+    let display = pick_name(&font, StringId::FAMILY_NAME, is_simplified_chinese)
+        .unwrap_or_else(|| family.clone());
+    let attributes = Attributes::new(&font);
+    let italic_angle = font
+        .post()
+        .ok()
+        .map(|post| post.italic_angle().to_f64())
+        .unwrap_or(0.0);
+    let regular = attributes.style == Style::Normal && italic_angle == 0.0;
     Some((
         SystemFont {
             family,
@@ -165,18 +162,35 @@ fn parse_font(data: &[u8], path: &Path) -> Option<(SystemFont, bool)> {
     ))
 }
 
+fn is_simplified_chinese(language: &str) -> bool {
+    language == "zh-Hans"
+        || language.starts_with("zh-Hans-")
+        || language == "zh-CN"
+        || language == "zh-SG"
+}
+
 /// 取指定名称项：先按偏好语言找，找不到就退回任意一条可解码的同名项。
-fn pick_name(names: &[ttf_parser::name::Name<'_>], name_id: u16, language: u16) -> Option<String> {
-    let matching = |wanted: Option<u16>| {
-        names
-            .iter()
-            .filter(|name| name.name_id == name_id)
-            .filter(|name| wanted.is_none_or(|language| name.language_id == language))
-            .find_map(|name| name.to_string())
-    };
-    let value = matching(Some(language)).or_else(|| matching(None))?;
-    let trimmed = value.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+fn pick_name(
+    font: &FontRef<'_>,
+    name_id: StringId,
+    preferred: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let mut fallback = None;
+    for name in font.localized_strings(name_id) {
+        let matched = name.language().is_some_and(&preferred);
+        let text = name.to_string();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matched {
+            return Some(trimmed.to_string());
+        }
+        if fallback.is_none() {
+            fallback = Some(trimmed.to_string());
+        }
+    }
+    fallback
 }
 
 /// 各平台的字体安装目录，含用户级目录（Windows 10 起支持免管理员装字体）。
@@ -303,10 +317,10 @@ mod tests {
         let rare = "喆赟昇堃玥頔飏犇翀";
         let fallback =
             std::fs::read(dir.join(FontRole::Fallback.bundled_file())).expect("兜底字体应可读");
-        let fallback = ttf_parser::Face::parse(&fallback, 0).expect("兜底字体应能解析");
+        let fallback = FontRef::new(&fallback).expect("兜底字体应能解析");
         for ch in rare.chars() {
             assert!(
-                fallback.glyph_index(ch).is_some(),
+                fallback.charmap().map(ch).is_some(),
                 "内置兜底字体排不出「{ch}」"
             );
         }

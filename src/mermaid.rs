@@ -21,6 +21,7 @@ use merman::render::{
 use merman_render::text::{TextMetrics, TextStyle, WrapMode};
 use resvg::{tiny_skia, usvg};
 use sha2::{Digest, Sha256};
+use skrifa::MetadataProvider;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -259,13 +260,22 @@ impl FontMeasurer {
         let ems = |line: &str| -> f64 {
             face.and_then(|id| {
                 fonts.with_face_data(id, |data, index| {
-                    let face = ttf_parser::Face::parse(data, index).ok()?;
-                    let unit = f64::from(face.units_per_em());
+                    let font = skrifa::FontRef::from_index(data, index).ok()?;
+                    let metrics = font.metrics(
+                        skrifa::instance::Size::unscaled(),
+                        skrifa::instance::LocationRef::default(),
+                    );
+                    let unit = f64::from(metrics.units_per_em);
+                    let glyph_metrics = font.glyph_metrics(
+                        skrifa::instance::Size::unscaled(),
+                        skrifa::instance::LocationRef::default(),
+                    );
                     Some(
                         line.chars()
                             .map(|ch| {
-                                face.glyph_index(ch)
-                                    .and_then(|glyph| face.glyph_hor_advance(glyph))
+                                font.charmap()
+                                    .map(ch)
+                                    .and_then(|glyph| glyph_metrics.advance_width(glyph))
                                     .map_or(fallback(ch), |advance| f64::from(advance) / unit)
                             })
                             .sum::<f64>(),

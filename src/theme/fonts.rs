@@ -5,6 +5,8 @@
 
 use crate::models::{EditorFontFace, FontConfig, FontRole};
 use eframe::egui;
+use skrifa::instance::{LocationRef, Size};
+use skrifa::{FontRef, MetadataProvider};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -202,16 +204,16 @@ pub(crate) fn platform_ui_font_candidates() -> Vec<UiFontCandidate> {
 #[cfg(target_os = "macos")]
 pub(crate) fn simplified_face(path: &Path) -> Option<UiFontCandidate> {
     let data = std::fs::read(path).ok()?;
-    let count = ttf_parser::fonts_in_collection(&data).unwrap_or(1);
+    let count = FontRef::fonts(&data).count().max(1) as u32;
     let mut fallback = None;
     for index in 0..count {
-        let Ok(face) = ttf_parser::Face::parse(&data, index) else {
+        let Ok(font) = FontRef::from_index(&data, index) else {
             continue;
         };
-        if face.glyph_index('国').is_some() {
+        if font.charmap().map('国').is_some() {
             return Some(UiFontCandidate::new(path, index));
         }
-        if fallback.is_none() && face.glyph_index('中').is_some() {
+        if fallback.is_none() && font.charmap().map('中').is_some() {
             fallback = Some(index);
         }
     }
@@ -244,10 +246,10 @@ pub(crate) fn load_system_ui_font(fonts: &mut egui::FontDefinitions, key: &str) 
         let Ok(data) = std::fs::read(&candidate.path) else {
             continue;
         };
-        let Ok(face) = ttf_parser::Face::parse(&data, candidate.index) else {
+        let Ok(font) = FontRef::from_index(&data, candidate.index) else {
             continue;
         };
-        if face.glyph_index('中').is_none() {
+        if font.charmap().map('中').is_none() {
             continue;
         }
         let mut font_data = egui::FontData::from_owned(data);
@@ -270,14 +272,15 @@ pub(crate) fn center_line_gap(font_data: &mut egui::FontData) {
 }
 
 /// 半个 line gap 占字号的比例，即 `FontTweak::y_offset_factor` 该取的值。
-/// ttf_parser 与 egui 所用的 skrifa 一样：OS/2 置了 USE_TYPO_METRICS 才用 typo
+/// 度量走 skrifa，与 egui 内部用的同一套：OS/2 置了 USE_TYPO_METRICS 才用 typo
 /// 度量，否则用 hhea，两边读到的 line gap 是同一个数。
 pub(crate) fn line_gap_offset_factor(data: &[u8], index: u32) -> f32 {
-    let Ok(face) = ttf_parser::Face::parse(data, index) else {
+    let Ok(font) = FontRef::from_index(data, index) else {
         return 0.0;
     };
-    let gap = f32::from(face.line_gap().max(0));
-    gap / 2.0 / f32::from(face.units_per_em())
+    let metrics = font.metrics(Size::unscaled(), LocationRef::default());
+    let gap = metrics.leading.max(0.0);
+    gap / 2.0 / f32::from(metrics.units_per_em)
 }
 
 /// 给已经装进 `font_data` 的用户所选字体补上 `center_line_gap`。

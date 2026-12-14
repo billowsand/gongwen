@@ -472,48 +472,89 @@ fn hatched_number(ctx: &egui::Context, number: &str) -> Option<(egui::TextureHan
     if let Some(hit) = ctx.data(|d| d.get_temp::<(egui::TextureHandle, f32)>(key)) {
         return Some(hit);
     }
-    struct Outline(String);
-    impl ttf_parser::OutlineBuilder for Outline {
-        fn move_to(&mut self, x: f32, y: f32) {
-            let _ = write!(self.0, "M{x},{y}");
+    use skrifa::MetadataProvider;
+    use skrifa::instance::{LocationRef, Size};
+    use skrifa::outline::{DrawSettings, OutlinePen};
+
+    struct Outline {
+        path: String,
+        min_y: f32,
+        max_y: f32,
+        has_points: bool,
+    }
+    impl Outline {
+        fn new() -> Self {
+            Self {
+                path: String::new(),
+                min_y: f32::INFINITY,
+                max_y: f32::NEG_INFINITY,
+                has_points: false,
+            }
         }
-        fn line_to(&mut self, x: f32, y: f32) {
-            let _ = write!(self.0, "L{x},{y}");
-        }
-        fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
-            let _ = write!(self.0, "Q{x1},{y1} {x},{y}");
-        }
-        fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
-            let _ = write!(self.0, "C{x1},{y1} {x2},{y2} {x},{y}");
-        }
-        fn close(&mut self) {
-            self.0.push('Z');
+        fn point(&mut self, _x: f32, y: f32) {
+            self.has_points = true;
+            self.min_y = self.min_y.min(y);
+            self.max_y = self.max_y.max(y);
         }
     }
-    let face = ttf_parser::Face::parse(FONT.as_ref()?, 0).ok()?;
+    impl OutlinePen for Outline {
+        fn move_to(&mut self, x: f32, y: f32) {
+            self.point(x, y);
+            let _ = write!(self.path, "M{x},{y}");
+        }
+        fn line_to(&mut self, x: f32, y: f32) {
+            self.point(x, y);
+            let _ = write!(self.path, "L{x},{y}");
+        }
+        fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+            self.point(x1, y1);
+            self.point(x, y);
+            let _ = write!(self.path, "Q{x1},{y1} {x},{y}");
+        }
+        fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+            self.point(x1, y1);
+            self.point(x2, y2);
+            self.point(x, y);
+            let _ = write!(self.path, "C{x1},{y1} {x2},{y2} {x},{y}");
+        }
+        fn close(&mut self) {
+            self.path.push('Z');
+        }
+    }
+    let font = skrifa::FontRef::new(FONT.as_ref()?).ok()?;
+    let size = Size::unscaled();
+    let location = LocationRef::default();
+    let glyph_metrics = font.glyph_metrics(size, location);
+    let outlines = font.outline_glyphs();
     let mut paths = String::new();
     let mut advance = 0.0_f32;
-    let mut top = 0_i16;
-    let mut bottom = 0_i16;
+    let mut top = 0.0_f32;
+    let mut bottom = 0.0_f32;
     for ch in number.chars() {
-        let glyph = face.glyph_index(ch)?;
-        let mut outline = Outline(String::new());
-        let bounds = face.outline_glyph(glyph, &mut outline)?;
-        top = top.max(bounds.y_max);
-        bottom = bottom.min(bounds.y_min);
+        let glyph = font.charmap().map(ch)?;
+        let outline_glyph = outlines.get(glyph)?;
+        let mut outline = Outline::new();
+        outline_glyph
+            .draw(DrawSettings::unhinted(size, location), &mut outline)
+            .ok()?;
+        if !outline.has_points {
+            return None;
+        }
+        top = top.max(outline.max_y);
+        bottom = bottom.min(outline.min_y);
         let _ = write!(
             paths,
             "<path transform=\"translate({advance},0)\" d=\"{}\"/>",
-            outline.0
+            outline.path
         );
-        advance += f32::from(face.glyph_hor_advance(glyph)?);
+        advance += glyph_metrics.advance_width(glyph)?;
     }
-    let height = f32::from(top - bottom) + 12.0;
+    let height = (top - bottom) + 12.0;
     let width = advance + 12.0;
     let rgb = format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b());
     let svg = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}"><defs><pattern id="h" width="70" height="70" patternUnits="userSpaceOnUse"><path d="M0,70 L70,0" fill="none" stroke="{rgb}" stroke-width="3"/></pattern></defs><g transform="translate(6,{}) scale(1,-1)" fill="url(#h)" stroke="{rgb}" stroke-width="5">{paths}</g></svg>"##,
-        f32::from(top) + 6.0
+        top + 6.0
     );
     let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &Default::default()).ok()?;
     let scale = 500.0 / height;

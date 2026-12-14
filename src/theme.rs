@@ -679,11 +679,12 @@ mod tests {
                 .font_data
                 .get(last)
                 .unwrap_or_else(|| panic!("{family} 末尾的 {last} 没有字体数据"));
-            let face = ttf_parser::Face::parse(data.font.as_ref().as_ref(), data.index)
+            use skrifa::MetadataProvider;
+            let font = skrifa::FontRef::from_index(data.font.as_ref().as_ref(), data.index)
                 .unwrap_or_else(|_| panic!("{last} 解析不出字体"));
             for ch in "喆赟堃昇".chars() {
                 assert!(
-                    face.glyph_index(ch).is_some(),
+                    font.charmap().map(ch).is_some(),
                     "{family} 末尾的 {last} 排不出「{ch}」，兜底字体没挂上"
                 );
             }
