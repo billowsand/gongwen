@@ -658,6 +658,27 @@ impl GongwenApp {
         self.try_persist();
     }
 
+    /// 配置已经整份写盘：设置页与 AI 管理页都不再算“有未保存改动”。
+    /// 基线一并作废，下一帧按新配置重取，避免拿旧基线比出新脏标。
+    pub(crate) fn note_config_persisted(&mut self) {
+        self.settings_dirty = false;
+        self.settings_baseline = None;
+        #[cfg(feature = "ai-workbench")]
+        {
+            self.ai_dirty = false;
+            self.ai_baseline = None;
+        }
+    }
+
+    /// 保存整份配置；成功后同步清掉设置页与 AI 管理页的脏标。
+    /// 主题、纸面、图表样式、缩放这些“点了立即生效并保存”的入口也走这里，
+    /// 否则整份配置已落盘、底部还挂着“有未保存改动”。
+    pub(crate) fn save_config(&mut self) -> anyhow::Result<()> {
+        storage::save(&self.config)?;
+        self.note_config_persisted();
+        Ok(())
+    }
+
     pub(super) fn try_persist(&mut self) -> bool {
         // 设置页可在没有任何稿件标签时打开（关掉全部 Doc 标签后 docs 为空），
         // 此时不能索引 docs[active_doc]，否则越界 panic 直接退出进程。
@@ -672,7 +693,7 @@ impl GongwenApp {
         if !self.vault_locked {
             self.config.environment.enabled = false;
         }
-        match storage::save(&self.config) {
+        match self.save_config() {
             Ok(()) => {
                 self.status = "配置已保存到本机。".into();
                 true
@@ -924,7 +945,7 @@ impl GongwenApp {
                     crate::models::EDITOR_FONT_SIZE_MIN,
                     crate::models::EDITOR_FONT_SIZE_MAX,
                 );
-                if let Err(error) = storage::save(&self.config) {
+                if let Err(error) = self.save_config() {
                     self.status = format!("字号已在本次生效，但配置保存失败：{error:#}");
                 }
             }

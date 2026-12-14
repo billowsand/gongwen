@@ -36,7 +36,7 @@ impl RerankMode {
 
 /// rerank 模型接入。rerank 不是 OpenAI 标准接口，各家（Jina / Cohere / TEI）的
 /// 路径与响应字段不一，故路径与响应取值键做成可配，默认取 Jina/Cohere 风格。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(PartialEq, Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RerankConfig {
     /// 重排方式。默认 `api`，保持既有配置的行为不变。
@@ -81,7 +81,7 @@ impl Default for RerankConfig {
 }
 
 /// 知识库检索增强（RAG）总配置。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RagConfig {
     /// 全局开关；起草页开关在此基础上临时覆盖。

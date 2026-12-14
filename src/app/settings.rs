@@ -30,8 +30,9 @@ pub(super) const MENU_PANEL_MARGIN: i8 = 6;
 /// 右栏正文的最大宽度。设置项都是「标签 + 控件」的窄表单，铺满超宽屏只会让
 /// 标签和控件隔着半个屏幕，反而更难读。
 pub(super) const DETAIL_MAX_WIDTH: f32 = 760.0;
-/// 底部操作条的高度。两栏先把这块高度让出来，「保存设置」才不会被内容顶出视区。
-/// 操作条紧接在两栏之后画，这里多留的高度落在按钮下方，把它和状态栏隔开。
+/// 底部操作条的高度。操作条只在有未保存改动时出现；出现时两栏先把这块高度让出来，
+/// 「保存设置」才不会被内容顶出视区。操作条紧接在两栏之后画，这里多留的高度落在
+/// 按钮下方，把它和状态栏隔开。
 pub(super) const FOOTER_HEIGHT: f32 = 62.0;
 #[derive(Clone, Default)]
 struct TransmitTasksEditor {
@@ -330,7 +331,7 @@ pub(super) fn settings_menu_item(
         .image_tint_follows_text_color(true)
         .selected(selected)
         .frame_when_inactive(selected)
-        .corner_radius(egui::CornerRadius::same(7))
+        .corner_radius(theme::chrome_radius(7))
         .min_size(egui::vec2(width, 30.0)),
     )
 }
@@ -516,7 +517,7 @@ impl GongwenApp {
             }
             _ => format!("界面主题已切换为「{}」。", theme::by_name(name).label),
         };
-        if let Err(error) = storage::save(&self.config) {
+        if let Err(error) = self.save_config() {
             self.status = format!("界面主题已在本次生效，但配置保存失败：{error:#}");
         }
     }
@@ -549,7 +550,7 @@ impl GongwenApp {
                 theme::by_name(self.config.theme).label
             )
         };
-        if let Err(error) = storage::save(&self.config) {
+        if let Err(error) = self.save_config() {
             self.status = format!("界面明暗设置已在本次生效，但配置保存失败：{error:#}");
         }
     }
@@ -598,7 +599,7 @@ impl GongwenApp {
         self.config.paper = mode;
         theme::set_current_paper(mode);
         self.status = format!("公文纸面已切换为「{}」。", mode.label());
-        if let Err(error) = storage::save(&self.config) {
+        if let Err(error) = self.save_config() {
             self.status = format!("纸面显示已在本次生效，但配置保存失败：{error:#}");
         }
     }
@@ -609,7 +610,7 @@ impl GongwenApp {
         self.config.diagram_theme = diagram_theme;
         crate::mermaid::set_theme(diagram_theme);
         self.status = format!("图表样式已切换为「{}」。", diagram_theme.label());
-        if let Err(error) = storage::save(&self.config) {
+        if let Err(error) = self.save_config() {
             self.status = format!("图表样式已在本次生效，但配置保存失败：{error:#}");
         }
     }
@@ -628,7 +629,7 @@ impl GongwenApp {
         ctx.set_zoom_factor(scale);
         ctx.request_repaint();
         self.status = format!("界面缩放已调整为 {:.0}%。", scale * 100.0);
-        if let Err(error) = storage::save(&self.config) {
+        if let Err(error) = self.save_config() {
             self.status = format!("界面缩放已在本次生效，但配置保存失败：{error:#}");
         }
     }
@@ -643,13 +644,18 @@ impl GongwenApp {
         if ui.is_rect_visible(rect) {
             let painter = ui.painter_at(rect);
             // 卡片底恒为白纸：配色是给纸面用的，不随界面明暗变。
-            painter.rect_filled(rect, 10.0, egui::Color32::WHITE);
+            painter.rect_filled(rect, theme::chrome_radius(10), egui::Color32::WHITE);
             let stroke = if selected {
                 egui::Stroke::new(2.0, theme::accent())
             } else {
                 egui::Stroke::new(1.0, theme::border_strong())
             };
-            painter.rect_stroke(rect, 10.0, stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                rect,
+                theme::chrome_radius(10),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
             let color = |hex: &str| egui::Color32::from_hex(hex).unwrap_or(egui::Color32::GRAY);
             let sketch = rect
                 .shrink2(egui::vec2(12.0, 10.0))
@@ -728,75 +734,6 @@ impl GongwenApp {
         response.on_hover_text(diagram_theme.hint())
     }
 
-    /// 画一张主题预览卡；返回值为卡片的点击响应。
-    fn theme_card(&self, ui: &mut egui::Ui, name: ThemeName) -> egui::Response {
-        let palette = theme::by_name(name);
-        // 「当前」认屏幕上真正生效的那一套：跟随系统时它可能与配置里的手动主题不同。
-        let selected = name == self.applied_theme;
-        let (rect, response) =
-            ui.allocate_exact_size(egui::vec2(168.0, 76.0), egui::Sense::click());
-        if ui.is_rect_visible(rect) {
-            let painter = ui.painter_at(rect);
-            // 卡片底与描边：选中时用强调色加粗描边。
-            painter.rect_filled(rect, 10.0, palette.surface);
-            let stroke = if selected {
-                egui::Stroke::new(2.0, palette.accent)
-            } else {
-                egui::Stroke::new(1.0, palette.border_strong)
-            };
-            painter.rect_stroke(rect, 10.0, stroke, egui::StrokeKind::Inside);
-
-            // 色板行：画布底、沉底、强调淡底、强调色四枚色块。
-            let swatch = 16.0;
-            let gap = 6.0;
-            let start = egui::pos2(rect.left() + 12.0, rect.top() + 12.0);
-            for (index, color) in [
-                palette.canvas,
-                palette.surface_sunk,
-                palette.accent_soft,
-                palette.accent,
-            ]
-            .iter()
-            .enumerate()
-            {
-                let min = start + egui::vec2(index as f32 * (swatch + gap), 0.0);
-                let max = min + egui::vec2(swatch, swatch);
-                painter.rect_filled(egui::Rect::from_min_max(min, max), 4.0, *color);
-            }
-
-            // 主题名与选中标记。卡片自带配色，文字一律用该主题自己的前景色。
-            painter.text(
-                egui::pos2(rect.left() + 12.0, rect.top() + 42.0),
-                egui::Align2::LEFT_TOP,
-                palette.label,
-                egui::FontId::proportional(14.0),
-                palette.text,
-            );
-            // 「跟随 Omarchy」多一行，写 Omarchy 那边当前用的主题名。
-            if name == ThemeName::Omarchy
-                && let Some(omarchy) = theme::omarchy::theme_name()
-            {
-                painter.text(
-                    egui::pos2(rect.left() + 12.0, rect.top() + 59.0),
-                    egui::Align2::LEFT_TOP,
-                    omarchy,
-                    egui::FontId::proportional(11.0),
-                    palette.text_muted,
-                );
-            }
-            if selected {
-                painter.text(
-                    egui::pos2(rect.right() - 12.0, rect.top() + 10.0),
-                    egui::Align2::RIGHT_TOP,
-                    "✓ 当前",
-                    egui::FontId::proportional(12.0),
-                    palette.accent,
-                );
-            }
-        }
-        response
-    }
-
     /// 界面缩放与主题：缩放按预设档位点选；配色默认跟随系统明暗，也可手动
     /// 点选。两者都立即生效并保存。公文纸面单独一项，且只作用于屏幕——导出
     /// 永远是白纸黑字红头。
@@ -838,85 +775,14 @@ impl GongwenApp {
             ui.weak("高分屏上字太小或窗口装不下两栏时，先调这里。");
         });
 
-        sub_heading(
-            ui,
-            "配色预设",
-            Some(
-                "默认跟随系统明暗：浅色系统用月白，深色系统用北欧。\
-                 点选任一配色即改为手动选择，立即生效并保存。",
-            ),
+        sub_heading(ui, "界面主题", None);
+        ui.label(
+            egui::RichText::new(
+                "配色预设与「明暗跟随系统」在窗口右上角的换肤按钮里切换，点选立即生效并保存。",
+            )
+            .size(theme::font_sizes::SMALL)
+            .color(theme::text_muted()),
         );
-
-        let mut pending_follow = None;
-        ui.horizontal(|ui| {
-            let mut follow = self.config.theme_follows_system;
-            if ui
-                .checkbox(&mut follow, "明暗跟随系统")
-                .on_hover_text(
-                    "开着时界面配色随桌面深浅模式自动切换；点下面的配色卡片会改为手动选择",
-                )
-                .changed()
-            {
-                pending_follow = Some(follow);
-            }
-            ui.weak(match ui.ctx().system_theme() {
-                Some(egui::Theme::Dark) => "当前系统：深色",
-                Some(_) => "当前系统：浅色",
-                None => "系统未报告明暗，按浅色处理",
-            });
-        });
-        if let Some(follow) = pending_follow {
-            self.apply_theme_follow_system(ui.ctx(), follow);
-        }
-
-        let mut pending = None;
-        let preset_group = |dark: bool| -> Vec<ThemeName> {
-            ThemeName::ALL
-                .into_iter()
-                .filter(|name| theme::by_name(*name).dark == dark)
-                .collect()
-        };
-        let omarchy_group: Vec<ThemeName> = theme::omarchy::available()
-            .then_some(ThemeName::Omarchy)
-            .into_iter()
-            .collect();
-        for (title, names) in [
-            ("浅色", preset_group(false)),
-            ("深色", preset_group(true)),
-            ("Omarchy 桌面", omarchy_group),
-        ] {
-            if names.is_empty() {
-                continue;
-            }
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(title)
-                    .size(theme::font_sizes::SMALL)
-                    .color(theme::text_muted()),
-            );
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                for name in names {
-                    let card = self.theme_card(ui, name);
-                    let card = if name == ThemeName::Omarchy {
-                        card.on_hover_text(
-                            "按 Omarchy 当前主题的配色与明暗换算界面颜色。                             Omarchy 换了主题后，再点一下这张卡片即可跟上。",
-                        )
-                    } else {
-                        card
-                    };
-                    // 「跟随 Omarchy」已选中时再点也要重读，其余主题点当前项不动。
-                    if card.clicked()
-                        && (self.applied_theme != name || name == ThemeName::Omarchy)
-                    {
-                        pending = Some(name);
-                    }
-                }
-            });
-        }
-        if let Some(name) = pending {
-            self.apply_theme(ui.ctx(), name);
-        }
 
         sub_heading(
             ui,
@@ -1298,13 +1164,33 @@ impl GongwenApp {
     }
 
     /// 设置页：左侧分区主菜单 + 右侧当前分区内容的平板式两栏布局，
-    /// 底部一条常驻操作条。
+    /// 底部一条只在有未保存改动时才出现的操作条。
     ///
     /// 两栏的高度先扣掉操作条再分配，是因为**两个滚动区会把父容器吃光**：
     /// 右栏内容一长，`ScrollArea` 就把可用高度全占了，「保存设置」被顶到视区
-    /// 之外，改完设置反而找不到保存的地方。
+    /// 之外，改完设置反而找不到保存的地方。操作条不出现时这块高度还给内容区。
     pub(crate) fn settings_ui(&mut self, ui: &mut egui::Ui) {
-        let body_height = (ui.available_height() - FOOTER_HEIGHT).max(240.0);
+        // 离开设置页期间，别的入口（顶栏视图偏好、打印偏好、字号快捷键等）也可能把
+        // 整份配置写盘；写盘代次变了就说明脏标已过期，不必等用户再点一次保存。
+        if self.settings_dirty && storage::save_generation() != self.settings_baseline_generation {
+            self.note_config_persisted();
+        }
+        let show_footer = self.settings_dirty;
+        let body_height =
+            (ui.available_height() - if show_footer { FOOTER_HEIGHT } else { 0.0 }).max(240.0);
+        // 只在还没脏时维护基线：设置页自己改动了配置（或环境策略草稿）才算
+        // 「有未保存的改动」，别的页面改配置不该把保存条叫出来。这一帧里已经
+        // 落盘的改动（缩放、纸面、图表样式、字体）也不算。
+        //
+        // 基线只在进页面或配置刚写盘后克隆一次；之后每帧只做比较，不再复制
+        // 整份配置（含词库与提供商清单）。写盘会让保存代次变化，下一帧自动重取。
+        let generation = storage::save_generation();
+        if !self.settings_dirty
+            && (self.settings_baseline.is_none() || self.settings_baseline_generation != generation)
+        {
+            self.settings_baseline = Some((self.config.clone(), self.environment_draft));
+            self.settings_baseline_generation = generation;
+        }
         let body_width = ui.available_width();
         ui.allocate_ui(egui::vec2(body_width, body_height), |ui| {
             ui.horizontal_top(|ui| {
@@ -1324,7 +1210,16 @@ impl GongwenApp {
                 );
             });
         });
-        self.settings_footer_ui(ui);
+        if !self.settings_dirty
+            && storage::save_generation() == generation
+            && let Some((config, environment)) = self.settings_baseline.as_ref()
+            && (self.config != *config || self.environment_draft != *environment)
+        {
+            self.settings_dirty = true;
+        }
+        if show_footer {
+            self.settings_footer_ui(ui);
+        }
     }
 
     /// 左栏主菜单：沉底面板上按组竖排的分区列表，整行可点，选中项常显底色。
@@ -1333,7 +1228,7 @@ impl GongwenApp {
         let mut open_ai_page = false;
         egui::Frame::new()
             .fill(theme::surface_sunk())
-            .corner_radius(egui::CornerRadius::same(10))
+            .corner_radius(theme::chrome_radius(10))
             .inner_margin(egui::Margin::symmetric(MENU_PANEL_MARGIN, 8))
             .show(ui, |ui| {
                 ui.set_width(MENU_WIDTH);
@@ -1390,7 +1285,7 @@ impl GongwenApp {
         let section = self.settings_section;
         theme::card()
             .inner_margin(egui::Margin::symmetric(18, 14))
-            .corner_radius(egui::CornerRadius::same(10))
+            .corner_radius(theme::chrome_radius(10))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt(format!("settings_scroll_{section:?}"))
@@ -1442,7 +1337,7 @@ impl GongwenApp {
             });
     }
 
-    /// 底部常驻操作条：无论在哪个分区，保存都在同一个位置。
+    /// 底部操作条：只在有未保存改动时出现，出现时无论在哪个分区保存都在同一个位置。
     fn settings_footer_ui(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         ui.separator();
@@ -2305,5 +2200,46 @@ mod tests {
             position_of(&after, "输入字体名筛选").is_none(),
             "选完字体弹层要关上"
         );
+    }
+
+    /// 底部的保存条只在有未保存改动时出现：没改动时那 62px 还给内容区。
+    #[test]
+    fn save_bar_shows_up_only_after_an_unsaved_change() {
+        use egui_kittest::kittest::Queryable;
+
+        // 这个用例会真的走到「即时保存」，配置文件写到临时目录，别碰本机配置。
+        let dir = tempfile::tempdir().expect("临时配置目录");
+        crate::storage::set_test_config_dir(Some(dir.path().to_path_buf()));
+        let mut app = crate::app::management_samples::fixture();
+        app.settings_section = SettingsSection::Output;
+        let mut harness = crate::test_support::harness_ui_state(|ui, app| app.settings_ui(ui), app);
+        harness.run();
+        assert!(!harness.state().settings_dirty, "没改动时不该有未保存标记");
+        assert!(
+            harness.query_by_label_contains("保存设置").is_none(),
+            "没改动时不该出现保存条"
+        );
+
+        harness.get_by_label("Markdown 源码模式显示行号").click();
+        harness.run();
+        assert!(
+            harness.state().settings_dirty,
+            "改了要保存才生效的设置后要有未保存标记"
+        );
+        harness.run();
+        assert!(
+            harness.query_by_label_contains("保存设置").is_some(),
+            "有未保存改动时保存条要出现"
+        );
+
+        // 纸面、缩放这类入口点一下就整份配置落盘，保存条要跟着收起。
+        harness.state_mut().apply_paper_mode(PaperMode::Light);
+        harness.run();
+        assert!(!harness.state().settings_dirty, "即时保存后不该再算未保存");
+        assert!(
+            harness.query_by_label_contains("保存设置").is_none(),
+            "即时保存后保存条要收起"
+        );
+        crate::storage::set_test_config_dir(None);
     }
 }

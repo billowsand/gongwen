@@ -62,7 +62,7 @@ impl SecurityLevel {
 /// 密级与保密期限的约束。默认值取自《中华人民共和国保守国家秘密法》第十五条：
 /// 绝密级不超过三十年、机密级不超过二十年、秘密级不超过十年。
 /// 本单位另有更严格或不同口径时，可在“设置”页直接改这三个上限。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SecurityRules {
     pub secret_max_years: u32,

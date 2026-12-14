@@ -4,13 +4,13 @@
 //! `app` 根模块的私有可见性（`GongwenApp` 结构体与根模块常量仍在 app.rs 中）。
 
 use crate::app::{
-    DOC_TAB_CHROME_WIDTH, DOC_TAB_MAX_WIDTH, DOC_TAB_MIN_WIDTH, DOC_TAB_TITLE_CHARS, GongwenApp,
-    NavPage, TAB_HOVER_ANIM, TAB_PRESS_ANIM, TAB_SELECT_ANIM, TabRef, VersionScope,
+    DOC_TAB_CHROME_WIDTH, DOC_TAB_MAX_WIDTH, DOC_TAB_MIN_WIDTH, DOC_TAB_TITLE_CHARS, DraftAction,
+    GongwenApp, NavPage, TAB_HOVER_ANIM, TAB_PRESS_ANIM, TAB_SELECT_ANIM, TabRef, VersionScope,
     truncate_middle,
 };
 use crate::doc_import;
 use crate::draft_page::{PreviewMode, TOOLBAR_CONTROL_HEIGHT};
-use crate::models::{DiagramTheme, ManuscriptStatus, ThemeName};
+use crate::models::{ManuscriptStatus, ThemeName};
 use crate::theme;
 use crate::version;
 use eframe::egui;
@@ -275,9 +275,11 @@ fn tool_button_scope<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R)
             widgets.hovered.bg_fill = egui::Color32::from_white_alpha(18);
             widgets.active.weak_bg_fill = egui::Color32::from_black_alpha(16);
             widgets.active.bg_fill = egui::Color32::from_black_alpha(16);
-            widgets.inactive.corner_radius = egui::CornerRadius::same(5);
-            widgets.hovered.corner_radius = egui::CornerRadius::same(5);
-            widgets.active.corner_radius = egui::CornerRadius::same(5);
+            // 与全局按钮同档（锤子下是 4），不再单独写死 5。
+            let radius = theme::chrome_radius(7);
+            widgets.inactive.corner_radius = radius;
+            widgets.hovered.corner_radius = radius;
+            widgets.active.corner_radius = radius;
         }
         add(ui)
     })
@@ -535,7 +537,8 @@ impl GongwenApp {
             ui.painter().circle_filled(center, 2.5, theme::accent());
         }
         if save.clicked() {
-            self.save_to_manuscript_library_with_ctx(ui.ctx());
+            // 与功能区走同一条动作队列：顶栏只是入口，执行统一在帧末。
+            self.draft_actions.push(DraftAction::SaveToLibrary);
         }
         ui.add_space(2.0);
         let commit_hint = if saved {
@@ -548,7 +551,8 @@ impl GongwenApp {
         if commit.clicked()
             && let Some(id) = manuscript_id
         {
-            self.open_version_commit(VersionScope::Manuscript(id));
+            self.draft_actions
+                .push(DraftAction::OpenVersionCommit(VersionScope::Manuscript(id)));
         }
     }
 
@@ -679,7 +683,7 @@ impl GongwenApp {
         }
     }
 
-    /// 左上角菜单的内容：新建入口、常驻页面、图表样式与设置。
+    /// 左上角菜单的内容：新建入口、常驻页面与设置。
     ///
     /// 入口是顶栏左端的品牌标（见 [`menu_button`]），不再单占「菜单」两个字；
     /// 悬停图标即可看到这组入口的说明。
@@ -717,31 +721,6 @@ impl GongwenApp {
         #[cfg(feature = "ai-workbench")]
         self.nav_menu_item(ui, NavPage::Wiki);
         ui.separator();
-        // 外观主题在顶栏右端的换肤按钮里。图表样式管的是纸面上的图，
-        // 导出也跟着变，留在菜单里挨着设置。
-        egui::containers::menu::SubMenuButton::from_button(
-            theme::menu_item(theme::Icon::GitCommit, "图表样式")
-                .right_text(egui::containers::menu::SubMenuButton::arrow_atom(None)),
-        )
-        .ui(ui, |ui| {
-            compact_menu(ui);
-            for diagram_theme in DiagramTheme::ALL {
-                let selected = diagram_theme == self.config.diagram_theme;
-                if ui
-                    .add(theme::menu_selectable_item(selected, diagram_theme.label()))
-                    .on_hover_text(diagram_theme.hint())
-                    .clicked()
-                    && !selected
-                {
-                    self.apply_diagram_theme(diagram_theme);
-                    ui.close();
-                }
-                // 「按文种自动」与四套具体配色分开两段。
-                if diagram_theme == DiagramTheme::Auto {
-                    ui.separator();
-                }
-            }
-        });
         self.nav_menu_item(ui, NavPage::Settings);
         if self.vault_locked
             && ui
@@ -1104,7 +1083,7 @@ impl GongwenApp {
         let new_tab = tool_button_scope(ui, |ui| {
             let mut button = tool_button(theme::Icon::Plus);
             if theme::smartisan::active() {
-                button = button.frame_when_inactive(false).corner_radius(14);
+                button = button.frame_when_inactive(false);
                 ui.visuals_mut().override_text_color = Some(theme::smartisan::chrome_ink());
                 ui.visuals_mut().widgets.hovered.bg_stroke = egui::Stroke::NONE;
                 ui.visuals_mut().widgets.active.bg_stroke = egui::Stroke::NONE;

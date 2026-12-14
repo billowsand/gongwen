@@ -1,7 +1,7 @@
 //! AI 管理页：AI 相关的设置都收在这里——模型服务商管理、模型服务（按功能选模型）、
 //! 技能、数据接口与风格。
 //!
-//! 布局与设置页相同：左侧分区菜单、右侧当前分区、底部常驻保存条。表单行、
+//! 布局与设置页相同：左侧分区菜单、右侧当前分区、底部保存条（只在有未保存改动时出现）。表单行、
 //! 小标题、菜单项这些画法直接复用 `app::settings` 的，两页看起来是一套东西。
 //! 网络代理是全局的（写作、复核、知识库都走它），留在设置页。
 //!
@@ -159,9 +159,28 @@ fn section_header_ui(ui: &mut egui::Ui, section: AiSection) {
 
 impl GongwenApp {
     /// AI 管理页：左侧分区菜单 + 右侧当前分区 + 底部保存条，与设置页同一套布局。
+    /// 保存条只在有未保存改动时出现。
     pub(crate) fn ai_manage_ui(&mut self, ui: &mut egui::Ui) {
-        let body_height =
-            (ui.available_height() - FOOTER_HEIGHT - ui.spacing().item_spacing.y).max(0.0);
+        // 别处把整份配置写盘后，这里挂着的脏标就过期了（顶栏换肤、纸面等都会整份保存）。
+        if self.ai_dirty && crate::storage::save_generation() != self.ai_baseline_generation {
+            self.note_config_persisted();
+        }
+        // 接口 / 密钥页有自己的草稿状态（`ApisPage::dirty`），保存也走同一条
+        // 保存条，所以它也算「有改动」。
+        let show_footer = self.ai_dirty || self.agent_settings.apis.has_unsaved_changes();
+        let body_height = (ui.available_height()
+            - if show_footer { FOOTER_HEIGHT } else { 0.0 }
+            - ui.spacing().item_spacing.y)
+            .max(0.0);
+        // 与设置页同一套判断：这一帧里 AI 管理页自己改了配置、且还没落盘才算脏。
+        // 基线只在进页面或配置刚写盘后克隆一次，之后每帧只比较。
+        let generation = crate::storage::save_generation();
+        if !self.ai_dirty
+            && (self.ai_baseline.is_none() || self.ai_baseline_generation != generation)
+        {
+            self.ai_baseline = Some(self.config.clone());
+            self.ai_baseline_generation = generation;
+        }
         let body_width = ui.available_width();
         ui.allocate_ui(egui::vec2(body_width, body_height), |ui| {
             ui.horizontal_top(|ui| {
@@ -179,13 +198,22 @@ impl GongwenApp {
                 );
             });
         });
-        self.ai_footer_ui(ui);
+        if !self.ai_dirty
+            && crate::storage::save_generation() == generation
+            && let Some(config) = self.ai_baseline.as_ref()
+            && self.config != *config
+        {
+            self.ai_dirty = true;
+        }
+        if show_footer {
+            self.ai_footer_ui(ui);
+        }
     }
 
     fn ai_menu_ui(&mut self, ui: &mut egui::Ui) {
         egui::Frame::new()
             .fill(theme::surface_sunk())
-            .corner_radius(egui::CornerRadius::same(10))
+            .corner_radius(theme::chrome_radius(10))
             .inner_margin(egui::Margin::symmetric(MENU_PANEL_MARGIN, 8))
             .show(ui, |ui| {
                 ui.set_width(MENU_WIDTH);
@@ -224,7 +252,7 @@ impl GongwenApp {
         };
         theme::card()
             .inner_margin(egui::Margin::symmetric(18, 14))
-            .corner_radius(egui::CornerRadius::same(10))
+            .corner_radius(theme::chrome_radius(10))
             .show(ui, |ui| {
                 if section == AiSection::Skills {
                     ui.set_min_size(ui.available_size());
@@ -341,21 +369,23 @@ impl GongwenApp {
         }
     }
 
-    /// 底部常驻保存条：数据接口没保存的修改一并落盘。
+    /// 底部保存条：有未保存改动时出现；数据接口没保存的修改一并落盘。
+    /// 技能分区也保留「保存」按钮：配置可能在别的分区改过，技能文件另存不冲突。
     fn ai_footer_ui(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(4.0);
-        if self.ai_section == AiSection::Skills {
-            ui.weak("Pi 技能文件在「技能」分区单独校验与保存；切换文件会保留未保存的修改。");
-            return;
-        }
+        let skills = self.ai_section == AiSection::Skills;
         ui.horizontal(|ui| {
             if theme::primary_icon_button(ui, theme::Icon::Save, "保存").clicked() {
                 self.save_ai_manage();
             }
             ui.add_space(8.0);
-            ui.weak("各分区的修改点保存后写入本机配置；技能文件在技能分区里单独保存。");
+            ui.weak(if skills {
+                "Pi 技能文件在「技能」分区单独校验与保存；切换文件会保留未保存的修改。"
+            } else {
+                "各分区的修改点保存后写入本机配置；技能文件在技能分区里单独保存。"
+            });
         });
     }
 

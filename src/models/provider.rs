@@ -340,6 +340,22 @@ pub struct LmStudioConfig {
     pub context_window: u32,
 }
 
+/// 只比较会写进配置的字段。`session_id` 是运行时会话标识（`serde(skip)`），
+/// 不同进程天然不同，不能拿来判断“配置有没有改动”。
+impl PartialEq for LmStudioConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.base_url == other.base_url
+            && self.model == other.model
+            && self.api_key == other.api_key
+            && self.temperature == other.temperature
+            && self.reasoning_effort == other.reasoning_effort
+            && self.reasoning_format == other.reasoning_format
+            && self.max_tokens == other.max_tokens
+            && self.timeout_seconds == other.timeout_seconds
+            && self.context_window == other.context_window
+    }
+}
+
 impl Default for LmStudioConfig {
     fn default() -> Self {
         Self {
@@ -473,7 +489,7 @@ impl ReviseModelConfig {
 }
 
 /// 知识库 embedding 模型接入（OpenAI 兼容 /v1/embeddings）。与 chat 模型相互独立。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(PartialEq, Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EmbeddingConfig {
     ///  embedding 用的模型，引用「模型服务商管理」里的提供商。

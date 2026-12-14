@@ -367,12 +367,6 @@ impl ManualEdit {
 }
 
 impl GongwenApp {
-    /// 从稿件管理页或菜单打开发文登记簿。
-    pub(crate) fn open_issue_ledger(&mut self) {
-        self.issue_ledger.needs_load = true;
-        self.open_page(NavPage::IssueLedger);
-    }
-
     /// 从起草页文号行打开：顺手把池筛到当前稿件，省得再手选单位/年度/类型。
     pub(crate) fn open_issue_ledger_for_active_draft(&mut self) {
         let scope = self.active_doc_ref().map(|doc| {

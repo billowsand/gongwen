@@ -329,7 +329,7 @@ impl DraftInput {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExportSelection {
     pub markdown: bool,
@@ -362,7 +362,7 @@ pub struct ExportSelection {
     pub print_trace: PrintTraceConfig,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(PartialEq, Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PrintTraceConfig {
     pub enabled: bool,
@@ -371,7 +371,7 @@ pub struct PrintTraceConfig {
 }
 
 /// 打印对话框记住的选择。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PrintConfig {
     /// 上次用的打印机；清单里没有它（被删了、换了机器）就退回系统默认。
@@ -382,7 +382,7 @@ pub struct PrintConfig {
 }
 
 /// 一台打印机记住的打印偏好。选中这台打印机时用来预填对话框（不算「用户动过」）。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(PartialEq, Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PrinterPrefs {
     pub duplex: Option<Duplex>,

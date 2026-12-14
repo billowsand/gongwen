@@ -3,7 +3,6 @@
 //! 由 src/app/manuscript_ui.rs 拆分而来：本文件是模块 `app::manuscript_ui::list`，与其它子模块共享
 //! `app::manuscript_ui` 根模块的私有可见性（结构体与根模块类型/常量仍在根文件中）。
 
-#[cfg(feature = "ai-workbench")]
 use crate::app::accent;
 use crate::app::file_dialog::FileDialogSpec;
 use crate::app::manuscript_ui::{
@@ -15,7 +14,7 @@ use crate::app::{
     FORM_CONTROL_HEIGHT, GongwenApp, centered_cell_text, centered_header, empty_cell_placeholder,
     security_level_color, short_date, status_color, summarize, warn,
 };
-use crate::manuscript::ManuscriptFilter;
+use crate::manuscript::{ManuscriptFilter, ManuscriptRow};
 use crate::manuscript_io;
 use crate::modal;
 use crate::modal::Dismiss;
@@ -54,16 +53,6 @@ impl GongwenApp {
                 ));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(theme::icon_text_button(
-                        theme::Icon::ListOrdered,
-                        "发文登记簿",
-                    ))
-                    .on_hover_text("按公函/呈批件/纪要三个池查看文号，补录纸质件、查重号断号")
-                    .clicked()
-                {
-                    self.open_issue_ledger();
-                }
                 if ui
                     .add(theme::icon_text_button(theme::Icon::FilePlus, "新建稿件"))
                     .on_hover_text("新开一个空白稿件标签，当前稿不受影响")
@@ -210,25 +199,37 @@ impl GongwenApp {
                         self.manuscript_filter_text_changed();
                     }
                 });
-                ui.horizontal(|ui| {
-                    ui.label("状态");
-                    egui::ComboBox::from_id_salt("manuscript_status")
-                        .selected_text(
-                            self.manuscript_filter
-                                .status
-                                .map(|s| s.label())
-                                .unwrap_or("全部状态"),
-                        )
-                        .width(110.0)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_value(
-                                    &mut self.manuscript_filter.status,
-                                    None,
-                                    "全部状态",
-                                )
-                                .changed()
-                            {
+                // 状态、文档类型与成文日期三组筛选收进一枚「筛选」弹层：条上只留
+                // 搜索与操作按钮，弹层里可以连着调好几项，点到外面才收起。
+                let advanced_count = usize::from(self.manuscript_filter.status.is_some())
+                    + usize::from(self.manuscript_filter.kind.is_some())
+                    + usize::from(
+                        !self.manuscript_filter.date_from.trim().is_empty()
+                            || !self.manuscript_filter.date_to.trim().is_empty(),
+                    );
+                let filter_label = if advanced_count == 0 {
+                    "筛选".to_owned()
+                } else {
+                    format!("筛选（{advanced_count}）")
+                };
+                let filter_button = ui
+                    .button(filter_label)
+                    .on_hover_text("按状态、文档类型与成文日期筛选");
+                egui::Popup::menu(&filter_button)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_min_width(300.0);
+                        ui.set_max_width(360.0);
+                        let group_label = |text: &str| {
+                            egui::RichText::new(text)
+                                .size(theme::font_sizes::SMALL)
+                                .color(theme::text_muted())
+                        };
+                        ui.label(group_label("状态"));
+                        ui.horizontal_wrapped(|ui| {
+                            let all = self.manuscript_filter.status.is_none();
+                            if ui.add(theme::menu_selectable_item(all, "全部状态")).clicked() && !all {
+                                self.manuscript_filter.status = None;
                                 self.manuscript_filter_edited_at = None;
                                 self.manuscript_dirty = true;
                             }
@@ -236,85 +237,66 @@ impl GongwenApp {
                                 if status == ManuscriptStatus::New {
                                     continue; // “新建”已取消，历史记录创建时统一升为草稿。
                                 }
+                                let selected = self.manuscript_filter.status == Some(status);
                                 if ui
-                                    .selectable_value(
-                                        &mut self.manuscript_filter.status,
-                                        Some(status),
-                                        status.label(),
-                                    )
-                                    .changed()
+                                    .add(theme::menu_selectable_item(selected, status.label()))
+                                    .clicked()
+                                    && !selected
                                 {
+                                    self.manuscript_filter.status = Some(status);
                                     self.manuscript_filter_edited_at = None;
                                     self.manuscript_dirty = true;
                                 }
                             }
                         });
-                });
-                ui.horizontal(|ui| {
-                    ui.label("文档类型");
-                    egui::ComboBox::from_id_salt("manuscript_kind")
-                        .selected_text(
-                            self.manuscript_filter
-                                .kind
-                                .map(|k| k.label())
-                                .unwrap_or("全部文种"),
-                        )
-                        .width(120.0)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_value(
-                                    &mut self.manuscript_filter.kind,
-                                    None,
-                                    "全部文种",
-                                )
-                                .changed()
-                            {
+                        ui.add_space(6.0);
+                        ui.label(group_label("文档类型"));
+                        ui.horizontal_wrapped(|ui| {
+                            let all = self.manuscript_filter.kind.is_none();
+                            if ui.add(theme::menu_selectable_item(all, "全部文种")).clicked() && !all {
+                                self.manuscript_filter.kind = None;
                                 self.manuscript_filter_edited_at = None;
                                 self.manuscript_dirty = true;
                             }
                             for kind in TemplateKind::ALL {
+                                let selected = self.manuscript_filter.kind == Some(kind);
                                 if ui
-                                    .selectable_value(
-                                        &mut self.manuscript_filter.kind,
-                                        Some(kind),
-                                        kind.label(),
-                                    )
-                                    .changed()
+                                    .add(theme::menu_selectable_item(selected, kind.label()))
+                                    .clicked()
+                                    && !selected
                                 {
+                                    self.manuscript_filter.kind = Some(kind);
                                     self.manuscript_filter_edited_at = None;
                                     self.manuscript_dirty = true;
                                 }
                             }
                         });
-                });
-                // 先为整组日期保留宽度，窄窗时整体换行，避免输入框被挤成几个字。
-                ui.allocate_ui_with_layout(
-                    egui::vec2(330.0, FORM_CONTROL_HEIGHT),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                    ui.label("成文日期");
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.manuscript_filter.date_from)
-                                .hint_text("起 YYYY-MM-DD")
-                                .desired_width(110.0),
-                        )
-                        .changed()
-                    {
-                        self.manuscript_filter_text_changed();
-                    }
-                    ui.label("至");
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.manuscript_filter.date_to)
-                                .hint_text("止 YYYY-MM-DD")
-                                .desired_width(110.0),
-                        )
-                        .changed()
-                    {
-                        self.manuscript_filter_text_changed();
-                    }
-                });
+                        ui.add_space(6.0);
+                        ui.label(group_label("成文日期"));
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.manuscript_filter.date_from)
+                                        .hint_text("起 YYYY-MM-DD")
+                                        .desired_width(110.0),
+                                )
+                                .changed()
+                            {
+                                self.manuscript_filter_text_changed();
+                            }
+                            ui.label("至");
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.manuscript_filter.date_to)
+                                        .hint_text("止 YYYY-MM-DD")
+                                        .desired_width(110.0),
+                                )
+                                .changed()
+                            {
+                                self.manuscript_filter_text_changed();
+                            }
+                        });
+                    });
                 let filter_active = !self.manuscript_filter.keyword.trim().is_empty()
                     || self.manuscript_filter.status.is_some()
                     || self.manuscript_filter.kind.is_some()
@@ -747,20 +729,13 @@ impl GongwenApp {
                 .column(Column::exact(112.0).clip(true))
                 .column(Column::exact(76.0).clip(true))
         } else {
-            let table = table
-                .column(Column::auto().at_least(28.0)) // 勾选
-                .column(Column::initial(52.0).at_least(44.0)) // 状态
-                .column(Column::initial(60.0).at_least(44.0)) // 文种
-                .column(Column::initial(48.0).at_least(40.0)) // 密级
-                .column(Column::initial(240.0).at_least(120.0)) // 标题
-                .column(Column::initial(160.0).at_least(100.0)) // 文号
-                .column(Column::initial(76.0).at_least(56.0).clip(true)) // 成文日期
-                .column(Column::initial(76.0).at_least(56.0)) // 更新
-                .column(Column::initial(76.0).at_least(56.0)) // 归档
-                ;
-            #[cfg(feature = "ai-workbench")]
-            let table = table.column(Column::initial(56.0).at_least(44.0)); // 知识库
             table
+                .column(Column::auto().at_least(28.0)) // 勾选
+                .column(Column::initial(150.0).at_least(100.0).clip(true)) // 状态（含密级与知识库标记）
+                .column(Column::initial(88.0).at_least(60.0)) // 文种
+                .column(Column::initial(280.0).at_least(120.0)) // 标题
+                .column(Column::initial(180.0).at_least(100.0)) // 文号
+                .column(Column::initial(112.0).at_least(96.0).clip(true)) // 成文日期
         };
         table
             .header(ROW_HEIGHT, |mut header| {
@@ -802,10 +777,6 @@ impl GongwenApp {
                         theme::smartisan::ledger_header(ui);
                         centered_header(ui, "文档类型");
                     });
-                    header.col(|ui| {
-                        theme::smartisan::ledger_header(ui);
-                        centered_header(ui, "密级");
-                    });
                 }
                 header.col(|ui| {
                     theme::smartisan::ledger_header(ui);
@@ -819,21 +790,6 @@ impl GongwenApp {
                     theme::smartisan::ledger_header(ui);
                     centered_header(ui, "成文日期");
                 });
-                if !compact {
-                    header.col(|ui| {
-                        theme::smartisan::ledger_header(ui);
-                        centered_header(ui, "更新");
-                    });
-                    header.col(|ui| {
-                        theme::smartisan::ledger_header(ui);
-                        centered_header(ui, "归档");
-                    });
-                    #[cfg(feature = "ai-workbench")]
-                    header.col(|ui| {
-                        theme::smartisan::ledger_header(ui);
-                        centered_header(ui, "知识库");
-                    });
-                }
                 header
                     .response()
                     .on_hover_text("单击选中，双击打开，右键显示操作");
@@ -871,31 +827,27 @@ impl GongwenApp {
                     });
                     row.col(|ui| {
                         ui.set_opacity(seen_t);
-                        let response = centered_cell_text(
-                            ui,
-                            egui::RichText::new(data.status.label())
-                                .color(status_color(data.status)),
-                        );
-                        collect(response);
+                        if compact {
+                            let response = centered_cell_text(
+                                ui,
+                                egui::RichText::new(data.status.label())
+                                    .color(status_color(data.status)),
+                            );
+                            collect(response);
+                            return;
+                        }
+                        // 宽表把密级与知识库标记并进状态格，更新 / 归档日期放进悬停提示：
+                        // 原先这几项各占一列，标题与文号被挤得只剩半截。
+                        #[cfg(feature = "ai-workbench")]
+                        let indexed = self.knowledge_indexed_manuscripts.contains(&data.id);
+                        #[cfg(not(feature = "ai-workbench"))]
+                        let indexed = false;
+                        collect(status_cell(ui, data, indexed));
                     });
                     if !compact {
                         row.col(|ui| {
                             ui.set_opacity(seen_t);
                             let response = centered_cell_text(ui, data.kind.label());
-                            collect(response);
-                        });
-                        row.col(|ui| {
-                            ui.set_opacity(seen_t);
-                            let security_level = SecurityLevel::from_marking(&data.security_level);
-                            let response = if security_level == SecurityLevel::Unmarked {
-                                empty_cell_placeholder(ui).on_hover_text("未标密")
-                            } else {
-                                centered_cell_text(
-                                    ui,
-                                    egui::RichText::new(security_level.marking())
-                                        .color(security_level_color(security_level)),
-                                )
-                            };
                             collect(response);
                         });
                     }
@@ -923,61 +875,6 @@ impl GongwenApp {
                         };
                         collect(response);
                     });
-                    if !compact {
-                        row.col(|ui| {
-                            ui.set_opacity(seen_t);
-                            let response = centered_cell_text(ui, short_date(&data.updated_at));
-                            collect(response);
-                        });
-                        row.col(|ui| {
-                            ui.set_opacity(seen_t);
-                            let response = match data.archived_at.as_deref() {
-                                Some(at) if !at.trim().is_empty() => {
-                                    centered_cell_text(ui, short_date(at))
-                                }
-                                _ => empty_cell_placeholder(ui),
-                            };
-                            collect(response);
-                        });
-                        // 已入库标记：导入前就看得出哪些进过知识库，免得同一篇
-                        // 反复导入。跨来源去重虽已兜底，但让用户看见更省事。
-                        // 已入库用成功色圆点 + 文字，比纯文字更易扫读。
-                        #[cfg(feature = "ai-workbench")]
-                        row.col(|ui| {
-                            ui.set_opacity(seen_t);
-                            let indexed = self.knowledge_indexed_manuscripts.contains(&data.id);
-                            let response = if indexed {
-                                // 圆点 + 文字是两个部件，没法交给 centered_cell_text；
-                                // 先量出整组宽度，左侧补足一半余量，让这组内容落在列中线上。
-                                let label = egui::RichText::new("已入库").color(accent());
-                                let text_width = egui::WidgetText::from(label.clone())
-                                    .into_galley(
-                                        ui,
-                                        Some(egui::TextWrapMode::Extend),
-                                        f32::INFINITY,
-                                        egui::TextStyle::Button,
-                                    )
-                                    .size()
-                                    .x;
-                                let spacing = ui.spacing();
-                                let group_width = 8.0
-                                    + spacing.item_spacing.x
-                                    + text_width
-                                    + 2.0 * spacing.button_padding.x;
-                                ui.add_space(((ui.available_width() - group_width) / 2.0).max(0.0));
-                                theme::dot(ui, theme::success());
-                                ui.selectable_label(false, label)
-                            } else {
-                                empty_cell_placeholder(ui)
-                            };
-                            let response = response.on_hover_text(if indexed {
-                                "这篇稿件已加入知识库，再次导入会覆盖旧的索引"
-                            } else {
-                                "尚未加入知识库，可勾选后用工具栏的「导入到知识库」"
-                            });
-                            collect(response);
-                        });
-                    }
                     if let Some(response) = row_response {
                         if response.clicked() || response.secondary_clicked() {
                             ctx.memory_mut(|memory| {
@@ -1002,6 +899,77 @@ impl GongwenApp {
                 });
             });
     }
+}
+
+/// 稿件列表的「状态」格：状态、密级、已入库三枚标记并在一格里。
+///
+/// 用一段 `LayoutJob` 而不是几个按钮：`Button` 会吃主题的 `button_padding`
+/// （10×5），几枚并排能占两百多像素，默认列宽直接被裁掉；而且只有小徽标可点、
+/// 格子空白处不算行点击。现在整格仍是一个铺满的居中按钮，各段颜色与字号由
+/// job 自己控制，点击、悬停底色与其它列一致。
+fn status_cell(ui: &mut egui::Ui, data: &ManuscriptRow, indexed: bool) -> egui::Response {
+    let mut job = egui::text::LayoutJob::default();
+    let mut hints = vec![format!("更新：{}", short_date(&data.updated_at))];
+    let body = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .cloned()
+        .unwrap_or_else(|| egui::FontId::proportional(14.0));
+    let small = egui::FontId::new(theme::font_sizes::SMALL, body.family.clone());
+    push_status_segment(
+        &mut job,
+        data.status.label(),
+        status_color(data.status),
+        &body,
+    );
+    let security_level = SecurityLevel::from_marking(&data.security_level);
+    if security_level != SecurityLevel::Unmarked {
+        push_status_segment(&mut job, "  ", theme::text_muted(), &small);
+        push_status_segment(
+            &mut job,
+            security_level.marking(),
+            security_level_color(security_level),
+            &small,
+        );
+        hints.push(format!("密级：{}", security_level.marking()));
+    }
+    if let Some(at) = data
+        .archived_at
+        .as_deref()
+        .filter(|at| !at.trim().is_empty())
+    {
+        // 「归档」本身已经在状态里，这里只把日期补进提示，不再重复一枚「已归档」。
+        hints.push(format!("归档于 {}", short_date(at)));
+    }
+    if indexed {
+        push_status_segment(&mut job, "  ", theme::text_muted(), &small);
+        push_status_segment(&mut job, "●", theme::success(), &small);
+        push_status_segment(&mut job, "已入库", accent(), &small);
+        hints.push("已加入知识库，再次导入会覆盖旧的索引".into());
+    }
+    ui.add_sized(
+        ui.available_size(),
+        egui::Button::selectable(false, job).truncate(),
+    )
+    .on_hover_text(hints.join("\n"))
+}
+
+fn push_status_segment(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    color: egui::Color32,
+    font: &egui::FontId,
+) {
+    job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id: font.clone(),
+            color,
+            ..Default::default()
+        },
+    );
 }
 
 pub(super) fn manuscript_menu(
@@ -1338,5 +1306,31 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         }]);
         assert_eq!(page.app.doc().manuscript_id, Some(id - 1));
+    }
+
+    #[test]
+    fn advanced_filters_live_in_the_popup_and_report_their_count() {
+        let mut page = Page::new(1280.0);
+        let output = page.frame(Vec::new());
+        assert!(
+            text_pos(&output, "全部状态").is_none(),
+            "状态筛选不该常驻在筛选条上"
+        );
+        let button = text_pos(&output, "筛选").expect("筛选按钮");
+        page.click(button);
+        let output = page.frame(Vec::new());
+        assert!(text_pos(&output, "全部状态").is_some(), "弹层里有状态");
+        assert!(text_pos(&output, "全部文种").is_some(), "弹层里有文种");
+        let archived = text_pos(&output, "归档").expect("弹层里的归档选项");
+        page.click(archived);
+        let output = page.frame(Vec::new());
+        assert!(
+            text_pos(&output, "筛选（1）").is_some(),
+            "选中一项后按钮要回显计数"
+        );
+        assert_eq!(
+            page.app.manuscript_filter.status,
+            Some(ManuscriptStatus::Archived)
+        );
     }
 }

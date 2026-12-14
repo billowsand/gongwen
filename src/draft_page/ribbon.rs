@@ -5,7 +5,7 @@
 //! 由 src/draft_page.rs 拆分而来：本文件是模块 `draft_page::ribbon`，与其它子模块共享
 //! `draft_page` 根模块的私有可见性（结构体与根模块类型/常量仍在根文件中）。
 
-use crate::app::{DraftAction, VersionScope, warn};
+use crate::app::{DraftAction, warn};
 use crate::doc_import::clean;
 #[cfg(feature = "ai-workbench")]
 use crate::draft_page::editor_selection;
@@ -321,36 +321,9 @@ impl DraftPage<'_> {
         let saved = self.doc.manuscript_id.is_some();
         // 只读稿件（已发布、已归档）不能改内容，但照常预览、导出、看版本。
         let editable = !self.doc.read_only();
-        let save_shortcut = theme::primary_shortcut("S");
 
-        // 一、入库与版本
-        if ui
-            .add_enabled(editable, theme::icon_text_button(theme::Icon::Save, "保存"))
-            .on_hover_text(if saved {
-                format!("更新稿件库中已打开的那条记录（{save_shortcut}）")
-            } else {
-                format!("保存为稿件库中的一条新草稿记录（{save_shortcut}）")
-            })
-            .clicked()
-        {
-            self.actions.push(DraftAction::SaveToLibrary);
-        }
-        if ui
-            .add_enabled(
-                saved && editable,
-                theme::icon_text_button(theme::Icon::GitCommit, "提交版本"),
-            )
-            .on_hover_text(if saved {
-                "把当前内容固化为一个新版本（需相对上一版本有变更）"
-            } else {
-                "先“保存”，再提交版本"
-            })
-            .clicked()
-            && let Some(id) = self.doc.manuscript_id
-        {
-            self.actions
-                .push(DraftAction::OpenVersionCommit(VersionScope::Manuscript(id)));
-        }
+        // 一、版本与送批。保存与提交版本只在顶栏快速访问里留一份图标入口——那一排
+        // 在任何分区卡下都够得着，这里不再重复。
         self.version_switch_picker(ui);
         // 送批材料只属于呈批件，跟入库、版本放一组：面板里看的正是各件的提交版本。
         if crate::manuscript::send_package::is_owner_kind(self.doc.draft.kind)
@@ -391,22 +364,8 @@ impl DraftPage<'_> {
         }
             toolbar_separator(ui);
         }
-        // 二、稿件本身的编辑动作
-        if ui
-            .add(theme::icon_text_button(
-                theme::Icon::SearchClear,
-                "查找替换",
-            ))
-            .on_hover_text(format!(
-                "在审校稿里查找并替换（{}）",
-                theme::primary_shortcut("F")
-            ))
-            .clicked()
-        {
-            self.doc.markdown_find.open = true;
-            self.doc.markdown_find.focus_query = true;
-        }
-        self.heading_focus_button(ui);
+        // 二、稿件本身：复制与清空。查找替换在「审校」、标题聚焦在「格式」，
+        // 各留一处就够，这里不再重复。
         if ui
             .add_enabled(
                 has_draft,
@@ -428,12 +387,11 @@ impl DraftPage<'_> {
         {
             self.doc.clear_review_confirm = true;
         }
-        toolbar_separator(ui);
-
         // 三、AI：统一从右侧「智能写作」侧栏发起新任务（Pi 执行内核）。
         // 旧流程只保留历史兼容，这里不再引导第二条写作路线。
         #[cfg(feature = "ai-workbench")]
         {
+            toolbar_separator(ui);
             if theme::primary_icon_button_enabled(ui, editable, theme::Icon::Sparkles, "智能写作")
             .on_hover_text(if self.doc.ai_panel.open {
                 "收起智能写作侧栏；选中正文再点，则把选区交给 Pi"
@@ -445,44 +403,7 @@ impl DraftPage<'_> {
             let selection = editor_selection(ui.ctx(), &self.doc.generated_markdown);
             self.toggle_ai_panel(selection);
         }
-            toolbar_separator(ui);
         }
-        // 四、校验
-        if ui
-            .add_enabled(
-                has_draft,
-                theme::icon_text_button(theme::Icon::Refresh, "重新校验"),
-            )
-            .clicked()
-        {
-            self.revalidate();
-            if !self.doc.warnings.is_empty() || !self.doc.revisions.is_empty() {
-                self.open_result_drawer();
-            }
-            *self.status = "已重新执行规则校验。".into();
-        }
-        // 复核紧挨着校验：两者产出的都是同一条总线上的建议，只是一个靠词表、
-        // 一个靠小模型，用户不该为了它们跑两个地方。
-        #[cfg(feature = "ai-workbench")]
-        {
-            let review_ready = has_draft && self.config.revise_model.enabled && !self.doc.busy;
-            if ui
-                .add_enabled(
-                    review_ready,
-                    theme::icon_text_button(theme::Icon::Sparkles, "AI 文字复核"),
-                )
-                .on_hover_text("用小模型逐句检查语病，结果进修订建议，逐条确认后才改正文")
-                .on_disabled_hover_text(if self.config.revise_model.enabled {
-                    "需要先有正文，且当前没有正在运行的任务"
-                } else {
-                    "未启用：请在「AI 管理 → 文字复核」中配置复核用的小模型"
-                })
-                .clicked()
-            {
-                self.start_model_review();
-            }
-        }
-        self.warning_badge(ui);
     }
 
     /// 校验提示的计数徽章：有提示才出现，点一下开抽屉。放在“重新校验”旁边，
@@ -975,8 +896,6 @@ impl DraftPage<'_> {
         let mut ordered = false;
         let mut align: Option<export::LineAlign> = None;
         let current_align = self.align_at_cursor(ui.ctx());
-        let mut tidy = false;
-        let mut quotes = false;
 
         // 一、标题层级。公文按钮上写的是公文层级而不是 h2/h3：用的人脑子里想的是
         // 「这是一级标题」，编号由导出器统一生成；研究报告则按章/节/小节起名，
@@ -1097,23 +1016,6 @@ impl DraftPage<'_> {
                     align = Some(which);
                 }
             }
-            toolbar_separator(ui);
-
-            // 四、清理
-            if ui
-                .add(theme::icon_text_button(theme::Icon::Quote, "规范引号"))
-                .on_hover_text("把全文的直引号、方向错乱的引号统一成配对的中文引号")
-                .clicked()
-            {
-                quotes = true;
-            }
-            if ui
-                .add(theme::icon_text_button(theme::Icon::Eraser, "清理空行"))
-                .on_hover_text("连续空行压成一行，去掉行尾空格")
-                .clicked()
-            {
-                tidy = true;
-            }
         });
 
         if let Some((level, label)) = heading {
@@ -1133,15 +1035,6 @@ impl DraftPage<'_> {
         }
         if let Some(which) = align {
             self.toggle_align(ui.ctx(), which);
-        }
-        if quotes {
-            self.doc.generated_markdown =
-                export::normalize_chinese_quotes(&self.doc.generated_markdown);
-            *self.status = "已把全文引号规范为中文引号。".into();
-        }
-        if tidy {
-            self.doc.generated_markdown = tidy_blank_lines(&self.doc.generated_markdown);
-            *self.status = "已清理多余空行与行尾空格。".into();
         }
     }
 
@@ -1329,6 +1222,27 @@ impl DraftPage<'_> {
             }
             *self.status = "已重新执行规则校验。".into();
         }
+        // 复核紧挨着校验：两者产出的都是同一条总线上的建议，只是一个靠词表、
+        // 一个靠小模型，用户不该为了它们跑两个地方。
+        #[cfg(feature = "ai-workbench")]
+        {
+            let review_ready = has_draft && self.config.revise_model.enabled && !self.doc.busy;
+            if ui
+                .add_enabled(
+                    review_ready,
+                    theme::icon_text_button(theme::Icon::Sparkles, "AI 文字复核"),
+                )
+                .on_hover_text("用小模型逐句检查语病，结果进修订建议，逐条确认后才改正文")
+                .on_disabled_hover_text(if self.config.revise_model.enabled {
+                    "需要先有正文，且当前没有正在运行的任务"
+                } else {
+                    "未启用：请在「AI 管理 → 文字复核」中配置复核用的小模型"
+                })
+                .clicked()
+            {
+                self.start_model_review();
+            }
+        }
         let drawer_open = self.doc.result_drawer_open;
         if ui
             .add(
@@ -1342,17 +1256,6 @@ impl DraftPage<'_> {
         }
         self.warning_badge(ui);
         toolbar_separator(ui);
-
-        if ui
-            .add(
-                theme::icon_text_button(theme::Icon::Compare, "版本对照")
-                    .selected(self.doc.preview_mode == PreviewMode::VersionDiff),
-            )
-            .on_hover_text("最新提交版本与当前修订逐字比较")
-            .clicked()
-        {
-            self.switch_preview_mode(PreviewMode::VersionDiff);
-        }
 
         if ui
             .add(theme::icon_text_button(

@@ -939,10 +939,23 @@ fn write_config(path: &std::path::Path, config: &AppConfig) -> Result<()> {
     crate::vault::write_path(path, "config", &bytes)
 }
 
+/// 每成功写盘一次就加一。界面靠它判断「这一帧里的改动是不是已经落盘」，
+/// 不必把整份配置再读回来比一遍。
+static SAVE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 最近一次成功保存配置之后的计数。
+pub(crate) fn save_generation() -> u64 {
+    SAVE_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn save(config: &AppConfig) -> Result<()> {
     crate::units::identity::validate(&config.vocabulary).map_err(anyhow::Error::msg)?;
     let path = config_path()?;
-    write_config(&path, config).context("保存配置失败，上一次有效配置会在替换前保留")
+    let outcome = write_config(&path, config).context("保存配置失败，上一次有效配置会在替换前保留");
+    if outcome.is_ok() {
+        SAVE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    outcome
 }
 
 /// 清掉崩溃时留下的原子写临时文件（`tempfile` 默认名 `.tmpXXXXXX`）。

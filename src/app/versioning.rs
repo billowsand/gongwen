@@ -13,7 +13,6 @@ use crate::draft_page::{DraftSession, LoadedVersion};
 use crate::manuscript::{ManuscriptStore, ManuscriptUpdate, VersionRecord};
 use crate::modal::{self, Dismiss};
 use crate::models::{DraftInput, ManuscriptStatus};
-use crate::storage;
 use crate::theme;
 use crate::units;
 use anyhow::Context;
@@ -341,7 +340,7 @@ impl GongwenApp {
                 ))
             }
             VersionScope::Config => {
-                storage::save(&self.config)?;
+                self.save_config()?;
                 let store = self
                     .manuscript_store
                     .as_mut()
@@ -667,7 +666,7 @@ impl GongwenApp {
             .context("配置版本不存在")?;
         self.config = config;
         units::normalize(&mut self.config.vocabulary);
-        storage::save(&self.config)?;
+        self.save_config()?;
         self.config_apply_confirm = None;
         Ok(format!("已应用配置版本 v{version_number}。"))
     }

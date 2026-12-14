@@ -571,6 +571,20 @@ pub struct GongwenApp {
     environment_summary: String,
     environment_preview: String,
     save_environment_requested: bool,
+    /// 设置页有未保存的改动：底部的「保存设置」条只在有改动时出现。
+    settings_dirty: bool,
+    /// AI 管理页有未保存的改动：底部的保存条同理。
+    #[cfg(feature = "ai-workbench")]
+    ai_dirty: bool,
+    /// 设置页的“已保存”基线：进页面时克隆一次，之后每帧只比较、不再克隆。
+    /// 配置写盘后保存代次会变，基线随之作废并在下一帧重取。
+    settings_baseline: Option<(crate::models::AppConfig, crate::models::EnvironmentPolicy)>,
+    settings_baseline_generation: u64,
+    /// AI 管理页的配置基线，口径同设置页（不含环境策略草稿）。
+    #[cfg(feature = "ai-workbench")]
+    ai_baseline: Option<crate::models::AppConfig>,
+    #[cfg(feature = "ai-workbench")]
+    ai_baseline_generation: u64,
     /// 已送后台但尚未收到终态的打印任务数；紧急锁定必须等待其收尾。
     print_jobs_in_flight: usize,
     /// 应用锁启用状态：启动时按锁文件探测缓存一份，设置页改动后刷新。
@@ -1084,6 +1098,15 @@ impl GongwenApp {
             environment_summary: String::new(),
             environment_preview: String::new(),
             save_environment_requested: false,
+            settings_dirty: false,
+            #[cfg(feature = "ai-workbench")]
+            ai_dirty: false,
+            settings_baseline: None,
+            settings_baseline_generation: 0,
+            #[cfg(feature = "ai-workbench")]
+            ai_baseline: None,
+            #[cfg(feature = "ai-workbench")]
+            ai_baseline_generation: 0,
             print_jobs_in_flight: 0,
             #[cfg(feature = "ai-workbench")]
             rerank_verify_busy: false,
@@ -1617,20 +1640,35 @@ mod tests {
     fn writing_toolbar_matches_compiled_edition() {
         use egui_kittest::kittest::Queryable;
 
+        // 「开始」只留稿件级动作：保存与提交版本在顶栏快速访问，校验、查找替换与
+        // AI 文字复核都在「审校」，标题聚焦在「格式」——同一件事只留一处入口。
         let mut app = management_samples::fixture();
         app.config.ribbon_tab = crate::models::RibbonTab::Home;
-        let mut harness =
+        let mut home =
             crate::test_support::harness_ui_state(|ui, app| app.draft_page().ribbon(ui), app);
-        harness.set_size(egui::vec2(2200.0, 400.0));
-        harness.run();
-        assert!(harness.query_by_label_contains("重新校验").is_some());
-        for action in ["智能写作", "AI 文字复核"] {
-            assert_eq!(
-                harness.query_by_label_contains(action).is_some(),
-                cfg!(feature = "ai-workbench"),
-                "{action}"
-            );
-        }
+        home.set_size(egui::vec2(2200.0, 400.0));
+        home.run();
+        assert_eq!(
+            home.query_by_label_contains("智能写作").is_some(),
+            cfg!(feature = "ai-workbench"),
+            "智能写作"
+        );
+        assert!(home.query_by_label_contains("重新校验").is_none());
+        assert!(home.query_by_label_contains("查找替换").is_none());
+
+        let mut app = management_samples::fixture();
+        app.config.ribbon_tab = crate::models::RibbonTab::Review;
+        let mut review =
+            crate::test_support::harness_ui_state(|ui, app| app.draft_page().ribbon(ui), app);
+        review.set_size(egui::vec2(2200.0, 400.0));
+        review.run();
+        assert!(review.query_by_label_contains("重新校验").is_some());
+        assert!(review.query_by_label_contains("查找替换").is_some());
+        assert_eq!(
+            review.query_by_label_contains("AI 文字复核").is_some(),
+            cfg!(feature = "ai-workbench"),
+            "AI 文字复核"
+        );
     }
 
     /// 「视图」分区退役后，显示入口搬到状态栏右端：分栏两侧都能调，Markdown 模式

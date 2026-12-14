@@ -203,6 +203,11 @@ impl ApisPage {
         Ok(())
     }
 
+    /// 接口或密钥有改了还没落盘的修改：左栏状态条与 AI 管理页的保存条都看它。
+    pub(crate) fn has_unsaved_changes(&self) -> bool {
+        self.dirty
+    }
+
     /// 打开一个接口：默认先看「接口说明」。
     fn open(&mut self, index: usize) {
         self.detail = Detail::default();
@@ -809,7 +814,7 @@ fn small_chip(
 ) -> egui::Response {
     egui::Frame::new()
         .fill(bg.unwrap_or(egui::Color32::TRANSPARENT))
-        .corner_radius(egui::CornerRadius::same(255))
+        .corner_radius(theme::chrome_radius(255))
         .inner_margin(egui::Margin::symmetric(7, 1))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
@@ -847,7 +852,7 @@ fn list_row<R>(
         } else {
             egui::Color32::TRANSPARENT
         })
-        .corner_radius(egui::CornerRadius::same(7))
+        .corner_radius(theme::chrome_radius(7))
         .inner_margin(margin);
     theme::clickable_card(ui, id_salt, frame, selected, |ui| {
         ui.set_width(ui.available_width());
@@ -953,7 +958,7 @@ fn method_tag(ui: &mut egui::Ui, method: ApiMethod) {
     };
     egui::Frame::new()
         .fill(bg)
-        .corner_radius(egui::CornerRadius::same(4))
+        .corner_radius(theme::chrome_radius(4))
         .inner_margin(egui::Margin::symmetric(5, 0))
         .show(ui, |ui| {
             ui.label(

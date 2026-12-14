@@ -161,6 +161,15 @@ pub(crate) fn fixture() -> GongwenApp {
         environment_summary: String::new(),
         environment_preview: String::new(),
         save_environment_requested: false,
+        settings_dirty: false,
+        #[cfg(feature = "ai-workbench")]
+        ai_dirty: false,
+        settings_baseline: None,
+        settings_baseline_generation: 0,
+        #[cfg(feature = "ai-workbench")]
+        ai_baseline: None,
+        #[cfg(feature = "ai-workbench")]
+        ai_baseline_generation: 0,
         print_jobs_in_flight: 0,
         forwarded_requests: None,
         pending_merge: None,
