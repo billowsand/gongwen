@@ -9,6 +9,7 @@ use crate::draft_page::caret::show_with_glyph_caret;
 use crate::draft_page::citation_marks::CardAction;
 use crate::draft_page::markdown::byte_at_char;
 use crate::draft_page::references::CitationIndex;
+use crate::draft_page::selection::{SelectionRequest, store_editor_range};
 use crate::draft_page::{
     DraftPage, PreviewMode, PreviewScroll, continue_ordered_list, editor_cursor, editor_selection,
     jump_to_source, markdown_matches_mode, select_source_range,
@@ -35,6 +36,48 @@ fn output_selection(text: &str, output: &egui::text_edit::TextEditOutput) -> Opt
     let primary = byte_at_char(text, range.primary.index.0);
     let secondary = byte_at_char(text, range.secondary.index.0);
     (primary != secondary).then_some(primary.min(secondary)..primary.max(secondary))
+}
+
+/// 无焦点时把保留下来的选区画在文字下面。
+///
+/// egui 只在编辑框有焦点时画选区。这里按 galley 的行几何算出选区的矩形，
+/// 交给编辑框事先占好的绘制槽位，避免重复绘制文字、盖住语法高亮。
+fn selection_rects(
+    galley: &egui::Galley,
+    range: egui::text::CCursorRange,
+    origin: egui::Pos2,
+) -> Vec<egui::Rect> {
+    let [min, max] = range.sorted_cursors();
+    let min = galley.layout_from_cursor(min);
+    let max = galley.layout_from_cursor(max);
+    let text_origin = origin.to_vec2() - egui::vec2(galley.rect.left(), 0.0);
+    let mut rects = Vec::new();
+    for row_index in min.row..=max.row {
+        let Some(placed) = galley.rows.get(row_index) else {
+            break;
+        };
+        let row = &placed.row;
+        let left = if row_index == min.row {
+            row.x_offset(min.column)
+        } else {
+            0.0
+        };
+        let right = if row_index == max.row {
+            row.x_offset(max.column)
+        } else {
+            row.size.x
+                + if placed.ends_with_newline {
+                    row.size.y * 0.5
+                } else {
+                    0.0
+                }
+        };
+        let rect = egui::Rect::from_min_max(egui::pos2(left, 0.0), egui::pos2(right, row.size.y))
+            .translate(placed.pos.to_vec2())
+            .translate(text_origin);
+        rects.push(rect);
+    }
+    rects
 }
 
 /// TextEdit 目前只支持拖动选区端点，按在已有选区里仍会重新选字。
@@ -897,7 +940,20 @@ impl DraftPage<'_> {
         let jump = self.doc.pending_source_jump.take();
         let selection = self.doc.pending_source_selection.take();
         let reveal = std::mem::take(&mut self.doc.pending_source_reveal);
+        let selection_requested = selection.as_ref().is_some_and(|range| !range.is_empty());
+        let jump_requested = jump.is_some() && !selection_requested;
         let programmatic_source_move = jump.is_some() || selection.is_some();
+        // 编辑框可能上一帧还停着选区、这一帧焦点已经被功能区拿走。先按稿件记下的
+        // 选区把编辑框状态补回去，后面的选字、拖选与右键菜单才能接着用。
+        if !programmatic_source_move
+            && !ui.ctx().memory(|memory| memory.has_focus(editor_id()))
+            && let Some(range) = self
+                .doc
+                .editor_selection
+                .range_in(&self.doc.generated_markdown)
+        {
+            store_editor_range(ui.ctx(), range);
+        }
         let selected_before = if self.doc.preview_mode == PreviewMode::Split {
             editor_selection(ui.ctx(), &self.doc.generated_markdown)
                 .filter(|range| !range.is_empty())
@@ -952,6 +1008,7 @@ impl DraftPage<'_> {
             .is_research()
             .then(|| crate::export::bibliography::library(bib));
         let text = &mut self.doc.generated_markdown;
+        let selection_memory = &mut self.doc.editor_selection;
         let highlighter = &mut self.doc.highlighter;
         let editor_fonts = self.config.editor_fonts;
         // 研究报告的 mdx 扩展标记（{#id}、{@id}、[@key]、[^id]:(…)）只在
@@ -963,6 +1020,12 @@ impl DraftPage<'_> {
         let selection_before = candidates::selection_before_show(ui.ctx(), editor_id());
         let mut menu_action = None;
         let clean_galley = RefCell::new(None);
+        // 无焦点时 egui 不画选区。这里先在正文下面占一个槽位，等选区和正文对完账，
+        // 再把要保留的选区铺进去，不覆盖文字和语法高亮。
+        let mut selection_backdrop = None;
+        let mut selection_background = None;
+        let mut selection_geometry = None;
+        let mut editor_focused_at_draw = false;
         // 空稿提示语按正文的换行宽度排，与真敲出来的字同一行宽。
         let wrap_width = std::cell::Cell::new(f32::INFINITY);
         let mut layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, width: f32| {
@@ -1023,36 +1086,40 @@ impl DraftPage<'_> {
                         egui::pos2(ui.max_rect().right(), ui.clip_rect().bottom()),
                     );
                     let mut show_editor = |ui: &mut egui::Ui| {
-                        ui.scope(|ui| {
-                            if self.doc.preview_mode == PreviewMode::Split {
-                                ui.visuals_mut().selection.bg_fill = theme::md::selection_bg();
-                                ui.visuals_mut().selection.stroke.color = theme::text();
-                            }
-                            let hint_slot = ui.painter().add(egui::Shape::Noop);
-                            let output = show_with_glyph_caret(ui, editable, |ui| {
-                                egui::TextEdit::multiline(text)
-                                    .id(editor_id())
-                                    .interactive(editable)
-                                    .frame(egui::Frame::NONE)
-                                    .code_editor()
-                                    .layouter(&mut layouter)
-                                    .desired_width(f32::INFINITY)
-                                    .desired_rows(rows)
-                                    .show(ui)
-                            });
-                            if editable && text.is_empty() {
-                                paint_editor_empty_hint(
-                                    ui,
-                                    hint_slot,
-                                    &output,
-                                    wrap_width.get(),
-                                    editor_font_size,
-                                    &editor_fonts,
-                                );
-                            }
-                            output
-                        })
-                        .inner
+                        selection_backdrop = Some(ui.painter().add(egui::Shape::Noop));
+                        let (output, selection_bg) = ui
+                            .scope(|ui| {
+                                if self.doc.preview_mode == PreviewMode::Split {
+                                    ui.visuals_mut().selection.bg_fill = theme::md::selection_bg();
+                                    ui.visuals_mut().selection.stroke.color = theme::text();
+                                }
+                                let hint_slot = ui.painter().add(egui::Shape::Noop);
+                                let output = show_with_glyph_caret(ui, editable, |ui| {
+                                    egui::TextEdit::multiline(text)
+                                        .id(editor_id())
+                                        .interactive(editable)
+                                        .frame(egui::Frame::NONE)
+                                        .code_editor()
+                                        .layouter(&mut layouter)
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(rows)
+                                        .show(ui)
+                                });
+                                if editable && text.is_empty() {
+                                    paint_editor_empty_hint(
+                                        ui,
+                                        hint_slot,
+                                        &output,
+                                        wrap_width.get(),
+                                        editor_font_size,
+                                        &editor_fonts,
+                                    );
+                                }
+                                (output, ui.visuals().selection.bg_fill)
+                            })
+                            .inner;
+                        selection_background = Some(selection_bg);
+                        output
                     };
                     let output = if show_line_numbers || theme::smartisan::manuscript_active() {
                         ui.horizontal_top(|ui| {
@@ -1063,6 +1130,8 @@ impl DraftPage<'_> {
                     } else {
                         show_editor(ui)
                     };
+                    editor_focused_at_draw = output.response.has_focus();
+                    selection_geometry = Some((output.galley.clone(), output.galley_pos));
                     theme::smartisan::manuscript(
                         ui.painter(),
                         paper_slot,
@@ -1131,6 +1200,21 @@ impl DraftPage<'_> {
                     } else if let Some(offset) = jump {
                         jump_to_source(ui, &output, text, offset);
                     }
+                    // 查找命中、功能区加粗等程序动作会明确重设选区或光标；其余时候
+                    // 编辑框失焦只是焦点去了功能区，选区必须原样保留。
+                    let request = if selection_requested {
+                        SelectionRequest::Select
+                    } else if jump_requested {
+                        SelectionRequest::Caret
+                    } else {
+                        SelectionRequest::Preserve
+                    };
+                    let _ = selection_memory.reconcile(
+                        ui.ctx(),
+                        text,
+                        output.response.has_focus(),
+                        request,
+                    );
                     if reveal {
                         // 换模式重排后光标可能滚出了视野：拉回来并恢复焦点，
                         // 让用户接着刚才的位置改。本帧另有跳转/选区请求时以
@@ -1248,6 +1332,28 @@ impl DraftPage<'_> {
         if let Some(action) = citation_action {
             self.run_citation_card_action(ui.ctx(), action);
         }
+        // 右键菜单、拖选、引用改写等动作可能刚换过正文或选区，收尾再对一次账，
+        // 保证下一帧从功能区回来时用的还是最后这一份选区。
+        let selection = self.doc.editor_selection.reconcile(
+            ui.ctx(),
+            &self.doc.generated_markdown,
+            editor_focused_at_draw,
+            SelectionRequest::Preserve,
+        );
+        if !editor_focused_at_draw
+            && let (Some(slot), Some((galley, origin)), Some(background), Some(range)) = (
+                selection_backdrop,
+                selection_geometry,
+                selection_background,
+                selection,
+            )
+        {
+            let shapes = selection_rects(&galley, range, origin)
+                .into_iter()
+                .map(|rect| egui::Shape::rect_filled(rect, 0.0, background))
+                .collect();
+            ui.painter().set(slot, egui::Shape::Vec(shapes));
+        }
     }
 
     /// 执行源码编辑框里公文引用卡片上点的操作。
@@ -1292,6 +1398,11 @@ impl DraftPage<'_> {
     /// 模式时请求下一帧把光标滚回视野并恢复焦点，否则换栏宽重排后刚才改到
     /// 哪儿就看不到了。查找条开着时不抢输入焦点。
     pub(crate) fn switch_preview_mode(&mut self, mode: PreviewMode) {
+        // 版本对照复用同一个编辑框 id，却是在比较旧版与当前内容；不能把普通
+        // 源码编辑时的选区带过去，回到源码模式时也不能凭空恢复。
+        if mode == PreviewMode::VersionDiff {
+            self.doc.editor_selection.clear();
+        }
         if self.doc.preview_mode == PreviewMode::Split && mode != PreviewMode::Split {
             self.doc.preview_anchor = None;
             self.doc.preview_selection = None;

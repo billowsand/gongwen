@@ -52,6 +52,7 @@ mod phone_record;
 mod references;
 mod revise;
 mod ribbon;
+mod selection;
 mod source_nav;
 mod statistics;
 mod table;
@@ -513,6 +514,9 @@ pub(crate) struct DraftSession {
     pub(crate) preview_anchor: Option<PreviewAnchor>,
     /// 分栏模式里编辑器的非空文字选区；预览按可见字符映射它，不复用整行锚点。
     pub(crate) preview_selection: Option<Range<usize>>,
+    /// 源码编辑框的稳定选区。egui 在编辑框失焦时会把选区收成光标，功能区
+    /// 切换、下拉菜单等都会触发；选区由这一份按稿件保存，其他界面不改它。
+    pub(crate) editor_selection: selection::StableSelection,
     /// 源码编辑框中正在拖动的文字选区；按稿件隔离，避免切换标签后误改别篇。
     pub(crate) text_drag: Option<editor::TextDrag>,
     /// 正在后台读取及转换的外部粘贴；不随稿件存盘。
@@ -672,6 +676,7 @@ impl DraftSession {
             source_minimap: SourceMinimap::default(),
             preview_anchor: None,
             preview_selection: None,
+            editor_selection: selection::StableSelection::default(),
             text_drag: None,
             pending_paste: None,
             pending_source_jump: None,
@@ -897,6 +902,7 @@ impl DraftSession {
         self.revise_cache.clear();
         self.preview_anchor = None;
         self.preview_selection = None;
+        self.editor_selection.clear();
         self.pending_source_jump = None;
         self.pending_source_selection = None;
         self.pending_render_jump = false;

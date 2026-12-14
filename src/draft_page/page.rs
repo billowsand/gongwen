@@ -176,6 +176,7 @@ impl DraftPage<'_> {
         self.doc.draft_diff = DraftDiffState::default();
         self.doc.result_drawer_open = false;
         self.doc.preview_anchor = None;
+        self.doc.editor_selection.clear();
         self.doc.pending_source_jump = None;
         self.doc.pending_source_selection = None;
         self.doc.pending_render_jump = false;

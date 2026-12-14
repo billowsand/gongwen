@@ -799,6 +799,26 @@ fn text_centers(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Pos
     out
 }
 
+/// 收集一帧内所有带填充色的矩形，用来确认无焦点时选区底色仍画在正文上。
+fn filled_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<(egui::Rect, egui::Color32)> {
+    fn collect(shape: &egui::epaint::Shape, out: &mut Vec<(egui::Rect, egui::Color32)>) {
+        match shape {
+            egui::epaint::Shape::Rect(rect) => out.push((rect.rect, rect.fill)),
+            egui::epaint::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in shapes {
+        collect(&clipped.shape, &mut out);
+    }
+    out
+}
+
 /// 回归测试：在文种下拉框里点选“普通公文”不应崩溃。
 ///
 /// 曾因时序 bug 崩溃：`form_header_ui` 里的 `versioned` 在文种下拉框渲染之前
@@ -896,6 +916,143 @@ fn switching_kind_combo_to_plain_document_does_not_panic() {
         .expect("下拉里应有“普通公文”");
     let _ = click(&mut frame, &ctx, plain.1);
     assert_eq!(doc.draft.kind, TemplateKind::PlainDocument);
+}
+
+/// 回归测试：Markdown 里选中文字后切换功能区分区，选区不能因为编辑器失焦而失效。
+///
+/// egui 0.37 的 `TextEdit` 在没有焦点时会把选区收成主光标。切分区、开菜单是
+/// 界面层操作，不应改变用户的选字；切到「格式」后再点加粗，也必须作用在原来
+/// 那段文字上，而不是插到光标处。
+#[test]
+fn switching_ribbon_tab_keeps_the_markdown_selection() {
+    let ctx = egui::Context::default();
+    crate::theme::configure_icons(&ctx);
+    crate::theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+    let mut config = AppConfig::default();
+    const MARKDOWN: &str = "# 测试标题\n\n正文内容。";
+    let mut doc = DraftSession::with_markdown(1, &config, MARKDOWN.to_string());
+    let (sender, _keep) = std::sync::mpsc::channel();
+    let mut status = String::new();
+    let mut version_switch = None;
+    let mut revert_confirm = None;
+    let mut actions = Vec::new();
+    let mut export_links = ExportLinks::default();
+    let mut metrics = crate::metrics::Metrics::default();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0));
+    let mut frame = |ctx: &egui::Context, events: Vec<egui::Event>| {
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        crate::test_support::run_ui(ctx, raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let mut page = DraftPage {
+                    doc: &mut doc,
+                    config: &mut config,
+                    store: None,
+                    sender: &sender,
+                    status: &mut status,
+                    version_switch: &mut version_switch,
+                    revert_confirm: &mut revert_confirm,
+                    actions: &mut actions,
+                    export_links: &mut export_links,
+                    metrics: &mut metrics,
+                };
+                page.create_ui(ui);
+            });
+        })
+        .shapes
+    };
+    let click = |frame: &mut dyn FnMut(
+        &egui::Context,
+        Vec<egui::Event>,
+    ) -> Vec<egui::epaint::ClippedShape>,
+                 ctx: &egui::Context,
+                 pos: egui::Pos2| {
+        let press = vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let release = vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let _ = frame(ctx, press);
+        frame(ctx, release)
+    };
+
+    let _ = frame(&ctx, Vec::new());
+    let _ = frame(&ctx, Vec::new());
+    // 把「正文内容」选中并让编辑框拿着焦点。
+    ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+    let start = MARKDOWN.find("正文内容").unwrap();
+    let start_char = MARKDOWN[..start].chars().count();
+    let end_char = start_char + "正文内容".chars().count();
+    let mut state = egui::TextEdit::load_state(&ctx, editor_id()).unwrap();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(start_char),
+            egui::text::CCursor::new(end_char),
+        )));
+    state.store(&ctx, editor_id());
+    let _ = frame(&ctx, Vec::new());
+    let selected = |ctx: &egui::Context, markdown: &str| {
+        editor_selection(ctx, markdown).map(|range| markdown[range].to_string())
+    };
+    assert_eq!(selected(&ctx, MARKDOWN).as_deref(), Some("正文内容"));
+
+    // 切到「格式」分区：焦点离开编辑框，选区必须还在。
+    let shapes = frame(&ctx, Vec::new());
+    let format = text_centers(&shapes)
+        .into_iter()
+        .find(|(label, _)| label == "格式")
+        .expect("应能找到功能区的「格式」分区卡");
+    let shapes = click(&mut frame, &ctx, format.1);
+    assert_eq!(
+        selected(&ctx, MARKDOWN).as_deref(),
+        Some("正文内容"),
+        "切换功能区分区不应丢掉 Markdown 选区"
+    );
+    let editor_rect = text_rects(&shapes)
+        .into_iter()
+        .find(|(text, _)| text.starts_with("# 测试标题"))
+        .map(|(_, rect)| rect)
+        .expect("应画出 Markdown 正文");
+    assert!(
+        filled_rects(&shapes).iter().any(|(rect, fill)| {
+            fill.a() > 0
+                && editor_rect.contains_rect(*rect)
+                && rect.width() > 0.0
+                && rect.height() > 0.0
+        }),
+        "编辑框失焦后，选区底色也要继续画在正文里"
+    );
+
+    // 再点「加粗」：按钮要用那份选区，不能退化成在光标处插空标记。
+    let bold = text_centers(&shapes)
+        .into_iter()
+        .find(|(label, _)| label == "加粗")
+        .expect("格式分区应有「加粗」");
+    let _ = click(&mut frame, &ctx, bold.1);
+    assert_eq!(config.ribbon_tab, crate::models::RibbonTab::Format);
+    assert_eq!(
+        doc.generated_markdown, "# 测试标题\n\n**正文内容**。",
+        "加粗应作用在保留的选区上"
+    );
+    assert_eq!(
+        selected(&ctx, &doc.generated_markdown).as_deref(),
+        Some("正文内容"),
+        "应用格式后选区应继续留在原文字上"
+    );
 }
 
 /// 回归测试：窗口窄下来时，分区卡条与右侧的预览切换、收起箭头不能叠在一起。
