@@ -507,12 +507,12 @@ Markdown 标准的正文变成合规的正文」，所以按钮只有规范方�
   macOS arm64 与 Linux 全量测试（`linux-arm64-glibc228`）仍 `if: false` 停用；代价是 Linux
   专有代码（`linux-portal-dialogs` 变体等）不随 CI 编译，改到那部分要走本地
   `cargo build --release --locked --no-default-features --features ai,linux-portal-dialogs`。
-  `release.yml` 在 push `v*` tag 时触发，**本次只产出 Linux ARM64 非 AI 版 deb**
-  （`gongwen-assistant_<版本>_arm64.deb` + `.sha256`）。整条 Linux 链路都在 Debian buster
-  （GLIBC 2.28）容器里跑：编译与打包同环境，装包验证再在 buster 与 Ubuntu 20.04 两个容器里
-  各做一次（buster 证明在 2.28 上真能跑，Ubuntu 20.04 是麒麟 V10 桌面版的用户态底子），
-  最后真起一次窗口；`release` 作业的 needs 与资产校验已收窄到这条链路，缺资产就不发。
-  Windows x64 安装程序、AI 版 deb、Linux x86_64 的 Arch / Omarchy pacman 包（`archlinux:base`
+  `release.yml` 在 push `v*` tag 时触发，**本次只产出 Windows x64 非 AI 版安装程序**
+  （`gongwen-assistant-<版本>-win-x64-setup.exe` + `.sha256`）。链路：编译非 AI 版二进制 →
+  下载随包字体 runtime → `scripts/package-portable.ps1 -Edition no-ai` 组装完整包 → 用随包
+  runtime 跑一遍 PDF 排版冒烟 → Inno Setup 打成安装程序并附 SHA-256；`release` 作业的 needs
+  与资产校验已收窄到这条链路，缺资产就不发。
+  Linux ARM64（麒麟 V10）deb、AI 版 deb、Linux x86_64 的 Arch / Omarchy pacman 包（`archlinux:base`
   容器构建，`makepkg` 打成 `.pkg.tar.zst`，供离线机器 `pacman -U`）与 macOS arm64 的
   `.dmg` 的打包作业保留在 `release.yml` 里但 `if: false` 停用，恢复时改回 `release` 作业的
   needs 与资产校验。AI 版「公文助手 AI 版」仍用 `python scripts/build-editions.py` +

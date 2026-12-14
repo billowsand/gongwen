@@ -13,15 +13,15 @@ description: 发布 gongwen 新版本到 GitHub Releases：核对 README 与安�
 
 - 远程：`git@github.com:billowsand/gongwen.git`，发布分支 `main`。
 - 版本号只维护在 `Cargo.toml`（根包 `version`）+ `Cargo.lock`（根包 `gongwen-assistant` 的 `version`）。**注意 `Cargo.lock` 里另有若干同名版本的依赖**（`block2`、`type-map`、`windows-strings`、`zune-core` 等），只改 `name = "gongwen-assistant"` 那一条。
-- 工作流：`ci.yml` 在 push main 时触发，**当前只跑 Windows x64**（fmt / clippy / test + 随包 Pi 运行时、host 测试、离线验收、manifest 端到端）加一个 RustSec 依赖漏洞扫描；macOS / Linux / Ubuntu 20.04 启动冒烟三个作业 `if: false` 停用。`release.yml` 在 push `v*` tag 时触发，共 8 个 job，但当前只有 build-windows 与 release 会执行（其余 `if: false` 跳过）；build-windows 编译并打包的是**非 AI 版**（`--no-default-features --features task-assistant,linux-gtk-dialogs`），不组装 Pi 运行时。
+- 工作流：`ci.yml` 在 push main 时触发，Windows x64 门禁（fmt / clippy / test + 随包 Pi 运行时、host 测试、离线验收、manifest 端到端）加 RustSec 依赖漏洞扫描，另有一条 Linux ARM64 麒麟 V10 验证链路（Debian buster 编译 → 符号审计 → 打 deb → 两个容器装包 → Xvfb 起窗口）；macOS 与 Linux 全量测试作业 `if: false` 停用。`release.yml` 在 push `v*` tag 时触发，**发布口径会按版调整（v0.10.19 只发麒麟 deb，v0.10.20 起只发 Windows x64 非 AI 版）——发版前先读 `release.yml` 顶部的口径注释与各 job 的 `if: false`，不要照抄上一版**。Windows 作业编译并打包的是**非 AI 版**（`--no-default-features --features task-assistant,linux-gtk-dialogs`，等价于默认特性），不组装 Pi 运行时。
 - **版本更新说明由工作流取仓库文件**：`release.yml` 的 `release` job 读 `docs/release-notes/${GITHUB_REF_NAME}.md`，有则 `gh release create --title "公文助手 vX.Y.Z" --notes-file <该文件>`；**缺文件才回退 `--generate-notes` 并打一条 `::warning::`**。所以说明必须在打 tag 前提交进仓库，不是发完再补。
 - **用户文档有两份，发版时都可能过期**（发版前必查，见步骤 3）：
-  - `README.md`（根目录）：面向读者的宣发版，含成堆**会随版本漂移的硬数字**（文种 7 种、导入 24 种格式、校对词表 155 条、文档级规则 21 条、约 21.2 万行 Rust、1852 项自动化测试——括号里是 v0.9.1 的值，**每版都要重新数**，见步骤 3）。打包脚本会把它复制进发布包（`scripts/package-portable.ps1`、`scripts/package-dmg.sh`），所以它是**随包发行**的文档，不是仓库自留物。
+  - `README.md`（根目录）：面向读者的宣发版，含成堆**会随版本漂移的硬数字**（文种 9 种、导入 25 种格式、校对词表 155 条、文档级规则 21 条、约 32.4 万行 Rust、默认版 2250 项 / AI 版 3303 项自动化测试——括号里是 v0.10.20 的值，**每版都要重新数**，见步骤 3）。打包脚本会把它复制进发布包（`scripts/package-portable.ps1`、`scripts/package-dmg.sh`），所以它是**随包发行**的文档，不是仓库自留物。
   - `docs/install.md`（安装指南）。
 - 使用帮助/用户手册已于 2026-11-12 退役：`assets/help/`、`src/help/`、`docs/manual.md` 均已删除，发版时不要再找它们，也不要重新引入手册维护流程。旧版帮助截图与配置目录 `help/` PDF 仅由 `src/retired_help.rs` 与备份排除规则兼容。
-- **Release 资产是 2 个**（v0.10.14 起的口径：只发布 Windows x64 非 AI 版）：
-  - `gongwen-assistant-no-ai-X.Y.Z-win-x64-setup.exe` + `.sha256`
-  macOS / Linux / Arch 作业在 `release.yml` 里保留但 `if: false` 停用；恢复时同步改 `release` 作业的 needs 与资产校验。AI 全版用 `python scripts/build-editions.py` + `scripts/package-installer.ps1` 手工出包，不在 Release 里发布。
+- **Release 资产是 2 个**（v0.10.20 起的口径：只发布 Windows x64 非 AI 版）：
+  - `gongwen-assistant-X.Y.Z-win-x64-setup.exe` + `.sha256`
+  注意安装程序名里**没有** `no-ai` 字样（非 AI 版的 edition 后缀为空，AI 版才是 `gongwen-assistant-ai-X.Y.Z-…`）。macOS / Linux / Arch 作业在 `release.yml` 里保留但 `if: false` 停用；恢复时同步改 `release` 作业的 needs 与资产校验。AI 全版用 `python scripts/build-editions.py` + `scripts/package-installer.ps1` 手工出包，不在 Release 里发布。
 - 本机无 `pwsh`：不能跑 `scripts/bump-version.ps1`，版本号用手动编辑。
 - **提交预分诊（可选加速，用 eval 的 `judge_batch`）**：本机 omp 已接入 TypeSafe
   （judge 模型角色 = `typesafe/jev-latest`），一条 `judge_batch` 调用就能把本区间每条提交的
