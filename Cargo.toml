@@ -66,13 +66,13 @@ ofdbox-folio-ir = "0.0.2"
 emf-core = { version = "0.1.1", default-features = false, features = ["svg"] }
 # 不启用 accesskit：公文助手不做屏幕阅读器等无障碍支持（2026-11-20 产品确认）。
 # 去掉后 Linux 不再带 atspi / zbus / async 这一摞辅助功能依赖。
-eframe = { version = "0.37.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "persistence", "wayland", "x11"] }
+eframe = { version = "0.38.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "persistence", "wayland", "x11"] }
 # 系统剪贴板：外部粘贴在后台读取（见 src/rich_paste/）。egui-winit 已经
 # 间接引入 3.6.1，这里只是声明直接引用；关掉默认的 image-data，不新增系统依赖。
 arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control"] }
-egui = "0.37.0"
-egui_dnd = "0.18.0"
-egui_extras = { version = "0.37.0", features = ["image", "svg"] }
+egui = "0.38.0"
+egui_dnd = "0.19.0"
+egui_extras = { version = "0.38.0", features = ["image", "svg"] }
 encoding_rs = "0.8.41"
 # 文献著录预览：与 Typst 排 PDF 参考文献表同一个库、同一份 GB/T 7714 样式，
 # 版本钉在 typst 所用的 0.10.1，不多编一份。
@@ -214,7 +214,7 @@ strip = true
 opt-level = 3
 
 [dev-dependencies]
-egui_kittest = { version = "0.37.0", default-features = false }
+egui_kittest = { version = "0.38.0", default-features = false }
 insta = "1.48.0"
 office-crypto = "0.2"
 proptest = "1.11.0"

@@ -1780,7 +1780,7 @@ fn dragging_neither_rebuilds_the_atlas_nor_relayouts() {
     let max = percentile(&mut times, 1.0);
     let (atlas, fill) = harness
         .ctx
-        .fonts(|fonts| (fonts.font_image_size(), fonts.font_atlas_fill_ratio()));
+        .fonts(|fonts| (fonts.font_image_resolution(), fonts.font_atlas_fill_ratio()));
     println!(
         "拖动 120 帧：均值 {mean:.2} / 中位 {p50:.2} / p95 {p95:.2} / 最差 {max:.2} ms，\
          图集重建 {rebuilds} 次，重排 {relayouts} 次，图集 {atlas:?} 填充 {:.0}%",

@@ -1271,7 +1271,7 @@ fn pdf_block(
     }) {
         pdf_figure::PdfPage::Ready(texture) if research => {
             // 纹理的宽高比就是所选页面的宽高比；PDF 是矢量图，不受分辨率上限约束。
-            let size = texture.size_vec2();
+            let size = texture.resolution_vec2();
             let source = mdx::figure_size::FigureSource::Vector {
                 width: f64::from(size.x),
                 height: f64::from(size.y),
@@ -1282,7 +1282,7 @@ fn pdf_block(
             });
         }
         pdf_figure::PdfPage::Ready(texture) => {
-            let size = texture.size_vec2();
+            let size = texture.resolution_vec2();
             let height = metrics.content * size.y / size.x.max(1.0);
             ui.add(
                 egui::Image::from_texture(egui::load::SizedTexture::from_handle(&texture))

@@ -26,7 +26,8 @@ impl Canvas {
         for (id, changes) in &delta.set {
             for change in changes {
                 let egui::ImageData::Color(image) = &change.image;
-                let [width, height] = image.size;
+                let [width, height] = image.resolution();
+                let pixels = image.pixels();
                 match change.pos {
                     None => {
                         self.textures.insert(
@@ -34,7 +35,7 @@ impl Canvas {
                             Texture {
                                 width,
                                 height,
-                                pixels: image.pixels.clone(),
+                                pixels: pixels.to_vec(),
                             },
                         );
                     }
@@ -45,7 +46,7 @@ impl Canvas {
                                     let (tx, ty) = (x0 + x, y0 + y);
                                     if tx < texture.width && ty < texture.height {
                                         texture.pixels[ty * texture.width + tx] =
-                                            image.pixels[y * width + x];
+                                            pixels[y * width + x];
                                     }
                                 }
                             }

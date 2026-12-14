@@ -245,7 +245,7 @@ mod tests {
             .expect("后台渲染应在两秒内完成");
 
         assert_eq!(
-            texture.size(),
+            texture.resolution(),
             [RENDER_WIDTH as usize, RENDER_WIDTH as usize * 3 / 2]
         );
         // 第二次要命中缓存，不再重渲，也不再调用加载闭包。

@@ -371,7 +371,7 @@ impl PdfSession {
     /// 这里**不**触发渲染（预览不为了一页另起一条渲染线程）。
     pub(crate) fn page_texture(&self, index: usize) -> Option<(egui::TextureId, egui::Vec2)> {
         let texture = self.slots.get(index)?.texture.as_ref()?;
-        Some((texture.id(), texture.size_vec2()))
+        Some((texture.id(), texture.resolution_vec2()))
     }
 
     /// 某一页的点尺寸（宽, 高）。打印预览按真实尺寸摆页面用。
@@ -1835,7 +1835,7 @@ mod tests {
         assert_eq!((generation, index, width), (7, 0, 400));
         assert_eq!(image.width(), 400);
         assert_eq!(image.height(), 600);
-        assert!(image.pixels.iter().all(|pixel| pixel.a() == 255));
+        assert!(image.pixels().iter().all(|pixel| pixel.a() == 255));
     }
 
     /// 页面文字层：词间空格并进同一行，坐标按页面归一且上下方向对，复制出的文字对。

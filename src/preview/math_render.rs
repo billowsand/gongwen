@@ -333,7 +333,7 @@ mod tests {
                 rendered.size.x > 0.0 && rendered.size.y > 0.0,
                 "{src} 尺寸应非零"
             );
-            let has_ink = rendered.image.pixels.iter().any(|px| px.a() > 0);
+            let has_ink = rendered.image.pixels().iter().any(|px| px.a() > 0);
             assert!(has_ink, "{src} 应有墨迹");
         }
     }

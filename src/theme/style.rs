@@ -82,7 +82,7 @@ pub(crate) fn configure_style(ctx: &egui::Context) {
     } else {
         surface()
     });
-    visuals.code_bg_color = surface_sunk();
+    visuals.code.bg_color = surface_sunk();
     visuals.hyperlink_color = accent();
     visuals.warn_fg_color = warn();
     visuals.error_fg_color = danger();
@@ -91,7 +91,8 @@ pub(crate) fn configure_style(ctx: &egui::Context) {
         stroke: Stroke::new(1.0, accent_active()),
     };
     visuals.text_cursor.stroke = Stroke::new(2.0, accent());
-    visuals.striped = !smartisan::active();
+    visuals.grid.striped = !smartisan::active();
+    visuals.table.striped = !smartisan::active();
     visuals.indent_has_left_vline = false;
     // 深色底上 24/255 的黑几乎看不出来，投影要加重才能把浮窗从背景里托起来。
     visuals.window_shadow = egui::epaint::Shadow {

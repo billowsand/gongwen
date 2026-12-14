@@ -684,6 +684,7 @@ fn wrapped_section(
     let source = &job.sections[owner.0];
     egui::text::LayoutSection {
         leading_space: if owner.1 { source.leading_space } else { 0.0 },
+        wrap_indent: 0.0,
         byte_range: egui::text::ByteIndex(range.start)..egui::text::ByteIndex(range.end),
         format: source.format.clone(),
     }
@@ -967,6 +968,7 @@ fn row_job(job: &LayoutJob, range: Range<usize>, extra: f32) -> LayoutJob {
             } else {
                 0.0
             },
+            wrap_indent: 0.0,
             byte_range: egui::text::ByteIndex(start - range.start)
                 ..egui::text::ByteIndex(end - range.start),
             format,

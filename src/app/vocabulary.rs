@@ -1272,7 +1272,8 @@ impl GongwenApp {
             .inner_margin(egui::Margin::same(16))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.visuals_mut().striped = false;
+                ui.visuals_mut().grid.striped = false;
+                ui.visuals_mut().table.striped = false;
                 ui.horizontal(|ui| {
                     egui::Frame::new()
                         .fill(theme::accent_soft())
