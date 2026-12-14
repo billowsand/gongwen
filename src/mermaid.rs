@@ -741,20 +741,32 @@ fn to_png(svg: &str) -> Result<Vec<u8>> {
 }
 
 fn to_pdf(svg: &str) -> Result<Vec<u8>> {
-    let options = svg2pdf::usvg::Options {
+    use krilla::Document;
+    use krilla::geom::Size;
+    use krilla::page::PageSettings;
+    use krilla_svg::{SurfaceExt, SvgSettings};
+
+    let options = ::usvg::Options {
         fontdb: fonts(),
         font_family: "FZShuSong-Z01".into(),
-        ..svg2pdf::usvg::Options::default()
+        ..::usvg::Options::default()
     };
-    let tree = svg2pdf::usvg::Tree::from_str(svg, &options)
+    let tree = ::usvg::Tree::from_str(svg, &options)
         .map_err(|error| anyhow!("Mermaid 图形无法转 PDF：{error}"))?;
     // 默认 72 DPI：画布的 1 个单位就是 1 pt。
-    svg2pdf::to_pdf(
-        &tree,
-        svg2pdf::ConversionOptions::default(),
-        svg2pdf::PageOptions::default(),
-    )
-    .map_err(|error| anyhow!("Mermaid PDF 渲染失败：{error}"))
+    let size =
+        Size::from_wh(tree.size().width(), tree.size().height()).context("Mermaid 图形尺寸无效")?;
+    let mut document = Document::new();
+    let mut page = document.start_page_with(PageSettings::new(size));
+    let mut surface = page.surface();
+    surface
+        .draw_svg(&tree, size, SvgSettings::default())
+        .context("Mermaid PDF 渲染失败")?;
+    surface.finish();
+    page.finish();
+    document
+        .finish()
+        .map_err(|error| anyhow!("Mermaid PDF 渲染失败：{error}"))
 }
 
 /// 甘特自动日期刻度按西文小字估算间距；保留网格，只疏排会重叠的日期标签。

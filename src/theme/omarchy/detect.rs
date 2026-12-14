@@ -19,19 +19,25 @@ pub(crate) const COLORS_FILE: &str = "colors.toml";
 
 /// 当前机器上 Omarchy 当前主题目录；找不到返回 `None`。
 pub(crate) fn theme_dir() -> Option<PathBuf> {
-    let base = directories::BaseDirs::new();
+    let home = dirs::home_dir();
     let (state, home) = if cfg!(target_os = "linux") {
-        (
-            base.as_ref()
-                .and_then(|dirs| dirs.state_dir().map(Path::to_path_buf)),
-            base.as_ref().map(|dirs| dirs.home_dir().to_path_buf()),
-        )
+        (home.as_deref().and_then(state_dir), home)
     } else {
         (None, None)
     };
     candidates(std::env::var_os(ENV_OVERRIDE), state, home)
         .into_iter()
         .find(|dir| dir.join(COLORS_FILE).is_file())
+}
+
+/// `XDG_STATE_HOME` 只接受绝对路径，否则退回 `~/.local/state`（与旧版 BaseDirs 一致）。
+fn state_dir(home: &Path) -> Option<PathBuf> {
+    Some(
+        std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| home.join(".local").join("state")),
+    )
 }
 
 /// 按优先级排好的候选目录，不看磁盘，便于测试。

@@ -1,6 +1,5 @@
 use crate::models::AppConfig;
 use anyhow::{Context, Result};
-use directories::ProjectDirs;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -309,6 +308,21 @@ const APPLICATION_DIR_NAME: &str = if cfg!(feature = "ai-workbench") {
     "GongwenAssistantNoAi"
 };
 
+/// 保持旧版 `directories` crate 的项目目录布局，升级后不能改变已有配置与缓存位置：
+/// Linux 用应用名小写；macOS 用 `cn.LocalTools.<应用名>`；Windows 在配置/缓存基目录下
+/// 拼 `LocalTools\<应用名>\config` 或 `cache`。
+fn project_dir(base: PathBuf, cache: bool) -> PathBuf {
+    if cfg!(target_os = "windows") {
+        base.join("LocalTools")
+            .join(APPLICATION_DIR_NAME)
+            .join(if cache { "cache" } else { "config" })
+    } else if cfg!(target_os = "macos") {
+        base.join(format!("cn.LocalTools.{APPLICATION_DIR_NAME}"))
+    } else {
+        base.join(APPLICATION_DIR_NAME.to_ascii_lowercase())
+    }
+}
+
 pub fn config_dir() -> Result<PathBuf> {
     #[cfg(test)]
     if let Some(dir) = TEST_CONFIG_DIR.with(|cell| cell.borrow().clone()) {
@@ -322,17 +336,17 @@ pub fn config_dir() -> Result<PathBuf> {
     {
         return Ok(dir);
     }
-    let dirs = ProjectDirs::from("cn", "LocalTools", APPLICATION_DIR_NAME)
-        .context("无法确定用户配置目录")?;
-    Ok(dirs.config_dir().to_path_buf())
+    dirs::config_dir()
+        .map(|base| project_dir(base, false))
+        .context("无法确定用户配置目录")
 }
 
 /// 本用户的缓存目录（预览之类可以随时重建的文件）。与系统临时目录不同，
 /// 它只有当前用户能写，不会被同机其他用户抢先占用。
 pub fn cache_dir() -> Result<PathBuf> {
-    let dirs = ProjectDirs::from("cn", "LocalTools", APPLICATION_DIR_NAME)
-        .context("无法确定用户缓存目录")?;
-    Ok(dirs.cache_dir().to_path_buf())
+    dirs::cache_dir()
+        .map(|base| project_dir(base, true))
+        .context("无法确定用户缓存目录")
 }
 
 pub fn config_path() -> Result<PathBuf> {

@@ -51,7 +51,8 @@ chrono = { version = "0.4", features = ["serde"] }
 # 本机 file: 路径用 url 解析并还原百分号编码（中文用户名）。两个 crate 本来就
 # 在依赖树里（usvg / hayagriva 带进来），这里只是声明直接引用，不新增下载。
 data-url = "0.3.2"
-directories = "6.0"
+# 原 directories 仓库已归档；改用活跃的 dirs 取各平台基目录，项目路径在 storage.rs 按旧版布局拼接。
+dirs = "7.0.0"
 docx-rs = "0.4.22"
 # OFD 导出：把 Typst 排出的 PDF 读成 Fixed IR，再写成 OFD 1.0。
 # 选择 PDF→OFD 而不是重排一套 OFD 布局，是为了让 OFD 与 PDF 的版式完全一致。
@@ -112,14 +113,19 @@ serde = { version = "1.0", features = ["derive"] }
 # 可能栈溢出，且从 Map 反序列化 RawValue 会跳过 JSON 校验。下界写死是为了不让
 # 将来某次 cargo update 把 serde_json 带回有漏洞的版本。
 serde_json = ">= 1.0.157"
-# 技能文件（SKILL.md）的 YAML 开头。已经是 hayagriva 的依赖，不新增下载。
-serde_yaml = { version = "0.9", optional = true }
+# 技能文件（SKILL.md）的 YAML 开头。原 serde_yaml 已停止维护、仓库归档，改用兼容分支 serde_yaml_ng，
+# 依赖键仍叫 serde_yaml，原 API 与调用代码保持不变。
+serde_yaml = { package = "serde_yaml_ng", version = "0.10", optional = true }
 sha2 = "0.11"
 # 剪贴板里的 HTML 容错解析：内部是 html5ever（HTML5 解析算法），不闭合、
 # 乱嵌套的片段也能得到可用的元素树。只用到 DOM，不需要选择器与 CLI。
 scraper = { version = "0.29.0", default-features = false }
 similar = { version = "3.2.0", default-features = false, features = ["std", "text"] }
-svg2pdf = "0.13"
+# Mermaid SVG 转 PDF：原 svg2pdf 已归档，按官方说明改用 krilla + krilla-svg。
+# krilla-svg 0.8 使用 usvg 0.47，这里直接声明并与 typst-pdf 共用同一版本。
+krilla = "0.8"
+krilla-svg = "0.8"
+usvg = "0.47"
 tempfile = "3.20"
 ttf-parser = "0.25.1"
 typst = "0.15.1"
