@@ -289,7 +289,7 @@ pub fn log_line(line: &str) {
     } else {
         String::new()
     };
-    let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    let stamp = crate::time_util::Local::now().format("%Y-%m-%d %H:%M:%S");
     text.push_str(&format!(
         "[{stamp}] {}\n",
         line.chars().take(2000).collect::<String>()

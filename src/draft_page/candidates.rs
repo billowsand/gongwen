@@ -13,7 +13,7 @@ use crate::draft_page::{DraftPage, PreviewMode, editor_id, editor_selection, nav
 use crate::manuscript::ManuscriptStore;
 use crate::manuscript::candidates::CandidateRecord;
 use crate::models::{NumberingConfig, TemplateKind};
-use chrono::Datelike;
+use crate::time_util::Datelike;
 use eframe::egui;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -369,7 +369,7 @@ impl DraftPage<'_> {
                     section,
                     section_label,
                     subsection,
-                    created_at: chrono::Local::now().to_rfc3339(),
+                    created_at: crate::time_util::Local::now().to_rfc3339(),
                 },
             },
         );
@@ -898,11 +898,11 @@ pub(crate) fn group_candidates(
 
 /// 条目说明里的时间：今天、昨天只写钟点，更早的写日期。
 pub(crate) fn time_label(created_at: &str) -> String {
-    let Ok(time) = chrono::DateTime::parse_from_rfc3339(created_at) else {
+    let Ok(time) = crate::time_util::DateTime::parse_from_rfc3339(created_at) else {
         return String::new();
     };
-    let time = time.with_timezone(&chrono::Local);
-    let today = chrono::Local::now().date_naive();
+    let time = time.with_timezone(&crate::time_util::Local);
+    let today = crate::time_util::Local::now().date_naive();
     let date = time.date_naive();
     if date == today {
         time.format("今天 %H:%M").to_string()

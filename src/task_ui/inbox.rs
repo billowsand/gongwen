@@ -404,7 +404,8 @@ fn material(
             .clicked()
             {
                 if state.source_title.trim().is_empty() {
-                    state.source_title = auto_title(&state.source_text, chrono::Local::now());
+                    state.source_title =
+                        auto_title(&state.source_text, crate::time_util::Local::now());
                     state.source_title_auto = Some(state.source_title.clone());
                 }
                 state.extraction_result = None;

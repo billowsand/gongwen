@@ -15,7 +15,7 @@ repository = "https://github.com/billowsand/mdx"
 [dependencies]
 anyhow = "1"
 biblatex = "0.12"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+jiff = "1.1.1"
 docx-rs = "0.4"
 image = { version = "0.25.6", default-features = false, features = [
     "gif",

@@ -307,7 +307,7 @@ fn source_row(
         id: id.into(),
         title: title.into(),
         source_ref: "pasted".into(),
-        created_at: chrono::Local::now().to_rfc3339(),
+        created_at: crate::time_util::Local::now().to_rfc3339(),
         hidden: false,
         pending,
         accepted,

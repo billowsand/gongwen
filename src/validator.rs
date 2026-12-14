@@ -3,7 +3,7 @@ use crate::models::{
     DraftInput, JointIssuanceMode, ReviewNote, SecurityLevel, SecurityRules, TemplateKind,
     VocabularyCategory, VocabularyEntry, split_units,
 };
-use chrono::{Datelike, NaiveDate, Weekday};
+use crate::time_util::{Datelike, NaiveDate, Weekday};
 use regex::Regex;
 
 /// 排版层面的粗估提示（段末挂单字），与 `validate` 分开。

@@ -57,7 +57,7 @@ impl GongwenApp {
                     && let Some(status) = crate::pi_agent::run_status(&*run)
                 {
                     run.status = status;
-                    run.updated_at = chrono::Local::now().to_rfc3339();
+                    run.updated_at = crate::time_util::Local::now().to_rfc3339();
                 }
                 doc.ai_panel.finish(TurnState::Failed(error.clone()));
                 self.status = format!("{prefix}Pi 智能写作未完成：{error}");
@@ -88,7 +88,7 @@ impl GongwenApp {
                     if let Some(run) = turn.pi_run.as_mut() {
                         run.status = crate::pi_agent::PiRunStatus::Delivered;
                         run.sources = report.sources_sha256.clone();
-                        run.updated_at = chrono::Local::now().to_rfc3339();
+                        run.updated_at = crate::time_util::Local::now().to_rfc3339();
                     }
                     if report.recovered {
                         turn.notes
@@ -204,7 +204,7 @@ impl GongwenApp {
                     if let Some(run) = turn.pi_run.as_mut() {
                         run.status = crate::pi_agent::PiRunStatus::Delivered;
                         run.sources = delivery.sources_sha256.clone();
-                        run.updated_at = chrono::Local::now().to_rfc3339();
+                        run.updated_at = crate::time_util::Local::now().to_rfc3339();
                     }
                     if delivery.recovered {
                         turn.notes.push(

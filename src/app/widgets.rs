@@ -201,7 +201,9 @@ pub(crate) fn summarize(text: &str, max: usize) -> String {
 
 /// 版本名默认值：时间戳精确到分。
 pub(crate) fn default_version_name() -> String {
-    chrono::Local::now().format("%Y-%m-%d %H:%M").to_string()
+    crate::time_util::Local::now()
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
 }
 
 /// 给默认版本名去重：同名时追加 `-2`、`-3`……

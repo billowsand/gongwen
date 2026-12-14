@@ -99,7 +99,7 @@ fn profile_from_draft(
                     hash: style::content_hash(&s.text),
                 })
                 .collect(),
-            learned_at: chrono::Local::now().to_rfc3339(),
+            learned_at: crate::time_util::Local::now().to_rfc3339(),
             learning_workspace: workspace.into(),
             ..Default::default()
         },

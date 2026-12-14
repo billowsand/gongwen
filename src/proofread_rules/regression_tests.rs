@@ -179,7 +179,7 @@ fn style_preferences_are_opt_in_and_do_not_spread_to_other_templates() {
 
 #[test]
 fn historical_or_hidden_dates_do_not_raise_an_export_warning() {
-    let today = chrono::NaiveDate::from_ymd_opt(2026, 10, 8).unwrap();
+    let today = crate::time_util::NaiveDate::from_ymd_opt(2026, 10, 8).unwrap();
     for kind in TemplateKind::ALL {
         let mut input = input(kind);
         input.date = "2026年10月1日".into();

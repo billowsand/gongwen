@@ -2,7 +2,7 @@
 //! （`latex::official` / `latex::papers`）里写进类文件命令的那些取值：同一套
 //! 显示变换（`element_display`）、同一套要素标注与预览版占位。
 
-use chrono::Datelike;
+use crate::time_util::Datelike;
 
 use super::body::{attachment_summary, main_title, sections, title_data};
 use super::data::{
@@ -116,7 +116,7 @@ fn date_runs(input: &DraftInput, elements: &ElementMarks, class_default: bool) -
         }
         (_, [y, m, d]) => (plain_runs(y), plain_runs(m), day_native(d)),
         _ if class_default => {
-            let now = chrono::Local::now();
+            let now = crate::time_util::Local::now();
             (
                 plain_runs(&now.year().to_string()),
                 plain_runs(&now.month().to_string()),

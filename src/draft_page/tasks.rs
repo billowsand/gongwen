@@ -308,7 +308,7 @@ impl DraftPage<'_> {
         // 纯属打扰；而稿子做好放了几天才签发、日期还停在上周，是真出过的事。
         if let Some(message) = crate::proofread_rules::check_doc_date(
             &self.doc.draft,
-            chrono::Local::now().date_naive(),
+            crate::time_util::Local::now().date_naive(),
         ) {
             self.doc.warnings.push(ReviewNote::from(message));
             self.doc.result_drawer_open = true;

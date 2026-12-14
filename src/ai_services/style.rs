@@ -669,7 +669,7 @@ pub(crate) fn learn(
                 hash: content_hash(&s.text),
             })
             .collect(),
-        learned_at: chrono::Local::now().to_rfc3339(),
+        learned_at: crate::time_util::Local::now().to_rfc3339(),
         ..StyleProfile::default()
     };
     let flagged = fact_flags(&profile, samples, vocabulary);

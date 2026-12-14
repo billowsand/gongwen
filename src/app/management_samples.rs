@@ -842,7 +842,7 @@ fn task_assistant_samples() {
     child.needs_review = true;
     child.next_step = "催报三家未交单位".into();
     child.deadline = Some(
-        (chrono::Local::now().date_naive() - chrono::Duration::days(2))
+        (crate::time_util::Local::now().date_naive() - crate::time_util::Duration::days(2))
             .format("%Y-%m-%d")
             .to_string(),
     );

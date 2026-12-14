@@ -136,14 +136,14 @@ fn write_report(kind: &str, detail: &str) -> Option<PathBuf> {
         return None;
     }
     let dir = log_dir()?;
-    write_report_in(&dir, kind, detail, chrono::Local::now())
+    write_report_in(&dir, kind, detail, crate::time_util::Local::now())
 }
 
 fn write_report_in(
     dir: &Path,
     kind: &str,
     detail: &str,
-    now: chrono::DateTime<chrono::Local>,
+    now: crate::time_util::DateTime<crate::time_util::Local>,
 ) -> Option<PathBuf> {
     create_private_dir(dir).ok()?;
     let path = dir.join(format!(
@@ -179,14 +179,18 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-fn render_report(kind: &str, detail: &str, now: &chrono::DateTime<chrono::Local>) -> String {
+fn render_report(
+    kind: &str,
+    detail: &str,
+    now: &crate::time_util::DateTime<crate::time_util::Local>,
+) -> String {
     render_report_mode(kind, detail, now, true)
 }
 
 fn render_report_mode(
     kind: &str,
     detail: &str,
-    now: &chrono::DateTime<chrono::Local>,
+    now: &crate::time_util::DateTime<crate::time_util::Local>,
     include_sensitive: bool,
 ) -> String {
     let mut text = String::new();
@@ -287,10 +291,10 @@ fn prune(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use crate::time_util::TimeZone;
 
-    fn at(second: u32) -> chrono::DateTime<chrono::Local> {
-        chrono::Local
+    fn at(second: u32) -> crate::time_util::DateTime<crate::time_util::Local> {
+        crate::time_util::Local
             .with_ymd_and_hms(2026, 9, 23, 10, 0, second)
             .unwrap()
     }

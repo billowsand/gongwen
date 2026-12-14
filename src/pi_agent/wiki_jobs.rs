@@ -262,7 +262,9 @@ pub(crate) fn induce_frame(
     ensure_rag_enabled(&config)?;
     let catalog = pi_skills::load_catalog();
     catalog.resolve(Some(pi_skills::WIKI_FRAME_SKILL))?;
-    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let today = crate::time_util::Local::now()
+        .format("%Y-%m-%d")
+        .to_string();
     let store = crate::wiki::WikiStore::open(&store_path)
         .map_err(|error| format!("打开维基库失败：{error:#}"))?;
     let tree = store
@@ -621,7 +623,9 @@ pub(crate) fn write_pages(
     }
     let catalog = pi_skills::load_catalog();
     catalog.resolve(Some(pi_skills::WIKI_WRITE_SKILL))?;
-    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let today = crate::time_util::Local::now()
+        .format("%Y-%m-%d")
+        .to_string();
     let hint_line = if doc_hints.is_empty() {
         String::new()
     } else {
@@ -1004,7 +1008,9 @@ pub(crate) fn update_pages(
         .map_err(|error| format!("读取框架失败：{error:#}"))?;
     let catalog = pi_skills::load_catalog();
     catalog.resolve(Some(pi_skills::WIKI_UPDATE_SKILL))?;
-    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let today = crate::time_util::Local::now()
+        .format("%Y-%m-%d")
+        .to_string();
     let listing = snapshot
         .iter()
         .map(|t| format!("- {}（uuid：{}，类型：{}）", t.title, t.uuid, t.kind))

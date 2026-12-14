@@ -5,7 +5,7 @@
 
 use crate::models::{CorrespondenceScope, TemplateKind, TemplateProfile};
 use crate::print::{ColorMode, Duplex, Scaling};
-use chrono::Local;
+use crate::time_util::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

@@ -1,4 +1,4 @@
-use chrono::NaiveDate;
+use crate::time_util::NaiveDate;
 use uuid::Uuid;
 
 pub const MAX_TEXT: usize = 4096;
@@ -74,8 +74,7 @@ impl Task {
 pub fn valid_date(value: &Option<String>) -> bool {
     value.as_deref().is_none_or(|s| {
         s.len() == 10
-            && NaiveDate::parse_from_str(s, "%Y-%m-%d")
-                .is_ok_and(|d| d.format("%Y-%m-%d").to_string() == s)
+            && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok_and(|d| d.format("%Y-%m-%d") == s)
     })
 }
 pub fn valid_task(t: &Task) -> Result<(), String> {

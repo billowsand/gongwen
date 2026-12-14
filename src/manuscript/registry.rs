@@ -5,8 +5,8 @@
 //! 写法，引用了旧写法的文稿据此提示「来源已变」，由用户确认才改正文。
 //! 登记簿暂不进离线同步 ZIP；对方机器上没有该条目时，引用只是显示为未登记。
 use super::ManuscriptStore;
+use crate::time_util::Local;
 use anyhow::{Result, ensure};
-use chrono::Local;
 use rusqlite::{Connection, OptionalExtension, params};
 
 const DDL: &str = r#"

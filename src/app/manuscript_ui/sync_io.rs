@@ -150,7 +150,9 @@ impl GongwenApp {
         include_send_package: bool,
         remember: bool,
     ) {
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M").to_string();
+        let stamp = crate::time_util::Local::now()
+            .format("%Y%m%d-%H%M")
+            .to_string();
         let default_name = format!("公文稿件-{stamp}.{}", package_file::EXTENSION);
         let password = password.to_string();
         // 稿件包是加密工作区里最大的正文出口：外层虽然 AES-256 加密，解压后
@@ -201,7 +203,9 @@ impl GongwenApp {
         include_send_package: bool,
         remember: bool,
     ) {
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M").to_string();
+        let stamp = crate::time_util::Local::now()
+            .format("%Y%m%d-%H%M")
+            .to_string();
         let default_name = format!("所选公文稿件-{stamp}.{}", package_file::EXTENSION);
         let password = password.to_string();
         self.request_output_with_warning(
@@ -346,7 +350,9 @@ impl GongwenApp {
             self.status = "稿件库路径不可用，无法导出 PDF。".into();
             return;
         };
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M").to_string();
+        let stamp = crate::time_util::Local::now()
+            .format("%Y%m%d-%H%M")
+            .to_string();
         let default_name = format!("所选公文PDF-{stamp}.7z");
         let password = password.to_string();
         self.request_file(

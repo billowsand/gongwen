@@ -338,7 +338,7 @@ pub(crate) fn show(
         candidates: std::mem::take(&mut state.cache.candidates),
         #[cfg(feature = "ai-workbench")]
         sources: std::mem::take(&mut state.cache.sources),
-        today: chrono::Local::now()
+        today: crate::time_util::Local::now()
             .date_naive()
             .format("%Y-%m-%d")
             .to_string(),
@@ -788,10 +788,10 @@ pub(super) fn banner(
 
 /// 历史与列表里的时间：今年的省掉年份，解析不了的原样显示。
 pub(super) fn short_time(rfc3339: &str) -> String {
-    match chrono::DateTime::parse_from_rfc3339(rfc3339) {
+    match crate::time_util::DateTime::parse_from_rfc3339(rfc3339) {
         Ok(at) => {
-            let at = at.with_timezone(&chrono::Local);
-            if at.format("%Y").to_string() == chrono::Local::now().format("%Y").to_string() {
+            let at = at.with_timezone(&crate::time_util::Local);
+            if at.format("%Y") == crate::time_util::Local::now().format("%Y") {
                 at.format("%m-%d %H:%M").to_string()
             } else {
                 at.format("%Y-%m-%d %H:%M").to_string()
@@ -812,7 +812,7 @@ pub(super) fn short_date(date: &str, today: &str) -> String {
 
 /// 相对今天的天数，日期不合法时为 None。
 pub(super) fn days_from(today: &str, date: &str) -> Option<i64> {
-    let parse = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok();
+    let parse = |s: &str| crate::time_util::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok();
     Some((parse(date)? - parse(today)?).num_days())
 }
 

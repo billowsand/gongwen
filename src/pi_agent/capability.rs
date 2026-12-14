@@ -738,7 +738,7 @@ pub(crate) fn run_paired_calibration(
                 .filter(|run| !run.technical_success)
                 .count() as u16,
             long_context_verified: false,
-            completed_at: chrono::Local::now().to_rfc3339(),
+            completed_at: crate::time_util::Local::now().to_rfc3339(),
         },
         evidence_digest: String::new(),
     };

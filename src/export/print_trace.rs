@@ -197,7 +197,7 @@ pub(crate) fn stamp_outputs(
             let record = TraceRecord {
                 code,
                 unit: config.unit.trim().into(),
-                created_at: chrono::Local::now().to_rfc3339(),
+                created_at: crate::time_util::Local::now().to_rfc3339(),
                 title: super::document_title(input, markdown),
                 source_hash: source_hash.clone(),
                 pdf_hash: sha256_hex(&stamped),

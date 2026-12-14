@@ -294,7 +294,7 @@ impl PiRunRecord {
         model_provider: &str,
         model: &str,
     ) -> Self {
-        let now = chrono::Local::now().to_rfc3339();
+        let now = crate::time_util::Local::now().to_rfc3339();
         Self {
             version: RUN_VERSION,
             run_id,
@@ -752,7 +752,7 @@ pub(crate) fn consume_run(run: &PiRunRef) -> Result<(), String> {
         return Err("运行记录与这一轮的运行标识对不上，未标记".into());
     }
     record.status = PiRunStatus::Accepted;
-    record.updated_at = chrono::Local::now().to_rfc3339();
+    record.updated_at = crate::time_util::Local::now().to_rfc3339();
     record.write_to_dir(dir)
 }
 
@@ -771,7 +771,7 @@ pub(crate) fn reject_run(run: &PiRunRef) -> Result<(), String> {
         return Err("运行记录与这一轮的运行标识对不上，未标记".into());
     }
     record.delivery_rejected = true;
-    record.updated_at = chrono::Local::now().to_rfc3339();
+    record.updated_at = crate::time_util::Local::now().to_rfc3339();
     record.write_to_dir(dir)
 }
 
@@ -1171,7 +1171,7 @@ impl PiRunLog {
             .unwrap_or_else(|poison| poison.into_inner());
         let mut next = record.clone();
         edit(&mut next);
-        next.updated_at = chrono::Local::now().to_rfc3339();
+        next.updated_at = crate::time_util::Local::now().to_rfc3339();
         next.write(&self.workspace)?;
         *record = next;
         Ok(())
@@ -1269,7 +1269,7 @@ impl PiRunLog {
             let mut next = record.clone();
             next.status = status;
             next.message = message;
-            next.updated_at = chrono::Local::now().to_rfc3339();
+            next.updated_at = crate::time_util::Local::now().to_rfc3339();
             *record = next.clone();
             next
         };
@@ -1428,7 +1428,7 @@ pub(crate) fn reconcile_run_record(run_dir: &Path) -> Result<bool, String> {
     updated.status = PiRunStatus::Interrupted;
     updated.message =
         "上次运行在本机进程收尾前就结束了，已标记为中断；可以「接着写」或「从头写」。".into();
-    updated.updated_at = chrono::Local::now().to_rfc3339();
+    updated.updated_at = crate::time_util::Local::now().to_rfc3339();
     // 失败不能吞：调用方（列历史轮次 / 清理 / 恢复入口）要如实提示。
     updated.write_to_dir(run_dir)?;
     drop(lock);

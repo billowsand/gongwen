@@ -33,7 +33,7 @@ impl PastedFile {
                 // 中性标签：不带正文片段、不带路径，只用于界面与提示词里区分材料。
                 name: format!(
                     "粘贴材料-{}-{chars}字",
-                    chrono::Local::now().format("%H%M%S")
+                    crate::time_util::Local::now().format("%H%M%S")
                 ),
                 text: text.to_owned(),
             },

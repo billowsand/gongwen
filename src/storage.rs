@@ -429,7 +429,7 @@ pub(crate) fn preserve_recovery_evidence(raw: &[u8]) -> Result<PathBuf> {
     let dir = config_dir()?.join(RECOVERY_EVIDENCE_DIR);
     fs::create_dir_all(&dir).with_context(|| format!("创建留证目录 {} 失败", dir.display()))?;
     harden_dir(&dir);
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let stamp = crate::time_util::Local::now().format("%Y%m%d-%H%M%S");
     let path = dir.join(format!(
         "config-{stamp}-{}.bin",
         uuid::Uuid::new_v4().simple()
@@ -919,7 +919,7 @@ fn corrupted_config_path(path: &std::path::Path) -> PathBuf {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "config.json".into());
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let stamp = crate::time_util::Local::now().format("%Y%m%d-%H%M%S");
     let mut candidate = path.with_file_name(format!("{name}.损坏-{stamp}"));
     let mut index = 2;
     while candidate.exists() {
@@ -936,7 +936,7 @@ fn unreadable_config_path(path: &std::path::Path) -> PathBuf {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "config.json".into());
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let stamp = crate::time_util::Local::now().format("%Y%m%d-%H%M%S");
     let mut candidate = path.with_file_name(format!("{name}.无法解密-{stamp}"));
     let mut index = 2;
     while candidate.exists() {

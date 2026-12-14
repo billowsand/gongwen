@@ -1254,7 +1254,7 @@ fn direct_request_start(markdown: &str, start: usize) -> bool {
 /// 只在正式导出时核对自动成文日期；手定签发日期和历史稿重导不视为过期。
 ///
 /// `today` 由调用方传入，便于测试。
-pub fn check_doc_date(input: &DraftInput, today: chrono::NaiveDate) -> Option<String> {
+pub fn check_doc_date(input: &DraftInput, today: crate::time_util::NaiveDate) -> Option<String> {
     if !input.date_is_auto
         || input.profile.letter_version == crate::models::LetterVersion::Preview
         || !matches!(
@@ -1269,7 +1269,7 @@ pub fn check_doc_date(input: &DraftInput, today: chrono::NaiveDate) -> Option<St
     let year = parse_count(year)? as i32;
     let month = parse_count(month)? as u32;
     let day = parse_count(day)? as u32;
-    let date = chrono::NaiveDate::from_ymd_opt(year, month, day)?;
+    let date = crate::time_util::NaiveDate::from_ymd_opt(year, month, day)?;
     let days = (today - date).num_days();
     // 只报「过期」，不报「未来」：提前定成文日期是常规操作。
     if days <= 0 {
@@ -1818,15 +1818,15 @@ mod tests {
     fn a_stale_doc_date_is_reported_only_when_it_is_in_the_past() {
         let mut input = draft(TemplateKind::OfficialLetter);
         input.date = "2026年8月10日".into();
-        let today = chrono::NaiveDate::from_ymd_opt(2026, 8, 16).expect("日期");
+        let today = crate::time_util::NaiveDate::from_ymd_opt(2026, 8, 16).expect("日期");
         let message = check_doc_date(&input, today).expect("应当报出");
         assert!(message.contains("6 天"));
 
         // 同一天不报。
-        let today = chrono::NaiveDate::from_ymd_opt(2026, 8, 10).expect("日期");
+        let today = crate::time_util::NaiveDate::from_ymd_opt(2026, 8, 10).expect("日期");
         assert!(check_doc_date(&input, today).is_none());
         // 提前定日期是常规操作，不报。
-        let today = chrono::NaiveDate::from_ymd_opt(2026, 8, 1).expect("日期");
+        let today = crate::time_util::NaiveDate::from_ymd_opt(2026, 8, 1).expect("日期");
         assert!(check_doc_date(&input, today).is_none());
     }
 

@@ -455,7 +455,7 @@ impl Session {
 }
 
 fn now() -> String {
-    chrono::Local::now().to_rfc3339()
+    crate::time_util::Local::now().to_rfc3339()
 }
 
 /// 一轮的指纹：状态、各列表条数与作答。流式输出时不变（跑着的轮次只看「在跑」），

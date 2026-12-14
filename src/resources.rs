@@ -137,7 +137,7 @@ pub(crate) fn put_with(
             .to_string(),
     };
     let sha256 = crate::manuscript::sync::bytes_hash(bytes);
-    let created_at = chrono::Local::now().to_rfc3339();
+    let created_at = crate::time_util::Local::now().to_rfc3339();
     conn.execute(
         "INSERT OR IGNORE INTO resource_objects
              (sha256, media_type, original_name, plain_size, created_at, bytes)

@@ -127,6 +127,7 @@ mod task_ui;
 mod test_support;
 mod text_file;
 mod theme;
+mod time_util;
 mod typst_engine;
 #[cfg(test)]
 mod ui_snapshot;

@@ -7,8 +7,8 @@
 use super::{ManuscriptStore, kind_to_str};
 use crate::models::DraftInput;
 use crate::platform::doc::{DocNumber, NumberingScheme};
+use crate::time_util::Local;
 use anyhow::{Result, ensure};
-use chrono::Local;
 use rusqlite::{Connection, OptionalExtension, params};
 
 const DDL: &str = r#"

@@ -446,7 +446,9 @@ impl ApiTestLog {
             endpoint.id.clone(),
             TestRecord {
                 ok: trial.ok(),
-                at: chrono::Local::now().format("%m-%d %H:%M").to_string(),
+                at: crate::time_util::Local::now()
+                    .format("%m-%d %H:%M")
+                    .to_string(),
                 summary: trial.summary(),
                 fingerprint: endpoint.fingerprint(),
                 auth: trial.auth_rejected(),
@@ -476,7 +478,9 @@ impl ApiTestLog {
             endpoint.id.clone(),
             TestRecord {
                 ok: passed == cases.len(),
-                at: chrono::Local::now().format("%m-%d %H:%M").to_string(),
+                at: crate::time_util::Local::now()
+                    .format("%m-%d %H:%M")
+                    .to_string(),
                 summary: format!("AI 用例 {passed}/{} 调对", cases.len()),
                 fingerprint: endpoint.fingerprint(),
                 auth: false,
@@ -513,7 +517,9 @@ impl ApiTestLog {
             endpoint.id.clone(),
             TestRecord {
                 ok: passed == cases.len(),
-                at: chrono::Local::now().format("%m-%d %H:%M").to_string(),
+                at: crate::time_util::Local::now()
+                    .format("%m-%d %H:%M")
+                    .to_string(),
                 summary,
                 fingerprint: endpoint.fingerprint(),
                 auth: runs

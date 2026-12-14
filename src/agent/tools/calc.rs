@@ -4,7 +4,7 @@ use super::{
     ArgKind, Input, Permission, Tool, ToolCtx, ToolOutput, arg_f64, arg_i64, arg_numbers, arg_str,
     arg_strings, arg_usize, optional, parse_number, required,
 };
-use chrono::{Datelike, Duration, NaiveDate, Weekday};
+use crate::time_util::{Datelike, Duration, NaiveDate, Weekday};
 use serde_json::{Map, Value, json};
 
 pub(super) const TOOLS: [&dyn Tool; 10] = [
@@ -17,7 +17,7 @@ pub(super) const TOOLS: [&dyn Tool; 10] = [
 pub(crate) fn parse_date(text: &str) -> Option<NaiveDate> {
     let text = text.trim();
     if matches!(text, "" | "今天" | "今日" | "today") {
-        return Some(chrono::Local::now().date_naive());
+        return Some(crate::time_util::Local::now().date_naive());
     }
     let digits: Vec<i64> = text
         .split(|c: char| !c.is_ascii_digit())

@@ -73,7 +73,8 @@ pub(super) fn show(
                 .as_deref()
                 .filter(|_| !state.fill_marks.is_empty())
             {
-                let title = crate::task_assistant::extract::auto_title(src, chrono::Local::now());
+                let title =
+                    crate::task_assistant::extract::auto_title(src, crate::time_util::Local::now());
                 store.save_with_source(
                     d,
                     if d.revision == 0 { "创建" } else { "编辑" },

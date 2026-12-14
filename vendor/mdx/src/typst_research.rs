@@ -382,9 +382,9 @@ fn cover_of(meta: &front_matter::Metadata, title: Option<&str>) -> Cover {
         .as_deref()
         .map(crate::cover::chinese_date)
         .unwrap_or_else(|| {
-            use chrono::Datelike;
-            let now = chrono::Local::now();
-            format!("{}年{}月", now.year(), now.month())
+            let now = jiff::ZonedDateTime::now();
+            let date = now.date();
+            format!("{}年{}月", date.year(), date.month())
         });
     let title = match title {
         Some(title) => crate::cover::title_lines(title, meta.title_lines.as_deref())

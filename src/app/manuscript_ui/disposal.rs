@@ -302,7 +302,7 @@ impl DisposalReview {
         guard: &DocumentGuard,
     ) -> Result<PathBuf> {
         ensure!(!storage::writes_blocked(), "工作区正在锁定，已取消导出");
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let stamp = crate::time_util::Local::now().format("%Y%m%d-%H%M%S");
         let output = tempfile::Builder::new()
             .prefix(&format!("销毁审批表-{stamp}-"))
             .rand_bytes(4)

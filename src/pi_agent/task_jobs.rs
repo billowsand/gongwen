@@ -106,7 +106,9 @@ fn material_files(title: &str, source: &str) -> Result<Vec<PiMaterialInput>, Str
 /// `TimeContext::today` 是中文本地化格式（`2026年11月10日`），`date_supported`
 /// 只认 ISO；这里统一用 ISO，避免期限被静默丢弃（真实模型验收发现过这个回归）。
 fn today() -> String {
-    chrono::Local::now().format("%Y-%m-%d").to_string()
+    crate::time_util::Local::now()
+        .format("%Y-%m-%d")
+        .to_string()
 }
 
 /// 作业的固定标识：技能名、运行目录分组与运行记录里的任务种类。
@@ -398,7 +400,7 @@ mod tests {
     fn today_is_iso_for_deadline_validation() {
         let value = today();
         assert_eq!(value.len(), 10, "日期基准必须是 YYYY-MM-DD：{value}");
-        assert!(chrono::NaiveDate::parse_from_str(&value, "%Y-%m-%d").is_ok());
+        assert!(crate::time_util::NaiveDate::parse_from_str(&value, "%Y-%m-%d").is_ok());
     }
 
     #[test]

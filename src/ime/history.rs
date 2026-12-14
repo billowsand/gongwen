@@ -65,7 +65,7 @@ pub(super) fn record(dir: &Path, label: &str) -> anyhow::Result<()> {
     }
     let history = dir.join("history");
     std::fs::create_dir_all(&history)?;
-    let now = chrono::Local::now();
+    let now = crate::time_util::Local::now();
     let id = format!(
         "{}-{}",
         now.format("%Y%m%d-%H%M%S"),

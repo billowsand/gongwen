@@ -265,7 +265,7 @@ impl PiWorkspace {
         let doc_dir = base.join(format!("doc-{doc_key}"));
         std::fs::create_dir_all(&doc_dir)
             .map_err(|error| format!("建不了工作区子目录（{}）：{error}", doc_dir.display()))?;
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let stamp = crate::time_util::Local::now().format("%Y%m%d-%H%M%S");
         // 目录名带 UUID：两个窗口的 doc_key / seq 可能相同，不能靠重名探测区分。
         let name = format!("run-{stamp}-{}", short_uuid());
         let run_dir = doc_dir.join(&name);

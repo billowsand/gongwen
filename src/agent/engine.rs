@@ -95,7 +95,9 @@ impl SkillReport {
         Self {
             markdown: evidence::strip_citations(&workspace),
             cited_ids: evidence::citation_ids(&workspace),
-            generated_at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+            generated_at: crate::time_util::Local::now()
+                .format("%Y-%m-%d %H:%M")
+                .to_string(),
             ledger: board.ledger.clone(),
             evidence: board.evidence.clone(),
             questions: board.questions.clone(),

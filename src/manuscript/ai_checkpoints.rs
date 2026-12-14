@@ -58,7 +58,7 @@ pub(crate) struct StoredCheckpoint {
 }
 
 fn now() -> String {
-    chrono::Local::now().to_rfc3339()
+    crate::time_util::Local::now().to_rfc3339()
 }
 
 /// 卡片上给「从这里重跑」用的候选（一行一份，不带黑板——黑板只在真正点时才读回来）。

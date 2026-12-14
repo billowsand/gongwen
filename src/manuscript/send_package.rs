@@ -10,8 +10,8 @@
 
 use super::{ManuscriptStore, kind_to_str, str_to_kind, str_to_status};
 use crate::models::{DraftInput, ManuscriptStatus, TemplateKind};
+use crate::time_util::Local;
 use anyhow::{Context, Result, bail};
-use chrono::Local;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::collections::HashSet;
 

@@ -832,7 +832,7 @@ fn validate_staged_backup(root: &Path) -> Result<()> {
 /// 会自动换一个序号）。
 pub(crate) fn restore_backup_location(config_dir: &Path) -> PathBuf {
     let parent = config_dir.parent().unwrap_or_else(|| Path::new("."));
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let stamp = crate::time_util::Local::now().format("%Y%m%d-%H%M%S");
     parent.join(format!("{RESTORE_BACKUP_PREFIX}{stamp}"))
 }
 

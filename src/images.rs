@@ -553,7 +553,9 @@ fn store_into_dir(
 #[cfg(test)]
 fn import_into(dir: &Path, files: &[PathBuf]) -> Result<Vec<ImportedImage>> {
     fs::create_dir_all(dir).with_context(|| format!("无法创建图片目录 {}", dir.display()))?;
-    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let stamp = crate::time_util::Local::now()
+        .format("%Y%m%d_%H%M%S")
+        .to_string();
     let mut created = Vec::new();
     let result = (|| {
         let mut out = Vec::new();
@@ -599,7 +601,9 @@ pub(crate) fn import_bytes_into(dir: &Path, items: &[(String, Vec<u8>)]) -> Resu
         return Ok(Vec::new());
     }
     fs::create_dir_all(dir).with_context(|| format!("无法创建图片目录 {}", dir.display()))?;
-    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let stamp = crate::time_util::Local::now()
+        .format("%Y%m%d_%H%M%S")
+        .to_string();
     let mut created = Vec::new();
     let result = items
         .iter()

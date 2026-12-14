@@ -1,6 +1,6 @@
 use crate::models::{DraftInput, JointIssuanceMode, TemplateKind, VocabularyEntry, split_units};
+use crate::time_util::{DateTime, Datelike, Duration, FixedOffset, Local, NaiveDate, Weekday};
 use crate::units::UnitDisplay;
-use chrono::{DateTime, Datelike, Duration, FixedOffset, Local, NaiveDate, Weekday};
 use regex::Regex;
 
 #[derive(Debug, Clone)]
@@ -1544,7 +1544,7 @@ mod tests {
         input.date = "2026年8月5日".into();
         let raw = format!(
             "秘密★10年\n某教函〔{}〕12号\n\n# 关于开展测试工作的函\n\n某某市教育局：\n\n现就有关事项函告如下。\n\n特此函告。\n\n某某省教育厅\n\n2026年8月5日\n\n---\n\n抄送：某某市财政局。\n\n承办单位：办公室    联系人：张三处长    电话：010-12345678\n",
-            chrono::Local::now().format("%Y")
+            crate::time_util::Local::now().format("%Y")
         );
 
         let actual = normalize_generated_markdown(&input, &raw);

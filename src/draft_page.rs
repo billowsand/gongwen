@@ -590,7 +590,7 @@ impl DraftSession {
         let kind = config.last_template;
         let mut profile = config.profile(kind);
         if profile.document_year.trim().is_empty() {
-            profile.document_year = chrono::Local::now().format("%Y").to_string();
+            profile.document_year = crate::time_util::Local::now().format("%Y").to_string();
         }
         Self::from_parts(
             key,

@@ -162,7 +162,7 @@ impl Store {
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let new_id = uuid::Uuid::new_v4().to_string();
-        tx.execute("INSERT OR IGNORE INTO task_sources(id,title,content,fingerprint,source_ref,created_at) VALUES(?1,?2,?3,?4,'fill',?5)",params![new_id,title,content,fingerprint,chrono::Local::now().to_rfc3339()])?;
+        tx.execute("INSERT OR IGNORE INTO task_sources(id,title,content,fingerprint,source_ref,created_at) VALUES(?1,?2,?3,?4,'fill',?5)",params![new_id,title,content,fingerprint,crate::time_util::Local::now().to_rfc3339()])?;
         let source_id: String = tx.query_row(
             "SELECT id FROM task_sources WHERE fingerprint=?1",
             [fingerprint],
@@ -202,7 +202,7 @@ impl Store {
         if !exists {
             bail!("迁移目标分类不存在")
         }
-        let now = chrono::Local::now().to_rfc3339();
+        let now = crate::time_util::Local::now().to_rfc3339();
         tx.execute("INSERT INTO task_history(task_id,happened_at,action,detail) SELECT id,?1,'分类迁移',?2 FROM tasks WHERE category=?3",params![now,format!("分类从「{from}」迁移到「{to}」"),from])?;
         tx.execute(
             "UPDATE tasks SET category=?1,revision=revision+1,updated_at=?2 WHERE category=?3",
@@ -374,7 +374,7 @@ impl Store {
             bail!("任务已变化，请重新核对候选");
         }
         let next_revision = tasks[index].revision + 1;
-        let now = chrono::Local::now().to_rfc3339();
+        let now = crate::time_util::Local::now().to_rfc3339();
         if is_note {
             let detail = format!(
                 "提出主体：{}；针对：{}；意见/待决：{}；摘录：{}",
@@ -475,7 +475,7 @@ impl Store {
             bail!("当前进展不能超过 {} 字", super::model::MAX_TEXT);
         }
         let tx = self.conn.unchecked_transaction()?;
-        let now = chrono::Local::now().to_rfc3339();
+        let now = crate::time_util::Local::now().to_rfc3339();
         let changed=tx.execute("UPDATE tasks SET progress=?1,revision=revision+1,updated_at=?2 WHERE id=?3 AND archived=0 AND deleted=0",params![detail,now,task_id])?;
         if changed == 0 {
             bail!("任务不存在或只读，不能记进展");
@@ -496,7 +496,7 @@ impl Store {
             .iter()
             .find(|t| t.id == id && !t.deleted)
             .ok_or_else(|| anyhow::anyhow!("任务不存在或已删除"))?;
-        let now = chrono::Local::now().to_rfc3339();
+        let now = crate::time_util::Local::now().to_rfc3339();
         tx.execute("UPDATE tasks SET deleted=1,parent_id=NULL,needs_review=1,revision=revision+1,updated_at=?1 WHERE id=?2",params![now,id])?;
         for related in tasks.iter().filter(|t| {
             !t.deleted
@@ -524,7 +524,7 @@ impl Store {
         }
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("INSERT INTO task_categories(name) VALUES(?1)", [new.trim()])?;
-        let now = chrono::Local::now().to_rfc3339();
+        let now = crate::time_util::Local::now().to_rfc3339();
         tx.execute("INSERT INTO task_history(task_id,happened_at,action,detail) SELECT id,?1,'分类重命名',?2 FROM tasks WHERE category=?3",params![now,format!("分类从「{old}」改为「{}」",new.trim()),old])?;
         tx.execute(
             "UPDATE tasks SET category=?1,revision=revision+1,updated_at=?2 WHERE category=?3",
@@ -568,7 +568,7 @@ impl Store {
         if !category_exists {
             bail!("所选分类不存在");
         }
-        let now = chrono::Local::now().to_rfc3339();
+        let now = crate::time_util::Local::now().to_rfc3339();
         tx.execute("INSERT INTO tasks(id,name,category,role,collaborators,goal,next_step,next_deadline,deadline,status,parent_id,needs_review,archived,deleted,revision,updated_at,owner_id,owner_name,progress,risks) VALUES(?1,?2,?3,'','', '',?4,NULL,?5,?6,?7,?8,0,0,1,?9,?10,?11,?12,?13)",params![task.id,task.name,task.category,task.next_step,task.deadline,task.status.as_str(),task.parent_id,task.needs_review,now,task.owner_id.map(|id| id as i64),task.owner_name,task.progress,task.risks])?;
         tx.execute(
             "UPDATE tasks SET owner_identity=?1 WHERE id=?2",
@@ -620,7 +620,7 @@ impl Store {
             return Ok(0);
         }
         let source_id = uuid::Uuid::new_v4().to_string();
-        tx.execute("INSERT INTO task_sources(id,title,content,fingerprint,source_ref,created_at) VALUES(?1,?2,?3,?4,?5,?6)",params![source_id,title,content,fingerprint,source_ref,chrono::Local::now().to_rfc3339()])?;
+        tx.execute("INSERT INTO task_sources(id,title,content,fingerprint,source_ref,created_at) VALUES(?1,?2,?3,?4,?5,?6)",params![source_id,title,content,fingerprint,source_ref,crate::time_util::Local::now().to_rfc3339()])?;
         for p in &validated {
             let id = uuid::Uuid::new_v4().to_string();
             let revision = p
@@ -629,7 +629,7 @@ impl Store {
                 .and_then(|id| tasks.iter().find(|t| &t.id == id))
                 .map(|t| t.revision);
             let payload = serde_json::to_string(p)?;
-            tx.execute("INSERT INTO task_candidates(id,source_id,task_id,task_revision,kind,payload,evidence,state,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8)",params![id,source_id,p.task_id,revision,p.kind,payload,p.evidence,chrono::Local::now().to_rfc3339()])?;
+            tx.execute("INSERT INTO task_candidates(id,source_id,task_id,task_revision,kind,payload,evidence,state,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8)",params![id,source_id,p.task_id,revision,p.kind,payload,p.evidence,crate::time_util::Local::now().to_rfc3339()])?;
         }
         tx.commit()?;
         Ok(validated.len())
@@ -700,7 +700,7 @@ impl Store {
             .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?
         };
         let (mut added, mut skipped) = (0, 0);
-        let now = chrono::Local::now().to_rfc3339();
+        let now = crate::time_util::Local::now().to_rfc3339();
         for p in &validated {
             let key = (
                 p.kind.clone(),
@@ -797,7 +797,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let now = chrono::Local::now().to_rfc3339();
+        let now = crate::time_util::Local::now().to_rfc3339();
         let n=tx.execute("UPDATE tasks SET deleted=0,archived=0,needs_review=CASE WHEN deleted=1 THEN 1 ELSE needs_review END,revision=revision+1,updated_at=?1 WHERE id=?2 AND (deleted=1 OR archived=1)",params![now,id])?;
         if n != 1 {
             bail!("任务不存在或无需恢复");
@@ -905,7 +905,7 @@ fn save_task(
         bail!("取消任务必须填写理由");
     }
     let revision = old.unwrap_or(0) + 1;
-    let now = chrono::Local::now().to_rfc3339();
+    let now = crate::time_util::Local::now().to_rfc3339();
     tx.execute("INSERT INTO tasks(id,name,category,role,collaborators,goal,next_step,next_deadline,deadline,status,parent_id,needs_review,archived,deleted,revision,updated_at,owner_id,owner_name,progress,risks) VALUES(?1,?2,?3,'','', '',?4,NULL,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16) ON CONFLICT(id) DO UPDATE SET name=excluded.name,category=excluded.category,next_step=excluded.next_step,deadline=excluded.deadline,status=excluded.status,parent_id=excluded.parent_id,needs_review=excluded.needs_review,archived=excluded.archived,deleted=excluded.deleted,revision=excluded.revision,updated_at=excluded.updated_at,owner_id=excluded.owner_id,owner_name=excluded.owner_name,progress=excluded.progress,risks=excluded.risks",params![t.id,t.name,t.category,t.next_step,t.deadline,t.status.as_str(),t.parent_id,t.needs_review,t.archived,t.deleted,revision,now,t.owner_id.map(|id| id as i64),t.owner_name,t.progress,t.risks])?;
     tx.execute(
         "UPDATE tasks SET owner_identity=?1 WHERE id=?2",

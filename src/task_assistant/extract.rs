@@ -25,11 +25,11 @@ fn json_body(raw: &str) -> &str {
 /// 只写了月日（`11月15日` / `11月15号`）时，必须是今天起最近的那一个，防止模型自己
 /// 编年份（小模型常把「12月15日」写成训练语料里的某一年）；原文里找不到这个月日就不认。
 pub fn date_supported(source: &str, date: &str, today: &str) -> bool {
-    use chrono::Datelike;
-    let Ok(day) = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d") else {
+    use crate::time_util::Datelike;
+    let Ok(day) = crate::time_util::NaiveDate::parse_from_str(date, "%Y-%m-%d") else {
         return false;
     };
-    let Ok(now) = chrono::NaiveDate::parse_from_str(today, "%Y-%m-%d") else {
+    let Ok(now) = crate::time_util::NaiveDate::parse_from_str(today, "%Y-%m-%d") else {
         return false;
     };
     let text = source.split_whitespace().collect::<String>();
@@ -61,7 +61,7 @@ pub fn date_supported(source: &str, date: &str, today: &str) -> bool {
     }
     let nearest = [now.year(), now.year() + 1]
         .into_iter()
-        .filter_map(|year| chrono::NaiveDate::from_ymd_opt(year, m, d))
+        .filter_map(|year| crate::time_util::NaiveDate::from_ymd_opt(year, m, d))
         .find(|candidate| *candidate >= now);
     nearest == Some(day)
 }
@@ -463,7 +463,10 @@ pub fn parse_task_delivery(
     }
 }
 
-pub fn auto_title(source: &str, now: chrono::DateTime<chrono::Local>) -> String {
+pub fn auto_title(
+    source: &str,
+    now: crate::time_util::DateTime<crate::time_util::Local>,
+) -> String {
     let first = source
         .lines()
         .find(|line| !line.trim().is_empty())

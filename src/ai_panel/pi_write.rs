@@ -171,7 +171,10 @@ fn auto_commit_before_write(
             },
         )
         .map_err(|error| format!("保存写入前正文失败：{error:#}"))?;
-    let name = format!("AI 写入前 {}", chrono::Local::now().format("%m-%d %H:%M"));
+    let name = format!(
+        "AI 写入前 {}",
+        crate::time_util::Local::now().format("%m-%d %H:%M")
+    );
     let row = store
         .commit_manuscript_version(
             id,
@@ -260,7 +263,7 @@ pub(crate) fn commit(
         run_id: run_id.clone(),
         before: doc.generated_markdown.clone(),
         after: after.clone(),
-        applied_at: chrono::Local::now().to_rfc3339(),
+        applied_at: crate::time_util::Local::now().to_rfc3339(),
         advisories,
         undone: false,
     };

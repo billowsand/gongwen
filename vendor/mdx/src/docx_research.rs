@@ -22,7 +22,6 @@
 //! 挂 `pStyle="Heading1"` 但 styles.xml 里没有该样式定义，TOC 会是空的。
 
 use anyhow::{Context, Result};
-use chrono::{Datelike, Local};
 use docx_rs::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -323,8 +322,9 @@ fn add_cover(mut docx: Docx, title: Option<&str>, metadata: &Metadata) -> Docx {
         .as_deref()
         .map(cover::chinese_date)
         .unwrap_or_else(|| {
-            let now = Local::now();
-            cover::chinese_date(&format!("{}年{}月", now.year(), now.month()))
+            let now = jiff::ZonedDateTime::now();
+            let date = now.date();
+            cover::chinese_date(&format!("{}年{}月", date.year(), date.month()))
         });
 
     // 封面各块都是锚定页面的图文框（framePr），按距页顶的毫米数定位，与 TeX

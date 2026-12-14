@@ -189,14 +189,14 @@ fn keep(term: &LexiconTerm, options: &ExportOptions) -> bool {
 pub fn suggested_file_name() -> String {
     format!(
         "公文助手-四码词表-{}.txt",
-        chrono::Local::now().format("%Y%m%d")
+        crate::time_util::Local::now().format("%Y%m%d")
     )
 }
 
 pub fn suggested_conflict_file_name() -> String {
     format!(
         "公文助手-重码报告-{}.txt",
-        chrono::Local::now().format("%Y%m%d")
+        crate::time_util::Local::now().format("%Y%m%d")
     )
 }
 

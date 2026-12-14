@@ -3,7 +3,7 @@
 //! 不用 `egui_extras::DatePickerButton`：它的按钮、星期与月份都是英文，且要多开
 //! 一个依赖特性。这里只要年月翻页、点日即填、今天与清除四样。
 use crate::theme;
-use chrono::{Datelike, Duration, NaiveDate};
+use crate::time_util::{Datelike, Duration, NaiveDate};
 
 const WEEKDAYS: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
 
@@ -41,7 +41,7 @@ pub(super) fn field(ui: &mut egui::Ui, id_salt: &str, value: &mut Option<String>
 }
 
 fn calendar(ui: &mut egui::Ui, id_salt: &str, value: &mut Option<String>) {
-    let today = chrono::Local::now().date_naive();
+    let today = crate::time_util::Local::now().date_naive();
     let picked = value
         .as_deref()
         .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());

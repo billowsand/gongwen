@@ -13,9 +13,9 @@ use crate::manuscript::{ManuscriptRecord, ManuscriptStore};
 use crate::models::{
     DraftInput, FontConfig, ManuscriptStatus, NumberingConfig, TemplateKind, VocabularyEntry,
 };
+use crate::time_util::Local;
 use crate::units::UnitDisplay;
 use anyhow::{Context, Result, bail};
-use chrono::Local;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use std::fs::File;
@@ -1072,7 +1072,9 @@ mod tests {
             names.contains(&first) && names.contains(&second),
             "盖章件命名应为 {first} 与 {second}，实际：{names:?}"
         );
-        let timestamp = chrono::Local::now().format("%Y%m%d%H%M").to_string();
+        let timestamp = crate::time_util::Local::now()
+            .format("%Y%m%d%H%M")
+            .to_string();
         for name in &names {
             assert!(
                 !name.contains(&format!("-{timestamp}")),

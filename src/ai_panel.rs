@@ -697,7 +697,7 @@ impl AiPanel {
             // 成品当新提案重装。运行记录本身留在工作区，不再参与恢复。
             if accepted && let Some(run) = turn.pi_run.as_mut() {
                 run.status = crate::pi_agent::PiRunStatus::Accepted;
-                run.updated_at = chrono::Local::now().to_rfc3339();
+                run.updated_at = crate::time_util::Local::now().to_rfc3339();
                 // 运行记录也标成已接受：会话没来得及落盘就重启时，服务器端校验
                 // 也不会再把这一轮当可恢复。
                 if let Ok(root) = crate::pi_agent::resolve_workspace(&run.workspace)

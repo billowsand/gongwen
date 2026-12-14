@@ -5,8 +5,8 @@
 
 use crate::manuscript::{ManuscriptFilter, ManuscriptStore, NewManuscript};
 use crate::models::{AppConfig, DraftInput, ManuscriptStatus, TemplateKind};
+use crate::time_util::Local;
 use anyhow::Result;
-use chrono::Local;
 
 pub(crate) const OFFICIAL_LETTER: &str = include_str!("../assets/samples/official-letter.md");
 pub(crate) const WHITE_PAPER: &str = include_str!("../assets/samples/white-paper.md");

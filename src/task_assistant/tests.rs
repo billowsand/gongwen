@@ -497,18 +497,27 @@ fn task_fill_skill_covers_the_six_fields_and_delivery_contract() {
 
 #[test]
 fn task_assistant_auto_title_is_trimmed_bounded_and_stable() {
-    use chrono::TimeZone;
-    let now = chrono::Local
+    use crate::time_util::TimeZone;
+    let now = crate::time_util::Local
         .with_ymd_and_hms(2026, 10, 28, 9, 30, 0)
         .single()
         .unwrap();
     let source = "\n  《办公室关于开展专项协调工作的通知》。\n正文";
-    assert_eq!(auto_title(source, now), "办公室关于开展专项协调工作的通知");
-    assert_eq!(auto_title(&"长".repeat(50), now).chars().count(), 30);
-    assert_eq!(auto_title("\n （好）。", now), "粘贴材料 10-28 09:30");
     assert_eq!(
-        auto_title(source, now),
-        auto_title(source, now + chrono::Duration::hours(1))
+        auto_title(source, now.clone()),
+        "办公室关于开展专项协调工作的通知"
+    );
+    assert_eq!(
+        auto_title(&"长".repeat(50), now.clone()).chars().count(),
+        30
+    );
+    assert_eq!(
+        auto_title("\n （好）。", now.clone()),
+        "粘贴材料 10-28 09:30"
+    );
+    assert_eq!(
+        auto_title(source, now.clone()),
+        auto_title(source, now + crate::time_util::Duration::hours(1))
     );
 }
 

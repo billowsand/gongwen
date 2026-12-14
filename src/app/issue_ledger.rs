@@ -287,7 +287,9 @@ impl ManualEdit {
                             .desired_width(150.0),
                     );
                     if ui.small_button("今天").clicked() {
-                        self.form.doc_date = chrono::Local::now().format("%Y-%m-%d").to_string();
+                        self.form.doc_date = crate::time_util::Local::now()
+                            .format("%Y-%m-%d")
+                            .to_string();
                     }
                 });
                 ui.end_row();
@@ -355,7 +357,8 @@ impl ManualEdit {
             return Err("序号只能填写数字".into());
         }
         if !self.form.doc_date.trim().is_empty()
-            && chrono::NaiveDate::parse_from_str(self.form.doc_date.trim(), "%Y-%m-%d").is_err()
+            && crate::time_util::NaiveDate::parse_from_str(self.form.doc_date.trim(), "%Y-%m-%d")
+                .is_err()
         {
             return Err("日期应为真实的 YYYY-MM-DD".into());
         }
@@ -1683,7 +1686,7 @@ impl IssueLedgerState {
             (
                 String::new(),
                 NumberingScheme::Letter,
-                chrono::Local::now().format("%Y").to_string(),
+                crate::time_util::Local::now().format("%Y").to_string(),
                 String::new(),
             )
         };
