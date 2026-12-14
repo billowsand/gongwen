@@ -17,7 +17,11 @@ pub struct MdPalette {
     pub marker: Color32,
     /// 文档标题 `# `。
     pub title: Color32,
-    /// 各级小标题文字。
+    /// 二级标题 `## `。
+    pub heading2: Color32,
+    /// 三级标题 `### `。
+    pub heading3: Color32,
+    /// 四级及以下小标题文字。
     pub heading: Color32,
     /// 加粗内容。
     pub strong: Color32,
@@ -152,22 +156,23 @@ impl Theme {
             info: Color32::from_rgb(0x31, 0x5D, 0x9A),
             md: MdPalette {
                 body: Color32::from_rgb(0x17, 0x37, 0x43),
-                marker: Color32::from_rgb(0x56, 0x8B, 0x96),
-                title: Color32::from_rgb(0x00, 0x6F, 0x78),
-                heading: Color32::from_rgb(0x10, 0x2D, 0x3A),
-                // 加粗用墨青，与「待核实」的朱砂分开，免得源码里两种含义撞色。
-                strong: Color32::from_rgb(0x00, 0x5C, 0x64),
-                strong_bg: Color32::from_rgb(0xD5, 0xEF, 0xF0),
-                bullet: Color32::from_rgb(0x00, 0x74, 0x7A),
-                table_pipe: Color32::from_rgb(0xAA, 0xC5, 0xCC),
-                table_rule: Color32::from_rgb(0x7F, 0xA4, 0xAE),
-                table_cell: Color32::from_rgb(0x2E, 0x52, 0x68),
-                comment: Color32::from_rgb(0x4D, 0x71, 0x80),
+                marker: Color32::from_rgb(0x54, 0x8B, 0x96),
+                title: Color32::from_rgb(0x1C, 0x69, 0x73),
+                heading2: Color32::from_rgb(0x2D, 0x57, 0xA0),
+                heading3: Color32::from_rgb(0x8C, 0x3E, 0x72),
+                heading: Color32::from_rgb(0x45, 0x4B, 0x25),
+                strong: Color32::from_rgb(0x96, 0x52, 0x0F),
+                strong_bg: Color32::from_rgb(0xFB, 0xE7, 0xCE),
+                bullet: Color32::from_rgb(0x1D, 0x7D, 0x7E),
+                table_pipe: Color32::from_rgb(0x87, 0x93, 0xA1),
+                table_rule: Color32::from_rgb(0x68, 0x9A, 0xA1),
+                table_cell: Color32::from_rgb(0x29, 0x65, 0x3E),
+                comment: Color32::from_rgb(0x50, 0x70, 0x84),
                 comment_bg: Color32::from_rgb(0xE6, 0xF0, 0xF2),
-                todo: Color32::from_rgb(0xA1, 0x32, 0x2A),
+                todo: Color32::from_rgb(0xA2, 0x32, 0x2D),
                 todo_bg: Color32::from_rgb(0xF9, 0xE4, 0xE2),
-                code: Color32::from_rgb(0x6C, 0x3A, 0x86),
-                quoted: Color32::from_rgb(0x24, 0x5C, 0x8A),
+                code: Color32::from_rgb(0x6A, 0x3B, 0x8C),
+                quoted: Color32::from_rgb(0x59, 0x58, 0x7B),
                 anchor_bg: Color32::from_rgb(0xCD, 0xE8, 0xEB),
                 search_bg: Color32::from_rgb(0xF2, 0xE6, 0xA7),
             },
@@ -209,21 +214,23 @@ impl Theme {
             info: Color32::from_rgb(0x81, 0xA1, 0xC1),
             md: MdPalette {
                 body: Color32::from_rgb(0xE5, 0xE9, 0xF0),
-                marker: Color32::from_rgb(0x6D, 0x7A, 0x90),
-                title: Color32::from_rgb(0x88, 0xC0, 0xD0),
-                heading: Color32::from_rgb(0xEC, 0xEF, 0xF4),
-                strong: Color32::from_rgb(0xEB, 0xCB, 0x8B),
+                marker: Color32::from_rgb(0x7E, 0x8E, 0xA0),
+                title: Color32::from_rgb(0x8B, 0xC0, 0xD2),
+                heading2: Color32::from_rgb(0xAC, 0xD3, 0xF9),
+                heading3: Color32::from_rgb(0xF4, 0x9E, 0xD2),
+                heading: Color32::from_rgb(0xC4, 0xC4, 0x5F),
+                strong: Color32::from_rgb(0xEB, 0xCB, 0x8C),
                 strong_bg: Color32::from_rgb(0x3D, 0x3A, 0x2C),
-                bullet: Color32::from_rgb(0x81, 0xA1, 0xC1),
-                table_pipe: Color32::from_rgb(0x4C, 0x56, 0x6A),
-                table_rule: Color32::from_rgb(0x66, 0x72, 0x86),
-                table_cell: Color32::from_rgb(0x8F, 0xBC, 0xBB),
-                comment: Color32::from_rgb(0x7B, 0x87, 0x9C),
-                comment_bg: Color32::from_rgb(0x33, 0x3B, 0x49),
-                todo: Color32::from_rgb(0xBF, 0x61, 0x6A),
+                bullet: Color32::from_rgb(0x82, 0xA2, 0xC2),
+                table_pipe: Color32::from_rgb(0x57, 0x96, 0xA6),
+                table_rule: Color32::from_rgb(0x7D, 0x8B, 0xB9),
+                table_cell: Color32::from_rgb(0x95, 0xC2, 0x95),
+                comment: Color32::from_rgb(0xAD, 0xAC, 0xBB),
+                comment_bg: Color32::from_rgb(0x33, 0x3A, 0x49),
+                todo: Color32::from_rgb(0xEB, 0xA5, 0x9F),
                 todo_bg: Color32::from_rgb(0x3C, 0x2E, 0x33),
-                code: Color32::from_rgb(0xA3, 0xBE, 0x8C),
-                quoted: Color32::from_rgb(0xB4, 0x8E, 0xAD),
+                code: Color32::from_rgb(0xE8, 0xC0, 0xEE),
+                quoted: Color32::from_rgb(0xBC, 0xB0, 0xE2),
                 anchor_bg: Color32::from_rgb(0x3A, 0x4A, 0x5C),
                 search_bg: Color32::from_rgb(0x4A, 0x45, 0x2F),
             },
@@ -262,21 +269,23 @@ impl Theme {
             info: Color32::from_rgb(0x83, 0xA5, 0x98),
             md: MdPalette {
                 body: Color32::from_rgb(0xEB, 0xDB, 0xB2),
-                marker: Color32::from_rgb(0x92, 0x83, 0x74),
-                title: Color32::from_rgb(0xFE, 0x80, 0x19),
-                heading: Color32::from_rgb(0xFB, 0xF1, 0xC7),
-                strong: Color32::from_rgb(0xFA, 0xBD, 0x2F),
-                strong_bg: Color32::from_rgb(0x3C, 0x33, 0x20),
-                bullet: Color32::from_rgb(0xB8, 0xBB, 0x26),
-                table_pipe: Color32::from_rgb(0x50, 0x49, 0x45),
-                table_rule: Color32::from_rgb(0x7C, 0x6F, 0x64),
-                table_cell: Color32::from_rgb(0x83, 0xA5, 0x98),
-                comment: Color32::from_rgb(0x92, 0x83, 0x74),
+                marker: Color32::from_rgb(0x91, 0x83, 0x74),
+                title: Color32::from_rgb(0xE9, 0x9E, 0x49),
+                heading2: Color32::from_rgb(0x74, 0xB7, 0xE7),
+                heading3: Color32::from_rgb(0xE7, 0xB4, 0xBD),
+                heading: Color32::from_rgb(0xB5, 0xC6, 0x43),
+                strong: Color32::from_rgb(0xEC, 0xBF, 0x42),
+                strong_bg: Color32::from_rgb(0x3B, 0x33, 0x21),
+                bullet: Color32::from_rgb(0xC7, 0xAF, 0x38),
+                table_pipe: Color32::from_rgb(0x97, 0x65, 0x5E),
+                table_rule: Color32::from_rgb(0x85, 0x71, 0x70),
+                table_cell: Color32::from_rgb(0x83, 0xC3, 0x83),
+                comment: Color32::from_rgb(0x9C, 0x97, 0x89),
                 comment_bg: Color32::from_rgb(0x32, 0x30, 0x2F),
-                todo: Color32::from_rgb(0xFB, 0x49, 0x34),
+                todo: Color32::from_rgb(0xF3, 0x94, 0x8F),
                 todo_bg: Color32::from_rgb(0x3C, 0x26, 0x22),
-                code: Color32::from_rgb(0x8E, 0xC0, 0x7C),
-                quoted: Color32::from_rgb(0xD3, 0x86, 0x9B),
+                code: Color32::from_rgb(0xD6, 0x9B, 0xCC),
+                quoted: Color32::from_rgb(0xAD, 0xAD, 0xBC),
                 anchor_bg: Color32::from_rgb(0x45, 0x3A, 0x25),
                 search_bg: Color32::from_rgb(0x4A, 0x42, 0x20),
             },
@@ -428,4 +437,142 @@ pub(crate) fn success_soft() -> Color32 {
 
 pub(crate) fn info() -> Color32 {
     current().info
+}
+
+/// Markdown 配色体检：内容角色要彼此拉开距离，结构符号要退居二线但不能看不见，
+/// 链接式高亮底色之间也不能糊成一片。
+///
+/// `strict` 用于六套固定主题：内容角色至少差 8、结构符号离内容至少差 6、所有
+/// 高亮底色两两至少差 3。跟随 Omarchy 的主题允许只有灰阶或两三种色相，源色板
+/// 本身无法支撑这么严的门槛，使用略低但仍足以目视区分的标准。
+#[cfg(test)]
+pub(crate) fn markdown_palette_problems(theme: &Theme, strict: bool) -> Vec<String> {
+    use crate::theme::md;
+    use crate::theme::omarchy::derive::{contrast, delta_e};
+
+    let palette = theme.md;
+    let content = [
+        ("正文", palette.body),
+        ("一级标题", palette.title),
+        ("二级标题", palette.heading2),
+        ("三级标题", palette.heading3),
+        ("小标题", palette.heading),
+        ("加粗", palette.strong),
+        ("表格内容", palette.table_cell),
+        ("行内代码", palette.code),
+        ("引文", palette.quoted),
+        ("待核实", palette.todo),
+    ];
+    let structural = [
+        ("标记", palette.marker),
+        ("列表符号", palette.bullet),
+        ("表格竖线", palette.table_pipe),
+        ("表格分隔行", palette.table_rule),
+        ("注释", palette.comment),
+    ];
+    let mut problems = Vec::new();
+    let content_distance = if strict { 8.0 } else { 6.5 };
+    let structural_distance = if strict { 6.0 } else { 4.0 };
+    let background_visibility = if strict { 2.0 } else { 1.5 };
+    for (index, (left_name, left)) in content.iter().enumerate() {
+        for (right_name, right) in content.iter().skip(index + 1) {
+            let distance = delta_e(*left, *right);
+            if distance < content_distance {
+                problems.push(format!(
+                    "内容角色 {left_name}/{right_name} 只差 ΔE {distance:.1}"
+                ));
+            }
+        }
+        let ratio = contrast(*left, theme.surface);
+        if ratio < 4.5 {
+            problems.push(format!("{left_name}/卡片 对比度 {ratio:.2} < 4.5"));
+        }
+    }
+    for (ground_name, ground) in [("查找底", palette.search_bg), ("锚点底", palette.anchor_bg)]
+    {
+        let ratio = contrast(palette.body, ground);
+        if ratio < 4.5 {
+            problems.push(format!("正文/{ground_name} 对比度 {ratio:.2} < 4.5"));
+        }
+    }
+    for (left_name, left) in structural {
+        let ratio = contrast(left, theme.surface);
+        if ratio < 3.0 {
+            problems.push(format!("{left_name}/卡片 对比度 {ratio:.2} < 3.0"));
+        }
+        for (content_name, color) in content {
+            let distance = delta_e(left, color);
+            if distance < structural_distance {
+                problems.push(format!(
+                    "结构符号 {left_name}/{content_name} 只差 ΔE {distance:.1}"
+                ));
+            }
+        }
+    }
+    for (index, (left_name, left)) in structural.iter().enumerate() {
+        for (right_name, right) in structural.iter().skip(index + 1) {
+            let distance = delta_e(*left, *right);
+            if distance < 4.0 {
+                problems.push(format!(
+                    "结构符号 {left_name}/{right_name} 只差 ΔE {distance:.1}"
+                ));
+            }
+        }
+    }
+    for (label, foreground, background, ground_name) in [
+        ("加粗", palette.strong, palette.strong_bg, "加粗底"),
+        ("行内代码", palette.code, palette.comment_bg, "注释底"),
+        ("待核实", palette.todo, palette.todo_bg, "待核实底"),
+        ("注释", palette.comment, palette.comment_bg, "注释底"),
+    ] {
+        let ratio = contrast(foreground, background);
+        if ratio < 4.5 {
+            problems.push(format!("{label}/{ground_name} 对比度 {ratio:.2} < 4.5"));
+        }
+    }
+    let backgrounds = [
+        ("加粗底", palette.strong_bg),
+        ("注释底", palette.comment_bg),
+        ("待核实底", palette.todo_bg),
+        ("锚点底", palette.anchor_bg),
+        ("查找底", palette.search_bg),
+        (
+            "选区底",
+            md::selection_bg_for(palette.anchor_bg, theme.dark),
+        ),
+    ];
+    for (label, background) in backgrounds {
+        let distance = delta_e(background, theme.surface);
+        if distance < background_visibility {
+            problems.push(format!("{label}/卡片 只差 ΔE {distance:.1}"));
+        }
+    }
+    if strict {
+        for (index, (left_name, left)) in backgrounds.iter().enumerate() {
+            for (right_name, right) in backgrounds.iter().skip(index + 1) {
+                let distance = delta_e(*left, *right);
+                if distance < 3.0 {
+                    problems.push(format!(
+                        "高亮底色 {left_name}/{right_name} 只差 ΔE {distance:.1}"
+                    ));
+                }
+            }
+        }
+    }
+    problems
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::ThemeName;
+
+    #[test]
+    fn every_fixed_theme_keeps_markdown_roles_distinct_and_readable() {
+        for name in ThemeName::ALL {
+            let theme = crate::theme::by_name(name);
+            let problems = markdown_palette_problems(&theme, true);
+            assert!(problems.is_empty(), "{name:?}: {}", problems.join("；"));
+        }
+    }
 }

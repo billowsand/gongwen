@@ -412,10 +412,11 @@ fn highlight_line(job: &mut LayoutJob, line: &str, fonts: &EditorFonts, research
         };
         let size = (base_size * scale).round();
         let font = fonts.font(EditorFonts::heading_slot(hashes), size);
-        let color = if hashes == 1 {
-            theme::md::title()
-        } else {
-            theme::md::heading()
+        let color = match hashes {
+            1 => theme::md::title(),
+            2 => theme::md::heading2(),
+            3 => theme::md::heading3(),
+            _ => theme::md::heading(),
         };
         let split = hashes + 1;
         job.append(
@@ -865,10 +866,16 @@ mod tests {
     }
 
     #[test]
-    fn headings_dim_the_hashes_and_color_the_text() {
-        let sections = sections("## 一级标题");
-        assert_eq!(sections[0], ("## ".to_string(), theme::md::marker()));
-        assert_eq!(sections[1], ("一级标题".to_string(), theme::md::heading()));
+    fn headings_dim_the_hashes_and_color_the_text_by_level() {
+        let second = sections("## 二级标题");
+        assert_eq!(second[0], ("## ".to_string(), theme::md::marker()));
+        assert_eq!(second[1], ("二级标题".to_string(), theme::md::heading2()));
+        let third = sections("### 三级标题");
+        assert_eq!(third[0], ("### ".to_string(), theme::md::marker()));
+        assert_eq!(third[1], ("三级标题".to_string(), theme::md::heading3()));
+        let fourth = sections("#### 四级标题");
+        assert_eq!(fourth[0], ("#### ".to_string(), theme::md::marker()));
+        assert_eq!(fourth[1], ("四级标题".to_string(), theme::md::heading()));
     }
 
     /// 通用居中与稿纸贴线均覆盖三种字体方案、大小字号及窄栏软换行。
@@ -1011,6 +1018,10 @@ mod tests {
                             palette.md.marker
                         } else if color == theme::md::title() {
                             palette.md.title
+                        } else if color == theme::md::heading2() {
+                            palette.md.heading2
+                        } else if color == theme::md::heading3() {
+                            palette.md.heading3
                         } else if color == theme::md::heading() {
                             palette.md.heading
                         } else {
@@ -1036,6 +1047,72 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             canvas.render(&ctx, output, size, palette.surface, &path);
         }
+    }
+
+    /// 生成六套固定主题的 Markdown 配色样张，供目视核对标题层级、行内样式与表格。
+    #[test]
+    #[ignore = "生成所有固定主题的 Markdown 配色样张"]
+    fn markdown_palette_samples() {
+        use crate::models::{EditorFontScheme, FontConfig, ThemeName};
+        use crate::theme;
+
+        let sample = "\
+# 年度工作总结
+
+## 总体情况
+
+### 主要做法
+
+#### 具体措施
+
+正文用于对照阅读，**加粗重点**、`行内代码`、“引文内容”、【待核实：责任人】。
+
+- 列表项一
+- 列表项二
+
+1. 第一项
+2. 第二项
+
+| 指标 | 数值 |
+| --- | --- |
+| 完成率 | 98% |
+
+<!-- [正文] -->
+";
+        for name in ThemeName::ALL {
+            let ctx = egui::Context::default();
+            theme::set_current(name);
+            theme::configure_icons(&ctx);
+            theme::configure_fonts(&ctx, &FontConfig::default());
+            theme::configure_style(&ctx);
+            let palette = theme::current();
+            let size = egui::vec2(840.0, 960.0);
+            let mut canvas = crate::ui_snapshot::Canvas::default();
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ui| {
+                    let job = highlight(
+                        sample,
+                        760.0,
+                        22.0,
+                        None,
+                        &[],
+                        &EditorFontScheme::default(),
+                        false,
+                    );
+                    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+                    ui.painter()
+                        .galley(egui::pos2(24.0, 24.0), galley, theme::text());
+                },
+            );
+            let path = std::path::PathBuf::from(format!("tmp/md-palette-{name:?}.png"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            canvas.render(&ctx, output, size, palette.surface, &path);
+        }
+        theme::set_current(ThemeName::MoonWhite);
     }
 
     #[test]
@@ -1172,7 +1249,7 @@ mod tests {
         let heading = sections("## 研究背景 {#chap:bg}");
         assert_eq!(
             heading.last().expect("标题分段"),
-            &("研究背景 {#chap:bg}".to_string(), theme::md::heading())
+            &("研究背景 {#chap:bg}".to_string(), theme::md::heading2())
         );
     }
 

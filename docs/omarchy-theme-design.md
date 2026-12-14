@@ -143,27 +143,32 @@ Omarchy 配置，跟随与否让他自己选。
 | `paper_family` | 明色：`bg` 偏暖（b 通道明显低于 r）→ `Parchment`，否则 `Original`；深色：偏暖 → `Sandalwood`，否则 `NightBlue` | 只取明暗冷暖，不取强调色 |
 | `dark_paper_family` | 同上规则只看冷暖 | |
 
-`MdPalette`（Markdown 审校区高亮）沿用「终端配色先取一整组色相，再分派角色」的
-做法（`palette.rs` 第 173 行注释）：
+`MdPalette`（Markdown 审校区高亮）先按每个角色的首选色相键取色，再由
+`derive.rs` 的 `pick_md_color` 在满足对比度的前提下，从同一色相的深浅变体里
+挑一个离已用角色最远的颜色；首选键全部撞色时退到一套统一的明暗双版配色。
+这样既有终端主题的血缘，也不会出现标题、加粗、代码、待核实同色分不清：
 
 | 字段 | 取值 |
 |---|---|
 | `body` | `fg` |
-| `marker` | `text_muted` |
-| `title` | `accent` |
-| `heading` | `bright_foreground`，缺失用 `text` |
-| `strong` / `strong_bg` | `orange`（缺用 `yellow`）／ `mix(bg, strong, 14%)` |
-| `bullet` | `accent` |
-| `table_pipe` / `table_rule` | `border_strong` / `text_muted` |
-| `table_cell` | `cyan` |
-| `comment` / `comment_bg` | `text_muted` / `mix(bg, fg, 5%)` |
+| `title` | `accent`，其次 `cyan` / `blue` |
+| `heading2` / `heading3` | `blue` / `magenta` 家族，各自独立取色 |
+| `heading` | `bright_foreground` / `yellow` / `green` |
+| `strong` / `strong_bg` | `orange` / `yellow`；底色按 `mix(bg, strong, 24%..4%)` 取与其它底色最远且仍保 4.5:1 的一档 |
+| `bullet` | `accent` / `cyan` / `blue`，与其余角色保持距离 |
+| `table_pipe` / `table_rule` | `border_strong` / `text_muted` / `text_soft` |
+| `table_cell` | `cyan` / `blue` / `green` |
+| `comment` / `comment_bg` | `text_muted` / `border_strong`；注释底色从 `mix(bg, fg, 12%..4%)` 里避开其它高亮底，并保注释与代码都过 4.5:1 |
 | `todo` / `todo_bg` | `danger` / `danger_soft` |
-| `code` | `green` |
-| `quoted` | `magenta` |
+| `code` | `green` / `cyan`，与注释底保 4.5:1 |
+| `quoted` | `magenta` / `blue` |
 | `anchor_bg` | `surface_active` |
-| `search_bg` | `mix(bg, yellow, 28%)` |
+| `search_bg` | `highlight_ground(surface, yellow, text)` |
 
-`md` 里的前景色同样过 4.5:1 兜底（对 `surface`）。
+`md` 里的内容角色对 `surface` 过 4.5:1 兜底；结构符号（标记、列表符号、表格
+竖线/分隔行）过 3:1，注释对自身底色过 4.5:1。Markdown 角色之间另做色差体检：
+固定主题要求内容角色两两至少 ΔE 8、结构符号远离内容至少 6；Omarchy 主题因为
+源配色可能只有灰阶，按仍能目视区分的 6.5 / 4.0 门槛验收。
 
 ### 4.5 强调色实底上的文字
 

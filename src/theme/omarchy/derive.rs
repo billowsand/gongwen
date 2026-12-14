@@ -124,31 +124,299 @@ pub(crate) fn derive(colors: &Colors) -> Theme {
     let success_soft = mix(surface, success, 0.16);
 
     // ── Markdown 审校区 ──
-    let md_text = |color: Color32| ensure_contrast(color, &[surface], SOFT_MIN, away);
-    let strong = md_text(
-        colors
-            .get("orange")
-            .unwrap_or_else(|| hue("yellow", FALLBACK_YELLOW)),
+    // 每套 Omarchy 主题都提供一组完整色相，但同名键在不同主题里会互相撞色。
+    // 不硬套「标题用 accent、代码用 green」这种固定键位：每个角色先按自己的
+    // 首选键取色，再在保证对比度的前提下找一个离已用角色足够远的明度/色相变体。
+    // 这样既保留原主题的色相，又不会出现标题、加粗、代码同色到分不清。
+    let search_bg = highlight_ground(surface, hue("yellow", FALLBACK_YELLOW), text);
+    let anchor_bg = surface_active;
+    let selection_bg = crate::theme::md::selection_bg_for(anchor_bg, dark);
+    let background_separation = |color: Color32, others: &[Color32]| {
+        others
+            .iter()
+            .map(|other| delta_e(color, *other))
+            .fold(f32::INFINITY, f32::min)
+    };
+    let comment_candidates = [0.12, 0.10, 0.08, 0.06, 0.04]
+        .into_iter()
+        .map(|amount| mix(surface, fg, amount))
+        .collect::<Vec<_>>();
+    let comment_bg = comment_candidates
+        .iter()
+        .copied()
+        .filter(|background| delta_e(*background, surface) >= 1.5)
+        .max_by(|a, b| {
+            let others = [surface, anchor_bg, search_bg, selection_bg, danger_soft];
+            background_separation(*a, &others).total_cmp(&background_separation(*b, &others))
+        })
+        .unwrap_or_else(|| mix(surface, fg, 0.05));
+    let red = hue("red", FALLBACK_RED);
+    let bright_red = colors.get("bright_red").unwrap_or(red);
+    let green = hue("green", FALLBACK_GREEN);
+    let bright_green = colors.get("bright_green").unwrap_or(green);
+    let yellow = hue("yellow", FALLBACK_YELLOW);
+    let bright_yellow = colors.get("bright_yellow").unwrap_or(yellow);
+    let cyan = colors.get("cyan").unwrap_or(blue);
+    let bright_cyan = colors.get("bright_cyan").unwrap_or(cyan);
+    let bright_blue = colors.get("bright_blue").unwrap_or(blue);
+    let magenta = hue("magenta", FALLBACK_MAGENTA);
+    let bright_magenta = colors.get("bright_magenta").unwrap_or(magenta);
+    let orange = colors.get("orange").unwrap_or(yellow);
+    let bright_foreground = colors.get("bright_foreground").unwrap_or(fg);
+    // 有些 Omarchy 主题本来就只有灰阶或两三种色相；此时允许退到一套跨主题
+    // 统一的、按明暗配好的 Markdown 色板，保证标题层级和行内角色仍能分开。
+    let canonical = |light: [u8; 3], night: [u8; 3]| {
+        let [r, g, b] = if dark { night } else { light };
+        Color32::from_rgb(r, g, b)
+    };
+    let title_fallback = canonical([0x1C, 0x69, 0x73], [0x8B, 0xC0, 0xD2]);
+    let heading2_fallback = canonical([0x2D, 0x57, 0xA0], [0xB4, 0xDC, 0xF9]);
+    let heading3_fallback = canonical([0x8C, 0x3E, 0x72], [0xF0, 0xC7, 0xE1]);
+    let heading_fallback = canonical([0x45, 0x4B, 0x25], [0xC6, 0xC6, 0x43]);
+    let strong_fallback = canonical([0x96, 0x52, 0x0F], [0xED, 0xB6, 0x6F]);
+    let table_cell_fallback = canonical([0x29, 0x65, 0x3E], [0x82, 0xCC, 0xCC]);
+    let code_fallback = canonical([0x6A, 0x3B, 0x8C], [0xEA, 0xAB, 0xF1]);
+    let quoted_fallback = canonical([0x59, 0x58, 0x7B], [0xBA, 0xBC, 0xE8]);
+    let todo_fallback = canonical([0xA2, 0x32, 0x2D], [0xF1, 0xAF, 0xA9]);
+    let marker_fallback = canonical([0x54, 0x8B, 0x96], [0x7E, 0x8E, 0xA0]);
+    let bullet_fallback = canonical([0x1D, 0x7D, 0x7E], [0xC7, 0xAF, 0x38]);
+    let table_pipe_fallback = canonical([0x87, 0x93, 0xA1], [0x57, 0x96, 0xA6]);
+    let table_rule_fallback = canonical([0x68, 0x9A, 0xA1], [0x7D, 0x8B, 0xB9]);
+    let comment_fallback = canonical([0x50, 0x70, 0x84], [0xAD, 0xAC, 0xBB]);
+    let comment_fallback_alt = canonical([0x3F, 0x7B, 0x72], [0x7C, 0xCF, 0xC4]);
+
+    let grounds = [surface];
+    let mut used = vec![text];
+    let title = pick_md_color(
+        &[accent, cyan, blue, bright_blue, magenta, title_fallback],
+        &used,
+        &grounds,
+        SOFT_MIN,
+        8.0,
+        away,
     );
+    used.push(title);
+    let heading2 = pick_md_color(
+        &[
+            blue,
+            cyan,
+            bright_blue,
+            bright_cyan,
+            green,
+            heading2_fallback,
+        ],
+        &used,
+        &grounds,
+        SOFT_MIN,
+        8.0,
+        away,
+    );
+    used.push(heading2);
+    let heading3 = pick_md_color(
+        &[
+            magenta,
+            bright_magenta,
+            bright_red,
+            orange,
+            blue,
+            heading3_fallback,
+        ],
+        &used,
+        &grounds,
+        SOFT_MIN,
+        8.0,
+        away,
+    );
+    used.push(heading3);
+    let heading_color = pick_md_color(
+        &[
+            heading,
+            yellow,
+            bright_yellow,
+            green,
+            bright_green,
+            bright_foreground,
+            heading_fallback,
+        ],
+        &used,
+        &grounds,
+        SOFT_MIN,
+        8.0,
+        away,
+    );
+    used.push(heading_color);
+    let strong = pick_md_color(
+        &[
+            orange,
+            yellow,
+            bright_yellow,
+            bright_red,
+            magenta,
+            strong_fallback,
+        ],
+        &used,
+        &grounds,
+        SOFT_MIN + 0.5,
+        8.0,
+        away,
+    );
+    used.push(strong);
+    let table_cell = pick_md_color(
+        &[
+            cyan,
+            bright_cyan,
+            blue,
+            bright_blue,
+            green,
+            bright_green,
+            table_cell_fallback,
+        ],
+        &used,
+        &grounds,
+        SOFT_MIN,
+        8.0,
+        away,
+    );
+    used.push(table_cell);
+    let mut code_grounds = grounds.to_vec();
+    code_grounds.push(comment_bg);
+    let code = pick_md_color(
+        &[
+            green,
+            bright_green,
+            cyan,
+            bright_cyan,
+            blue,
+            bright_blue,
+            code_fallback,
+        ],
+        &used,
+        &code_grounds,
+        SOFT_MIN,
+        8.0,
+        away,
+    );
+    used.push(code);
+    let quoted = pick_md_color(
+        &[
+            magenta,
+            bright_magenta,
+            blue,
+            bright_blue,
+            bright_foreground,
+            quoted_fallback,
+        ],
+        &used,
+        &grounds,
+        SOFT_MIN,
+        8.0,
+        away,
+    );
+    used.push(quoted);
+    let mut todo_grounds = grounds.to_vec();
+    todo_grounds.push(danger_soft);
+    let todo = pick_md_color(
+        &[danger, red, bright_red, orange, todo_fallback],
+        &used,
+        &todo_grounds,
+        SOFT_MIN,
+        8.0,
+        away,
+    );
+    used.push(todo);
+
+    let other_backgrounds = [
+        surface,
+        comment_bg,
+        danger_soft,
+        anchor_bg,
+        search_bg,
+        selection_bg,
+    ];
+    let strong_bg = [0.24, 0.20, 0.16, 0.12, 0.08, 0.04]
+        .into_iter()
+        .map(|amount| mix(surface, strong, amount))
+        .filter(|background| {
+            contrast(strong, *background) >= SOFT_MIN && delta_e(*background, surface) >= 1.5
+        })
+        .max_by(|a, b| {
+            background_separation(*a, &other_backgrounds)
+                .total_cmp(&background_separation(*b, &other_backgrounds))
+        })
+        .unwrap_or_else(|| mix(surface, strong, 0.04));
+
+    let marker = pick_md_color(
+        &[text_muted, border_strong, marker_fallback],
+        &used,
+        &[surface],
+        MUTED_MIN,
+        6.0,
+        away,
+    );
+    used.push(marker);
+    let table_pipe = pick_md_color(
+        &[border_strong, text_muted, text_soft, table_pipe_fallback],
+        &used,
+        &[surface],
+        MUTED_MIN,
+        6.0,
+        away,
+    );
+    used.push(table_pipe);
+    let table_rule = pick_md_color(
+        &[text_muted, border_strong, text_soft, table_rule_fallback],
+        &used,
+        &[surface],
+        MUTED_MIN,
+        6.0,
+        away,
+    );
+    used.push(table_rule);
+    let bullet = pick_md_color(
+        &[accent, cyan, blue, text_soft, bullet_fallback],
+        &used,
+        &[surface],
+        MUTED_MIN,
+        6.0,
+        away,
+    );
+    used.push(bullet);
+    let comment = pick_md_color(
+        &[
+            text_muted,
+            border_strong,
+            text_soft,
+            comment_fallback,
+            comment_fallback_alt,
+        ],
+        &used,
+        &[surface, comment_bg],
+        SOFT_MIN,
+        6.0,
+        away,
+    );
+
     let md = MdPalette {
         body: text,
-        marker: text_muted,
-        title: md_text(accent),
-        heading,
+        marker,
+        title,
+        heading2,
+        heading3,
+        heading: heading_color,
         strong,
-        strong_bg: mix(surface, strong, 0.14),
-        bullet: accent,
-        table_pipe: border_strong,
-        table_rule: text_muted,
-        table_cell: md_text(hue("cyan", blue)),
-        comment: text_muted,
-        comment_bg: mix(surface, fg, 0.05),
-        todo: ensure_contrast(danger, &[surface, danger_soft], SOFT_MIN, away),
+        strong_bg,
+        bullet,
+        table_pipe,
+        table_rule,
+        table_cell,
+        comment,
+        comment_bg,
+        todo,
         todo_bg: danger_soft,
-        code: md_text(hue("green", FALLBACK_GREEN)),
-        quoted: md_text(hue("magenta", FALLBACK_MAGENTA)),
-        anchor_bg: surface_active,
-        search_bg: highlight_ground(surface, hue("yellow", FALLBACK_YELLOW), text),
+        code,
+        quoted,
+        anchor_bg,
+        search_bg,
     };
 
     // 纸面只承接明暗与冷暖，不吃强调色。
@@ -193,6 +461,52 @@ pub(crate) fn derive(colors: &Colors) -> Theme {
         info,
         md,
     }
+}
+
+/// 从若干首选色相里为 Markdown 角色挑一个可读且不与已用角色撞色的颜色。
+///
+/// 每个首选色会向远离底色的方向生成几档明度变体，全部先过对比度门槛；
+/// 优先取更靠前的色相、改动最小的变体，只有都不满足与已用角色的最小色差时，
+/// 才退而求其次取色差最大的那个。这样普通主题基本保持原来的配色键位，色相
+/// 重叠严重的主题也能把标题、加粗、代码等角色分开。
+fn pick_md_color(
+    preferred: &[Color32],
+    used: &[Color32],
+    grounds: &[Color32],
+    min_contrast: f32,
+    min_distance: f32,
+    away: Color32,
+) -> Color32 {
+    let mut candidates = Vec::new();
+    // 调用方都把主题底色放在 grounds 的第一位；候选同时向底色和远离底色的方向
+    // 各调几档明度，深色主题上也能找到比正文更深、但仍然可读的颜色。
+    let surface = grounds.first().copied().unwrap_or(away);
+    for (order, base) in preferred.iter().enumerate() {
+        for step in 0..=20u8 {
+            let amount = f32::from(step) * 0.03;
+            for shifted in [mix(*base, away, amount), mix(*base, surface, amount)] {
+                let candidate = ensure_contrast(shifted, grounds, min_contrast, away);
+                candidates.push((order, step, candidate));
+            }
+        }
+    }
+    let distance = |color: Color32| {
+        used.iter()
+            .map(|other| delta_e(color, *other))
+            .fold(f32::INFINITY, f32::min)
+    };
+    if let Some((_, _, color)) = candidates
+        .iter()
+        .filter(|(_, _, color)| distance(*color) >= min_distance)
+        .min_by_key(|(order, step, _)| (*order, *step))
+    {
+        return *color;
+    }
+    candidates
+        .into_iter()
+        .max_by(|a, b| distance(a.2).total_cmp(&distance(b.2)))
+        .map(|(_, _, color)| color)
+        .unwrap_or_else(|| ensure_contrast(preferred[0], grounds, min_contrast, away))
 }
 
 /// 强调色实底上的字色：在白、主题底色、主题前景、亮前景里挑对比度最高的一个。

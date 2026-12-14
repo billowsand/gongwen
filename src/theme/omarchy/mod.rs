@@ -10,7 +10,7 @@
 //! `docs/omarchy-theme-design.md`。
 
 mod colors;
-mod derive;
+pub(crate) mod derive;
 mod detect;
 mod watch;
 
@@ -179,6 +179,8 @@ mod tests {
             let md = theme.md;
             for (what, color) in [
                 ("md 标题", md.title),
+                ("md 二级标题", md.heading2),
+                ("md 三级标题", md.heading3),
                 ("md 小标题", md.heading),
                 ("md 加粗", md.strong),
                 ("md 表格", md.table_cell),
@@ -190,6 +192,10 @@ mod tests {
             }
             check("md 正文/搜索底", md.body, md.search_bg, SOFT_MIN);
             check("md 正文/锚点底", md.body, md.anchor_bg, SOFT_MIN);
+            check("md 加粗/加粗底", md.strong, md.strong_bg, SOFT_MIN);
+            check("md 代码/注释底", md.code, md.comment_bg, SOFT_MIN);
+            check("md 注释/注释底", md.comment, md.comment_bg, SOFT_MIN);
+            check("md 待核实/待核实底", md.todo, md.todo_bg, SOFT_MIN);
         }
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
@@ -290,5 +296,19 @@ mod tests {
     fn matte_black_buttons_use_dark_text() {
         let (_, theme) = fixture("matte-black");
         assert!(luminance(theme.on_accent) < 0.2);
+    }
+
+    /// 每套 Omarchy 主题派生出的 Markdown 配色都要满足同一套区分度、对比度门槛，
+    /// 不能因为原主题里某个色相重复或某个键缺失就出现两块颜色分不清。
+    #[test]
+    fn every_derived_theme_keeps_markdown_roles_distinct_and_readable() {
+        let mut failures = Vec::new();
+        for (name, colors) in fixtures() {
+            let theme = derive::derive(&colors);
+            for problem in crate::theme::palette::markdown_palette_problems(&theme, false) {
+                failures.push(format!("{name}：{problem}"));
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 }

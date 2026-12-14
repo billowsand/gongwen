@@ -466,7 +466,15 @@ pub mod md {
     pub fn title() -> Color32 {
         current().md.title
     }
-    /// 各级小标题文字。
+    /// 二级标题 `## `。
+    pub fn heading2() -> Color32 {
+        current().md.heading2
+    }
+    /// 三级标题 `### `。
+    pub fn heading3() -> Color32 {
+        current().md.heading3
+    }
+    /// 四级及以下小标题文字。
     pub fn heading() -> Color32 {
         current().md.heading
     }
@@ -522,8 +530,10 @@ pub mod md {
     /// Markdown 分栏模式的文字选区。按同步锚点的色相选另一组颜色，
     /// 避免两种含义叠在一起时分不清实际选中了哪些字。
     pub fn selection_bg() -> Color32 {
-        let anchor = current().md.anchor_bg;
-        let dark = current().dark;
+        selection_bg_for(current().md.anchor_bg, current().dark)
+    }
+    /// 由锚点底色与明暗算出选区底色，供测试核对各主题的高亮底色不互相撞色。
+    pub(crate) fn selection_bg_for(anchor: Color32, dark: bool) -> Color32 {
         if anchor.g() > anchor.r() && anchor.g() > anchor.b() {
             if dark {
                 Color32::from_rgb(0x53, 0x3D, 0x68)
