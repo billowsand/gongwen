@@ -1016,7 +1016,7 @@ fn origin_label(entry: &Entry) -> &'static str {
 fn badge(ui: &mut egui::Ui, text: &str) {
     egui::Frame::new()
         .fill(theme::surface_sunk())
-        .corner_radius(5)
+        .corner_radius(theme::chrome_radius(5))
         .inner_margin(egui::Margin::symmetric(7, 3))
         .show(ui, |ui| {
             ui.label(

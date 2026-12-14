@@ -613,7 +613,7 @@ fn request_bubble(ui: &mut egui::Ui, turn: &super::AiTurn) {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
         egui::Frame::new()
             .fill(theme::accent_soft())
-            .corner_radius(egui::CornerRadius::same(12))
+            .corner_radius(theme::chrome_radius(12))
             .inner_margin(egui::Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.set_width(width);
@@ -1230,7 +1230,7 @@ fn gap_context_ui(ui: &mut egui::Ui, context: &GapContext, action: &mut Option<C
     }
     let response = egui::Frame::new()
         .fill(theme::surface_sunk())
-        .corner_radius(egui::CornerRadius::same(6))
+        .corner_radius(theme::chrome_radius(6))
         .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1293,7 +1293,7 @@ fn option_pill(ui: &mut egui::Ui, label: &str, selected: bool, suggestion: bool)
         button
             .fill(fill)
             .stroke(egui::Stroke::new(1.0, stroke))
-            .corner_radius(egui::CornerRadius::same(255))
+            .corner_radius(theme::chrome_radius(255))
             .min_size(egui::vec2(0.0, 26.0)),
     )
 }

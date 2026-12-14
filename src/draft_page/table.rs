@@ -556,7 +556,7 @@ pub(crate) fn table_grid_picker(ui: &mut egui::Ui) -> Option<(usize, usize)> {
                 let lit = picked.is_some_and(|(rows, columns)| row < rows && column < columns);
                 painter.rect(
                     cell,
-                    egui::CornerRadius::same(2),
+                    theme::chrome_radius(2),
                     if lit {
                         theme::accent_soft()
                     } else {

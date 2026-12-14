@@ -28,7 +28,7 @@ fn removable_pill(label: &str) -> egui::Button<'static> {
         .image_tint_follows_text_color(true)
         .frame_when_inactive(true)
         .truncate()
-        .corner_radius(egui::CornerRadius::same(255))
+        .corner_radius(theme::chrome_radius(255))
 }
 
 /// 圆形发送按钮的直径。
@@ -162,11 +162,7 @@ impl DraftPage<'_> {
         let framed = egui::Frame::new()
             .fill(super::appearance::composer_fill())
             .stroke(egui::Stroke::new(1.0, border))
-            .corner_radius(egui::CornerRadius::same(if theme::smartisan::active() {
-                10
-            } else {
-                14
-            }))
+            .corner_radius(theme::chrome_radius(14))
             .shadow(egui::epaint::Shadow {
                 offset: [0, 4],
                 blur: if theme::smartisan::active() { 10 } else { 20 },
@@ -327,7 +323,7 @@ impl DraftPage<'_> {
                                 .add(
                                     egui::Button::image(theme::Icon::Plus.image_sized(14.0))
                                         .image_tint_follows_text_color(true)
-                                        .corner_radius(egui::CornerRadius::same(255))
+                                        .corner_radius(theme::chrome_radius(255))
                                         .frame_when_inactive(false),
                                 )
                                 .on_hover_text("引用文章、选技能、用当前选区");
@@ -422,7 +418,7 @@ impl DraftPage<'_> {
                                         )
                                         .image_tint_follows_text_color(true)
                                         .selected(!composer.skip_proposal)
-                                        .corner_radius(egui::CornerRadius::same(255)),
+                                        .corner_radius(theme::chrome_radius(255)),
                                     )
                                     .on_hover_text(if composer.skip_proposal {
                                         "现在改的是正文；点一下改为接着改待确认的提案"
@@ -876,7 +872,7 @@ fn pill(label: &str, active: bool) -> egui::Button<'static> {
         .image_tint_follows_text_color(true)
         .selected(active)
         .frame_when_inactive(true)
-        .corner_radius(egui::CornerRadius::same(255))
+        .corner_radius(theme::chrome_radius(255))
 }
 
 /// 圆形发送按钮：主色底自适应箭头；运行中换成停止方块。
@@ -988,7 +984,7 @@ fn popup_ui(
         .show(ctx, |ui| {
             egui::Frame::popup(ui.style())
                 .inner_margin(egui::Margin::same(10))
-                .corner_radius(egui::CornerRadius::same(10))
+                .corner_radius(theme::chrome_radius(10))
                 .show(ui, |ui| {
                     ui.set_width((width - 22.0).max(1.0));
                     let header_top = ui.cursor().top();
@@ -1087,7 +1083,7 @@ fn popup_row(ui: &mut egui::Ui, row: &Row, highlighted: bool) -> egui::Response 
         } else {
             egui::Color32::TRANSPARENT
         })
-        .corner_radius(egui::CornerRadius::same(6))
+        .corner_radius(theme::chrome_radius(6))
         .inner_margin(egui::Margin::symmetric(8, 6))
         .begin(ui);
     {

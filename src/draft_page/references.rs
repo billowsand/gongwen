@@ -1125,7 +1125,7 @@ fn source_row(
     } else {
         egui::Color32::TRANSPARENT
     };
-    painter.rect_filled(rect, 6.0, fill);
+    painter.rect_filled(rect, theme::chrome_radius(6), fill);
     if selected {
         let bar = egui::Rect::from_min_size(
             rect.min + egui::vec2(0.0, 6.0),

@@ -23,7 +23,7 @@ pub(super) fn modal(ctx: &egui::Context) -> egui::Modal {
             egui::Frame::new()
                 .fill(theme::surface())
                 .stroke(egui::Stroke::new(1.0, theme::border_strong()))
-                .corner_radius(14)
+                .corner_radius(theme::chrome_radius(14))
                 .inner_margin(0)
                 .shadow(theme::float_shadow(if theme::current().dark {
                     75

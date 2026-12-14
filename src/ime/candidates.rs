@@ -162,7 +162,7 @@ impl Ime {
                 egui::Frame::new()
                     .fill(theme::surface())
                     .stroke(egui::Stroke::new(1.0, theme::border()))
-                    .corner_radius(8)
+                    .corner_radius(theme::chrome_radius(8))
                     .inner_margin(egui::Margin {
                         left: 9,
                         right: 9,
@@ -706,7 +706,7 @@ fn grid_cell(
         } else {
             theme::text_muted().gamma_multiply(0.10)
         };
-        painter.rect_filled(badge, 3.0, fill);
+        painter.rect_filled(badge, theme::chrome_radius(3), fill);
         painter.galley(badge.center() - code.size() * 0.5, code, muted);
     }
     if row.numbered {
@@ -830,7 +830,8 @@ fn candidate_button(ui: &mut egui::Ui, row: &Row, selected: bool, look: Look) ->
     } else {
         egui::Color32::TRANSPARENT
     };
-    ui.painter().rect_filled(rect, 4.0, fill);
+    ui.painter()
+        .rect_filled(rect, theme::chrome_radius(4), fill);
     let origin = rect.center() - galley.size() * 0.5;
     ui.painter().galley(origin, galley.clone(), theme::text());
     if row.emphasized {

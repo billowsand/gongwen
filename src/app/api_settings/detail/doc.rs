@@ -192,7 +192,7 @@ pub(super) fn doc_ui(ui: &mut egui::Ui, page: &mut ApisPage, index: usize) {
                     egui::Frame::new()
                         .fill(theme::canvas())
                         .stroke(egui::Stroke::new(1.0, theme::border()))
-                        .corner_radius(egui::CornerRadius::same(6))
+                        .corner_radius(theme::chrome_radius(6))
                         .inner_margin(egui::Margin::symmetric(10, 4))
                         .show(ui, |ui| {
                             ui.label(egui::RichText::new(&reference).monospace());
@@ -321,7 +321,7 @@ pub(super) fn returns_ui(ui: &mut egui::Ui, page: &ApisPage, endpoint: &ApiEndpo
             egui::Frame::new()
                 .fill(theme::canvas())
                 .stroke(egui::Stroke::new(1.0, theme::border()))
-                .corner_radius(egui::CornerRadius::same(8))
+                .corner_radius(theme::chrome_radius(8))
                 .inner_margin(egui::Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -355,7 +355,7 @@ pub(super) fn returns_ui(ui: &mut egui::Ui, page: &ApisPage, endpoint: &ApiEndpo
 pub(super) fn item_card(ui: &mut egui::Ui, number: usize, item: &MappedItem) {
     egui::Frame::new()
         .stroke(egui::Stroke::new(1.0, theme::border()))
-        .corner_radius(egui::CornerRadius::same(8))
+        .corner_radius(theme::chrome_radius(8))
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());

@@ -5,8 +5,8 @@
 
 use crate::theme::{
     Icon, Theme, accent, accent_active, accent_hover, border, border_strong, chrome_radius,
-    current, danger, font_sizes, smartisan, square_chrome, surface, surface_active, surface_hover,
-    surface_sunk, text, text_muted, text_soft, warn,
+    current, danger, font_sizes, smartisan, surface, surface_active, surface_hover, surface_sunk,
+    text, text_muted, text_soft, warn,
 };
 use eframe::egui;
 use eframe::egui::{Color32, CornerRadius, Margin, Stroke};
@@ -571,17 +571,16 @@ pub(crate) fn notice(
         .response;
     // 左侧色条只画左边两角的圆，右边贴着底色接上，看起来是从块里长出来的。
     let bar = egui::Rect::from_min_size(response.rect.min, egui::vec2(3.0, response.rect.height()));
+    // 色条的圆角跟着外框走：锤子主题外框只有 4、直角主题两边都是 0，
+    // 写死 7 会在小圆角外框上鼓出一个角。
+    let radius = chrome_radius(7);
     ui.painter().rect_filled(
         bar,
-        if square_chrome() {
-            CornerRadius::ZERO
-        } else {
-            CornerRadius {
-                nw: 7,
-                sw: 7,
-                ne: 0,
-                se: 0,
-            }
+        CornerRadius {
+            nw: radius.nw,
+            sw: radius.sw,
+            ne: 0,
+            se: 0,
         },
         fg,
     );

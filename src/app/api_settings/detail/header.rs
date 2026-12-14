@@ -114,7 +114,7 @@ pub(super) fn strip<R>(ui: &mut egui::Ui, tone: Tone, add: impl FnOnce(&mut egui
     egui::Frame::new()
         .fill(fill)
         .stroke(egui::Stroke::new(1.0, stroke))
-        .corner_radius(egui::CornerRadius::same(8))
+        .corner_radius(theme::chrome_radius(8))
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -133,7 +133,7 @@ pub(super) fn key_badge(ui: &mut egui::Ui, tone: Tone) {
     };
     egui::Frame::new()
         .fill(bg)
-        .corner_radius(egui::CornerRadius::same(6))
+        .corner_radius(theme::chrome_radius(6))
         .inner_margin(egui::Margin::same(5))
         .show(ui, |ui| {
             ui.add(theme::Icon::Shield.image_sized(15.0).tint(fg));

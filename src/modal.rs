@@ -92,7 +92,7 @@ pub(crate) fn dialog<R>(
         .frame(
             crate::theme::card()
                 .inner_margin(egui::Margin::same(16))
-                .corner_radius(12)
+                .corner_radius(crate::theme::chrome_radius(12))
                 .shadow(crate::theme::float_shadow(
                     if crate::theme::current().dark { 75 } else { 32 },
                 )),

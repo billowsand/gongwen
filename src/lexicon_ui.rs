@@ -158,7 +158,7 @@ fn scan_panel(app: &mut GongwenApp, ui: &mut egui::Ui) {
                     *done as f32 / *total as f32
                 })
                 .desired_width(220.0)
-                .corner_radius(egui::CornerRadius::same(6))
+                .corner_radius(theme::chrome_radius(6))
                 .text(format!("{done}/{total}")),
             );
             ui.weak(title);

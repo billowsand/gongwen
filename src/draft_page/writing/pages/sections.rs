@@ -105,7 +105,7 @@ impl DraftPage<'_> {
         ui.push_id(("writing_advisory", index), |ui| {
             egui::Frame::new()
                 .fill(theme::warn_soft())
-                .corner_radius(6)
+                .corner_radius(theme::chrome_radius(6))
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {

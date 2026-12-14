@@ -1127,7 +1127,7 @@ fn outline_row(
         } else {
             theme::surface_hover()
         };
-        painter.rect_filled(rect, 4.0, fill);
+        painter.rect_filled(rect, theme::chrome_radius(4), fill);
         if selected {
             painter.vline(
                 rect.left() + 1.0,

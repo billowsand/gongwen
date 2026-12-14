@@ -591,7 +591,7 @@ pub(super) fn panel<R>(
 ) -> R {
     egui::Frame::new()
         .stroke(egui::Stroke::new(1.0, theme::border()))
-        .corner_radius(egui::CornerRadius::same(10))
+        .corner_radius(theme::chrome_radius(10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::Frame::new()

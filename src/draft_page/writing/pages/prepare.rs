@@ -88,7 +88,7 @@ impl DraftPage<'_> {
         let mut discard = false;
         egui::Frame::new()
             .fill(theme::warn_soft())
-            .corner_radius(6)
+            .corner_radius(theme::chrome_radius(6))
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
                 ui.colored_label(

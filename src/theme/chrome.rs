@@ -16,7 +16,7 @@ pub(crate) fn card() -> egui::Frame {
         return egui::Frame::new()
             .fill(surface())
             .stroke(Stroke::new(1.0, border()))
-            .corner_radius(3)
+            .corner_radius(chrome_radius(8))
             .shadow(paper_shadow(18))
             .inner_margin(Margin::same(12));
     }

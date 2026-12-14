@@ -29,7 +29,7 @@ pub(super) fn cell<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui:
 pub(super) fn table_head(ui: &mut egui::Ui, columns: &[(&str, f32)]) {
     egui::Frame::new()
         .fill(theme::surface_sunk())
-        .corner_radius(egui::CornerRadius::same(6))
+        .corner_radius(theme::chrome_radius(6))
         .inner_margin(egui::Margin::symmetric(8, 4))
         .show(ui, |ui| {
             ui.horizontal(|ui| {

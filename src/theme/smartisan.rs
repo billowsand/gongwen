@@ -397,7 +397,7 @@ pub fn management_page(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(super::surface())
         .stroke(Stroke::new(1.0, Color32::from_rgb(202, 182, 160)))
-        .corner_radius(3)
+        .corner_radius(super::chrome_radius(8))
         .shadow(super::paper_shadow(28))
         .outer_margin(egui::Margin::same(12))
         .inner_margin(egui::Margin::same(14))

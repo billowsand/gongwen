@@ -406,7 +406,7 @@ fn change_cell(
         } else {
             egui::Stroke::new(1.0, theme::border())
         })
-        .corner_radius(egui::CornerRadius::same(4))
+        .corner_radius(theme::chrome_radius(4))
         .inner_margin(egui::Margin::symmetric(6, 4));
     let inner = frame.show(ui, |ui| {
         ui.set_width(width - 16.0);

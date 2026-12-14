@@ -27,7 +27,7 @@ pub(super) fn header_button(ui: &mut egui::Ui, icon: theme::Icon, label: &str) -
         egui::Button::image(icon.image_sized(16.0))
             .image_tint_follows_text_color(true)
             .frame_when_inactive(false)
-            .corner_radius(4)
+            .corner_radius(theme::chrome_radius(4))
             .min_size(egui::vec2(26.0, 26.0)),
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
@@ -85,7 +85,7 @@ pub(super) fn welcome(ui: &mut egui::Ui, has_text: bool, can_fill: bool) -> Opti
                             .image_tint_follows_text_color(true)
                             .right_text(theme::Icon::ChevronRight.image_sized(14.0))
                             .min_size(egui::vec2(ui.available_width(), 48.0))
-                            .corner_radius(5)
+                            .corner_radius(theme::chrome_radius(5))
                             .stroke(egui::Stroke::new(1.0, theme::border())),
                     )
                     .on_disabled_hover_text(if !can_fill {

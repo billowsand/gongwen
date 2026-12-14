@@ -496,7 +496,7 @@ fn candidate_row(ui: &mut egui::Ui, item: &Candidate, selected: bool) -> egui::R
         } else {
             egui::Color32::TRANSPARENT
         };
-        painter.rect_filled(rect, 6.0, fill);
+        painter.rect_filled(rect, theme::chrome_radius(6), fill);
         if selected {
             painter.rect_filled(
                 egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),

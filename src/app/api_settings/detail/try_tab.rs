@@ -795,7 +795,7 @@ pub(super) fn code_view(ui: &mut egui::Ui, id: impl egui::AsIdSalt, text: &str) 
     egui::Frame::new()
         .fill(theme::canvas())
         .stroke(egui::Stroke::new(1.0, theme::border()))
-        .corner_radius(egui::CornerRadius::same(8))
+        .corner_radius(theme::chrome_radius(8))
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());

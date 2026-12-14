@@ -483,11 +483,7 @@ impl GongwenApp {
                 } else {
                     theme::surface()
                 })
-                .corner_radius(egui::CornerRadius::same(if theme::smartisan::active() {
-                    0
-                } else {
-                    6
-                }))
+                .corner_radius(theme::chrome_radius(6))
                 .inner_margin(egui::Margin::symmetric(6, 2));
             // 整行可点（复选框除外）：手型指针 + 悬停/按下底色过渡，见 `theme::clickable_card`。
             let row = theme::clickable_card(

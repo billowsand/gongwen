@@ -161,13 +161,13 @@ fn paint_drag_card(
     let rect = drag_card_rect(pointer, size, ctx.content_rect());
     painter.rect_filled(
         rect.translate(egui::vec2(0.0, 3.0)),
-        7.0,
+        theme::chrome_radius(7),
         egui::Color32::from_black_alpha(32),
     );
-    painter.rect_filled(rect, 7.0, theme::surface());
+    painter.rect_filled(rect, theme::chrome_radius(7), theme::surface());
     painter.rect_stroke(
         rect,
-        7.0,
+        theme::chrome_radius(7),
         egui::Stroke::new(
             1.0,
             if valid {

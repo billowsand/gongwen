@@ -1276,7 +1276,7 @@ impl GongwenApp {
                 ui.horizontal(|ui| {
                     egui::Frame::new()
                         .fill(theme::accent_soft())
-                        .corner_radius(egui::CornerRadius::same(22))
+                        .corner_radius(theme::chrome_radius(22))
                         .inner_margin(egui::Margin::symmetric(12, 7))
                         .show(ui, |ui| {
                             let mark = if is_unit {
