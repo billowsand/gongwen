@@ -11,6 +11,7 @@
 #let doc = json("/doc.json")
 #let F = doc.fonts
 #let terminal = doc.at("terminal", default: false)
+#let official = doc.at("official", default: false)
 #let dark = terminal and doc.at("dark", default: false)
 #let ink = if dark { rgb("#E7EDF0") } else { black }
 #let accent = if dark { rgb("#FFBD59") } else { rgb("#B53D30") }
@@ -24,9 +25,10 @@
 // 插图按文件内容识别格式：Typst 给路径时按扩展名定格式，扩展名写错（PNG 存成 .jpg）
 // 就解码失败；先读成字节再交给 image，格式由文件头决定。
 #let local-image(src, ..args) = image(read(src, encoding: none), ..args)
-#let pitch = 24 * texpt                    // \normalsize 14bp / 24pt
-#let body-size = 14pt
-#let top-edge = 11.59pt                    // 实测：页首第一行基线在版心顶下 4.09mm
+// 公文格式走普通公文版式：仿宋三号 16pt、28.98pt 行距（与 gongwen.typ 同源）。
+#let pitch = if official { 28.98 * texpt } else { 24 * texpt }
+#let body-size = if official { 16pt } else { 14pt }
+#let top-edge = if official { 0.85 * body-size } else { 11.59pt }
 #let bottom-edge = body-size - top-edge
 #let text-w = 156mm
 #let text-h = 225mm
@@ -51,10 +53,20 @@
 #let chain(x) = if type(x) == array { x } else { (x,) }
 #let latin-families(x) = chain(x).map(n => (name: n, covers: "latin-in-cjk"))
 #let latin = latin-families(if terminal { F.mono } else { F.latin })
+// 研究报告经典/终端的角色字体（封面与目录沿用这一套）。
 #let song = (..latin, ..chain(if terminal { F.hei } else { F.song }), ..chain(F.fallback))
 #let kai = (..latin, ..chain(if terminal { F.hei } else { F.kai }), ..chain(F.fallback))
 #let hei = (..latin, ..chain(F.hei), ..chain(F.fallback))
 #let xbs = (..latin, ..chain(if terminal { F.hei } else { F.xbs }), ..chain(F.fallback))
+// 公文格式的角色字体：与 gongwen.typ 一致，不垫 Termes，西文数字用各字体自带字面。
+#let fs = if official {
+  (..chain(F.at("fangsong", default: F.song)), ..chain(F.fallback))
+} else { song }
+#let o-kai = if official { (..chain(F.kai), ..chain(F.fallback)) } else { kai }
+#let o-hei = if official { (..chain(F.hei), ..chain(F.fallback)) } else { hei }
+#let o-xbs = if official { (..chain(F.xbs), ..chain(F.fallback)) } else { xbs }
+// 页码：公文格式下数字用宋体拉丁子集，再落到书宋；研究报告沿用 Termes。
+#let o-pagesong = (..chain(F.at("page_latin", default: F.song)), ..chain(F.song), ..chain(F.fallback))
 // 标题类文字：西文落到 Termes Bold（中文字体只有常规字重，不受影响）。
 #let heavy(font, ..args, body) = text(font: font, weight: "bold", ..args, body)
 #let mono = (..latin-families(F.mono), ..chain(if terminal { F.hei } else { F.kai }), ..chain(F.fallback))
@@ -124,7 +136,7 @@
     // 编号是独立片段，正文里的括注、数字和标题编号不受影响。
     else if r.t == "list-label" { box(generated-list-label(r.v) + h(0.25em)) + "\u{2060}" }
     else if r.t == "b" { fake-bold-cjk(runs(r.c)) }
-    else if r.t == "i" { text(font: kai, style: "italic", runs(r.c)) }
+    else if r.t == "i" { text(font: if official { o-kai } else { kai }, style: "italic", runs(r.c)) }
     else if r.t == "code" { code-text(r.v) }
     else if r.t == "link" { link(r.url, text(fill: if terminal { cyan } else { blue }, r.v)) }
     else if r.t == "img" {
@@ -179,7 +191,7 @@
   for m in query(<gw-clear>) {
     let num = m.value
     if num == none { continue }
-    let first = next-odd(m.location().page())
+    let first = if official { m.location().page() + 1 } else { next-odd(m.location().page()) }
     let start = if num.start == "resume" {
       if prev == none or toc-start == none { 1 } else { prev.start + (toc-start - prev.first) }
     } else { num.start }
@@ -194,19 +206,27 @@
   let s = seg.last()
   numbering(s.style, s.start + (p - s.first))
 }
-#let blank-page(p) = query(<gw-clear>).any(m => {
+#let blank-page(p) = if official { false } else { query(<gw-clear>).any(m => {
   let at = m.location().page()
   at == p - 1 and calc.odd(at)
-})
+}) }
 
 #let page-number = context {
   let p = here().page()
   let label = if blank-page(p) { none } else { page-label(p, page-segments()) }
   if label != none {
-    let x = if calc.odd(p) { inner-m + number-half } else { 210mm - inner-m - number-half }
-    place(top + left, dx: x - 50mm, dy: top-m + text-h + number-base,
-      box(width: 100mm, align(center, text(font: song, size: 14pt, top-edge: "baseline",
-        bottom-edge: "baseline", [—#h(0.25em)#label#h(0.25em)—]))))
+    if official {
+      // 与 gongwen.typ 的 page-number-text 一致：仿宋四号破折号 + 宋体数字，版心下 30pt。
+      place(top + left, dx: inner-m, dy: top-m + text-h + 30 * texpt,
+        box(width: text-w, align(center, text(font: fs, size: 14pt, tracking: 0pt,
+          top-edge: "baseline", bottom-edge: "baseline",
+          [—#h(0.5em)#text(font: o-pagesong, str(label))#h(0.5em)—]))))
+    } else {
+      let x = if calc.odd(p) { inner-m + number-half } else { 210mm - inner-m - number-half }
+      place(top + left, dx: x - 50mm, dy: top-m + text-h + number-base,
+        box(width: 100mm, align(center, text(font: song, size: 14pt, top-edge: "baseline",
+          bottom-edge: "baseline", [—#h(0.25em)#label#h(0.25em)—]))))
+    }
   }
 }
 
@@ -214,7 +234,7 @@
 #let clear-double() = pagebreak(weak: true, to: "odd")
 #let clear-empty(num: none) = {
   block(height: 0pt, spacing: 0pt, [#metadata(num)<gw-clear>])
-  pagebreak(to: "odd")
+  if official { pagebreak(weak: true) } else { pagebreak(to: "odd") }
 }
 #let front = doc.blocks.len() > 0 and doc.blocks.first().k == "front"
 
@@ -245,11 +265,13 @@
   fill: if dark { rgb("#141B21") } else { white },
   background: if terminal { terminal-paper } else { page-number })
 
-#set text(font: song, fill: ink, size: body-size, lang: "zh", region: "cn", top-edge: top-edge,
+#set text(font: if official { fs } else { song }, fill: ink, size: body-size, lang: "zh", region: "cn", top-edge: top-edge,
   // 正文逐行利用页尾空间；标题单挂交给实测审校提示，供人工精调。
-  bottom-edge: -bottom-edge, overhang: false, costs: (runt: 0%, orphan: 0%, widow: 0%))
+  bottom-edge: -bottom-edge, overhang: false, tracking: 0pt,
+  cjk-latin-spacing: if official { none } else { auto },
+  costs: (runt: 0%, orphan: 0%, widow: 0%))
 #set par(justify: true, leading: pitch - body-size, spacing: pitch - body-size,
-  justification-limits: (tracking: (min: 0pt, max: 0.02 * pitch)),
+  justification-limits: (tracking: (min: 0pt, max: (if official { 0.08 } else { 0.02 }) * pitch)),
   first-line-indent: (amount: 2em, all: true))
 #set block(spacing: pitch - body-size)
 
@@ -323,6 +345,14 @@
 #let chapter-block(prefix, body, level: 2, pre: none, number: none) = {
   let pre = { place(flow-probe("boundary")); pre }
   let title = if prefix != none { prefix + h(1em) + body } else { body }
+  if official {
+    // 公文格式：摘要、参考文献等不编号章按公文层级标题排，不另起章页。
+    return block(breakable: false, above: pitch - body-size, below: pitch - body-size, {
+      pre
+      bookmark(level, title)
+      par(flow-probe("heading") + text(font: o-hei, size: body-size, title) + flow-probe("tail"))
+    })
+  }
   if terminal {
     return {
       clear-double()
@@ -350,6 +380,20 @@
 }
 
 #let chapter(b, id: none) = {
+  if official {
+    let pre = {
+      if b.toc { toc-entry("chapter", b.prefix, b.text) }
+      if b.number != none { counter(footnote).update(0) }
+    }
+    let title = if b.prefix != none { b.prefix + runs(b.text) } else { runs(b.text) }
+    block(breakable: false, above: pitch - body-size, below: pitch - body-size, {
+      pre
+      bookmark(2, title)
+      par(flow-probe("heading") + text(font: o-hei, size: body-size, title) + flow-probe("tail"))
+    })
+    anchor(b.label, b.number)
+    return
+  }
   let prefix = if b.prefix != none { chapter-prefix(b.prefix) } else { none }
   let pre = {
     if terminal { [#metadata(none)#label(id)] }
@@ -364,6 +408,26 @@
 // 紧跟在章题之后不再加段距（章题块已经量到下一行基线）；紧跟表格时实测比正文多空 1.83mm。
 #let section(b, prev: none) = {
   if b.toc and b.level == 1 { toc-entry("section", b.number, b.text) }
+  if official {
+    let level = b.level
+    // source ### → 楷体，####/##### → 仿宋加粗（与普通公文二至四级标题一致）。
+    let font = if level == 1 { o-kai } else { fs }
+    let bold = level >= 2
+    let num = if b.number != none { b.number } else { "" }
+    let title = runs(b.text)
+    let body = if bold {
+      let c = text(font: font, num + title)
+      context text(stroke: 0.02857em + text.fill, c)
+    } else {
+      text(font: font, num + title)
+    }
+    block(breakable: false, above: pitch - body-size, below: pitch - body-size, {
+      bookmark(level + 1, num + title)
+      par(flow-probe("heading") + body + flow-probe("tail"))
+    })
+    anchor(b.label, b.number)
+    return
+  }
   let num = if b.number != none { b.number + h(0.5em) }
   if terminal {
     block(breakable: false, above: if prev == "chapter" { 0pt } else { 6mm }, below: 4mm, {
@@ -390,6 +454,16 @@
 // 部分（\part）：独占一页，小一黑体居中；book 类在部分页之后另加一张不印页码的空白页。
 // 实测「第一部分」基线在版心顶下 77.23mm，题名 94.42mm。
 #let part(b, children: (), serial: none) = {
+  if official {
+    let title = runs(b.text)
+    block(breakable: false, above: pitch, below: pitch, {
+      toc-entry("part", none, b.text)
+      bookmark(1, title)
+      par(first-line-indent: 0pt, justify: false, align(center, text(font: o-hei, size: body-size, title)))
+    })
+    anchor(b.label, b.number)
+    return
+  }
   clear-double()
   let head = if b.number != none { [第#b.number;部分] }
   if terminal {
@@ -458,7 +532,7 @@
 // 段内（inparaenum），① 后退 0.3 字。
 #let list-label(e) = {
   let back = if e.level == 1 { 0.2em } else if e.level == 2 { 0.3em } else { 0em }
-  text(font: song, e.label) + h(-back)
+  text(font: if official { fs } else { song }, e.label) + h(-back)
 }
 #let list-par(b) = {
   let first = b.items.first()
@@ -469,18 +543,23 @@
 }
 
 // 表题与图题（caption）：标签黑体、题名宋体，小四，二者空半字。
+// 公文格式下按公文图表题注字号（四号 14pt）。
+#let caption-size = if official { 14pt } else { 12pt }
 #let caption-line(tag, body) = align(center, par(first-line-indent: 0pt, justify: false,
-  text(size: 12pt, top-edge: 0.83em, bottom-edge: -0.17em,
-    heavy(hei, tag) + h(0.5em) + if body != none { text(font: song, body) } + keep-end)))
+  text(size: caption-size, top-edge: 0.83em, bottom-edge: -0.17em,
+    heavy(if official { o-hei } else { hei }, tag) + h(0.5em)
+      + if body != none { text(font: if official { fs } else { song }, body) } + keep-end)))
 
 // ---------------- 表格（longtblr） ----------------
 #let col-sep = 6 * texpt
 #let rule-w = 0.4 * texpt
+#let table-size = if official { 14pt } else { 12pt }
+#let table-line = if official { 21pt } else { 18pt }
 #let table-widths(cols, total) = {
-  let fixed = cols.filter(c => c.kind == "em").map(c => c.v * 12pt).sum(default: 0pt)
+  let fixed = cols.filter(c => c.kind == "em").map(c => c.v * table-size).sum(default: 0pt)
   let ratio = cols.filter(c => c.kind == "fr").map(c => c.v).sum(default: 0)
   let avail = total - cols.len() * 2 * col-sep - fixed
-  cols.map(c => if c.kind == "em" { c.v * 12pt + 2 * col-sep } else { avail * c.v / ratio + 2 * col-sep })
+  cols.map(c => if c.kind == "em" { c.v * table-size + 2 * col-sep } else { avail * c.v / ratio + 2 * col-sep })
 }
 #let table-serial = counter("gw-table")
 // 实测：表题基线距上一行基线 10.46mm，表顶线在表题基线下 2.70mm；表底线到下一行基线
@@ -496,10 +575,10 @@
     if c.rowspan > 1 { args.rowspan = c.rowspan }
     // 单元格里写了 `<br>`：逐行排，行间强制换行（与公文模板 cell-content 同一写法）。
     let body = if "lines" in c { c.lines.map(runs).join(linebreak()) } else { runs(c.c) }
-    // 表头：黑体字形、西文 Termes Regular（TeX 的 \heiti 不带 \enhei）。
-    if header { body = text(font: hei, fill: if terminal { cyan } else { ink }, body) }
+    // 表头：黑体字形；公文格式用公文黑体/楷体，研究报告用研究报告字体。
+    if header { body = text(font: if official { o-hei } else { hei }, fill: if terminal { cyan } else { ink }, body) }
     // 序号表的分组行（kai）：只换楷体，字号仍是表格的小四。
-    else if c.at("kai", default: false) { body = text(font: kai, body) }
+    else if c.at("kai", default: false) { body = text(font: if official { o-kai } else { kai }, body) }
     if not header and not c.at("kai", default: false) and c.align == "l" { body = par(justify: true, body) }
     table.cell(..args, align: al(c.align) + horizon, body)
   }
@@ -510,23 +589,25 @@
     let tag = [表#h(0.25em)#t.number]
     let body = if t.caption != none { runs(t.caption) }
     // 表题放进表头：跨页时每页重复，续页上缀「（续表）」（tabularray 的 conthead）。
-    let caption = table.cell(colspan: n, stroke: none, inset: (x: 0pt, top: 0pt, bottom: 2.70mm - 0.17 * 12pt),
+    let caption = table.cell(colspan: n, stroke: none, inset: (x: 0pt, top: 0pt, bottom: 2.70mm - 0.17 * caption-size),
       align: center, context {
         let first = locate(label(start)).page()
         let cont = if here().page() > first { h(0.25em) + [（续表）] }
-        text(top-edge: 0.83em, bottom-edge: -0.17em, heavy(hei, tag)
-          + h(0.5em) + text(font: song, body + cont) + keep-end)
+        text(size: caption-size, top-edge: 0.83em, bottom-edge: -0.17em,
+          heavy(if official { o-hei } else { hei }, tag)
+          + h(0.5em) + text(font: if official { fs } else { song }, body + cont) + keep-end)
       })
     // 紧跟章题：实测表题基线在版心顶下 53.23mm（章题块量到 51.20mm 处的下一行基线）。
     // 紧跟节标题时实测多空 1.90mm。
-    let above = if prev == "chapter" { 53.23mm - (chapter-next - top-edge) - 0.83 * 12pt }
-      else if prev == "section" { 10.46mm + 1.90mm - bottom-edge - 0.83 * 12pt }
-      else { 10.46mm - bottom-edge - 0.83 * 12pt }
+    let above = if prev == "chapter" { 53.23mm - (chapter-next - top-edge) - 0.83 * caption-size }
+      else if prev == "section" { 10.46mm + 1.90mm - bottom-edge - 0.83 * caption-size }
+      else { 10.46mm - bottom-edge - 0.83 * caption-size }
     block(above: above, below: 10.47mm - top-edge, width: 100%, {
       [#metadata(none)#label(start)]
       anchor(t.label, t.number)
-      // \fontsize{12bp}{18pt}：每行一个 18pt 的支柱（基线上 0.7、下 0.3）。
-      set text(size: 12pt, top-edge: 0.7 * 18 * texpt, bottom-edge: -0.3 * 18 * texpt)
+      // \fontsize{12bp}{18pt}：每行一个 18pt 的支柱（基线上 0.7、下 0.3）；
+      // 公文格式按公文表格四号 14pt / 21pt 行距。
+      set text(size: table-size, top-edge: 0.7 * table-line, bottom-edge: -0.3 * table-line)
       set par(leading: 0pt, spacing: 0pt, first-line-indent: 0pt, justify: false)
       table(
         columns: widths,
@@ -540,7 +621,7 @@
         table.footer(repeat: true, table.cell(colspan: n, stroke: none, inset: 0pt, align: right,
           context {
             let end = locate(label(id)).page()
-            if here().page() < end { block(above: 0pt, inset: (top: 2 * texpt), text(size: 12pt)[下一页继续]) }
+            if here().page() < end { block(above: 0pt, inset: (top: 2 * texpt), text(size: table-size)[下一页继续]) }
           })),
       )
       [#metadata(none)#label(id)]
@@ -741,13 +822,19 @@
         continue
       }
       if v.kind == "section" {
-        par(link(target, h(15.75pt) + if v.prefix != none { v.prefix + h(0.5em) } + runs(v.text)
+        let prefix = if v.prefix != none {
+          if official { v.prefix } else { v.prefix + h(0.5em) }
+        }
+        par(link(target, h(15.75pt) + prefix + runs(v.text)
           + box(width: 1fr, repeat(gap: 10.5pt - 0.25em, justify: false)[.]) + h(1.5em)
-          + box(width: 1.55em, align(right, text(font: latin, num)))))
+          + box(width: 1.55em, align(right, text(font: if official { o-pagesong } else { latin }, num)))))
       } else {
-        let label = if v.prefix != none { chapter-prefix(v.prefix) + h(0.8em) }
+        let label = if v.prefix != none {
+          if official { v.prefix } else { chapter-prefix(v.prefix) + h(0.8em) }
+        }
         par(link(target, heavy(hei, label + runs(v.text)) + h(1fr)
-          + text(font: latin, weight: "bold", num)))
+          + text(font: if official { o-pagesong } else { latin }, weight: if official { "regular" } else { "bold" },
+            num)))
       }
     }
   }
@@ -803,6 +890,8 @@
 
 #let cover() = {
   if terminal { return terminal-cover() }
+  // 封面始终沿用研究报告封面字体（不随公文格式的正文仿宋改变）。
+  set text(font: song)
   let c = doc.cover
   let at(x, y, anchor: center, body) = place(top + left, dx: x - inner-m - 100mm, dy: y - top-m,
     box(width: 200mm, align(anchor, text(top-edge: "bounds", bottom-edge: "bounds", body))))
@@ -859,9 +948,41 @@
 }
 
 // ================= 正文 =================
-#let render(blocks) = {
+// 公文格式的正文页：可选密级行 + 方正小标宋二号主标题（与普通公文首部一致）。
+#let official-security-line() = {
+  let c = doc.cover
+  if c.security != "" {
+    let years = if c.security-years != "" { [★#c.security-years] }
+    par(first-line-indent: 0pt, justify: false,
+      text(font: o-hei, size: body-size, top-edge: top-edge, bottom-edge: -bottom-edge,
+        [#c.security#years]))
+    v(pitch, weak: false)
+  }
+}
+#let official-title() = {
+  if doc.cover.title.len() == 0 { return }
+  set par(first-line-indent: 0pt, justify: false)
+  set text(font: o-xbs, size: 22pt, tracking: 0pt)
+  for line in doc.cover.title {
+    align(center, par(runs(line)))
+  }
+  v(pitch, weak: false)
+}
+#let render(blocks, top: true) = {
+  // 公文格式：目录（若启用）固定在封面之后、正文之前，不随正文里的标记位置漂移。
+  let blocks = if top and official {
+    let tocs = blocks.filter(b => b.k == "toc")
+    let first-toc = if tocs.len() > 0 { tocs.slice(0, 1) } else { () }
+    first-toc + blocks.filter(b => b.k != "toc")
+  } else { blocks }
   let prev = none
   let part-serial = 0
+  let body-started = false
+  if top and official and not (blocks.len() > 0 and blocks.first().k == "toc") {
+    official-security-line()
+    official-title()
+    body-started = true
+  }
   for (i, b) in blocks.enumerate() {
     let k = b.k
     // 会主动起页的结构在新页内容里放边界；不能先占住旧页，让弱分页多造空白页。
@@ -895,19 +1016,31 @@
     else if k == "box" { box-block(b, prev: after) }
     else if k == "bib" { bib-block(b) }
     else if k == "front" { }
-    else if k == "abstract" { abstract(b, render) }
+    else if k == "abstract" { abstract(b, render.with(top: false)) }
     else if k == "toc" {
       toc-block()
-      // 目录之后恢复阿拉伯页码，接着目录之前的页号：摘要单独编页时从 1 起。
-      clear-empty(num: (style: "1", start: if front { 1 } else { "resume" }))
+      // 目录之后恢复阿拉伯页码：公文格式正文从 1 起；研究报告沿用原口径。
+      clear-empty(num: (style: "1", start: if official { 1 } else if front { 1 } else { "resume" }))
+      if top and official and not body-started {
+        official-security-line()
+        official-title()
+        body-started = true
+      }
     }
   }
 }
 
 #cover()
 // \mainmatter：正文从阿拉伯页码 1 起；摘要单独编页时摘要用小写罗马页码。
-// 目录在首块时由目录自己从封面另起页，避免两次强制分页制造一组空白页。
-#if not (terminal and doc.blocks.len() > 0 and doc.blocks.first().k == "toc") {
-  clear-empty(num: if front { (style: "i", start: 1) } else { (style: "1", start: 1) })
+// 公文格式由 render 自己处理目录与正文的起页；没有目录时在这里起正文第 1 页。
+#if official {
+  if not doc.blocks.any(b => b.k == "toc") {
+    clear-empty(num: (style: "1", start: 1))
+  }
+} else {
+  // 目录在首块时由目录自己从封面另起页，避免两次强制分页制造一组空白页。
+  if not (terminal and doc.blocks.len() > 0 and doc.blocks.first().k == "toc") {
+    clear-empty(num: if front { (style: "i", start: 1) } else { (style: "1", start: 1) })
+  }
 }
 #render(doc.blocks)

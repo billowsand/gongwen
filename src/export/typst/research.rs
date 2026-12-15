@@ -22,6 +22,8 @@ fn fonts() -> Result<Value> {
     let family = |file: &str| typst_engine::bundled_family(file);
     Ok(serde_json::json!({
         "song": family("FZShuSong.ttf")?,
+        "fangsong": family("GWFangSong.ttf")?,
+        "page_latin": family("GWSimSunLatin.ttf")?,
         "hei": family("FZHei.ttf")?,
         "kai": family("GWKai.ttf")?,
         "xbs": family("XiaoBiaoSong.ttf")?,
@@ -48,6 +50,8 @@ fn ofd_font_table(song: &str, load: impl Fn(&str) -> Result<String>) -> Value {
     let pick = |file: &str| load(file).unwrap_or_else(|_| song.to_owned());
     serde_json::json!({
         "song": song,
+        "fangsong": pick("GWFangSong.ttf"),
+        "page_latin": song,
         "hei": pick("FZHei.ttf"),
         "kai": pick("GWKai.ttf"),
         "xbs": pick("XiaoBiaoSong.ttf"),
@@ -146,6 +150,7 @@ pub(crate) fn document_with_fonts(
     // 花脸稿的哨兵先换成标注：公式源码里的哨兵剥掉才排得出来。
     super::research_redline::apply(&mut data);
     let terminal = input.research.template == crate::models::ResearchTemplate::Terminal;
+    let official = input.research.template.is_official();
     let dark = terminal && input.research.palette == crate::models::ResearchPalette::Dark;
     super::math::render_all_with_color(
         &mut data,
@@ -160,6 +165,7 @@ pub(crate) fn document_with_fonts(
     data["fonts"] = fonts;
     data["terminal"] = terminal.into();
     data["dark"] = dark.into();
+    data["official"] = official.into();
     let data = serde_json::to_string(&data).context("无法序列化研究报告排版数据")?;
     Ok((data, files, warnings))
 }
@@ -829,5 +835,70 @@ mod tests {
         ] {
             assert!(text.contains(expected), "PDF 缺少 {expected}：{text}");
         }
+    }
+
+    /// 公文格式：正文各角色用普通公文字体（小标宋/黑体/楷体/仿宋），封面仍是研究报告封面。
+    #[test]
+    fn official_format_uses_plain_document_role_fonts() {
+        if crate::portable_runtime::find_font_dir().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut input = DraftInput {
+            kind: crate::models::TemplateKind::ResearchReport,
+            title_hint: "公文格式字体测试".into(),
+            ..Default::default()
+        };
+        input.research.template = crate::models::ResearchTemplate::Official;
+        let markdown = concat!(
+            "# 公文格式字体测试\n\n<!-- [正文] -->\n\n",
+            "## 研究背景\n\n正文段落。\n\n",
+            "### 政策脉络\n\n内容。\n",
+        );
+        let bundle = ResearchSourceBundle::create(
+            &input,
+            markdown,
+            &NumberingConfig::default(),
+            crate::mermaid::Format::Pdf,
+            dir.path(),
+        )
+        .unwrap();
+        let (data, files, _) = bundle
+            .with_mdx(|| {
+                document(
+                    &bundle.markdown,
+                    &input,
+                    &NumberingConfig::default(),
+                    markdown,
+                )
+            })
+            .unwrap();
+        let set = typst_engine::font_set(&crate::models::FontConfig::default()).unwrap();
+        let items = typst_engine::text_fonts_for_test(
+            &TypstJob {
+                data,
+                base_dir: bundle.root(),
+                allow_filesystem: false,
+                template: Template::Research,
+                files: bundle.files(files),
+            },
+            &set,
+        )
+        .unwrap();
+        let xbs = typst_engine::bundled_family("XiaoBiaoSong.ttf").unwrap();
+        let hei = typst_engine::bundled_family("FZHei.ttf").unwrap();
+        let kai = typst_engine::bundled_family("GWKai.ttf").unwrap();
+        let fangsong = typst_engine::bundled_family("GWFangSong.ttf").unwrap();
+        let family_of = |needle: &str| -> String {
+            items
+                .iter()
+                .find(|item| item.text.contains(needle))
+                .map(|item| item.family.clone())
+                .unwrap_or_else(|| panic!("PDF 没排到“{needle}”"))
+        };
+        assert_eq!(family_of("公文格式字体测试"), xbs, "正文主标题应为小标宋");
+        assert_eq!(family_of("一、研究背景"), hei, "一级标题应为黑体");
+        assert_eq!(family_of("（一）政策脉络"), kai, "二级标题应为楷体");
+        assert_eq!(family_of("正文段落"), fangsong, "正文应为仿宋");
     }
 }

@@ -33,8 +33,27 @@ pub(crate) fn body_item(
         Kind::Skip => {}
         // 摘要那行标题来自 `\begin{abstract}`，不对应任何一行源码，所以不做成
         // 可点击块——点它没有可回跳的地方。
-        Kind::AbstractOpen => chapter_title(ui, metrics, "摘要"),
+        Kind::AbstractOpen => {
+            if metrics.official {
+                title_line(
+                    ui,
+                    metrics,
+                    "摘要",
+                    theme::FONT_HEITI,
+                    metrics.body_pt,
+                    Align::Center,
+                    "",
+                );
+            } else {
+                chapter_title(ui, metrics, "摘要");
+            }
+        }
         Kind::Chapter { heading, text, .. } => {
+            let label = if metrics.official {
+                format!("{heading}{text}")
+            } else {
+                format!("{heading}{CHAPTER_GAP}{text}")
+            };
             clickable_rows(
                 ui,
                 metrics,
@@ -42,7 +61,7 @@ pub(crate) fn body_item(
                 anchor,
                 scroll_to_anchor,
                 clicked,
-                |ui| chapter_title(ui, metrics, &format!("{heading}{CHAPTER_GAP}{text}")),
+                |ui| chapter_title(ui, metrics, &label),
             );
         }
         Kind::ChapterStar(text) => {
@@ -64,7 +83,21 @@ pub(crate) fn body_item(
                 anchor,
                 scroll_to_anchor,
                 clicked,
-                |ui| part_title(ui, metrics, Some(&heading), &text),
+                |ui| {
+                    if metrics.official {
+                        title_line(
+                            ui,
+                            metrics,
+                            &text,
+                            theme::FONT_HEITI,
+                            metrics.body_pt,
+                            Align::Center,
+                            "",
+                        );
+                    } else {
+                        part_title(ui, metrics, Some(&heading), &text);
+                    }
+                },
             );
         }
         Kind::PartStar(text) => {
@@ -75,12 +108,35 @@ pub(crate) fn body_item(
                 anchor,
                 scroll_to_anchor,
                 clicked,
-                |ui| part_title(ui, metrics, None, &text),
+                |ui| {
+                    if metrics.official {
+                        title_line(
+                            ui,
+                            metrics,
+                            &text,
+                            theme::FONT_HEITI,
+                            metrics.body_pt,
+                            Align::Center,
+                            "",
+                        );
+                    } else {
+                        part_title(ui, metrics, None, &text);
+                    }
+                },
             );
         }
         // 报告题名不落在正文纸上：它已经印在封面（`cover_sheet`）里了。
         Kind::ReportTitle(_) => {}
-        Kind::Section { number, text } => {
+        Kind::Section {
+            number,
+            text,
+            level,
+        } => {
+            let label = if metrics.official {
+                format!("{number}{text}")
+            } else {
+                format!("{number}{SECTION_GAP}{text}")
+            };
             clickable_rows(
                 ui,
                 metrics,
@@ -88,10 +144,10 @@ pub(crate) fn body_item(
                 anchor,
                 scroll_to_anchor,
                 clicked,
-                |ui| section_title(ui, metrics, &format!("{number}{SECTION_GAP}{text}")),
+                |ui| section_title(ui, metrics, &label, level),
             );
         }
-        Kind::SectionStar(text) => {
+        Kind::SectionStar(text, level) => {
             clickable_rows(
                 ui,
                 metrics,
@@ -99,7 +155,7 @@ pub(crate) fn body_item(
                 anchor,
                 scroll_to_anchor,
                 clicked,
-                |ui| section_title(ui, metrics, &text),
+                |ui| section_title(ui, metrics, &text, level),
             );
         }
         // mdx 把摘要里的标题排成一段加粗正文，不成标题。
@@ -112,15 +168,27 @@ pub(crate) fn body_item(
                 scroll_to_anchor,
                 clicked,
                 |ui| {
-                    title_line(
-                        ui,
-                        metrics,
-                        &text,
-                        theme::FONT_BOLD,
-                        RESEARCH_BODY_PT,
-                        Align::LEFT,
-                        &indent(INDENT_CHARS),
-                    );
+                    if metrics.official {
+                        title_line(
+                            ui,
+                            metrics,
+                            &text,
+                            theme::FONT_HEITI,
+                            metrics.body_pt,
+                            Align::LEFT,
+                            &indent(INDENT_CHARS),
+                        );
+                    } else {
+                        title_line(
+                            ui,
+                            metrics,
+                            &text,
+                            theme::FONT_BOLD,
+                            RESEARCH_BODY_PT,
+                            Align::LEFT,
+                            &indent(INDENT_CHARS),
+                        );
+                    }
                 },
             );
         }

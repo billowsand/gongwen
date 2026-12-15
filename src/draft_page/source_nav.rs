@@ -5,7 +5,7 @@
 //! 仍能对上源码的滚动位置。
 
 use crate::draft_page::{DraftPage, editor_id, line_ranges, navigator};
-use crate::models::{NumberingConfig, TemplateKind};
+use crate::models::{NumberingConfig, ResearchTemplate, TemplateKind};
 use crate::theme;
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
@@ -38,6 +38,7 @@ pub(crate) struct SourceOutline {
     source_len: usize,
     numbering: Option<NumberingConfig>,
     kind: Option<TemplateKind>,
+    research_template: Option<ResearchTemplate>,
     entries: Vec<navigator::NavEntry>,
     nodes: Vec<OutlineNode>,
     collapsed: HashSet<String>,
@@ -48,11 +49,22 @@ impl SourceOutline {
         self.entries.len()
     }
 
+    #[cfg(test)]
     pub(crate) fn refresh(
         &mut self,
         markdown: &str,
         numbering: &NumberingConfig,
         kind: TemplateKind,
+    ) {
+        self.refresh_for(markdown, numbering, kind, None);
+    }
+
+    pub(crate) fn refresh_for(
+        &mut self,
+        markdown: &str,
+        numbering: &NumberingConfig,
+        kind: TemplateKind,
+        research_template: Option<ResearchTemplate>,
     ) {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         markdown.hash(&mut hasher);
@@ -61,6 +73,7 @@ impl SourceOutline {
             && self.source_len == markdown.len()
             && self.numbering == Some(*numbering)
             && self.kind == Some(kind)
+            && self.research_template == research_template
         {
             return;
         }
@@ -68,7 +81,8 @@ impl SourceOutline {
         self.source_len = markdown.len();
         self.numbering = Some(*numbering);
         self.kind = Some(kind);
-        self.entries = navigator::collect_entries(markdown, numbering, kind);
+        self.research_template = research_template;
+        self.entries = navigator::collect_entries_for(markdown, numbering, kind, research_template);
         self.nodes = outline_nodes(&self.entries);
         let keys = self
             .nodes
@@ -558,10 +572,11 @@ impl DraftPage<'_> {
     /// `top_gap` 是纸张外框离内容区上沿的桌面缝：平时与左右一样是 `PANE_GAP`，
     /// 纸签长在纸上沿时传 0，纸面直接顶着纸签脚线，不再留那道空缝。
     pub(crate) fn source_editor_ui(&mut self, ui: &mut egui::Ui, top_gap: i8) -> egui::Rect {
-        self.doc.source_outline.refresh(
+        self.doc.source_outline.refresh_for(
             &self.doc.generated_markdown,
             &self.config.numbering,
             self.doc.draft.kind,
+            Some(self.doc.draft.research.template),
         );
         // 外层还可能开着文档要素和审校抽屉。宽度不够时临时收起导航，保住正文
         // 的可编辑宽度；配置不变，窗口放大后自动回来。

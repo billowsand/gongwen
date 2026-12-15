@@ -20,7 +20,7 @@ mod body;
 mod cover;
 mod headings;
 mod marks;
-mod numbering;
+pub(crate) mod numbering;
 
 #[cfg(test)]
 pub(crate) use crate::export::caption::parse_table_caption;
@@ -32,8 +32,8 @@ pub(crate) use headings::{
     part_title, section_title, space_after_float, title_line,
 };
 pub(crate) use marks::{
-    LabelKind, LabelTarget, anchor_of, caption_text, citations, collect_marks, label_targets,
-    outline, report_title, table_captions,
+    LabelKind, LabelTarget, anchor_of, caption_text, citations, label_targets, outline,
+    outline_for, report_title, table_captions,
 };
 pub(crate) use numbering::walk;
 
@@ -62,8 +62,13 @@ pub(super) enum Kind<'a> {
     },
     /// 不编号的部分：`<!-- [不编号] -->` 下部分段里的 `#`。
     PartStar(String),
-    /// 编号节，`number` 形如 `1.2`、`A.2.1`。
-    Section { number: String, text: String },
+    /// 编号节，`number` 是纸面上的编号；`level` 是排版层级（3 = 节、4 = 小节、
+    /// 5 = 四级标题），公文格式靠它选字面与字重，不再从编号字符串猜。
+    Section {
+        number: String,
+        text: String,
+        level: u8,
+    },
     /// 不编号的章标题：摘要、版本变更记录、参考文献的首个标题，以及
     /// `<!-- [不编号] -->` 下的章。
     ChapterStar(String),
@@ -72,7 +77,7 @@ pub(super) enum Kind<'a> {
     /// 顶上封面题名（与 mdx 的 `TexResearchEmitter::report_title` 同一口径）。
     ReportTitle(String),
     /// 不编号的节标题：上面那些区段里后续的标题，以及不编号子树里的节。
-    SectionStar(String),
+    SectionStar(String, u8),
     /// 摘要里的标题，mdx 排成一段加粗正文。
     AbstractHeading(String),
     /// 摘要开篇：`\begin{abstract}` 自带一个居中的"摘要"章标题。摘要里一块
@@ -137,6 +142,14 @@ mod tests {
 
     /// 同 [`drawn`]，文档要素整份给出（文献库等）。
     fn drawn_input(input: &DraftInput, markdown: &str) -> String {
+        drawn_input_numbered(input, markdown, &NumberingConfig::default())
+    }
+
+    fn drawn_input_numbered(
+        input: &DraftInput,
+        markdown: &str,
+        numbering: &NumberingConfig,
+    ) -> String {
         let ctx = egui::Context::default();
         theme::configure_fonts(&ctx, &FontConfig::default());
         let raw = egui::RawInput {
@@ -154,7 +167,7 @@ mod tests {
                 PreviewScale::zoom(Some(1.0)),
                 None,
                 false,
-                &NumberingConfig::default(),
+                numbering,
                 false,
             );
         });
@@ -783,6 +796,133 @@ mod tests {
         assert!(!text.contains("某某问题研究报告"), "{text}");
         assert!(text.contains("第1章　研究背景"), "{text}");
         assert!(!text.contains("第2章"), "报告题名不应占用章号：{text}");
+    }
+
+    #[test]
+    fn official_format_draws_plain_document_headings() {
+        let mut input = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            title_hint: "公文格式报告".into(),
+            ..Default::default()
+        };
+        input.research.template = crate::models::ResearchTemplate::Official;
+        let text = drawn_input(
+            &input,
+            concat!(
+                "<!-- [正文] -->\n\n## 研究背景\n\n正文段落。\n\n",
+                "### 政策脉络\n\n内容。\n\n#### 小节\n\n内容。\n\n##### 四级\n\n内容。\n",
+            ),
+        );
+        for expected in [
+            "一、研究背景",
+            "（一）政策脉络",
+            "1.小节",
+            "(1)四级",
+            "正文段落",
+        ] {
+            assert!(text.contains(expected), "预览缺少 {expected}：{text}");
+        }
+        assert!(!text.contains("第1章"), "公文格式不应出现“第1章”：{text}");
+    }
+
+    #[test]
+    fn official_heading_numbers_follow_user_settings_in_preview() {
+        use crate::models::HeadingNumbering;
+        let mut input = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            title_hint: "公文格式报告".into(),
+            ..Default::default()
+        };
+        input.research.template = crate::models::ResearchTemplate::Official;
+        let numbering = NumberingConfig {
+            heading1: HeadingNumbering::ChapterDigit,
+            heading2: HeadingNumbering::FullDigitParen,
+            heading3: HeadingNumbering::ChineseParen,
+            heading4: HeadingNumbering::SectionDigit,
+            ..NumberingConfig::default()
+        };
+        let text = drawn_input_numbered(
+            &input,
+            "<!-- [正文] -->\n\n## 研究背景\n\n### 政策脉络\n\n#### 小节\n\n##### 四级\n\n正文。\n",
+            &numbering,
+        );
+        for expected in [
+            "第1章　研究背景",
+            "（1）政策脉络",
+            "（一）小节",
+            "第1节　四级",
+        ] {
+            assert!(
+                text.contains(expected),
+                "预览未采用用户编号 {expected}：{text}"
+            );
+        }
+        assert!(!text.contains("一、研究背景"), "{text}");
+    }
+
+    #[test]
+    fn official_toc_is_drawn_before_the_front_matter_and_can_be_disabled() {
+        let mut input = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            title_hint: "正文首部题名".into(),
+            ..Default::default()
+        };
+        input.research.template = crate::models::ResearchTemplate::Official;
+        input.research.toc = Some(true);
+        let markdown = "# 正文首部题名\n\n<!-- [摘要] -->\n\n摘要正文。\n\n<!-- [正文] -->\n\n## 研究背景\n\n正文。\n";
+        let text = drawn_input(&input, markdown);
+        let toc = text
+            .find("目录")
+            .unwrap_or_else(|| panic!("缺目录：{text}"));
+        let after_toc = &text[toc..];
+        let title = after_toc
+            .find("正文首部题名")
+            .expect("目录后应排正文主标题");
+        let abstract_body = after_toc.find("摘要正文。").expect("应排摘要正文");
+        assert!(title < abstract_body, "目录应在主标题与摘要之前：{text}");
+
+        input.research.toc = Some(false);
+        let without = drawn_input(&input, markdown);
+        assert!(!without.contains("目录"), "关闭后预览不应排目录：{without}");
+    }
+
+    #[test]
+    fn terminal_toc_enabled_without_marker_is_visible_in_preview() {
+        let mut input = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            title_hint: "终端报告".into(),
+            ..Default::default()
+        };
+        input.research.template = crate::models::ResearchTemplate::Terminal;
+        input.research.toc = Some(true);
+        let text = drawn_input(&input, "# 终端报告\n\n## 研究背景\n\n正文。\n");
+        assert!(text.contains("CONTENTS / 研究目录"), "缺自动目录：{text}");
+        assert!(text.contains("研究背景"), "{text}");
+    }
+
+    #[test]
+    fn official_level_four_and_five_headings_are_synthetically_bold() {
+        let mut input = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            title_hint: "字重测试".into(),
+            ..Default::default()
+        };
+        input.research.template = crate::models::ResearchTemplate::Official;
+        let shapes = drawn_shapes_input(
+            &input,
+            "<!-- [正文] -->\n\n### 二级节\n\n#### 四级\n\n##### 五级\n\n正文。\n",
+        );
+        let flat = flatten(&shapes);
+        let count = |needle: &str| {
+            flat.iter()
+                .filter(|shape| {
+                    matches!(shape, egui::Shape::Text(text) if text.galley.text().contains(needle))
+                })
+                .count()
+        };
+        assert_eq!(count("二级节"), 1, "楷体节标题不应合成加粗");
+        assert!(count("四级") >= 2, "四级标题应画一层合成粗体");
+        assert!(count("五级") >= 2, "五级标题应画一层合成粗体");
     }
 
     /// 封面题名里的行内公式与 PDF 一样排成公式：纸上只剩题名文字，不印源码。

@@ -142,6 +142,10 @@ pub struct ResearchMetadata {
     pub template: ResearchTemplate,
     #[serde(skip_serializing_if = "ResearchPalette::is_default")]
     pub palette: ResearchPalette,
+    /// 目录开关。None 沿用正文 `<!-- [目录] -->` 标记的旧行为；Some(true) 无标记时
+    /// 在封面后自动生成目录；Some(false) 不排目录（忽略正文标记）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toc: Option<bool>,
     pub security: String,
     pub security_years: String,
     pub file_type: String,
@@ -165,6 +169,7 @@ impl Default for ResearchMetadata {
         Self {
             template: ResearchTemplate::default(),
             palette: ResearchPalette::default(),
+            toc: None,
             security: "公开".into(),
             security_years: String::new(),
             file_type: "研究报告".into(),
@@ -181,26 +186,36 @@ impl Default for ResearchMetadata {
     }
 }
 
-/// 研究报告的版式主题；旧稿件没有字段时沿用经典版式。
+/// 研究报告的版式与正文格式；旧稿件没有字段时沿用经典版式。
+/// `Official` 是公文格式：正文按普通公文排版（仿宋三号、公文标题层级），
+/// 封面、目录、摘要、参考文献与公式保留。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ResearchTemplate {
     #[default]
     Classic,
     Terminal,
+    Official,
 }
 
 impl ResearchTemplate {
     pub(crate) fn is_default(&self) -> bool {
         *self == Self::Classic
     }
-    pub const ALL: [Self; 2] = [Self::Classic, Self::Terminal];
+    pub const ALL: [Self; 3] = [Self::Classic, Self::Terminal, Self::Official];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Classic => "经典研究报告",
             Self::Terminal => "研究终端",
+            Self::Official => "公文格式",
         }
+    }
+
+    /// 公文格式：正文走普通公文排版，其余内容要素（封面、目录、摘要、文献、
+    /// 公式）保留。研究终端与配色只在非公文格式下生效。
+    pub(crate) fn is_official(self) -> bool {
+        self == Self::Official
     }
 }
 

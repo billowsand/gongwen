@@ -376,9 +376,15 @@ references.bib               研究报告文献（有文献时）
 
 ## 研究报告多模板（2026-10-07）
 
-要素 `ResearchMetadata.template` 选择经典报告 / 研究终端；`palette` 选择暗场 / 白图。
+要素 `ResearchMetadata.template` 选择经典报告 / 研究终端 / 公文格式；`palette` 选择暗场 / 白图。
 主题字段随稿件、不可变版本与离线同步保存。默认值用 `skip_serializing_if` 省略，
 使旧快照反序列化后重新计算 payload_hash 的 JSON 字节保持原样，不能改为总是写出默认值。
+
+公文格式保留经典研究报告的封面、纸张几何与摘要 / 文献 / 公式，正文换成仿宋三号、
+28.98 TeX pt 行距与公文标题层级；`##` 至 `#####` 的编号样式跟用户的“标题编号”设置走，
+经生成源码的 front matter 交给 mdx，PDF 与 Word 共用。目录固定在封面之后、摘要之前
+（`ResearchMetadata.toc`：`None` 按正文标记，`Some(true)` 补显示，`Some(false)` 隐藏）；
+Word 的目录字段仍由 Word 打开时更新，摘要与部分标题带大纲级别，与 PDF 的目录条目同源。
 
 两套主题共用 `research.typ` 的语义排版函数：图表、文框、脚注、文献、目录、交叉引用与
 章节编号不另做一套。终端主题切换字体、颜色、页框、网格与封面、目录、部分 / 章节标题的呈现；

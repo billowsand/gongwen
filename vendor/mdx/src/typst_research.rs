@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use crate::common::ast::{Block, Inline, LineAlign, MarkerKind, QuoteItem, QuoteKind};
 use crate::common::figure_size;
 use crate::common::front_matter;
+use crate::common::numbering::{heading_anchor, ResearchHeadingNumbering};
 use crate::common::table::{cell_lines, has_cell_break, span_at};
 use crate::common::table_layout::{
     analyze_table, cell_alignment, is_group_cell, ColumnAlignment, ColumnWidth,
@@ -49,6 +50,8 @@ pub struct Doc {
     /// 不阻断排版的提示（缺图之类）。
     #[serde(skip)]
     pub warnings: Vec<String>,
+    /// 公文格式：正文按普通公文排版（仿宋三号、公文标题层级）。
+    pub official: bool,
 }
 
 /// 封面（`template.tex` 的 titlepage）。空串表示那一行不排。
@@ -312,6 +315,10 @@ pub fn build_with_body_normalizer(
     let report_title = report_title_line(content).map(|(_, title)| title);
     let body = remove_report_title(content);
     let (cover, markdown) = front_matter::parse(&body);
+    let official = matches!(
+        cover.template.as_deref().map(str::trim),
+        Some("official" | "公文" | "公文格式" | "gongwen")
+    );
     let title = cover.title.clone().or(report_title);
 
     let blocks = crate::parser::parse(&normalize(&markdown));
@@ -320,6 +327,8 @@ pub fn build_with_body_normalizer(
     crate::common::crossref::check_or_bail(&blocks, crate::common::crossref::Support::Full)?;
 
     let mut builder = Builder::new(base_dir);
+    builder.official = official;
+    builder.heading_numbering = cover.heading_numbering.unwrap_or_default();
     builder.has_citations = citations.has_citations;
     builder.emit_all(&blocks);
     let (items, warnings) = builder.finish();
@@ -329,6 +338,7 @@ pub fn build_with_body_normalizer(
         bibliography: citations.has_citations,
         text_cites: citations.text_cited.into_iter().collect(),
         warnings,
+        official,
     })
 }
 
@@ -475,6 +485,10 @@ struct Builder {
     has_citations: bool,
     reference_open: bool,
     bib_done: bool,
+    /// 公文格式：标题使用公文层级编号（一、 （一） 1. （1））。
+    official: bool,
+    /// 公文格式的标题编号样式，跟应用设置走；其他模板不读。
+    heading_numbering: ResearchHeadingNumbering,
 }
 
 impl Builder {
@@ -503,6 +517,8 @@ impl Builder {
             has_citations: false,
             reference_open: false,
             bib_done: false,
+            official: false,
+            heading_numbering: ResearchHeadingNumbering::default(),
         }
     }
 
@@ -765,11 +781,17 @@ impl Builder {
         for (_, chapter, _) in &mut c.boxes {
             *chapter = 0;
         }
-        let number = self.chapter_number();
-        let prefix = if self.appendix {
-            format!("附录{number}")
+        let (number, prefix) = if self.official && !self.appendix {
+            let prefix = self.heading_numbering.render(2, self.counters.chapter);
+            (heading_anchor(&prefix), prefix)
         } else {
-            format!("第{number}章")
+            let number = self.chapter_number();
+            let prefix = if self.appendix {
+                format!("附录{number}")
+            } else {
+                format!("第{number}章")
+            };
+            (number, prefix)
         };
         self.items.push(Item::Chapter {
             number: Some(number),
@@ -794,6 +816,14 @@ impl Builder {
                     c.subsubsection = 0;
                 }
                 _ => c.subsubsection += 1,
+            }
+            if self.official {
+                let (markdown_level, count) = match level {
+                    1 => (3, c.section),
+                    2 => (4, c.subsection),
+                    _ => (5, c.subsubsection),
+                };
+                return self.heading_numbering.render(markdown_level, count);
             }
             let mut parts = vec![self.chapter_number(), self.counters.section.to_string()];
             if level >= 2 {

@@ -8,9 +8,9 @@ use crate::export::crossref;
 use crate::export::{LocatedBlock, MarkdownBlock, ResearchSection, parse_research_marker};
 use crate::models::{DraftInput, NumberingConfig};
 use crate::preview::cull::Cull;
-use crate::preview::layout::{clickable_rows, sheet};
+use crate::preview::layout::{clickable_rows, line_block, sheet};
 use crate::preview::render::{BlockShape, PreviewOutput, anchored};
-use crate::preview::research::{Kind, body_item, chapter_title, collect_marks, cover_sheet, walk};
+use crate::preview::research::{Kind, body_item, chapter_title, cover_sheet, title_line};
 use crate::preview::{Metrics, PreviewScale, RESEARCH_BODY_PT, gutter};
 use crate::theme;
 use std::ops::Range;
@@ -52,34 +52,54 @@ fn draw_research(
     let visible = ui
         .clip_rect()
         .intersect(ui.ctx().input(|input| input.content_rect()));
+    let official = input.research.template.is_official();
     let terminal = input.research.template == crate::models::ResearchTemplate::Terminal;
     let _paper = terminal.then(|| {
         theme::paper::report_paper(input.research.palette == crate::models::ResearchPalette::Dark)
     });
-    let mut metrics = Metrics::research(scale.viewport.unwrap_or(visible.width()), scale.zoom)
+    let metrics = if official {
+        Metrics::research_official(scale.viewport.unwrap_or(visible.width()), scale.zoom)
+    } else {
+        Metrics::research(scale.viewport.unwrap_or(visible.width()), scale.zoom)
+    };
+    let mut metrics = metrics
         .with_bold_style(ui.ctx())
         .with_line_numbers(line_numbers);
     metrics.terminal = terminal;
-    // 两遍：先给锚点和文献定号，再按纸面字面重新切块。研究报告的标题编号不跟
-    // 设置里的公文编号样式走；序号表的分组编号跟设置，与导出一致。
+    // 两遍：先给锚点和文献定号，再按纸面字面重新切块。经典/终端的标题编号
+    // 不跟设置里的公文编号样式走；公文格式的标题编号与导出一样读取用户设置，
+    // 序号表的分组编号也跟设置。
     // 两遍解析只取决于正文与编号样式，正文没动就复用上一次的结果（`preview::memo`）。
     let bib = &input.research.bibliography_content;
     let located = crate::preview::memo::memo(
         ui.ctx(),
         "research-parse",
-        crate::preview::memo::key((markdown, numbering, bib)),
+        crate::preview::memo::key((markdown, numbering, bib, official)),
         || {
-            let marks = collect_marks(
+            let marks = crate::preview::research::marks::collect_marks_for(
                 &export::parse_markdown_located_report(markdown, numbering),
                 markdown,
                 bib,
+                official,
+                numbering,
             );
             export::parse_markdown_located_research(markdown, &marks, numbering)
         },
     );
     let mut clicked = None;
-    let terminal_entries =
-        terminal.then(|| crate::preview::research_terminal::structure(&located, markdown));
+    let terminal_entries = terminal.then(|| {
+        crate::preview::research_terminal::structure_for(&located, markdown, false, numbering, true)
+    });
+    let show_toc = export::research::toc_enabled(markdown, input.research.toc);
+    let toc_entries = show_toc.then(|| {
+        crate::preview::research_terminal::structure_for(
+            &located, markdown, official, numbering, terminal,
+        )
+    });
+    // 公文格式的目录固定在封面之后；其他模板在 Some(true) 补出来的标记
+    // 位于文首，没有原标记时也只是没有可以落点的块。已有标记的经典/终端
+    // 模板仍在标记所在处排目录。
+    let toc_at_top = show_toc && (official || !export::research::has_toc_marker(markdown));
     let mut toc_done = false;
 
     if terminal {
@@ -106,91 +126,125 @@ fn draw_research(
         ))
     };
     sheet(ui, &metrics, |ui| {
-        walk(&located, markdown, |located, kind, _| {
-            if let Some(entries) = &terminal_entries
-                && !toc_done
-                && crate::preview::research_terminal::is_toc(&markdown[located.range.clone()])
-            {
-                toc_done = true;
-                cull.block(
-                    ui,
-                    &metrics,
-                    crate::preview::memo::key(("terminal-toc", entries)),
-                    &located.range,
-                    false,
-                    None,
-                    |ui| {
-                        crate::preview::research_terminal::toc(ui, &metrics, entries, &mut clicked);
-                    },
-                );
+        if let Some(entries) = &toc_entries
+            && toc_at_top
+        {
+            toc_done = true;
+            if terminal {
+                crate::preview::research_terminal::toc(ui, &metrics, entries, &mut clicked);
+            } else {
+                report_toc(ui, &metrics, entries, &mut clicked, official);
             }
-            if let Some(next) = section_marker(markdown, located) {
-                if bib.in_references && !bib.done && !cited.is_empty() {
-                    bib.done = true;
-                    let titled = !bib.titled;
-                    let at = located.range.start..located.range.start;
-                    cull.block(ui, &metrics, bib_key(titled), &at, false, None, |ui| {
-                        bibliography(ui, &metrics, titled, &cited, &library);
-                    });
-                }
-                bib.in_references = next == ResearchSection::References;
-                bib.titled = false;
-            }
-            if bib.in_references && matches!(kind, Kind::ChapterStar(_)) {
-                bib.titled = true;
-            }
-            if matches!(kind, Kind::Skip | Kind::ReportTitle(_)) {
-                return;
-            }
-            let heading = matches!(
-                kind,
-                Kind::Chapter { .. }
-                    | Kind::ChapterStar(_)
-                    | Kind::Part { .. }
-                    | Kind::PartStar(_)
-                    | Kind::Section { .. }
-                    | Kind::SectionStar(_)
-            )
-            .then_some(&located.range);
-            let keep = anchored(anchor, &located.range)
-                || matches!(&kind, Kind::Table { caption: Some(caption) }
-                    if anchored(anchor, &caption.source));
-            let part_structure = matches!(kind, Kind::Part { .. } | Kind::PartStar(_))
-                .then_some(terminal_entries.as_ref());
-            let key =
-                crate::preview::memo::key((BlockShape(located), &kind, terminal, part_structure));
-            cull.block(ui, &metrics, key, &located.range, keep, heading, |ui| {
-                if let Some(entries) = &terminal_entries
-                    && let Some(entry) = entries.iter().find(|e| {
-                        e.kind == crate::preview::research_terminal::EntryKind::Part
-                            && e.source == located.range
-                    })
+        }
+        if official {
+            draw_official_front(ui, &metrics, input, markdown);
+        }
+        crate::preview::research::numbering::walk_for(
+            &located,
+            markdown,
+            official,
+            numbering,
+            |located, kind, _| {
+                if let Some(entries) = &toc_entries
+                    && !toc_done
+                    && crate::preview::research_terminal::is_toc(&markdown[located.range.clone()])
                 {
-                    clickable_rows(
+                    toc_done = true;
+                    cull.block(
                         ui,
                         &metrics,
+                        crate::preview::memo::key(("research-toc", entries)),
                         &located.range,
+                        false,
+                        None,
+                        |ui| {
+                            if terminal {
+                                crate::preview::research_terminal::toc(
+                                    ui,
+                                    &metrics,
+                                    entries,
+                                    &mut clicked,
+                                );
+                            } else {
+                                report_toc(ui, &metrics, entries, &mut clicked, official);
+                            }
+                        },
+                    );
+                }
+                if let Some(next) = section_marker(markdown, located) {
+                    if bib.in_references && !bib.done && !cited.is_empty() {
+                        bib.done = true;
+                        let titled = !bib.titled;
+                        let at = located.range.start..located.range.start;
+                        cull.block(ui, &metrics, bib_key(titled), &at, false, None, |ui| {
+                            bibliography(ui, &metrics, titled, &cited, &library);
+                        });
+                    }
+                    bib.in_references = next == ResearchSection::References;
+                    bib.titled = false;
+                }
+                if bib.in_references && matches!(kind, Kind::ChapterStar(_)) {
+                    bib.titled = true;
+                }
+                if matches!(kind, Kind::Skip | Kind::ReportTitle(_)) {
+                    return;
+                }
+                let heading = matches!(
+                    kind,
+                    Kind::Chapter { .. }
+                        | Kind::ChapterStar(_)
+                        | Kind::Part { .. }
+                        | Kind::PartStar(_)
+                        | Kind::Section { .. }
+                        | Kind::SectionStar(..)
+                )
+                .then_some(&located.range);
+                let keep = anchored(anchor, &located.range)
+                    || matches!(&kind, Kind::Table { caption: Some(caption) }
+                    if anchored(anchor, &caption.source));
+                let part_structure = matches!(kind, Kind::Part { .. } | Kind::PartStar(_))
+                    .then_some(terminal_entries.as_ref());
+                let key = crate::preview::memo::key((
+                    BlockShape(located),
+                    &kind,
+                    terminal,
+                    part_structure,
+                ));
+                cull.block(ui, &metrics, key, &located.range, keep, heading, |ui| {
+                    if let Some(entries) = &terminal_entries
+                        && let Some(entry) = entries.iter().find(|e| {
+                            e.kind == crate::preview::research_terminal::EntryKind::Part
+                                && e.source == located.range
+                        })
+                    {
+                        clickable_rows(
+                            ui,
+                            &metrics,
+                            &located.range,
+                            anchor,
+                            &mut scroll_to_anchor,
+                            &mut clicked,
+                            |ui| {
+                                crate::preview::research_terminal::part(
+                                    ui, &metrics, entry, entries,
+                                );
+                            },
+                        );
+                        return;
+                    }
+                    body_item(
+                        ui,
+                        &metrics,
+                        markdown,
+                        located,
+                        kind,
                         anchor,
                         &mut scroll_to_anchor,
                         &mut clicked,
-                        |ui| {
-                            crate::preview::research_terminal::part(ui, &metrics, entry, entries);
-                        },
                     );
-                    return;
-                }
-                body_item(
-                    ui,
-                    &metrics,
-                    markdown,
-                    located,
-                    kind,
-                    anchor,
-                    &mut scroll_to_anchor,
-                    &mut clicked,
-                );
-            });
-        });
+                });
+            },
+        );
         if !bib.done && !cited.is_empty() {
             let titled = !(bib.in_references && bib.titled);
             let at = markdown.len()..markdown.len();
@@ -206,6 +260,108 @@ fn draw_research(
         scale: metrics.scale,
         clicked: clicked.or(numbered),
     }
+}
+
+/// 公文格式的正文首部：可选密级行 + 方正小标宋二号主标题。它必须与正文
+/// 同在一张 `sheet` 内，并排在可选目录之后，顺序与 PDF/Word 一致。
+fn draw_official_front(ui: &mut egui::Ui, metrics: &Metrics, input: &DraftInput, markdown: &str) {
+    let security = input.research.security.trim();
+    if !security.is_empty() && security != "公开" {
+        let years = input.research.security_years.trim();
+        let label = if years.is_empty() {
+            security.to_string()
+        } else {
+            format!("{security}★{years}")
+        };
+        title_line(
+            ui,
+            metrics,
+            &label,
+            theme::FONT_HEITI,
+            metrics.body_pt,
+            egui::Align::LEFT,
+            "",
+        );
+        ui.add_space(metrics.line);
+    }
+    if let Some(title) = export::research::cover_title(input, markdown) {
+        title_line(
+            ui,
+            metrics,
+            &title,
+            theme::FONT_BIAOSONG,
+            22.0,
+            egui::Align::Center,
+            "",
+        );
+        ui.add_space(metrics.line);
+    }
+}
+
+/// 经典/公文格式的目录：连续预览不印物理页码，只排标题与可点击条目。
+/// 条目直接来自同一遍 `walk_for`，编号、层级和导出不另算一套。
+fn report_toc(
+    ui: &mut egui::Ui,
+    metrics: &Metrics,
+    entries: &[crate::preview::research_terminal::Entry],
+    clicked: &mut Option<Range<usize>>,
+    official: bool,
+) {
+    ui.add_space(metrics.line);
+    title_line(
+        ui,
+        metrics,
+        "目录",
+        theme::FONT_HEITI,
+        crate::preview::RESEARCH_CHAPTER_PT,
+        egui::Align::Center,
+        "",
+    );
+    ui.add_space(metrics.line);
+    for entry in entries {
+        let indent = match entry.level {
+            1 | 2 => "",
+            3 => "　",
+            _ => "　　",
+        };
+        let mut label = String::from(indent);
+        if let Some(prefix) = &entry.prefix {
+            label.push_str(prefix);
+            let has_gap = prefix.ends_with(['、', '.', '．', '　', ' ']);
+            if !official && !has_gap {
+                label.push(if entry.level <= 2 { '　' } else { ' ' });
+            }
+        }
+        label.push_str(&entry.text);
+        let family = if entry.level <= 2 {
+            theme::FONT_HEITI
+        } else {
+            metrics.body_family
+        };
+        let mut no_scroll = false;
+        clickable_rows(
+            ui,
+            metrics,
+            &entry.source,
+            None,
+            &mut no_scroll,
+            clicked,
+            |ui| {
+                line_block(
+                    ui,
+                    metrics,
+                    &label,
+                    family,
+                    metrics.body_pt,
+                    egui::Align::LEFT,
+                );
+            },
+        );
+        if entry.level <= 2 {
+            ui.add_space(metrics.line * 0.25);
+        }
+    }
+    ui.add_space(metrics.line);
 }
 
 /// 参考文献表排到哪了：当前是否在参考文献区段、区段里的标题排过没有、表排过没有。
@@ -243,7 +399,12 @@ pub(crate) fn bibliography(
     if titled {
         chapter_title(ui, metrics, "参考文献");
     }
-    let font = metrics.font(metrics.body_family, RESEARCH_BODY_PT);
+    let body_pt = if metrics.official {
+        metrics.body_pt
+    } else {
+        RESEARCH_BODY_PT
+    };
+    let font = metrics.font(metrics.body_family, body_pt);
     let format = crate::preview::text_format(font.clone(), metrics.line);
     let label = |number: usize| {
         let mut job = crate::preview::job(f32::INFINITY);

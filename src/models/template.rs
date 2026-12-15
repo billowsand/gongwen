@@ -61,7 +61,7 @@ impl TemplateKind {
             Self::WhitePaper => "适用于内部情况报告、请示和领导呈批",
             Self::RedHeadApproval => "带发文单位红头、文号和首页批示栏的内部呈批件",
             Self::ResearchReport => {
-                "按内置研究报告规范生成 PDF 与 Word，封面按文件类型分项目类、研究类"
+                "支持经典研究报告、研究终端与公文格式；封面按文件类型分项目类、研究类，公文格式正文按普通公文排版"
             }
         }
     }

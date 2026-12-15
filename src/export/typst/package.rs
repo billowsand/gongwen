@@ -81,6 +81,8 @@ pub(crate) fn portable_official_fonts() -> Value {
 pub(crate) fn portable_research_fonts() -> Value {
     json!({
         "song": chain(&SONG_CHAIN),
+        "fangsong": chain(&BODY_CHAIN),
+        "page_latin": chain(&SONG_CHAIN),
         "hei": chain(&HEI_CHAIN),
         "kai": chain(&KAI_CHAIN),
         "xbs": chain(&TITLE_CHAIN),
@@ -290,6 +292,14 @@ fn readme(template_name: &str, research: bool, resources: Option<&[(String, Vec<
         &[
             (
                 "正文宋体与兜底",
+                "FZShuSong-Z01 / 方正书宋_GBK / SimSun / 宋体",
+            ),
+            (
+                "公文格式正文仿宋",
+                "FangSong / 仿宋 / 仿宋_GB2312 / FangSong_GB2312 / FZFangSong-Z02 / 方正仿宋_GBK",
+            ),
+            (
+                "公文格式页码宋体",
                 "FZShuSong-Z01 / 方正书宋_GBK / SimSun / 宋体",
             ),
             ("黑体", "FZHei-B01 / 方正黑体_GBK / SimHei / 黑体"),
@@ -558,7 +568,17 @@ mod tests {
         let data = String::from_utf8(read_entry(&path, "doc.json")).unwrap();
         let value: Value = serde_json::from_str(&data).unwrap();
         let fonts = &value["fonts"];
-        for key in ["song", "hei", "kai", "xbs", "latin", "mono", "fallback"] {
+        for key in [
+            "song",
+            "fangsong",
+            "page_latin",
+            "hei",
+            "kai",
+            "xbs",
+            "latin",
+            "mono",
+            "fallback",
+        ] {
             assert!(fonts[key].is_array(), "缺少字体角色 {key}：{fonts}");
         }
         let fonts_text = fonts.to_string();

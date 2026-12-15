@@ -1127,6 +1127,56 @@ pub(crate) fn line_block_runs_spaced(
     }
 }
 
+/// 整行合成加粗：仿宋没有粗体字面，公文格式的三、四级标题与 PDF 的描边
+/// 加粗一样，用微移重绘原字形补出笔画。含公式的标题仍走 `title_line` 的
+/// 混排路径，不应用这份纯文字加粗。
+pub(crate) fn line_block_bold(
+    ui: &mut egui::Ui,
+    metrics: &Metrics,
+    text: &str,
+    family: &str,
+    size: f32,
+    align: Align,
+) {
+    let mut job = job(metrics.content);
+    job.halign = align;
+    marks::append_marked_text(
+        &mut job,
+        metrics,
+        text,
+        text_format(metrics.font(family, size), metrics.line),
+    );
+    let galley = layout(ui, job);
+    let rows = row_spans(&galley);
+    let glyphs = galley
+        .rows
+        .iter()
+        .map(|row| row.glyphs.len())
+        .sum::<usize>();
+    if align == Align::Center {
+        let height = galley.size().y;
+        place(ui, metrics, height, |painter, rect| {
+            let origin = egui::pos2(rect.left() + metrics.content / 2.0, rect.top());
+            push_galley_tints(metrics, &galley, origin);
+            marks::paint_galley_marks(painter, metrics, origin, &galley);
+            painter.galley(origin, galley.clone(), theme::paper::ink());
+            if glyphs > 0 {
+                paint_synthetic_bold_galley(painter, origin, &galley, 0..glyphs);
+            }
+            mark_gutter_rows(metrics, rect, &rows);
+        });
+    } else {
+        let tints = galley.clone();
+        let rect = ui.add(egui::Label::new(galley.clone())).rect;
+        push_galley_tints(metrics, &tints, rect.left_top());
+        marks::paint_galley_marks(ui.painter(), metrics, rect.left_top(), &tints);
+        if glyphs > 0 {
+            paint_synthetic_bold_galley(ui.painter(), rect.left_top(), &galley, 0..glyphs);
+        }
+        mark_gutter_rows(metrics, rect, &rows);
+    }
+}
+
 /// 把一段 galley 每一行的底色矩形交给 [`Metrics::push_tint`]：横向从第一个有墨的字
 /// 起到行尾最后一个字止（行首缩进的空白不压底色），纵向按 [`row_tint_offset`]
 /// 让字坐在色块正中——与公文正文 `clickable_justified_job` 同一口径。

@@ -7,6 +7,7 @@ use crate::export;
 use crate::export::{
     LocatedBlock, MarkdownBlock, ResearchSection, parse_research_marker, parse_unnumbered_marker,
 };
+use crate::models::NumberingConfig;
 use crate::preview::research::{Caption, Kind, anchor_of, caption_text, table_captions};
 use std::collections::HashMap;
 
@@ -42,6 +43,10 @@ pub(crate) struct Walk {
     /// 当前在不编号章里：文框题注是不带章号的流水号（`\mdxfreenumbers`）。
     free: bool,
     free_boxes: HashMap<String, usize>,
+    /// 公文格式：章→“一、”、节→“（一）”、小节→“1.”、四级→“(1)”。
+    official: bool,
+    /// 公文格式的标题编号设置（由调用方传入；研究报告格式不用）。
+    numbering: NumberingConfig,
 }
 
 impl Default for Walk {
@@ -65,6 +70,8 @@ impl Default for Walk {
             unnumbered_root: None,
             free: false,
             free_boxes: HashMap::new(),
+            official: false,
+            numbering: NumberingConfig::default(),
         }
     }
 }
@@ -89,6 +96,15 @@ impl Walk {
         self.subsection = 0;
         self.subsubsection = 0;
         self.boxes.clear();
+        if self.official && !self.appendix_started {
+            let heading = export::render_heading_number(self.numbering.heading1, self.chapter);
+            // 交叉引用沿用原来的语义：默认“一、”引作“一”；其他样式去掉尾部
+            // 标点或间隔，括号本身保留。PDF/Word 的锚点使用同一份前缀。
+            let number = heading
+                .trim_end_matches(['、', '.', '．', '　', ' '])
+                .to_string();
+            return (heading, number);
+        }
         let number = self.chapter_number();
         // ctex 的 `name = {第,章}` 是直接和 `\thechapter` 拼起来的，中间不插空格，
         // 数字两侧一空排出来就比 PDF 宽半个字。
@@ -101,6 +117,31 @@ impl Walk {
     }
 
     pub(crate) fn open_section(&mut self, level: u8) -> String {
+        if self.official {
+            let style = match level {
+                3 => self.numbering.heading2,
+                4 => self.numbering.heading3,
+                _ => self.numbering.heading4,
+            };
+            let number = match level {
+                3 => {
+                    self.section_no += 1;
+                    self.subsection = 0;
+                    self.subsubsection = 0;
+                    self.section_no
+                }
+                4 => {
+                    self.subsection += 1;
+                    self.subsubsection = 0;
+                    self.subsection
+                }
+                _ => {
+                    self.subsubsection += 1;
+                    self.subsubsection
+                }
+            };
+            return export::render_heading_number(style, number);
+        }
         match level {
             3 => {
                 self.section_no += 1;
@@ -216,11 +257,26 @@ impl Walk {
 pub(crate) fn walk<'a>(
     blocks: &'a [LocatedBlock],
     markdown: &str,
+    visit: impl FnMut(&'a LocatedBlock, Kind<'a>, Option<&str>),
+) {
+    walk_for(blocks, markdown, false, &NumberingConfig::default(), visit);
+}
+
+/// 同 [`walk`]，供公文格式预览与导出使用同一套标题编号设置。
+pub(crate) fn walk_for<'a>(
+    blocks: &'a [LocatedBlock],
+    markdown: &str,
+    official: bool,
+    numbering: &NumberingConfig,
     mut visit: impl FnMut(&'a LocatedBlock, Kind<'a>, Option<&str>),
 ) {
     let captions = table_captions(blocks);
     let merged: std::collections::HashSet<usize> = captions.values().copied().collect();
-    let mut walk = Walk::default();
+    let mut walk = Walk {
+        official,
+        numbering: *numbering,
+        ..Walk::default()
+    };
 
     for (index, located) in blocks.iter().enumerate() {
         let anchor = anchor_of(markdown, located);
@@ -329,7 +385,7 @@ pub(crate) fn heading(walk: &mut Walk, level: u8, text: &str) -> Kind<'static> {
         }
         ResearchSection::ChangeLog | ResearchSection::References => {
             if walk.star_heading_done {
-                Kind::SectionStar(text)
+                Kind::SectionStar(text, level)
             } else {
                 walk.star_heading_done = true;
                 Kind::ChapterStar(text)
@@ -340,21 +396,19 @@ pub(crate) fn heading(walk: &mut Walk, level: u8, text: &str) -> Kind<'static> {
                 walk.appendix_saw_h1 = true;
             }
             let shifted = walk.appendix_saw_h1;
+            let effective = match (level, shifted) {
+                (2, true) | (3, false) => 3,
+                (3, true) | (4, false) => 4,
+                _ => 5,
+            };
             match (level, shifted) {
                 (1, _) | (2, false) if unnumbered => unnumbered_chapter(walk, text),
                 (1, _) | (2, false) => chapter(walk, text),
-                _ if unnumbered => Kind::SectionStar(text),
-                (2, true) | (3, false) => Kind::Section {
-                    number: walk.open_section(3),
-                    text,
-                },
-                (3, true) | (4, false) => Kind::Section {
-                    number: walk.open_section(4),
-                    text,
-                },
+                _ if unnumbered => Kind::SectionStar(text, effective),
                 _ => Kind::Section {
-                    number: walk.open_section(5),
+                    number: walk.open_section(effective),
                     text,
+                    level: effective,
                 },
             }
         }
@@ -377,10 +431,11 @@ pub(crate) fn heading(walk: &mut Walk, level: u8, text: &str) -> Kind<'static> {
             }
             2 if unnumbered => unnumbered_chapter(walk, text),
             2 => chapter(walk, text),
-            3..=5 if unnumbered => Kind::SectionStar(text),
+            3..=5 if unnumbered => Kind::SectionStar(text, level),
             3..=5 => Kind::Section {
                 number: walk.open_section(level),
                 text,
+                level,
             },
             // mdx 忽略六级以下标题。
             _ => Kind::Skip,

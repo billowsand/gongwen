@@ -90,6 +90,90 @@ const CIRCLE_NUMBERS: &[&str] = &[
     "⑳",
 ];
 
+// 公文格式（正文按普通公文排版）是整篇一次导出的线程级开关，与宿主 docx 的
+// LeaderScope 同一做法：只在 build_docx 期间挂着，结束后恢复，不影响其他转换。
+thread_local! {
+    static OFFICIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct OfficialScope(bool);
+
+impl OfficialScope {
+    fn enter(on: bool) -> Self {
+        let previous = OFFICIAL.replace(on);
+        Self(previous)
+    }
+}
+
+impl Drop for OfficialScope {
+    fn drop(&mut self) {
+        OFFICIAL.set(self.0);
+    }
+}
+
+fn official() -> bool {
+    OFFICIAL.get()
+}
+
+/// 公文格式的正文/表格/标题字体；研究报告默认仍是 mdx 原有字体。
+fn body_font() -> &'static str {
+    if official() {
+        "仿宋_GB2312"
+    } else {
+        FONT_BODY
+    }
+}
+
+fn head_font() -> &'static str {
+    if official() {
+        "黑体"
+    } else {
+        FONT_HEAD
+    }
+}
+
+fn kai_font() -> &'static str {
+    if official() {
+        "楷体_GB2312"
+    } else {
+        FONT_KAI
+    }
+}
+
+/// 正文与层级标题字号（半磅）：公文格式三号 16pt，研究报告 14pt。
+fn body_size() -> usize {
+    if official() {
+        32
+    } else {
+        SIZE_BODY
+    }
+}
+
+/// 公文格式固定行距 577 缇（28.98pt，与普通公文一致）；研究报告 480 缇。
+fn body_line() -> i32 {
+    if official() {
+        577
+    } else {
+        LINE_BODY
+    }
+}
+
+fn body_line_rule() -> LineSpacingType {
+    if official() {
+        LineSpacingType::Exact
+    } else {
+        LineSpacingType::AtLeast
+    }
+}
+
+fn first_line_indent() -> i32 {
+    if official() {
+        640
+    } else {
+        560
+    }
+}
+
 fn font_set(name: &str) -> RunFonts {
     RunFonts::new()
         .ascii(name)
@@ -139,6 +223,11 @@ pub fn run_with_body_normalizer(
 
 /// 封面 → 版本变更记录 → 主体，最后按目录分节、配页码。
 fn build_docx(blocks: &[Block], metadata: &Metadata, image_base_dir: PathBuf) -> Docx {
+    let official = matches!(
+        metadata.template.as_deref().map(str::trim),
+        Some("official" | "公文" | "公文格式" | "gongwen")
+    );
+    let _scope = OfficialScope::enter(official);
     let split = split_blocks(blocks);
     let cover_title = metadata.title.as_deref().or(split.title.as_deref());
 
@@ -152,8 +241,38 @@ fn build_docx(blocks: &[Block], metadata: &Metadata, image_base_dir: PathBuf) ->
     }
 
     let mut emitter = MainEmitter::with_image_base(image_base_dir);
-    docx = emitter.emit_all(docx, &split.main);
-    let front = crate::common::ast::toc_follows_abstract(blocks);
+    emitter.heading_numbering = metadata.heading_numbering.unwrap_or_default();
+    if official {
+        emitter.official_title = metadata
+            .title
+            .clone()
+            .or_else(|| split.title.clone())
+            .map(|title| title.trim().to_string())
+            .filter(|title| !title.is_empty());
+        let security = crate::cover::security_label(metadata.security.as_deref().unwrap_or("公开"));
+        emitter.official_security = if security.is_empty() {
+            None
+        } else {
+            Some(match metadata.security_years.as_deref() {
+                Some(years) if !years.trim().is_empty() => format!("{security}★{}", years.trim()),
+                _ => security.to_string(),
+            })
+        };
+    }
+    // 公文格式：目录固定在正文之前；摘要等区段排在目录页之后。
+    let mut main = split.main;
+    if official {
+        if let Some(position) = main.iter().position(|b| matches!(b, Block::Toc)) {
+            let toc = main.remove(position);
+            main.insert(0, toc);
+        }
+    }
+    docx = emitter.emit_all(docx, &main);
+    let front = if official {
+        false
+    } else {
+        crate::common::ast::toc_follows_abstract(blocks)
+    };
     paginate(docx, cover_end, emitter.toc_range, front)
 }
 
@@ -223,12 +342,12 @@ fn split_blocks(blocks: &[Block]) -> SplitBlocks {
 fn base_docx() -> Docx {
     Docx::new()
         .page_margin(page_margin())
-        .default_fonts(font_set(FONT_BODY))
-        .default_size(SIZE_BODY)
+        .default_fonts(font_set(body_font()))
+        .default_size(body_size())
         .default_line_spacing(
             LineSpacing::new()
-                .line(LINE_BODY)
-                .line_rule(LineSpacingType::AtLeast),
+                .line(body_line())
+                .line_rule(body_line_rule()),
         )
 }
 
@@ -237,6 +356,37 @@ fn base_docx() -> Docx {
 /// `TOC \o "1-3"` 字段会扫描 styleId 为 Heading1/2/3 的段落，或 outlineLvl
 /// 为 0/1/2 的段落。两者同时设置最稳妥。
 fn register_styles(docx: Docx) -> Docx {
+    if official() {
+        // 公文格式：标题层级用普通公文的 黑体/楷体/仿宋，进出目录的 Heading 样式
+        // 仍设 outline_lvl 0/1/2，Word 的 TOC 域照样能扫到。
+        let heading = |id: &str, name: &str, font: &str, bold: bool, level: usize| {
+            let style = Style::new(id, StyleType::Paragraph)
+                .name(name)
+                .based_on("Normal")
+                .next("Normal")
+                .fonts(font_set(font))
+                .size(body_size())
+                .align(AlignmentType::Left)
+                .indent(Some(0), Some(SpecialIndentType::FirstLine(640)), None, None)
+                .line_spacing(
+                    LineSpacing::new()
+                        .line(577)
+                        .line_rule(LineSpacingType::Exact),
+                )
+                .outline_lvl(level)
+                .ui_priority(9)
+                .q_format(true);
+            if bold {
+                style.bold()
+            } else {
+                style
+            }
+        };
+        let h1 = heading("Heading1", "heading 1", "黑体", false, 0);
+        let h2 = heading("Heading2", "heading 2", "楷体_GB2312", false, 1);
+        let h3 = heading("Heading3", "heading 3", "仿宋_GB2312", true, 2);
+        return docx.add_style(h1).add_style(h2).add_style(h3);
+    }
     let h1 = Style::new("Heading1", StyleType::Paragraph)
         .name("heading 1")
         .based_on("Normal")
@@ -561,7 +711,9 @@ fn rule(y: f32, size: usize, color: &str, width: f32, x: f32) -> Paragraph {
 /// 元素，放不进 `Section`，目录又必须单独成节才能单用罗马页码。
 fn add_toc(mut docx: Docx) -> Docx {
     // "目录"标题（不带 Heading 样式，避免自引用）
-    docx = docx.add_paragraph(
+    docx = docx.add_paragraph(if official() {
+        official_centered_heading("目  录")
+    } else {
         Paragraph::new()
             .align(AlignmentType::Center)
             .line_spacing(
@@ -577,8 +729,8 @@ fn add_toc(mut docx: Docx) -> Docx {
                     .fonts(font_set(FONT_HEAD))
                     .size(SIZE_HEAD1)
                     .bold(),
-            ),
-    );
+            )
+    });
 
     // 域标成 dirty：Word 打开时提示更新，条目与页码由 Word 按分节后的页码生成
     docx.add_paragraph(
@@ -591,8 +743,8 @@ fn add_toc(mut docx: Docx) -> Docx {
             .add_run(
                 Run::new()
                     .add_text("（打开文档时更新域即生成目录）")
-                    .fonts(font_set(FONT_BODY))
-                    .size(SIZE_BODY),
+                    .fonts(font_set(body_font()))
+                    .size(body_size()),
             )
             .add_run(Run::new().add_field_char(FieldCharType::End, false)),
     )
@@ -829,6 +981,7 @@ struct MainEmitter {
     chapter: usize,
     section: usize,
     subsection: usize,
+    subsubsection: usize,
     appendix_idx: usize, // 0..N，对应附录 A..
     ref_counter: usize,  // 参考文献条目计数器 [1] [2] ...
     list: ListState,
@@ -848,6 +1001,12 @@ struct MainEmitter {
     free_numbers: bool,
     free_boxes: HashMap<String, usize>,
     image_base_dir: PathBuf,
+    /// 公文格式正文首部：主标题与密级行（只在 `official()` 下用）
+    official_title: Option<String>,
+    official_security: Option<String>,
+    official_title_emitted: bool,
+    /// 公文格式的标题编号样式，跟应用设置走；其他模板不读。
+    heading_numbering: crate::common::numbering::ResearchHeadingNumbering,
     /// 目录已经排过：`<!-- [目录] -->` 写了多处时只认第一处
     toc_done: bool,
     /// 目录在 `docx.document.children` 里占的区间，[`paginate`] 据此分节
@@ -878,6 +1037,7 @@ impl MainEmitter {
             chapter: 0,
             section: 0,
             subsection: 0,
+            subsubsection: 0,
             appendix_idx: 0,
             ref_counter: 0,
             list: ListState::default(),
@@ -892,6 +1052,10 @@ impl MainEmitter {
             free_numbers: false,
             free_boxes: HashMap::new(),
             image_base_dir,
+            official_title: None,
+            official_security: None,
+            official_title_emitted: false,
+            heading_numbering: crate::common::numbering::ResearchHeadingNumbering::default(),
             toc_done: false,
             toc_range: None,
         }
@@ -904,7 +1068,17 @@ impl MainEmitter {
         docx
     }
 
-    fn emit(&mut self, docx: Docx, b: &Block) -> Docx {
+    fn emit(&mut self, mut docx: Docx, b: &Block) -> Docx {
+        // 公文格式：正文（目录之后）先排密级行与方正小标宋二号主标题，再排摘要/正文。
+        if official() && !self.official_title_emitted && !matches!(b, Block::Toc | Block::Empty) {
+            self.official_title_emitted = true;
+            if let Some(security) = self.official_security.take() {
+                docx = docx.add_paragraph(official_body_security_paragraph(&security));
+            }
+            if let Some(title) = self.official_title.take() {
+                docx = docx.add_paragraph(official_body_title_paragraph(&title));
+            }
+        }
         match b {
             Block::Toc => {
                 self.list.reset();
@@ -1060,7 +1234,13 @@ impl MainEmitter {
 
     /// 摘要标题：与章同级（出现在 TOC 中），但文字固定为"摘要"。
     fn emit_abstract_header(&mut self, docx: Docx) -> Docx {
-        docx.add_paragraph(heading_chapter_paragraph("摘要"))
+        docx.add_paragraph(if official() {
+            // 公文格式的居中标题不用 Heading1（那个样式带首行缩进），但仍要有
+            // 大纲级别，Word 的 TOC 域才会把它和章一起收进目录。
+            official_centered_heading("摘要").outline_lvl(0)
+        } else {
+            heading_chapter_paragraph("摘要")
+        })
     }
 
     /// 参考文献标题：与章同级（出现在 TOC 中），文字固定为"参考文献"。
@@ -1071,6 +1251,9 @@ impl MainEmitter {
     fn emit_heading(&mut self, mut docx: Docx, level: u8, text: &str) -> Docx {
         let unnumbered = std::mem::take(&mut self.pending_unnumbered)
             && matches!(self.mode, Mode::Body | Mode::Appendix);
+        if official() {
+            return self.emit_official_heading(docx, level, text, unnumbered);
+        }
         if unnumbered {
             return self.emit_unnumbered_heading(docx, level, text);
         }
@@ -1162,6 +1345,148 @@ impl MainEmitter {
                 })
             }
             _ => docx,
+        }
+    }
+
+    /// 公文格式的标题：`##` → 一、黑体，`###` → （一）楷体，`####` → 1.仿宋加粗，
+    /// `#####` → (1)仿宋加粗；不按章另起页，摘要/参考文献/附录与不编号子树按原层级。
+    fn emit_official_heading(
+        &mut self,
+        docx: Docx,
+        level: u8,
+        text: &str,
+        unnumbered: bool,
+    ) -> Docx {
+        if unnumbered {
+            if self.mode == Mode::Appendix && level == 1 {
+                self.appendix_saw_h1 = true;
+            }
+            let effective = match (self.mode, level) {
+                (Mode::Appendix, 1) | (Mode::Body | Mode::Reference, 1 | 2) => 2,
+                (_, 3) => 3,
+                (_, 4) | (_, 5) => 4,
+                _ => level.max(2).min(5),
+            };
+            return docx.add_paragraph(official_heading_paragraph(effective, None, text));
+        }
+        match self.mode {
+            Mode::Abstract => {
+                // 摘要里的子标题降级为加粗居中段落，仍在公文版式下。
+                return docx.add_paragraph(
+                    Paragraph::new()
+                        .align(AlignmentType::Center)
+                        .line_spacing(
+                            LineSpacing::new()
+                                .line(body_line())
+                                .line_rule(body_line_rule()),
+                        )
+                        .add_run(
+                            Run::new()
+                                .add_text(text.to_string())
+                                .fonts(font_set(head_font()))
+                                .size(body_size())
+                                .bold(),
+                        ),
+                );
+            }
+            Mode::Reference => {
+                return docx.add_paragraph(official_heading_paragraph(level.max(2), None, text));
+            }
+            Mode::Appendix => {
+                if level == 1 {
+                    self.appendix_saw_h1 = true;
+                }
+                let is_chapter = level == 1 || (level == 2 && !self.appendix_saw_h1);
+                if is_chapter {
+                    self.appendix_idx += 1;
+                    self.section = 0;
+                    self.subsection = 0;
+                    self.subsubsection = 0;
+                    let letter = (b'A' + (self.appendix_idx - 1) as u8) as char;
+                    let prefix = format!("附录{} ", letter);
+                    return docx.add_paragraph(official_heading_paragraph(2, Some(&prefix), text));
+                }
+                let effective = match level {
+                    2 if self.appendix_saw_h1 => 3,
+                    3 if self.appendix_saw_h1 => 4,
+                    4 if self.appendix_saw_h1 => 5,
+                    3 => 3,
+                    4 => 4,
+                    5 => 5,
+                    _ => 4,
+                };
+                let prefix = self.official_section_prefix(effective);
+                return docx.add_paragraph(official_heading_paragraph(
+                    effective,
+                    Some(&prefix),
+                    text,
+                ));
+            }
+            Mode::Body => {
+                if level == 1 && self.part_mode {
+                    return docx.add_paragraph(official_centered_heading(text).outline_lvl(0));
+                }
+                let effective = match level {
+                    2 => 2,
+                    3 => 3,
+                    4 => 4,
+                    5 => 5,
+                    _ => return docx,
+                };
+                let prefix = self.official_body_prefix(effective);
+                return docx.add_paragraph(official_heading_paragraph(
+                    effective,
+                    Some(&prefix),
+                    text,
+                ));
+            }
+        }
+    }
+
+    fn official_body_prefix(&mut self, level: u8) -> String {
+        match level {
+            2 => {
+                self.chapter += 1;
+                self.section = 0;
+                self.subsection = 0;
+                self.subsubsection = 0;
+                self.heading_numbering.render(2, self.chapter)
+            }
+            3 => {
+                self.section += 1;
+                self.subsection = 0;
+                self.subsubsection = 0;
+                self.heading_numbering.render(3, self.section)
+            }
+            4 => {
+                self.subsection += 1;
+                self.subsubsection = 0;
+                self.heading_numbering.render(4, self.subsection)
+            }
+            _ => {
+                self.subsubsection += 1;
+                self.heading_numbering.render(5, self.subsubsection)
+            }
+        }
+    }
+
+    fn official_section_prefix(&mut self, effective: u8) -> String {
+        match effective {
+            3 => {
+                self.section += 1;
+                self.subsection = 0;
+                self.subsubsection = 0;
+                self.heading_numbering.render(3, self.section)
+            }
+            4 => {
+                self.subsection += 1;
+                self.subsubsection = 0;
+                self.heading_numbering.render(4, self.subsection)
+            }
+            _ => {
+                self.subsubsection += 1;
+                self.heading_numbering.render(5, self.subsubsection)
+            }
         }
     }
 
@@ -1458,8 +1783,107 @@ impl ListState {
 // 段落构造工具
 // ============================================================
 
+/// 公文格式的层级标题段：首行缩进两字、固定行距、与下段同页。
+fn official_heading_paragraph(level: u8, prefix: Option<&str>, text: &str) -> Paragraph {
+    let font = match level {
+        2 => head_font(),
+        3 => kai_font(),
+        _ => body_font(),
+    };
+    let label = format!("{}{}", prefix.unwrap_or(""), text);
+    let mut run = Run::new()
+        .add_text(label)
+        .fonts(font_set(font))
+        .size(body_size());
+    if level >= 4 {
+        run = run.bold();
+    }
+    let style = match level {
+        2 => "Heading1",
+        3 => "Heading2",
+        _ => "Heading3",
+    };
+    Paragraph::new()
+        .style(style)
+        .align(AlignmentType::Both)
+        .indent(
+            None,
+            Some(SpecialIndentType::FirstLine(first_line_indent())),
+            None,
+            None,
+        )
+        .line_spacing(
+            LineSpacing::new()
+                .line(body_line())
+                .line_rule(body_line_rule()),
+        )
+        .keep_next(true)
+        .add_run(run)
+}
+
+/// 公文格式的正文主标题：方正小标宋二号居中，之后空一行。
+fn official_body_title_paragraph(text: &str) -> Paragraph {
+    Paragraph::new()
+        .align(AlignmentType::Center)
+        .line_spacing(
+            LineSpacing::new()
+                .before(0)
+                .after(577)
+                .line(640)
+                .line_rule(LineSpacingType::AtLeast),
+        )
+        .add_run(
+            Run::new()
+                .add_text(text)
+                .fonts(font_set(FONT_TITLE))
+                .size(44),
+        )
+}
+
+/// 公文格式正文首部的密级行：黑体三号顶格，后接保密期限。
+fn official_body_security_paragraph(text: &str) -> Paragraph {
+    Paragraph::new()
+        .align(AlignmentType::Left)
+        .line_spacing(
+            LineSpacing::new()
+                .before(0)
+                .after(0)
+                .line(577)
+                .line_rule(LineSpacingType::Exact),
+        )
+        .add_run(
+            Run::new()
+                .add_text(text)
+                .fonts(font_set("黑体"))
+                .size(32)
+                .bold(),
+        )
+}
+
+/// 公文格式的居中块标题（摘要、参考文献、部分、目录）。
+fn official_centered_heading(text: &str) -> Paragraph {
+    Paragraph::new()
+        .align(AlignmentType::Center)
+        .line_spacing(
+            LineSpacing::new()
+                .line(body_line())
+                .line_rule(body_line_rule()),
+        )
+        .keep_next(true)
+        .add_run(
+            Run::new()
+                .add_text(text)
+                .fonts(font_set(head_font()))
+                .size(body_size())
+                .bold(),
+        )
+}
+
 /// 章 / 摘要 / 附录 / 目录标题：用 Heading1 样式，居中、二号黑体。
 fn heading_chapter_paragraph(text: &str) -> Paragraph {
+    if official() {
+        return official_centered_heading(text);
+    }
     Paragraph::new()
         .style("Heading1")
         .align(AlignmentType::Center)
@@ -1525,16 +1949,21 @@ fn add_body_paragraph<F>(docx: Docx, build: F) -> Docx
 where
     F: FnOnce(Paragraph) -> Paragraph,
 {
-    // 首行缩进 2 字符 ≈ 2×14pt = 560 twips（与 ctex 的 \parindent=2em 等效）
+    // 首行缩进 2 字符：研究报告 14pt 为 560 缇，公文格式三号 16pt 为 640 缇。
     let p = Paragraph::new()
         .align(AlignmentType::Both)
         // 与 PDF 一致，允许正文只接一行，避免标题和短段整组提前换页。
         .widow_control(false)
-        .indent(Some(0), Some(SpecialIndentType::FirstLine(560)), None, None)
+        .indent(
+            Some(0),
+            Some(SpecialIndentType::FirstLine(first_line_indent())),
+            None,
+            None,
+        )
         .line_spacing(
             LineSpacing::new()
-                .line(LINE_BODY)
-                .line_rule(LineSpacingType::AtLeast),
+                .line(body_line())
+                .line_rule(body_line_rule()),
         );
     docx.add_paragraph(build(p))
 }
@@ -1556,27 +1985,25 @@ fn add_list_paragraph(
     content: &[Inline],
     image_base_dir: &Path,
 ) -> Docx {
-    // 正文为 14pt，一个汉字约 280 twips。列表左侧缩进固定为 0，特殊格式使用
-    // 560 twips 的首行缩进，即两个正文汉字。
-    const FIRST_LINE_INDENT: i32 = 560;
+    // 首行缩进两个正文汉字：研究报告 560 缇，公文格式 640 缇。
     let p = Paragraph::new()
         .align(AlignmentType::Both)
         .indent(
             Some(0),
-            Some(SpecialIndentType::FirstLine(FIRST_LINE_INDENT)),
+            Some(SpecialIndentType::FirstLine(first_line_indent())),
             None,
             None,
         )
         .line_spacing(
             LineSpacing::new()
-                .line(LINE_BODY)
-                .line_rule(LineSpacingType::AtLeast),
+                .line(body_line())
+                .line_rule(body_line_rule()),
         );
     let p = p.add_run(
         Run::new()
             .add_text(prefix.to_string())
-            .fonts(font_set(FONT_BODY))
-            .size(SIZE_BODY),
+            .fonts(font_set(body_font()))
+            .size(body_size()),
     );
     let p = add_inlines(p, content, image_base_dir);
     docx.add_paragraph(p)
@@ -1616,7 +2043,7 @@ fn inline_run_style(ip: &Inline) -> (String, bool, bool) {
 }
 
 fn add_inlines(p: Paragraph, inlines: &[Inline], image_base_dir: &Path) -> Paragraph {
-    add_inlines_with(p, inlines, image_base_dir, FONT_BODY, SIZE_BODY)
+    add_inlines_with(p, inlines, image_base_dir, body_font(), body_size())
 }
 
 /// 同 [`add_inlines`]，另给正文字体与字号：引文、文框用楷体，文框内文小四。
@@ -1649,7 +2076,7 @@ fn add_inlines_with(
         let mut run = Run::new().add_text(&text).size(size);
         // 斜体在中文里用楷体表达（与 LaTeX `ItalicFont={FZKai-Z03}` 一致）
         if italic {
-            run = run.fonts(font_set(FONT_KAI)).italic();
+            run = run.fonts(font_set(kai_font())).italic();
         } else {
             run = run.fonts(font_set(font));
         }
@@ -1686,8 +2113,8 @@ fn add_image_error_paragraph(docx: Docx, alt: &str, url: &str) -> Docx {
         Paragraph::new().align(AlignmentType::Center).add_run(
             Run::new()
                 .add_text(image_error_text(alt, url))
-                .fonts(font_set(FONT_BODY))
-                .size(SIZE_BODY),
+                .fonts(font_set(body_font()))
+                .size(body_size()),
         ),
     )
 }
@@ -1697,6 +2124,7 @@ fn page_break(docx: Docx) -> Docx {
 }
 
 fn add_table_caption(docx: Docx, caption: &str) -> Docx {
+    let size = if official() { 28 } else { SIZE_BODY };
     docx.add_paragraph(
         Paragraph::new()
             .align(AlignmentType::Center)
@@ -1705,14 +2133,14 @@ fn add_table_caption(docx: Docx, caption: &str) -> Docx {
                 LineSpacing::new()
                     .before(120)
                     .after(120)
-                    .line(LINE_BODY)
-                    .line_rule(LineSpacingType::AtLeast),
+                    .line(body_line())
+                    .line_rule(body_line_rule()),
             )
             .add_run(
                 Run::new()
                     .add_text(caption)
-                    .fonts(font_set(FONT_BODY))
-                    .size(SIZE_BODY),
+                    .fonts(font_set(body_font()))
+                    .size(size),
             ),
     )
 }
@@ -1724,12 +2152,13 @@ fn add_figure_caption(docx: Docx, caption: &str) -> Docx {
 fn add_code_block(mut docx: Docx, content: &str) -> Docx {
     for line in content.lines().filter(|line| !line.is_empty()) {
         docx = add_body_paragraph(docx, |p| {
-            p.indent(Some(560), None, None, None).add_run(
-                Run::new()
-                    .add_text(line)
-                    .fonts(font_set(FONT_BODY))
-                    .size(SIZE_BODY),
-            )
+            p.indent(Some(first_line_indent()), None, None, None)
+                .add_run(
+                    Run::new()
+                        .add_text(line)
+                        .fonts(font_set(body_font()))
+                        .size(body_size()),
+                )
         });
     }
     docx
@@ -1814,15 +2243,15 @@ fn add_table(
                 let (text, bold, italic) = inline_run_style(&ip);
                 let mut run = Run::new().add_text(&text).size(SIZE_BODY);
                 if is_header {
-                    run = run.fonts(font_set(FONT_HEAD)).bold();
+                    run = run.fonts(font_set(head_font())).bold();
                 } else if group_row {
                     // 序号表的分组行整格楷体（正文与 PDF 同一口径）。
-                    run = run.fonts(font_set(FONT_KAI));
+                    run = run.fonts(font_set(kai_font()));
                 } else if italic {
                     // 斜体在中文里用楷体表达（与正文 add_inlines 一致）
-                    run = run.fonts(font_set(FONT_KAI)).italic();
+                    run = run.fonts(font_set(kai_font())).italic();
                 } else {
-                    run = run.fonts(font_set(FONT_BODY));
+                    run = run.fonts(font_set(body_font()));
                 }
                 if bold && !is_header {
                     run = run.bold();
@@ -1914,8 +2343,8 @@ fn add_citation(mut docx: Docx, items: &[QuoteItem], image_base_dir: &Path) -> D
     let last = items.len().saturating_sub(1);
     for (index, (item, inlines)) in items.iter().zip(quote_item_inlines(items)).enumerate() {
         let mut spacing = LineSpacing::new()
-            .line(LINE_BODY)
-            .line_rule(LineSpacingType::AtLeast);
+            .line(body_line())
+            .line_rule(body_line_rule());
         if index == 0 {
             spacing = spacing.before(240);
         }
@@ -1941,8 +2370,8 @@ fn add_citation(mut docx: Docx, items: &[QuoteItem], image_base_dir: &Path) -> D
             p,
             &inlines,
             image_base_dir,
-            FONT_KAI,
-            SIZE_BODY,
+            kai_font(),
+            body_size(),
         ));
     }
     docx
@@ -1970,11 +2399,16 @@ fn add_box(
         .add_run(
             Run::new()
                 .add_text(format!("{name} {number}\u{3000}"))
-                .fonts(font_set(FONT_HEAD))
+                .fonts(font_set(head_font()))
                 .size(SIZE_BOX),
         );
-    let title_paragraph =
-        add_inlines_with(title_paragraph, title, image_base_dir, FONT_HEAD, SIZE_BOX);
+    let title_paragraph = add_inlines_with(
+        title_paragraph,
+        title,
+        image_base_dir,
+        head_font(),
+        SIZE_BOX,
+    );
     let mut cell = TableCell::new()
         .width(TABLE_CONTENT_WIDTH_TWIPS, WidthType::Dxa)
         .shading(Shading::new().fill(BOX_FILL))
@@ -2001,7 +2435,7 @@ fn add_box(
             p,
             inlines,
             image_base_dir,
-            FONT_KAI,
+            kai_font(),
             SIZE_BOX,
         ));
     }

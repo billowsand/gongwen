@@ -148,7 +148,7 @@ fn target_of(
         Kind::ReportTitle(_) => Err(AnchorRefusal::NotNumbered(
             "报告题名印在封面上、不编号，锚点挂上去引不出号",
         )),
-        Kind::ChapterStar(_) | Kind::SectionStar(_) | Kind::PartStar(_) => Err(
+        Kind::ChapterStar(_) | Kind::SectionStar(..) | Kind::PartStar(_) => Err(
             AnchorRefusal::NotNumbered("不编号的标题引不出号，锚点挂上去只会印成 ??"),
         ),
         Kind::AbstractHeading(_) => Err(AnchorRefusal::NotNumbered(

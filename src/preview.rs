@@ -50,8 +50,8 @@ pub(crate) use red::{BodyRun, red_approval_print_preview};
 #[cfg(feature = "ai-workbench")]
 pub(crate) use render::wiki_figure;
 pub(crate) use render::{clickable_content_block, official_preview, paragraph_source_segments};
-pub(crate) use research::outline as research_outline;
 pub(crate) use research::{LabelKind, LabelTarget, label_targets as research_label_targets};
+pub(crate) use research::{outline as research_outline, outline_for as research_outline_for};
 pub(crate) use research_anchor::{AnchorRefusal, suggest as suggest_research_anchor};
 
 /// 研究报告正文引过的文献（序号、处数），正文与文献库没动就复用上一次的结果。
@@ -156,6 +156,10 @@ const RESEARCH_CAPTION_PT: f32 = 12.0; // 图表题注，小四
 // 表头黑体；与公文表格的仿宋四号、21 磅行距不是一套。
 const RESEARCH_TABLE_PT: f32 = 12.0;
 const RESEARCH_TABLE_LINE_PT: f32 = 18.0;
+/// 研究报告的公文格式正文：与 PDF 模板的三号、28.98 TeX pt 行距一致，
+/// 页面几何仍沿用研究报告版心。
+const RESEARCH_OFFICIAL_BODY_PT: f32 = 16.0;
+const RESEARCH_OFFICIAL_LINE_PT: f32 = 28.98 * 72.0 / 72.27;
 
 /// 缩放后的版式尺寸，单位都是 egui 逻辑像素。
 pub(crate) struct Metrics {
@@ -193,6 +197,8 @@ pub(crate) struct Metrics {
     /// 西文数字为 Termes 的研究报告字体族。
     research_fonts: bool,
     terminal: bool,
+    /// 研究报告的“公文格式”：正文用普通公文字体、字号与标题层级。
+    official: bool,
     /// 会议纪要正文段里的「一是……」排三号楷体（判定见 `export::minutes`）。
     enumeration_kai: bool,
     /// 本帧纸面上每一条「改得动的行」的位置，画完纸再统一标到页边。
@@ -295,6 +301,7 @@ impl Metrics {
             research_fonts: false,
             enumeration_kai: false,
             terminal: false,
+            official: false,
             gutter: RefCell::default(),
             tints: RefCell::default(),
         }
@@ -379,9 +386,27 @@ impl Metrics {
             research_fonts: true,
             enumeration_kai: false,
             terminal: false,
+            official: false,
             gutter: RefCell::default(),
             tints: RefCell::default(),
         }
+    }
+
+    /// 研究报告的公文格式预览：保留研究报告的纸张几何、页边距与封面，
+    /// 正文换成普通公文的仿宋三号、固定行距与四号表格，并保留公式排版。
+    fn research_official(available: f32, zoom: Option<f32>) -> Self {
+        let mut metrics = Self::research(available, zoom);
+        metrics.body_family = theme::FONT_FANGSONG;
+        metrics.body_pt = RESEARCH_OFFICIAL_BODY_PT;
+        metrics.line = metrics.pt(RESEARCH_OFFICIAL_LINE_PT);
+        metrics.table_family = theme::FONT_FANGSONG;
+        metrics.table_header_family = theme::FONT_HEITI;
+        metrics.table_pt = 14.0;
+        metrics.table_line_pt = 21.0;
+        metrics.research_fonts = false;
+        metrics.math = true;
+        metrics.official = true;
+        metrics
     }
 
     /// 开着行号排版：版面照旧，只是每画一条来自源码的行就记一笔。

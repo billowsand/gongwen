@@ -42,7 +42,7 @@
 
 use crate::draft_page::{DraftPage, PreviewAnchor};
 use crate::export;
-use crate::models::{NumberingConfig, TemplateKind};
+use crate::models::{NumberingConfig, ResearchTemplate, TemplateKind};
 use crate::preview;
 use crate::theme;
 use eframe::egui;
@@ -123,10 +123,22 @@ pub(crate) fn collect_entries(
     numbering: &NumberingConfig,
     kind: TemplateKind,
 ) -> Vec<NavEntry> {
+    collect_entries_for(markdown, numbering, kind, None)
+}
+
+/// 同 [`collect_entries`]，另给研究报告的版式。公文格式的标题编号跟随用户
+/// 设置，导航必须与预览、导出用同一套样式。
+pub(crate) fn collect_entries_for(
+    markdown: &str,
+    numbering: &NumberingConfig,
+    kind: TemplateKind,
+    research_template: Option<ResearchTemplate>,
+) -> Vec<NavEntry> {
     // 研究报告的编号自成一套（第1章 / 1.1 / 1.1.1 / 附录A），跟设置里的公文编号
-    // 样式无关，也不该被公文计数器排成「一、」。交给版面那遍走。
+    // 样式无关，也不该被公文计数器排成「一、」。公文格式例外：它的标题编号
+    // 跟用户的公文标题编号设置走，与版面预览和导出共用同一套样式。
     if kind.is_research() {
-        return research_entries(markdown);
+        return research_entries(markdown, numbering, research_template);
     }
     let mut counters = export::HeadingCounters::with_numbering(*numbering);
     let mut section = export::MarkdownSection::Body;
@@ -178,8 +190,17 @@ pub(crate) fn collect_entries(
 /// 上，正文不排第二遍——但进刻度：这是整篇的根，点它能跳回源码首行。章从
 /// level 2 起算。各级标题在纸上都是黑体（`md2tex.cls` 的 `chapter/format` 与
 /// 三条 `\titleformat` 全用 `\heiti`），不像公文那样按层级换字面。
-fn research_entries(markdown: &str) -> Vec<NavEntry> {
-    preview::research_outline(markdown)
+fn research_entries(
+    markdown: &str,
+    numbering: &NumberingConfig,
+    research_template: Option<ResearchTemplate>,
+) -> Vec<NavEntry> {
+    let entries = if research_template.is_some_and(|template| template.is_official()) {
+        preview::research_outline_for(markdown, true, numbering)
+    } else {
+        preview::research_outline(markdown)
+    };
+    entries
         .into_iter()
         .map(|entry| NavEntry {
             level: entry.level,
@@ -1032,6 +1053,34 @@ mod tests {
                 "第2章　主要发现",
                 "附录A　调查问卷",
                 "A.1 问卷说明",
+            ]
+        );
+    }
+
+    #[test]
+    fn official_research_navigation_uses_the_user_heading_settings() {
+        use crate::models::HeadingNumbering;
+        let numbering = NumberingConfig {
+            heading1: HeadingNumbering::ChapterDigit,
+            heading2: HeadingNumbering::FullDigitParen,
+            heading3: HeadingNumbering::ChineseParen,
+            heading4: HeadingNumbering::SectionDigit,
+            ..NumberingConfig::default()
+        };
+        let entries = collect_entries_for(
+            "<!-- [正文] -->\n\n## 研究背景\n\n### 政策脉络\n\n#### 小节\n\n##### 四级\n",
+            &numbering,
+            TemplateKind::ResearchReport,
+            Some(ResearchTemplate::Official),
+        );
+        let labels: Vec<_> = entries.iter().map(label_text).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "第1章　研究背景",
+                "（1）政策脉络",
+                "（一）小节",
+                "第1节　四级",
             ]
         );
     }

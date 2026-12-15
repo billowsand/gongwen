@@ -3,7 +3,7 @@
 //! 由 src/preview/research.rs 拆分而来：本文件是模块 `preview::research::headings`，与其它子模块共享
 //! `preview::research` 根模块的私有可见性（结构体与根模块类型/常量仍在根文件中）。
 
-use crate::preview::layout::{TextRun, line_block, line_block_runs_spaced};
+use crate::preview::layout::{TextRun, line_block, line_block_bold, line_block_runs_spaced};
 use crate::preview::{
     INDENT_CHARS, Metrics, RESEARCH_BODY_PT, RESEARCH_CAPTION_PT, RESEARCH_CHAPTER_PT,
     RESEARCH_PART_PT, indent, math_flow,
@@ -39,7 +39,12 @@ pub(crate) const FLOAT_SEP_PT: f32 = 8.0;
 /// 上一段自带的行距留白，后面没有。这里把正文一行的留白补上，前后才对称：
 /// 表格下边框到下一段字顶约 18 磅，与 PDF 相当。
 pub(crate) fn space_after_float(ui: &mut egui::Ui, metrics: &Metrics) {
-    let leading = metrics.line - metrics.pt(RESEARCH_BODY_PT);
+    let body_pt = if metrics.official {
+        metrics.body_pt
+    } else {
+        RESEARCH_BODY_PT
+    };
+    let leading = metrics.line - metrics.pt(body_pt);
     ui.add_space(metrics.pt(FLOAT_SEP_PT) + leading);
 }
 
@@ -53,6 +58,11 @@ pub(crate) fn caption_line(
     number: &str,
     text: &str,
 ) {
+    let size = if metrics.official {
+        metrics.table_pt
+    } else {
+        RESEARCH_CAPTION_PT
+    };
     line_block_runs_spaced(
         ui,
         metrics,
@@ -60,12 +70,12 @@ pub(crate) fn caption_line(
             TextRun {
                 text: &format!("{tag} {number} "),
                 family: theme::FONT_HEITI,
-                size: RESEARCH_CAPTION_PT,
+                size,
             },
             TextRun {
                 text,
                 family: metrics.body_family,
-                size: RESEARCH_CAPTION_PT,
+                size,
             },
         ],
         Align::Center,
@@ -73,8 +83,42 @@ pub(crate) fn caption_line(
     );
 }
 
+/// 公文格式的层级标题：首行缩进两字，`##` 黑体、`###` 楷体、`####/#####` 仿宋。
+pub(crate) fn official_heading_line(ui: &mut egui::Ui, metrics: &Metrics, text: &str, level: u8) {
+    let family = match level {
+        2 => theme::FONT_HEITI,
+        3 => theme::FONT_KAITI,
+        _ => metrics.body_family,
+    };
+    let lead = indent(INDENT_CHARS);
+    if level >= 4 && !math_flow::has_math(text) {
+        line_block_bold(
+            ui,
+            metrics,
+            &format!("{lead}{text}"),
+            family,
+            metrics.body_pt,
+            Align::LEFT,
+        );
+        return;
+    }
+    title_line(
+        ui,
+        metrics,
+        text,
+        family,
+        metrics.body_pt,
+        Align::LEFT,
+        &lead,
+    );
+}
+
 /// 章标题：小二黑体居中，上下各空一行。
 pub(crate) fn chapter_title(ui: &mut egui::Ui, metrics: &Metrics, text: &str) {
+    if metrics.official {
+        official_heading_line(ui, metrics, text, 2);
+        return;
+    }
     ui.add_space(metrics.line);
     if metrics.terminal {
         let (prefix, title) = text
@@ -147,7 +191,11 @@ pub(crate) fn part_title(ui: &mut egui::Ui, metrics: &Metrics, heading: Option<&
 }
 
 /// 节标题：黑体，字号随正文，缩进 2 字（`\titlespacing` 的 2em）。
-pub(crate) fn section_title(ui: &mut egui::Ui, metrics: &Metrics, text: &str) {
+pub(crate) fn section_title(ui: &mut egui::Ui, metrics: &Metrics, text: &str, level: u8) {
+    if metrics.official {
+        official_heading_line(ui, metrics, text, level);
+        return;
+    }
     if metrics.terminal {
         crate::preview::research_terminal::section(ui, metrics, text);
         return;

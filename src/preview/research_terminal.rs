@@ -1,7 +1,11 @@
 //! 研究终端纸面装饰与封面；正文仍走研究报告的编号、公式和源码定位。
 
 use super::{Metrics, layout::sheet, math_flow};
-use crate::{export, models::DraftInput, theme};
+use crate::{
+    export,
+    models::{DraftInput, NumberingConfig},
+    theme,
+};
 use eframe::egui::{self, Color32, Stroke};
 use std::ops::Range;
 
@@ -15,54 +19,101 @@ pub(super) enum EntryKind {
 #[derive(Clone, Hash, Debug, PartialEq, Eq)]
 pub(super) struct Entry {
     pub kind: EntryKind,
+    /// 普通研究报告目录的缩进层级：1 部分、2 章、3–5 节。
+    pub level: u8,
     pub number: Option<String>,
+    /// 纸面上印在标题前的完整前缀（含标点/间隔），普通目录直接拼接。
+    pub prefix: Option<String>,
     pub text: String,
     pub source: Range<usize>,
 }
 
 /// 与正文共用计数器，不从标题字面重新猜编号；部分分组不跨越附录。
+#[cfg(test)]
 pub(super) fn structure(located: &[export::LocatedBlock], markdown: &str) -> Vec<Entry> {
+    structure_for(located, markdown, false, &NumberingConfig::default(), true)
+}
+
+/// 目录条目按当前模板与编号设置生成。终端只收章/节一层；公文格式和经典
+/// 研究报告与 PDF 一样收全部层级，且公文格式的标题编号跟随用户设置。
+pub(super) fn structure_for(
+    located: &[export::LocatedBlock],
+    markdown: &str,
+    official: bool,
+    numbering: &NumberingConfig,
+    terminal: bool,
+) -> Vec<Entry> {
     use super::research::Kind;
     let mut entries = Vec::new();
     let mut part = 0;
     let mut backmatter = false;
-    super::research::walk(located, markdown, |block, kind, _| {
-        if let Some(section) = export::parse_research_marker(&markdown[block.range.clone()]) {
-            backmatter = matches!(
-                section,
-                export::ResearchSection::ChangeLog | export::ResearchSection::References
-            );
-        }
-        // mdx 不把版本变更记录、参考文献区的标题放进目录。
-        if backmatter {
-            return;
-        }
-        let (kind, number, text) = match kind {
-            Kind::Part { text, .. } => {
-                part += 1;
-                (EntryKind::Part, Some(part.to_string()), text)
+    super::research::numbering::walk_for(
+        located,
+        markdown,
+        official,
+        numbering,
+        |block, kind, _| {
+            if let Some(section) = export::parse_research_marker(&markdown[block.range.clone()]) {
+                backmatter = matches!(
+                    section,
+                    export::ResearchSection::ChangeLog | export::ResearchSection::References
+                );
             }
-            Kind::PartStar(text) => (EntryKind::Part, None, text),
-            Kind::Chapter { number, text, .. } => (EntryKind::Chapter, Some(number), text),
-            Kind::ChapterStar(text) => (EntryKind::Chapter, None, text),
-            Kind::AbstractOpen => (EntryKind::Chapter, None, "摘要".into()),
-            Kind::Section { number, text } if number.matches('.').count() == 1 => {
-                (EntryKind::Section, Some(number), text)
+            // mdx 不把版本变更记录、参考文献区的标题放进目录。
+            if backmatter {
+                return;
             }
-            Kind::SectionStar(text)
-                if matches!(block.block, export::MarkdownBlock::Heading(3, _)) =>
-            {
-                (EntryKind::Section, None, text)
-            }
-            _ => return,
-        };
-        entries.push(Entry {
-            kind,
-            number,
-            text,
-            source: block.range.clone(),
-        });
-    });
+            let (kind, number, text, level, prefix) = match kind {
+                Kind::Part { heading, text, .. } => {
+                    part += 1;
+                    (
+                        EntryKind::Part,
+                        Some(part.to_string()),
+                        text,
+                        1,
+                        Some(heading),
+                    )
+                }
+                Kind::PartStar(text) => (EntryKind::Part, None, text, 1, None),
+                Kind::Chapter {
+                    heading,
+                    number,
+                    text,
+                } => (EntryKind::Chapter, Some(number), text, 2, Some(heading)),
+                Kind::ChapterStar(text) => (EntryKind::Chapter, None, text, 2, None),
+                Kind::AbstractOpen => (EntryKind::Chapter, None, "摘要".into(), 2, None),
+                Kind::Section {
+                    number,
+                    text,
+                    level,
+                } => {
+                    if terminal && !official && number.matches('.').count() != 1 {
+                        return;
+                    }
+                    let prefix = number.clone();
+                    (EntryKind::Section, Some(number), text, level, Some(prefix))
+                }
+                Kind::SectionStar(text, level) => {
+                    if terminal
+                        && !official
+                        && !matches!(block.block, export::MarkdownBlock::Heading(3, _))
+                    {
+                        return;
+                    }
+                    (EntryKind::Section, None, text, level, None)
+                }
+                _ => return,
+            };
+            entries.push(Entry {
+                kind,
+                level,
+                number,
+                prefix,
+                text,
+                source: block.range.clone(),
+            });
+        },
+    );
     entries
 }
 

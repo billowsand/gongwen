@@ -8,7 +8,8 @@ use crate::export::crossref;
 use crate::export::crossref::ResearchMarks;
 use crate::export::{LocatedBlock, MarkdownBlock};
 use crate::models::NumberingConfig;
-use crate::preview::research::{CHAPTER_GAP, Kind, SECTION_GAP, walk};
+use crate::preview::research::numbering::walk_for;
+use crate::preview::research::{CHAPTER_GAP, Kind, SECTION_GAP};
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -32,8 +33,26 @@ pub(crate) fn anchor_of<'a>(markdown: &'a str, located: &LocatedBlock) -> Option
 /// 第一遍：给全文的锚点和文献引用编号。`bib` 是文献库（`.bib` 内容）：叙述式
 /// `@key` 只有键在库里才算引用，与 mdx 排 PDF 时一致。
 pub(crate) fn collect_marks(blocks: &[LocatedBlock], markdown: &str, bib: &str) -> ResearchMarks {
+    collect_marks_for(blocks, markdown, bib, false, &NumberingConfig::default())
+}
+
+/// 同 [`collect_marks`]，按公文格式口径编号（研究报告默认口径不变）。
+pub(crate) fn collect_marks_for(
+    blocks: &[LocatedBlock],
+    markdown: &str,
+    bib: &str,
+    official: bool,
+    numbering: &NumberingConfig,
+) -> ResearchMarks {
     let library = export::bibliography::library(bib);
-    collect_marks_with(blocks, markdown, &|key| library.contains(key), |_, _| {})
+    collect_marks_with_mode(
+        blocks,
+        markdown,
+        &|key| library.contains(key),
+        |_, _| {},
+        official,
+        numbering,
+    )
 }
 
 /// 一个锚点挂在什么东西上：`{@id}` 印的号，以及交叉引用菜单要的分类、纸面前缀和题名。
@@ -71,7 +90,7 @@ impl<'k> Anchored<'k> {
                 text.as_str(),
             ),
             // 节的深浅由编号自己说明：`1.2` 是节，`1.2.3` 起是小节，附录 `A.1` 同理。
-            Kind::Section { number, text } => {
+            Kind::Section { number, text, .. } => {
                 let kind = if number.matches('.').count() > 1 {
                     LabelKind::Subsection
                 } else {
@@ -121,34 +140,58 @@ pub(crate) fn collect_marks_with(
     blocks: &[LocatedBlock],
     markdown: &str,
     known: &dyn Fn(&str) -> bool,
+    on_anchor: impl FnMut(&str, Anchored<'_>),
+) -> ResearchMarks {
+    collect_marks_with_mode(
+        blocks,
+        markdown,
+        known,
+        on_anchor,
+        false,
+        &NumberingConfig::default(),
+    )
+}
+
+fn collect_marks_with_mode(
+    blocks: &[LocatedBlock],
+    markdown: &str,
+    known: &dyn Fn(&str) -> bool,
     mut on_anchor: impl FnMut(&str, Anchored<'_>),
+    official: bool,
+    numbering: &NumberingConfig,
 ) -> ResearchMarks {
     let mut marks = ResearchMarks::default();
-    walk(blocks, markdown, |located, kind, anchor| {
-        if let Some(anchor) = anchor
-            && let Some(target) = Anchored::of(&kind)
-        {
-            marks.define(anchor, target.reference);
-            on_anchor(anchor, target);
-        }
-        // 表题自己那一块被并进了表格，锚点却写在它身上，所以要单独认一次。
-        if let Kind::Table {
-            caption: Some(caption),
-        } = &kind
-            && let Some(anchor) = markdown
-                .get(caption.source.clone())
-                .and_then(|raw| crossref::split_label(raw).1)
-            && let Some(target) = Anchored::of(&kind)
-        {
-            marks.define(anchor, target.reference);
-            on_anchor(anchor, target);
-        }
-        if let Some(raw) = markdown.get(located.range.clone()) {
-            for key in crossref::citation_keys(raw, known) {
-                marks.cite(key);
+    walk_for(
+        blocks,
+        markdown,
+        official,
+        numbering,
+        |located, kind, anchor| {
+            if let Some(anchor) = anchor
+                && let Some(target) = Anchored::of(&kind)
+            {
+                marks.define(anchor, target.reference);
+                on_anchor(anchor, target);
             }
-        }
-    });
+            // 表题自己那一块被并进了表格，锚点却写在它身上，所以要单独认一次。
+            if let Kind::Table {
+                caption: Some(caption),
+            } = &kind
+                && let Some(anchor) = markdown
+                    .get(caption.source.clone())
+                    .and_then(|raw| crossref::split_label(raw).1)
+                && let Some(target) = Anchored::of(&kind)
+            {
+                marks.define(anchor, target.reference);
+                on_anchor(anchor, target);
+            }
+            if let Some(raw) = markdown.get(located.range.clone()) {
+                for key in crossref::citation_keys(raw, known) {
+                    marks.cite(key);
+                }
+            }
+        },
+    );
     marks
 }
 
@@ -257,49 +300,86 @@ pub(crate) struct OutlineEntry {
 
 /// 扫一遍源码，按研究报告的规则取出全部标题与编号。
 pub(crate) fn outline(markdown: &str) -> Vec<OutlineEntry> {
+    outline_for(markdown, false, &NumberingConfig::default())
+}
+
+/// 按当前模板与编号设置取导航大纲：公文格式的标题编号与预览、导出一致，
+/// 其他研究报告模板仍使用自己的编号规则。
+pub(crate) fn outline_for(
+    markdown: &str,
+    official: bool,
+    numbering: &NumberingConfig,
+) -> Vec<OutlineEntry> {
     // 大纲只看标题，不看文献库。
-    let marks = collect_marks(
-        &export::parse_markdown_located_report(markdown, &NumberingConfig::default()),
+    let marks = collect_marks_for(
+        &export::parse_markdown_located_report(markdown, numbering),
         markdown,
         "",
+        official,
+        numbering,
     );
     // 大纲只看标题，序号表的分组编号样式无关紧要。
-    let located =
-        export::parse_markdown_located_research(markdown, &marks, &NumberingConfig::default());
+    let located = export::parse_markdown_located_research(markdown, &marks, numbering);
     let mut entries = Vec::new();
-    walk(&located, markdown, |located, kind, _| {
-        let (level, number, text) = match kind {
-            // "摘要"那行标题来自 `\begin{abstract}`，不对应任何一行源码，只能挂在
-            // 摘要首块内容上——跳过去落在标题正下方，够用。
-            Kind::AbstractOpen => (2, None, "摘要".to_string()),
-            Kind::Chapter { heading, text, .. } => {
-                (2, Some(format!("{heading}{CHAPTER_GAP}")), text)
+    walk_for(
+        &located,
+        markdown,
+        official,
+        numbering,
+        |located, kind, _| {
+            let (level, number, text) = match kind {
+                // "摘要"那行标题来自 `\begin{abstract}`，不对应任何一行源码，只能挂在
+                // 摘要首块内容上——跳过去落在标题正下方，够用。
+                Kind::AbstractOpen => (2, None, "摘要".to_string()),
+                Kind::Chapter { heading, text, .. } => {
+                    let number = if official {
+                        heading
+                    } else {
+                        format!("{heading}{CHAPTER_GAP}")
+                    };
+                    (2, Some(number), text)
+                }
+                Kind::ChapterStar(text) => (2, None, text),
+                // 部分与章同级：导航只分到"章"这一层缩进，部分靠编号区分。
+                Kind::Part { heading, text, .. } => {
+                    let number = if official {
+                        heading
+                    } else {
+                        format!("{heading}{CHAPTER_GAP}")
+                    };
+                    (2, Some(number), text)
+                }
+                Kind::PartStar(text) => (2, None, text),
+                // 报告题名是大纲的根，不占章号。
+                Kind::ReportTitle(text) => (1, None, text),
+                // 层级由编号自己说明：`1.1` 是节，`1.1.1` 是小节，附录的 `A.1` 同理。
+                Kind::Section {
+                    number,
+                    text,
+                    level,
+                } => {
+                    let number = if official {
+                        number
+                    } else {
+                        format!("{number}{SECTION_GAP}")
+                    };
+                    (level, Some(number), text)
+                }
+                Kind::SectionStar(text, level) => (level, None, text),
+                Kind::AbstractHeading(text) => (3, None, text),
+                _ => return,
+            };
+            if text.is_empty() && number.is_none() {
+                return;
             }
-            Kind::ChapterStar(text) => (2, None, text),
-            // 部分与章同级：导航只分到"章"这一层缩进，部分靠编号区分。
-            Kind::Part { heading, text, .. } => (2, Some(format!("{heading}{CHAPTER_GAP}")), text),
-            Kind::PartStar(text) => (2, None, text),
-            // 报告题名是大纲的根，不占章号。
-            Kind::ReportTitle(text) => (1, None, text),
-            // 层级由编号自己说明：`1.1` 是节，`1.1.1` 是小节，附录的 `A.1` 同理。
-            Kind::Section { number, text } => (
-                2 + number.matches('.').count().min(3) as u8,
-                Some(format!("{number}{SECTION_GAP}")),
-                text,
-            ),
-            Kind::SectionStar(text) | Kind::AbstractHeading(text) => (3, None, text),
-            _ => return,
-        };
-        if text.is_empty() && number.is_none() {
-            return;
-        }
-        entries.push(OutlineEntry {
-            level,
-            number,
-            text: crossref::strip_superscript(&text).into_owned(),
-            line: located.range.clone(),
-        });
-    });
+            entries.push(OutlineEntry {
+                level,
+                number,
+                text: crossref::strip_superscript(&text).into_owned(),
+                line: located.range.clone(),
+            });
+        },
+    );
     entries
 }
 

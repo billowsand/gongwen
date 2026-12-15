@@ -551,8 +551,12 @@ impl DraftPage<'_> {
             *self.status = "先把光标放进要改的那一节，再打开标题聚焦编辑。".into();
             return;
         };
-        let entries =
-            navigator::collect_entries(markdown, &self.config.numbering, self.doc.draft.kind);
+        let entries = navigator::collect_entries_for(
+            markdown,
+            &self.config.numbering,
+            self.doc.draft.kind,
+            Some(self.doc.draft.research.template),
+        );
         match collect(markdown, &entries, cursor) {
             Some(focus) => self.doc.heading_focus = Some(focus),
             None => {

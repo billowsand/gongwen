@@ -19,6 +19,10 @@ pub struct Metadata {
     /// 封面题名的分行（宿主按词边界算好），见 `cover::title_lines`。
     pub title_lines: Option<Vec<String>>,
     pub bibliography: Option<String>,
+    /// 研究报告的模板/正文格式：classic、terminal 或 official（公文格式）。
+    pub template: Option<String>,
+    /// 公文格式的四级标题编号样式；缺省按宿主的默认设置。
+    pub heading_numbering: Option<crate::common::numbering::ResearchHeadingNumbering>,
 }
 
 /// 解析并剥离文档开头由 `---` 包围的简单 `键: 值` front matter。
@@ -74,6 +78,16 @@ pub fn parse(content: &str) -> (Metadata, String) {
                 metadata.title_lines = Some(value.split('｜').map(str::to_string).collect())
             }
             "bibliography" => metadata.bibliography = Some(value.into()),
+            "研究模板" | "模板" | "研究格式" | "排版格式" | "template" | "layout" => {
+                metadata.template = Some(value.into())
+            }
+            "标题编号" | "标题编号样式" | "heading-numbering" => {
+                if let Some(styles) =
+                    crate::common::numbering::ResearchHeadingNumbering::parse(value)
+                {
+                    metadata.heading_numbering = Some(styles);
+                }
+            }
             _ => {}
         }
     }
@@ -148,6 +162,21 @@ mod tests {
         let (meta, body) = parse(md);
         assert_eq!(meta.bibliography.as_deref(), Some("refs.bib"));
         assert_eq!(body, "正文 [@a]");
+    }
+
+    #[test]
+    fn parses_research_heading_numbering() {
+        let md = "---\n标题编号: chapter_digit,full_digit_paren,chinese_paren,section_digit\n---\n正文\n";
+        let (meta, body) = parse(md);
+        let styles = meta.heading_numbering.expect("应解析标题编号");
+        assert_eq!(styles.render(2, 1), "第1章　");
+        assert_eq!(styles.render(3, 1), "（1）");
+        assert_eq!(styles.render(4, 1), "（一）");
+        assert_eq!(styles.render(5, 1), "第1节　");
+        assert_eq!(body, "正文");
+
+        let (bad, _) = parse("---\n标题编号: chinese,bad\n---\n正文\n");
+        assert!(bad.heading_numbering.is_none(), "坏值不应改变默认口径");
     }
 
     #[test]

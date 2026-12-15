@@ -30,15 +30,18 @@ pub(crate) fn markdown_with_frontmatter(
         format!("撰写时间: {}", one_line(&meta.date)),
         format!("文件名称: {}", one_line(&input.title_hint)),
     ];
-    // 导出的源码记录主题；正文编辑器仍只保存正文。
+    // 导出的源码记录主题/正文格式；正文编辑器仍只保存正文。
     lines.push(format!(
         "研究模板: {}",
-        if meta.template == crate::models::ResearchTemplate::Terminal {
-            "terminal"
-        } else {
-            "classic"
+        match meta.template {
+            crate::models::ResearchTemplate::Terminal => "terminal",
+            crate::models::ResearchTemplate::Official => "official",
+            crate::models::ResearchTemplate::Classic => "classic",
         }
     ));
+    if meta.template.is_official() {
+        lines.push(format!("标题编号: {}", heading_numbering_value(numbering)));
+    }
     lines.push(format!(
         "研究配色: {}",
         if meta.palette == crate::models::ResearchPalette::Dark {
@@ -74,9 +77,133 @@ pub(crate) fn markdown_with_frontmatter(
     lines.push("---".to_string());
     lines.push(String::new());
     let body = markdown.trim_start_matches('\u{feff}').trim();
-    lines.push(write_numbered_tables(body, numbering));
+    let body = apply_toc_switch(body, meta.toc);
+    lines.push(write_numbered_tables(&body, numbering));
     lines.push(String::new());
     lines.join("\n")
+}
+
+/// 公文格式的标题编号经 front matter 传给 mdx。两边各自维护模型类型，
+/// 这里用 serde 的 snake_case 名称作为稳定协议，PDF 与 Word 都按同一行生成。
+fn heading_numbering_value(numbering: &NumberingConfig) -> String {
+    use crate::models::HeadingNumbering;
+    let key = |style: HeadingNumbering| match style {
+        HeadingNumbering::Chinese => "chinese",
+        HeadingNumbering::ChineseParen => "chinese_paren",
+        HeadingNumbering::FullDigitParen => "full_digit_paren",
+        HeadingNumbering::HalfDigitParen => "half_digit_paren",
+        HeadingNumbering::DecimalDot => "decimal_dot",
+        HeadingNumbering::ChapterDigit => "chapter_digit",
+        HeadingNumbering::ChapterChinese => "chapter_chinese",
+        HeadingNumbering::Part => "part",
+        HeadingNumbering::SectionDigit => "section_digit",
+    };
+    [
+        numbering.heading1,
+        numbering.heading2,
+        numbering.heading3,
+        numbering.heading4,
+    ]
+    .into_iter()
+    .map(key)
+    .collect::<Vec<_>>()
+    .join(",")
+}
+
+/// 是否是一行目录标记（`<!-- [目录] -->` 及其英文变体，写法跟着 mdx 的
+/// `common::markers` 走）。
+pub(crate) fn is_toc_marker(line: &str) -> bool {
+    let Some(inner) = line
+        .trim()
+        .strip_prefix("<!--")
+        .and_then(|rest| rest.strip_suffix("-->"))
+    else {
+        return false;
+    };
+    matches!(
+        inner
+            .trim()
+            .trim_start_matches(['[', '【'])
+            .trim_end_matches([']', '】'])
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "目录" | "toc" | "contents" | "tableofcontents"
+    )
+}
+
+/// 正文里有没有目录标记（代码围栏里的示例不算）。
+pub(crate) fn has_toc_marker(markdown: &str) -> bool {
+    let mut fence = false;
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fence = !fence;
+            continue;
+        }
+        if !fence && is_toc_marker(trimmed) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 目录开关最终是否显示目录。`None` 沿用正文标记；`Some(true)` 即使正文
+/// 没有标记也显示；`Some(false)` 始终隐藏。预览、PDF 与 Word 共用这一口径。
+pub(crate) fn toc_enabled(markdown: &str, toc: Option<bool>) -> bool {
+    toc.unwrap_or_else(|| has_toc_marker(markdown))
+}
+
+/// 目录开关对导出正文的影响：
+/// - `None`：沿用旧行为，只认正文里的 `<!-- [目录] -->`；
+/// - `Some(false)`：去掉正文里的目录标记，不排目录；
+/// - `Some(true)`：没有标记时在题名之后（没有题名就是文首）补一个目录标记。
+fn apply_toc_switch(markdown: &str, toc: Option<bool>) -> String {
+    match toc {
+        None => markdown.to_string(),
+        Some(false) => {
+            let mut output = String::with_capacity(markdown.len());
+            let mut fence = false;
+            for line in markdown.split_inclusive('\n') {
+                let trimmed = line.trim();
+                if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                    fence = !fence;
+                }
+                if !fence && is_toc_marker(trimmed) {
+                    continue;
+                }
+                output.push_str(line);
+            }
+            output
+        }
+        Some(true) => {
+            if has_toc_marker(markdown) {
+                return markdown.to_string();
+            }
+            let mut lines: Vec<&str> = markdown.split('\n').collect();
+            let first = lines.iter().position(|line| !line.trim().is_empty());
+            let insert_at = match first {
+                Some(index)
+                    if lines[index].trim_start().starts_with("# ")
+                        && !lines[index].trim_start().starts_with("##") =>
+                {
+                    let mut at = index + 1;
+                    while at < lines.len() && lines[at].trim().is_empty() {
+                        at += 1;
+                    }
+                    at
+                }
+                _ => 0,
+            };
+            lines.insert(insert_at, "<!-- [目录] -->");
+            if insert_at == 0 {
+                lines.insert(1, "");
+            } else {
+                lines.insert(insert_at + 1, "");
+            }
+            lines.join("\n")
+        }
+    }
 }
 
 /// 把序号表的编号写进交给 mdx 的源码。
@@ -801,11 +928,19 @@ mod tests {
 
     /// 研究报告 PDF 的排版数据（mdx `typst_research` 整理、公式未排）。
     fn typst_data(input: &DraftInput, markdown: &str) -> serde_json::Value {
+        typst_data_with_numbering(input, markdown, &NumberingConfig::default())
+    }
+
+    fn typst_data_with_numbering(
+        input: &DraftInput,
+        markdown: &str,
+        numbering: &NumberingConfig,
+    ) -> serde_json::Value {
         let dir = tempfile::tempdir().expect("临时目录");
         let source = ResearchSourceBundle::create(
             input,
             markdown,
-            &NumberingConfig::default(),
+            numbering,
             crate::mermaid::Format::Pdf,
             dir.path(),
         )
@@ -958,5 +1093,185 @@ mod tests {
             "{json}"
         );
         assert!(json.contains(r#""t":"math","v":"x^{2}""#), "{json}");
+    }
+
+    #[test]
+    fn official_template_and_toc_switch_shape_the_export_source() {
+        let mut input = research_input();
+        input.research.template = crate::models::ResearchTemplate::Official;
+        let with_marker = "# 报告题名\n\n<!-- [目录] -->\n\n<!-- [摘要] -->\n\n摘要。\n\n<!-- [正文] -->\n\n## 研究背景\n\n正文。\n";
+        let text =
+            markdown_with_frontmatter(&input, with_marker, None, &NumberingConfig::default());
+        assert!(text.contains("研究模板: official"), "{text}");
+        assert!(
+            text.contains("标题编号: chinese,chinese_paren,decimal_dot,half_digit_paren"),
+            "{text}"
+        );
+        assert_eq!(text.matches("<!-- [目录] -->").count(), 1, "{text}");
+
+        input.research.toc = Some(false);
+        let text =
+            markdown_with_frontmatter(&input, with_marker, None, &NumberingConfig::default());
+        assert!(
+            !text.contains("<!-- [目录] -->"),
+            "关闭目录后标记应被去掉：{text}"
+        );
+
+        let without =
+            "# 报告题名\n\n<!-- [摘要] -->\n\n摘要。\n\n<!-- [正文] -->\n\n## 研究背景\n\n正文。\n";
+        input.research.toc = Some(true);
+        let text = markdown_with_frontmatter(&input, without, None, &NumberingConfig::default());
+        assert_eq!(text.matches("<!-- [目录] -->").count(), 1, "{text}");
+        let title = text.find("# 报告题名").unwrap();
+        let toc = text.find("<!-- [目录] -->").unwrap();
+        let abstract_at = text.find("<!-- [摘要] -->").unwrap();
+        assert!(
+            title < toc && toc < abstract_at,
+            "自动目录应在题名之后、摘要之前：{text}"
+        );
+
+        input.research.toc = None;
+        let text = markdown_with_frontmatter(&input, without, None, &NumberingConfig::default());
+        assert!(
+            !text.contains("<!-- [目录] -->"),
+            "旧稿件未设开关时仍按标记决定：{text}"
+        );
+    }
+
+    #[test]
+    fn typst_data_uses_plain_document_numbering_in_official_format() {
+        let mut input = research_input();
+        input.research.template = crate::models::ResearchTemplate::Official;
+        let data = typst_data(
+            &input,
+            "# 报告题名\n\n<!-- [正文] -->\n\n## 研究背景\n\n### 政策脉络\n\n#### 小节\n\n##### 四级\n\n正文。\n",
+        );
+        assert_eq!(data["official"], true);
+        let blocks = data["blocks"].as_array().unwrap();
+        let chapter = blocks.iter().find(|b| b["k"] == "chapter").unwrap();
+        assert_eq!(chapter["prefix"], "一、", "{chapter}");
+        let sections: Vec<_> = blocks
+            .iter()
+            .filter(|b| b["k"] == "section")
+            .map(|b| b["number"].clone())
+            .collect();
+        assert_eq!(
+            sections,
+            vec![
+                serde_json::Value::String("（一）".into()),
+                serde_json::Value::String("1.".into()),
+                serde_json::Value::String("(1)".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn official_heading_numbering_follows_the_user_settings_in_pdf_and_word() {
+        use crate::models::HeadingNumbering;
+        use std::io::Read as _;
+
+        let mut input = research_input();
+        input.research.template = crate::models::ResearchTemplate::Official;
+        let numbering = NumberingConfig {
+            heading1: HeadingNumbering::ChapterDigit,
+            heading2: HeadingNumbering::FullDigitParen,
+            heading3: HeadingNumbering::ChineseParen,
+            heading4: HeadingNumbering::SectionDigit,
+            ..NumberingConfig::default()
+        };
+        let markdown = "# 报告题名\n\n<!-- [正文] -->\n\n## 研究背景\n\n### 政策脉络\n\n#### 小节\n\n##### 四级\n\n正文。\n";
+        let data = typst_data_with_numbering(&input, markdown, &numbering);
+        let blocks = data["blocks"].as_array().unwrap();
+        let chapter = blocks.iter().find(|b| b["k"] == "chapter").unwrap();
+        assert_eq!(chapter["prefix"], "第1章　", "{chapter}");
+        assert_eq!(chapter["number"], "第1章", "{chapter}");
+        let sections: Vec<_> = blocks
+            .iter()
+            .filter(|b| b["k"] == "section")
+            .map(|b| b["number"].clone())
+            .collect();
+        assert_eq!(
+            sections,
+            vec![
+                serde_json::Value::String("（1）".into()),
+                serde_json::Value::String("（一）".into()),
+                serde_json::Value::String("第1节　".into()),
+            ]
+        );
+
+        let dir = tempfile::tempdir().expect("临时目录");
+        let path = dir.path().join("自定义标题编号.docx");
+        write_docx(&path, &input, markdown, &numbering).expect("应转换成功");
+        let file = fs::File::open(&path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        for expected in [
+            "第1章　研究背景",
+            "（1）政策脉络",
+            "（一）小节",
+            "第1节　四级",
+        ] {
+            assert!(
+                xml.contains(expected),
+                "Word 未采用用户编号 {expected}：{xml}"
+            );
+        }
+    }
+
+    #[test]
+    fn research_word_export_in_official_format_uses_plain_document_headings() {
+        use std::io::Read as _;
+        let dir = tempfile::tempdir().expect("临时目录");
+        let path = dir.path().join("公文格式报告.docx");
+        let mut input = research_input();
+        input.research.template = crate::models::ResearchTemplate::Official;
+        let markdown = "# 报告题名\n\n<!-- [目录] -->\n\n<!-- [摘要] -->\n\n摘要正文。\n\n<!-- [部分] -->\n\n# 研究部分\n\n<!-- [正文] -->\n\n## 研究背景\n\n正文带公式 $x^2$。\n\n### 政策脉络\n\n正文。\n\n#### 小节\n\n正文。\n\n##### 四级\n\n正文。\n";
+        write_docx(&path, &input, markdown, &NumberingConfig::default()).expect("应转换成功");
+        let file = fs::File::open(&path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        for expected in [
+            "一、研究背景",
+            "（一）政策脉络",
+            "1.小节",
+            "(1)四级",
+            "目  录",
+            "仿宋_GB2312",
+            "黑体",
+            "楷体_GB2312",
+            "$x^2$",
+        ] {
+            assert!(xml.contains(expected), "Word 正文缺少 {expected}：{xml}");
+        }
+        assert!(!xml.contains("第1章"), "公文格式不应出现“第1章”：{xml}");
+        assert!(!xml.contains("第一章"), "公文格式不应出现“第一章”：{xml}");
+        let paragraph = |text: &str| {
+            xml.split("<w:p ")
+                .skip(1)
+                .find(|paragraph| paragraph.contains(text))
+                .unwrap_or_else(|| panic!("Word 缺少段落 {text}：{xml}"))
+        };
+        for toc_entry in ["摘要", "研究部分"] {
+            assert!(
+                paragraph(toc_entry).contains("<w:outlineLvl w:val=\"0\""),
+                "应由 Word 目录收录的段落缺 outline level：{}",
+                paragraph(toc_entry)
+            );
+        }
+        assert!(
+            !paragraph("目  录").contains("<w:outlineLvl"),
+            "目录标题自身不应再被收进目录：{}",
+            paragraph("目  录")
+        );
     }
 }

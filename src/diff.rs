@@ -627,6 +627,14 @@ fn merged_snapshot(a: &[VocabularyEntry], b: &[VocabularyEntry]) -> Vec<Vocabula
 /// 不比较的话版本对照会把一次实打实的封面改动显示成"无变化"。
 fn research_changes(a: &ResearchMetadata, b: &ResearchMetadata) -> Vec<FieldChange> {
     let mut out = Vec::new();
+    field(&mut out, "格式", a.template.label(), b.template.label());
+    field(&mut out, "配色", a.palette.label(), b.palette.label());
+    let toc_label = |toc: Option<bool>| match toc {
+        None => "按正文标记",
+        Some(true) => "显示",
+        Some(false) => "不显示",
+    };
+    field(&mut out, "目录", toc_label(a.toc), toc_label(b.toc));
     field(&mut out, "密级", &a.security, &b.security);
     field(&mut out, "保密期限", &a.security_years, &b.security_years);
     field(&mut out, "文件类型", &a.file_type, &b.file_type);
@@ -1196,6 +1204,25 @@ mod tests {
             "socks5://user:******@10.0.0.2:1080"
         );
         assert_eq!(masked_proxy_url("127.0.0.1:7890"), "127.0.0.1:7890");
+    }
+
+    #[test]
+    fn research_format_palette_and_toc_changes_are_visible() {
+        let before = ResearchMetadata::default();
+        let mut after = before.clone();
+        after.template = crate::models::ResearchTemplate::Official;
+        after.palette = crate::models::ResearchPalette::Bright;
+        after.toc = Some(true);
+        let changes = research_changes(&before, &after);
+        let value = |label: &str| {
+            changes
+                .iter()
+                .find(|change| change.label == label)
+                .map(|change| (change.before.as_str(), change.after.as_str()))
+        };
+        assert_eq!(value("格式"), Some(("经典研究报告", "公文格式")));
+        assert_eq!(value("目录"), Some(("按正文标记", "显示")));
+        assert!(value("配色").is_some(), "配色切换应进入版本对照");
     }
 
     /// 各处改动，按出现顺序。

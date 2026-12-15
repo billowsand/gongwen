@@ -17,7 +17,11 @@ impl DraftPage<'_> {
             .min_row_height(FORM_CONTROL_HEIGHT)
             .spacing([10.0, 8.0])
             .show(ui, |ui| {
-                row_label_with_info(ui, "模板", "模板控制版式；文件类型仍决定项目阶段、署名与外文原题。");
+                row_label_with_info(
+                    ui,
+                    "格式",
+                    "经典研究报告与研究终端按研究报告规范排版；公文格式的正文按普通公文排版（仿宋三号、公文标题层级，标题编号跟“标题编号”设置），封面、目录、摘要、参考文献与公式保留。文件类型仍决定封面阶段、署名与外文原题。",
+                );
                 egui::ComboBox::from_id_salt("research_template")
                     .selected_text(self.doc.draft.research.template.label())
                     .width(field_width)
@@ -42,6 +46,17 @@ impl DraftPage<'_> {
                     ui.small("PDF 使用所选配色；Word 使用白图样式，便于编辑与打印。");
                     ui.end_row();
                 }
+                row_label_with_info(
+                    ui,
+                    "目录",
+                    "目录开关：勾选后在封面之后排目录；“正文已有标记时排在标记处”只适用于经典与终端模板，公文格式固定在封面之后、摘要之前。取消勾选则不排目录。未改过开关的旧稿件仍按正文标记决定。",
+                );
+                let has_marker = crate::export::research::has_toc_marker(&self.doc.generated_markdown);
+                let mut toc_on = self.doc.draft.research.toc.unwrap_or(has_marker);
+                if ui.checkbox(&mut toc_on, "显示目录").changed() {
+                    self.doc.draft.research.toc = Some(toc_on);
+                }
+                ui.end_row();
                 row_label_with_info(
                     ui,
                     "密级",
@@ -269,12 +284,15 @@ impl DraftPage<'_> {
         }
 
         ui.add_space(10.0);
+        let hint = if self.doc.draft.research.template.is_official() {
+            "公文格式：正文按普通公文排版，## 至 ##### 的编号样式跟“标题编号”设置走；摘要、参考文献、公式与目录保留。正文层级：## 以下标题不要手工编号，最终版式以导出的 PDF 为准。"
+        } else {
+            "正文层级：# 报告题名（至多一个，只上封面）；## 章、### 节、#### 小节；不要手工编号。最终版式以导出的 PDF 为准。"
+        };
         ui.label(
-            egui::RichText::new(
-                "正文层级：# 报告题名（至多一个，只上封面）；## 章、### 节、#### 小节；不要手工编号。最终版式以导出的 PDF 为准。",
-            )
-            .size(11.0)
-            .color(theme::text_soft()),
+            egui::RichText::new(hint)
+                .size(11.0)
+                .color(theme::text_soft()),
         );
     }
 }

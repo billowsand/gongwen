@@ -380,6 +380,23 @@ fn cases() -> Vec<Case> {
             },
         },
         Case {
+            name: "research-official-toc-first",
+            markdown: "# 目录在前的研究报告\n\n<!-- [目录] -->\n\n<!-- [摘要] -->\n\n摘要正文。\n\n<!-- [正文] -->\n\n## 研究背景\n\n正文段落。\n\n### 政策脉络\n\n内容。\n",
+            tweak: |input| {
+                input.research.template = crate::models::ResearchTemplate::Official;
+            },
+        },
+        Case {
+            name: "research-official",
+            markdown: FULL,
+            tweak: |input| {
+                input.research.template = crate::models::ResearchTemplate::Official;
+                input.research.toc = Some(true);
+                input.research.bibliography_content = BIB.into();
+                input.title_hint = "公共数据授权运营机制研究".into();
+            },
+        },
+        Case {
             name: "research-body-flow",
             markdown: "# 段落与列表转换验收\n\n<!-- [摘要] -->\n\n摘要第一行\n接在同一段。\n\n<!-- [正文] -->\n\n## 转换规则\n\n短句前半\n接上后半。\n\nEnglish\nwords stay together.\n\n要求如下：\n1. **段内甲**；\n2. 段内乙含公式 $x=1$。\n\n3. 独立列表甲\n1. 独立列表乙\n\n后续段落第一行\n接在同一段。\n\n### 特殊结构\n\n```text\n代码第一行\n代码第二行\n```\n\n$$\nx + y\n= z\n$$\n\n<!-- [居中] -->\n居中第一行\n居中第二行\n\n表：边界检查 {#tbl:boundary}\n\n| 项目 | 结果 |\n| --- | --- |\n| 段内列表 | 同段 |\n| 独立列表 | 分段 |\n\n表{@tbl:boundary}保留交叉引用。\n",
             tweak: |input| {
@@ -453,7 +470,13 @@ fn run() {
             &base,
         )
         .unwrap();
-        if matches!(case.name, "research-body-flow" | "research-multi-header") {
+        if matches!(
+            case.name,
+            "research-body-flow"
+                | "research-multi-header"
+                | "research-official"
+                | "research-official-toc-first"
+        ) {
             render_pages(outcome.pdf.clone(), &dir);
         }
         for warning in &outcome.warnings {
