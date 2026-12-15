@@ -9,10 +9,10 @@
   },
   "main": "src/main.mjs",
   "dependencies": {
-    "@earendil-works/chord": "1.5.1",
-    "@earendil-works/pi-ai": "1.5.1",
-    "@earendil-works/pi-durable": "1.5.1",
-    "typebox": "1.3.27"
+    "@earendil-works/chord": "1.10.0",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-durable": "1.10.0",
+    "typebox": "1.4.9"
   },
   "scripts": {
     "start": "node src/main.mjs",
