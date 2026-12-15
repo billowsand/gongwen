@@ -44,7 +44,7 @@ roxmltree = "0.21"
 # 研究报告的 .bib 解析：起草页文献引用下拉、悬停卡与审校要作者、题名、年份与出错行号。
 # 与 mdx、hayagriva 用的是同一份。
 biblatex = "0.12"
-calamine = "0.39.0"
+calamine = "0.40.0"
 chardetng = "1.0.0"
 # 时间与日期：原 chrono 已被 RustSec 标记为不再维护（RUSTSEC-2026-0543），改用 jiff，
 # 项目内通过 src/time_util.rs 统一封装本机时间、RFC3339 与民用日期。
@@ -79,7 +79,7 @@ encoding_rs = "0.8.41"
 hayagriva = "0.10.1"
 hayro = { version = "0.7.1", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
-jieba-rs = "0.11.0"
+jieba-rs = "0.12.0"
 # 研究报告公式的预览渲染：纯 Rust 排版 + PNG 光栅化（STIX Two Math），不走 tectonic。
 # 只开 png feature；它的 egui feature 钉在 egui 0.28，与本项目的 0.37 不兼容。
 latex-rust = { path = "vendor/latex-rust", features = ["png"] }
@@ -102,14 +102,14 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 resvg = "0.46"
 # Linux 文件选择器后端由上面的 crate feature 选择。不能同时把两种后端写在这里，
 # 因为 rfd 在启用 gtk3 时会固定选择 GTK3，而不会在运行时退回 portal。
-rfd = { version = "0.17.2", default-features = false }
+rfd = { version = "0.18.0", default-features = false }
 # SQLCipher（bundled + vendored OpenSSL，三平台纯源码构建）：页级透明加密，
 # 检索与索引零改动。见 docs/security-lock-design.md 第四节。
 # SQLCipher 全库加密（应用锁二期）：bundled 编进 libsqlite3-sys，进程内开库带
 # PRAGMA hexkey。SQLCipher 不支持 SQLite 在线备份 API，迁移/备份快照走
 # sqlcipher_export（见 src/vault.rs::export_database），所以不需要 backup 特性。
-rusqlite = { version = "0.42", features = ["bundled-sqlcipher-vendored-openssl"] }
-rust_xlsxwriter = "0.102"
+rusqlite = { version = "0.44", features = ["bundled-sqlcipher-vendored-openssl"] }
+rust_xlsxwriter = "0.106"
 serde = { version = "1.0", features = ["derive"] }
 # 下界锁到修复 RUSTSEC-2026-0650 / RUSTSEC-2026-0649 的版本：解析不可信输入
 # 可能栈溢出，且从 Map 反序列化 RawValue 会跳过 JSON 校验。下界写死是为了不让
@@ -138,7 +138,7 @@ url = "2.5"
 uuid = { version = "1.24", features = ["v4"] }
 zip = "9.7"
 # 稿件包与 PDF 集合：7z AES-256 同时加密正文与文件名；旧 ZIP 仍由 zip 读取。
-sevenz-rust2 = { version = "0.25", default-features = false, features = ["aes256", "compress"] }
+sevenz-rust2 = { version = "0.28", default-features = false, features = ["aes256", "compress"] }
 # 锁屏与密钥派生的缓冲清零（argon2 已带，这里直接引用其 trait）。
 zeroize = "1"
 datamatrix = "0.3.3"
@@ -216,7 +216,7 @@ opt-level = 3
 [dev-dependencies]
 egui_kittest = { version = "0.38.0", default-features = false }
 insta = "1.48.0"
-office-crypto = "0.2"
+office-crypto = "0.4"
 proptest = "1.11.0"
 
 # Typst 排版引擎打了一处公文补丁（两端对齐不压行内标点），见 vendor/typst-layout/README.md。
