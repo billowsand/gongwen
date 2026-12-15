@@ -35,10 +35,10 @@ anyhow = "1.0"
 argon2 = "0.6"
 aes-gcm = "0.11"
 # 用于原生 Excel 打开密码与密文完整性校验，与 Office 导出共用传递依赖。
-aes = "0.8"
-base64 = "0.22"
-cbc = "0.1"
-cfb = "0.10"
+aes = "0.9"
+base64 = "0.23"
+cbc = "0.2"
+cfb = "0.17"
 hmac = "0.13"
 roxmltree = "0.21"
 # 研究报告的 .bib 解析：起草页文献引用下拉、悬停卡与审校要作者、题名、年份与出错行号。
@@ -143,7 +143,9 @@ sevenz-rust2 = { version = "0.28", default-features = false, features = ["aes256
 zeroize = "1"
 datamatrix = "0.3.3"
 ms-offcrypto-writer = "1.0.7"
-rand = "0.9"
+rand = "0.10"
+# ms-offcrypto-writer 1.0.7 仍以 rand 0.9 为接口；Office Agile 加密单独用 0.9 的随机源。
+rand09 = { package = "rand", version = "0.9" }
 raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]

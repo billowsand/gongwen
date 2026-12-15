@@ -12,7 +12,7 @@ use crate::storage::DataSlot;
 use anyhow::{Context, Result, ensure};
 use lopdf::encryption::crypt_filters::{Aes256CryptFilter, CryptFilter};
 use lopdf::{Document, EncryptionState, EncryptionVersion, Permissions};
-use rand::Rng;
+use rand::RngExt;
 use zeroize::Zeroizing;
 
 pub(crate) const PASSWORD_FILE: &str = ".export-password";
@@ -457,7 +457,7 @@ impl DocumentGuard {
 fn encrypt_office(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
     ensure!(bytes.starts_with(b"PK"), "Office 产物不是有效的 OOXML 包");
     let mut writer = ms_offcrypto_writer::Ecma376AgileWriter::create(
-        &mut rand::rng(),
+        &mut rand09::rng(),
         password,
         Cursor::new(Vec::new()),
     )
@@ -571,7 +571,7 @@ const SYMBOLS: &[char] = &['!', '#', '%', '&', '*', '+', '=', '?', '@', '~', '^'
 ///
 /// 每词两个音节；尾辅音只加在词末，避免「辅音 + 双字母起首」拼出
 /// `tratm` 这类读不出来的连缀。
-fn pronounceable_password(rng: &mut impl Rng) -> String {
+fn pronounceable_password(rng: &mut impl RngExt) -> String {
     let mut out = String::new();
     for word in 0..3 {
         match word {

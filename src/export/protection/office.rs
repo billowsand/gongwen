@@ -2,7 +2,7 @@
 use aes::Aes256;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::NoPadding};
+use cbc::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::NoPadding};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha512};
 use std::io::{Cursor, Read};
@@ -52,7 +52,7 @@ fn digest(parts: &[&[u8]]) -> [u8; 64] {
 
 fn decrypt_blocks(bytes: &mut [u8], key: &[u8; 32], iv: &[u8; 16]) -> Result<()> {
     cbc::Decryptor::<Aes256>::new(key.into(), iv.into())
-        .decrypt_padded_mut::<NoPadding>(bytes)
+        .decrypt_padded::<NoPadding>(bytes)
         .map_err(|_| anyhow::anyhow!("Office 密文块长度无效"))?;
     Ok(())
 }
