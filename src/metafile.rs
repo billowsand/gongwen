@@ -16,6 +16,7 @@
 
 use anyhow::{Result, anyhow, bail};
 use resvg::{tiny_skia, usvg};
+use std::sync::Arc;
 
 /// 输出 PNG 的长边像素数（目标值）。版心 156 mm 按 300 dpi 约 1843 像素，留些余量。
 const TARGET_LONG_SIDE: f32 = 2400.0;
@@ -61,16 +62,17 @@ pub(crate) fn to_svg(bytes: &[u8]) -> Result<String> {
 /// 把一份 EMF / WMF 转成 PNG。错误信息是短语，直接拼进「图片未导入」的原因里。
 pub(crate) fn to_png(bytes: &[u8]) -> Result<Vec<u8>> {
     let svg = to_svg(bytes)?;
+    let fonts = MetafileFonts::new(crate::mermaid::fonts());
+    let resolvers = usvg::Resolvers {
+        font: &fonts,
+        ..Default::default()
+    };
     let options = usvg::Options {
-        fontdb: crate::mermaid::fonts(),
         font_family: SONG.into(),
-        font_resolver: usvg::FontResolver {
-            select_font: Box::new(select_font),
-            select_fallback: usvg::FontResolver::default_fallback_selector(),
-        },
         ..usvg::Options::default()
     };
-    let tree = usvg::Tree::from_str(&svg, &options).map_err(|_| anyhow!("无法光栅化"))?;
+    let tree =
+        usvg::Tree::from_str(&svg, &options, &resolvers).map_err(|_| anyhow!("无法光栅化"))?;
     let size = tree.size();
     let long_side = size.width().max(size.height());
     if !(long_side.is_finite() && long_side > 0.0) {
@@ -131,19 +133,77 @@ fn bundled_family(families: &[usvg::FontFamily]) -> &'static str {
     SONG
 }
 
-fn select_font(
-    font: &usvg::Font,
-    fontdb: &mut std::sync::Arc<usvg::fontdb::Database>,
-) -> Option<usvg::fontdb::ID> {
-    let family = bundled_family(font.families());
-    fontdb.query(&usvg::fontdb::Query {
-        families: &[
-            usvg::fontdb::Family::Name(family),
-            usvg::fontdb::Family::Serif,
-        ],
-        weight: usvg::fontdb::Weight(font.weight()),
-        ..usvg::fontdb::Query::default()
-    })
+/// 图元文件里的字体名先按 bundled_family 归到随包字体，再交给 usvg 选字面。
+struct MetafileFonts {
+    db: Arc<usvg::fontdb::Database>,
+    ids: Vec<usvg::fontdb::ID>,
+}
+
+impl MetafileFonts {
+    fn new(db: Arc<usvg::fontdb::Database>) -> Self {
+        let ids = db.faces().map(|face| face.id).collect();
+        Self { db, ids }
+    }
+
+    fn key(&self, id: usvg::fontdb::ID) -> Option<usvg::FontKey> {
+        self.ids
+            .iter()
+            .position(|candidate| *candidate == id)
+            .map(|index| usvg::FontKey(index as u64))
+    }
+
+    fn id(&self, key: usvg::FontKey) -> Option<usvg::fontdb::ID> {
+        self.ids.get(usize::try_from(key.0).ok()?).copied()
+    }
+}
+
+impl usvg::FontResolver for MetafileFonts {
+    fn select_font(&self, font: &usvg::Font) -> Option<usvg::FontKey> {
+        let family = bundled_family(font.families());
+        let id = self.db.query(&usvg::fontdb::Query {
+            families: &[
+                usvg::fontdb::Family::Name(family),
+                usvg::fontdb::Family::Serif,
+            ],
+            weight: usvg::fontdb::Weight(font.weight()),
+            stretch: font.stretch().into(),
+            style: font.style().into(),
+        })?;
+        self.key(id)
+    }
+
+    fn select_fallback(
+        &self,
+        ch: char,
+        _font: &usvg::Font,
+        used: &[usvg::FontKey],
+    ) -> Option<usvg::FontKey> {
+        use skrifa::MetadataProvider;
+        for (index, id) in self.ids.iter().enumerate() {
+            let key = usvg::FontKey(index as u64);
+            if used.contains(&key) {
+                continue;
+            }
+            let supports = self
+                .db
+                .with_face_data(*id, |data, index| {
+                    skrifa::FontRef::from_index(data, index)
+                        .ok()
+                        .is_some_and(|font| font.charmap().map(ch).is_some())
+                })
+                .unwrap_or(false);
+            if supports {
+                return Some(key);
+            }
+        }
+        None
+    }
+
+    fn load(&self, key: usvg::FontKey) -> Option<usvg::FontData> {
+        let id = self.id(key)?;
+        self.db
+            .with_face_data(id, |data, index| usvg::FontData::new(data.to_vec(), index))
+    }
 }
 
 /// 裁掉四周的空白，留 [`MARGIN_PX`] 像素边距；整张都是白的返回 `None`。

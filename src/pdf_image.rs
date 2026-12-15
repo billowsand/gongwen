@@ -1,7 +1,7 @@
 //! Word 插图用的 PDF → PNG：进程内渲染，输入及中间图均不落盘。
 use anyhow::{Context, Result, ensure};
 use hayro::{
-    RenderCache, RenderSettings,
+    RenderCache,
     hayro_interpret::{InterpreterSettings, hayro_syntax::Pdf},
     vello_cpu::color::palette::css::WHITE,
 };
@@ -58,12 +58,11 @@ pub(crate) fn png_with_page(bytes: &[u8], page: u32) -> Result<(Vec<u8>, u32)> {
         page,
         &RenderCache::new(),
         &InterpreterSettings::default(),
-        &RenderSettings {
+        &hayro::RenderSettings::default(),
+        &hayro::PixmapSettings {
             x_scale: scale,
             y_scale: scale,
-            width: Some((width * scale).max(1.0) as u16),
             bg_color: WHITE,
-            ..Default::default()
         },
     );
     let image = image::RgbaImage::from_raw(

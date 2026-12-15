@@ -474,8 +474,8 @@ mod tests {
 
     /// 把 PDF 每页渲染成 `page-N.png`（宽 1240 像素，约 150dpi）。
     fn save_page_images(pdf: &[u8], dir: &Path) {
+        use hayro::RenderCache;
         use hayro::hayro_interpret::{InterpreterSettings, hayro_syntax::Pdf};
-        use hayro::{RenderCache, RenderSettings};
         // 先清掉上一次留下的页图，页数变少时不留过期的尾页。
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -490,11 +490,11 @@ mod tests {
                 page,
                 &RenderCache::new(),
                 &InterpreterSettings::default(),
-                &RenderSettings {
+                &hayro::RenderSettings::default(),
+                &hayro::PixmapSettings {
                     x_scale: scale,
                     y_scale: scale,
                     bg_color: hayro::vello_cpu::color::palette::css::WHITE,
-                    ..Default::default()
                 },
             );
             image::RgbaImage::from_raw(

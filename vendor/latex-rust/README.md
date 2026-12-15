@@ -1,11 +1,22 @@
 # LaTeX-Rust
 
+Part of the Accumath project family — developed in conjunction with [Accumath](https://www.accumath.net), the pure-Rust, correct-by-construction math engine. This crate is open source; Accumath itself is a separate product. Learn more at [www.accumath.net](https://www.accumath.net).
+
+> **3.0.0 is a breaking release.** MSRV is Rust 1.99, `ttf-parser` is gone
+> (RUSTSEC-2026-0192), `MathNode` and `ParseError` are `non_exhaustive`,
+> `Fraction` carries a `FracStyle`, prime runs are flat, and optional `egui`
+> is 0.36.2. Text mode has its own lexer (`MathNode::Text` holds a
+> `TextRun`; see [documents/TEXT_MODE_SPEC.md](documents/TEXT_MODE_SPEC.md)):
+> `\text{\{\ )}` and `\text{$x$}` round-trip, and `\\` or unknown commands
+> in text are typed errors. See [CHANGELOG.md](CHANGELOG.md) for each change and its
+> migration. 3.0.0 was published to crates.io on 2026-10-15; the current release is 3.0.3.
+
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE-MIT)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE-APACHE)
 
-Repository: <https://github.com/jscarr64/LaTeX-Rust>
+Repository: <https://github.com/jscarr64/latex-rust>
 
-Pure Rust LaTeX math renderer. No JavaScript. No webview. No runtime dependencies.
+Pure Rust LaTeX math renderer. No JavaScript. No webview. No JavaScript runtime.
 
 It parses LaTeX math into a typed AST, lays the AST out with a TeX-faithful box
 model whose dimensions are exact rationals (`Dim`; no hardware `f32`/`f64` in the
@@ -46,7 +57,7 @@ Inventory: [capabilities](documents/CAPABILITIES.md). Patches: [CONTRIBUTING.md]
 
 ```toml
 [dependencies]
-latex-rust = "2.0"
+latex-rust = "3.0"
 ```
 
 ```rust
@@ -64,7 +75,9 @@ assert!(svg.contains("<svg"));
 Layout math is exact rationals in this crate. It does not depend on a numeric
 library.
 
-MSRV is **1.76** (matches optional `egui` 0.28).
+MSRV is **1.99** (`rust-version = "1.99"`). `rust-toolchain.toml` pins that channel, with clippy and
+rustfmt. Optional `egui` and `epaint` are 0.36.2 and stay off unless the
+`egui` feature is on.
 
 ## Usage
 
@@ -80,13 +93,8 @@ let svg = latex_to_svg(r"e^{i\pi}+1=0", &font, &SvgOptions::new()).unwrap();
 ### PNG
 
 Enable with `features = ["png"]`. `tiny-skia` rasterizes the same `MathBox` tree
-as the SVG backend. SIMD is selected at runtime:
-
-- On x86_64 with AVX2 — tiny-skia runs at peak performance automatically
-- On Apple Silicon — tiny-skia uses the ARM NEON path, also fast
-- No user configuration needed
-- No compile flags required
-- Works correctly on every supported architecture
+as the SVG backend. `tiny-skia` picks its own CPU path; no configuration is
+needed.
 
 Without the feature, `latex_to_png` / `render_png` return `Err(Unsupported)`.
 
@@ -155,11 +163,48 @@ expression is on the order of the layout+SVG rows above after the face is loaded
 
 ## Fonts
 
-The crate embeds **STIX Two Math** 2.13 (SIL OFL 1.1) and loads metrics through
-`ttf-parser` using integer font units converted to `Dim`. Glyph outlines become
-SVG `<path>` elements (and PNG/egui meshes when those features are on).
+The crate embeds **STIX Two Math** 2.13 (SIL OFL 1.1). Horizontal metrics and
+outlines come from `skrifa` in integer font units converted to `Dim`. The
+OpenType MATH table is read in this crate. Glyph outlines become SVG `<path>`
+elements (and PNG/egui meshes when those features are on). The optional
+`egui` 0.36.2 feature uses `epaint` 0.36.2, which reads fonts with
+`skrifa`. `ttf-parser` is not in the tree.
+
+## Notes
+
+3.0.3 is the current version (3.0.0 was published 2026-10-15; 3.0.1 changed metadata only; 3.0.2 lets spacing commands such as `\,` and `\quad` count as content, so `\underline{\quad}` and spaced matrix cells render; 3.0.3 adds the `gathered` environment, array rule spacing, and ink-safe SVG metrics, with TeX-checked rule dimensions). Layout rules are the 2.1.x rules;
+some parse trees change (see CHANGELOG.md). Since 2.1.1, `TealBlue` uses the upstream dvipsnames CMYK value, and `data/dvipsnames.tsv` carries its LPPL
+notice. baselogic contributed the TeX and OpenType MATH layout work in pull
+request 13. His commits are in the history under his name. They cover delimiter
+sizing with a physical `\delimitershortfall`, fraction width without
+null-delimiter padding, radical variant slack, large-operator limits, `ssty`
+script alternates, `SpaceAfterScript`, row math italic correction, AMSMath
+column spacing, display-integral side scripts, and the exact-rational and egui
+index overflow checks.
+
+Three rules were corrected on top of that work. A wide hat or tilde uses the
+smallest MATH variant that covers the nucleus. AMSMath rows use LaTeX's 12 pt
+`\baselineskip`, plus `\jot` in `aligned`. A radical degree is placed by the
+bottom of its ink.
+
+## Credits
+
+The 68 dvips color names in `data/dvipsnames.tsv` come from `dvipsnam.def` in
+the LaTeX graphics bundle (`drivers.dtx`, `%<*dvipsnames>`). Copyright 1994
+David Carlisle and Sebastian Rahtz; 1995–1999 David Carlisle; 2000–2026 The
+LaTeX Project. Licensed under LPPL-1.3c or later. The table is a modified
+file: a tab-separated extract, rows sorted alphabetically by name, not the
+original `dvipsnam.def`. See `NOTICE`.
+
+STIX Two Math remains under the SIL Open Font License 1.1. See `NOTICE`.
+
+## Acknowledgments
+
+This crate was developed with help from AI assistants by SpaceXAI, Anthropic,
+OpenAI, Google, and Meta.
 
 ## License
 
-MIT OR Apache-2.0. STIX Two Math remains under the SIL Open Font License 1.1.
-See `NOTICE`.
+The Rust source is MIT OR Apache-2.0. STIX Two Math remains under the SIL Open
+Font License 1.1. The dvips color names in `data/dvipsnames.tsv` remain under
+LPPL-1.3c or later. See `NOTICE`.

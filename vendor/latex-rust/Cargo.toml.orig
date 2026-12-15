@@ -1,14 +1,14 @@
 [package]
 name = "latex-rust"
-version = "2.0.1"
+version = "3.0.3"
 edition = "2021"
-rust-version = "1.76"
+rust-version = "1.99"
 authors = ["Jeffrey S Carr <jscarr1964@gmail.com>"]
 license = "MIT OR Apache-2.0"
 description = "Pure-Rust LaTeX math renderer. Parse to AST, TeX-faithful layout on exact rationals, emit SVG, PNG, or egui shapes. No JavaScript, no webview, no runtime."
 readme = "README.md"
-repository = "https://github.com/jscarr64/LaTeX-Rust"
-homepage = "https://github.com/jscarr64/LaTeX-Rust"
+repository = "https://github.com/jscarr64/latex-rust"
+homepage = "https://github.com/jscarr64/latex-rust"
 documentation = "https://docs.rs/latex-rust"
 keywords = ["latex", "math", "rendering", "svg", "rust"]
 categories = ["rendering", "science", "mathematics"]
@@ -27,6 +27,7 @@ include = [
     "NOTICE",
     "documents/CAPABILITIES.md",
     "documents/SYMBOLS.md",
+    "documents/TEXT_MODE_SPEC.md",
 ]
 
 [lib]
@@ -38,13 +39,24 @@ default = ["std"]
 std = []
 # PNG raster backend (`src/render/png`).
 png = ["dep:tiny-skia"]
-# egui Shape backend (`src/render/egui`).
-egui = ["dep:egui"]
+# egui Shape backend (`src/render/egui`). Off by default.
+# epaint is pinned to the same release so the feature resolves one epaint.
+egui = ["dep:egui", "dep:epaint"]
+
+[dev-dependencies]
+proptest = "=1.5.0"
+# rusty-fork (via proptest 1.5) pulls the newest tempfile. 3.27 needs
+# getrandom 0.4, whose manifest requires Cargo edition2024. 1.83 cannot
+# read that manifest. 3.14 stays on getrandom 0.2.
+tempfile = "=3.14.0"
 
 [dependencies]
-ttf-parser = "0.25"
+# Outlines come from skrifa 0.39. MATH is parsed in src/font/math.rs.
+# Do not enable the `libm` feature. epaint 0.36 brings its own skrifa.
+skrifa = "=0.39.0"
 tiny-skia = { version = "0.11", optional = true }
-egui = { version = "0.28", optional = true }
+egui = { version = "=0.36.2", optional = true }
+epaint = { version = "=0.36.2", optional = true }
 
 [[bench]]
 name = "layout"

@@ -12,7 +12,7 @@
 
 use eframe::egui;
 use hayro::{
-    RenderCache, RenderSettings,
+    RenderCache,
     hayro_interpret::{InterpreterSettings, hayro_syntax::Pdf},
     vello_cpu::color::palette::css::WHITE,
 };
@@ -137,12 +137,11 @@ fn rasterize(bytes: &[u8], page_no: u32) -> Result<egui::ColorImage, String> {
         page,
         &RenderCache::new(),
         &InterpreterSettings::default(),
-        &RenderSettings {
+        &hayro::RenderSettings::default(),
+        &hayro::PixmapSettings {
             x_scale: scale,
             y_scale: scale,
-            width: Some(width.max(1.0) as u16),
             bg_color: WHITE,
-            ..Default::default()
         },
     );
     Ok(egui::ColorImage::from_rgba_premultiplied(

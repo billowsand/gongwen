@@ -11,6 +11,9 @@ use std::sync::OnceLock;
 use crate::dim::Dim;
 use crate::error::Error;
 
+// dvips names from drivers.dtx (`%<*dvipsnames>` / dvipsnam.def), LPPL-1.3c
+// or later. Lines in the table that start with `#` are the modification
+// notice. See NOTICE.
 const DVIPS: &str = include_str!("../data/dvipsnames.tsv");
 
 /// 8-bit sRGB color. Values are integers; conversion from unit intervals uses `Dim`.
@@ -111,6 +114,14 @@ impl ColorTable {
         builtin().clone()
     }
 
+    /// A table with no names, as a cheap placeholder while the real table is
+    /// moved elsewhere.
+    pub(crate) fn empty() -> Self {
+        Self {
+            named: BTreeMap::new(),
+        }
+    }
+
     /// Number of registered names.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -148,7 +159,10 @@ fn dvipsnames() -> &'static [(String, Color)] {
 
 fn load_dvips() -> Vec<(String, Color)> {
     let mut out = Vec::new();
-    let mut lines = DVIPS.lines();
+    let mut lines = DVIPS.lines().filter(|line| {
+        let trimmed = line.trim();
+        !trimmed.is_empty() && !trimmed.starts_with('#')
+    });
     let header = lines.next().expect("dvipsnames header");
     assert_eq!(header, "name\tc\tm\ty\tk", "dvipsnames.tsv schema");
     for line in lines {

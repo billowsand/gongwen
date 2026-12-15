@@ -1493,12 +1493,11 @@ mod consistency_tests {
                 page,
                 &cache,
                 &hayro::hayro_interpret::InterpreterSettings::default(),
-                &hayro::RenderSettings {
+                &hayro::RenderSettings::default(),
+                &hayro::PixmapSettings {
                     x_scale: scale,
                     y_scale: scale,
-                    width: Some(width),
                     bg_color: hayro::vello_cpu::color::palette::css::WHITE,
-                    ..Default::default()
                 },
             );
             let (w, h) = (usize::from(pixmap.width()), usize::from(pixmap.height()));

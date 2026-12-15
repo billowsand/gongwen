@@ -10,11 +10,14 @@
 use eframe::egui;
 use hayro::{
     hayro_interpret::{
-        BlendMode, ClipPath, Context, Device, GlyphDrawMode, Image, InterpreterCache,
-        InterpreterSettings, Paint, PathDrawMode, SoftMask, TransformExt, font::Glyph,
-        hayro_cmap::BfString, hayro_syntax::page::Page, interpret_page,
+        BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
+        InterpreterCache, InterpreterSettings, SoftMask, TransformExt,
+        font::{Glyph, GlyphRun},
+        hayro_cmap::BfString,
+        hayro_syntax::page::Page,
+        interpret_page,
     },
-    vello_cpu::kurbo::{Affine, BezPath, Rect, Shape},
+    vello_cpu::kurbo::{BezPath, Rect, Shape},
 };
 
 /// 文字命中框的竖向范围（字形单位，按 1000 的 em 计）：下探到降部、上到升部。
@@ -190,51 +193,57 @@ struct GlyphCollector {
 }
 
 impl<'a> Device<'a> for GlyphCollector {
-    fn set_soft_mask(&mut self, _: Option<SoftMask<'a>>) {}
-    fn set_blend_mode(&mut self, _: BlendMode) {}
-    fn draw_path(&mut self, _: &BezPath, _: Affine, _: &Paint<'a>, _: &PathDrawMode) {}
+    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
     fn push_clip_path(&mut self, _: &ClipPath) {}
-    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
-    fn draw_glyph(
+    fn push_transparency_group(
         &mut self,
-        glyph: &Glyph<'a>,
-        transform: Affine,
-        glyph_transform: Affine,
-        _: &Paint<'a>,
-        // 不可见文字（扫描件 OCR 叠的文字层）同样要收，阅读器在那里也能选字。
-        _: &GlyphDrawMode,
+        _: f32,
+        _: Option<SoftMask<'a>>,
+        _: BlendMode,
+        _: bool,
+        _: bool,
     ) {
-        let text = match glyph.as_unicode() {
-            Some(BfString::Char(ch)) => ch.to_string(),
-            Some(BfString::String(text)) => text,
-            None => String::new(),
-        };
-        if !text.is_empty() && text.chars().all(char::is_whitespace) {
-            self.pending_space = true;
-            return;
-        }
-        // Type3 字形是一段绘图指令，没有现成的轮廓，公文导出也用不到，跳过。
-        let Glyph::Outline(outline) = glyph else {
-            return;
-        };
-        // 横向取轮廓的实际范围；空字形没有范围，直接略过。
-        let bounds = outline.outline().bounding_box();
-        if !bounds.is_finite() || bounds.width() <= 0.0 {
-            return;
-        }
-        let em = Rect::new(bounds.x0, TEXT_DESCENT, bounds.x1, TEXT_ASCENT);
-        let rect = (transform * glyph_transform).transform_rect_bbox(em);
-        if !rect.is_finite() || rect.area() <= 0.0 {
-            return;
-        }
-        self.glyphs.push(RawGlyph {
-            rect,
-            text,
-            space_before: std::mem::take(&mut self.pending_space),
-        });
     }
-    fn draw_image(&mut self, _: Image<'a, '_>, _: Affine) {}
-    fn pop_clip_path(&mut self) {}
+    fn draw_glyph_run(
+        &mut self,
+        glyph_run: &GlyphRun<'_, 'a>,
+        props: DrawProps<'a>,
+        // 不可见文字（扫描件 OCR 叠的文字层）同样要收，阅读器在那里也能选字。
+        _: &DrawMode,
+    ) {
+        for glyph in glyph_run.glyphs() {
+            let text = match glyph.as_unicode() {
+                Some(BfString::Char(ch)) => ch.to_string(),
+                Some(BfString::String(text)) => text,
+                None => String::new(),
+            };
+            if !text.is_empty() && text.chars().all(char::is_whitespace) {
+                self.pending_space = true;
+                continue;
+            }
+            // Type3 字形是一段绘图指令，没有现成的轮廓，公文导出也用不到，跳过。
+            let Glyph::Outline(outline) = &**glyph else {
+                continue;
+            };
+            // 横向取轮廓的实际范围；空字形没有范围，直接略过。
+            let bounds = outline.outline().bounding_box();
+            if !bounds.is_finite() || bounds.width() <= 0.0 {
+                continue;
+            }
+            let em = Rect::new(bounds.x0, TEXT_DESCENT, bounds.x1, TEXT_ASCENT);
+            let rect = (props.transform * glyph.transform()).transform_rect_bbox(em);
+            if !rect.is_finite() || rect.area() <= 0.0 {
+                continue;
+            }
+            self.glyphs.push(RawGlyph {
+                rect,
+                text,
+                space_before: std::mem::take(&mut self.pending_space),
+            });
+        }
+    }
+    fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+    fn pop_clip(&mut self) {}
     fn pop_transparency_group(&mut self) {}
 }
 

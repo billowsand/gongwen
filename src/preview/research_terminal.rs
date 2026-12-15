@@ -556,7 +556,12 @@ fn hatched_number(ctx: &egui::Context, number: &str) -> Option<(egui::TextureHan
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}"><defs><pattern id="h" width="70" height="70" patternUnits="userSpaceOnUse"><path d="M0,70 L70,0" fill="none" stroke="{rgb}" stroke-width="3"/></pattern></defs><g transform="translate(6,{}) scale(1,-1)" fill="url(#h)" stroke="{rgb}" stroke-width="5">{paths}</g></svg>"##,
         top + 6.0
     );
-    let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &Default::default()).ok()?;
+    let tree = resvg::usvg::Tree::from_data(
+        svg.as_bytes(),
+        &Default::default(),
+        &resvg::usvg::Resolvers::default(),
+    )
+    .ok()?;
     let scale = 500.0 / height;
     let mut pixmap = resvg::tiny_skia::Pixmap::new((width * scale).ceil() as u32, 500)?;
     resvg::render(

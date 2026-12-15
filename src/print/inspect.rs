@@ -5,7 +5,7 @@
 //! 提醒，读不出来就当不知道，绝不拦住打印。
 
 use hayro::{
-    RenderCache, RenderSettings,
+    RenderCache,
     hayro_interpret::{InterpreterSettings, hayro_syntax::Pdf},
     hayro_syntax::page::{Page, Rotation},
     vello_cpu::color::palette::css::WHITE,
@@ -60,21 +60,17 @@ pub(crate) fn inspect_pdf(path: &Path) -> Option<PdfFacts> {
 /// 第 1 页按 [`INSPECT_DPI`] 光栅化，数「明显的红色」像素。底色是白纸，
 /// hayro 给的是不透明 RGBA，红绿蓝三个字节可直接比。
 fn has_red_header(page: &Page<'_>) -> bool {
-    let (display_w, _) = page.render_dimensions();
     let scale = INSPECT_DPI / 72.0;
-    // 夹在 u16 里：hayro 的渲染宽度是 u16，极端尺寸的页面也不该 panic。
-    let width = (display_w * scale).round().clamp(1.0, f32::from(u16::MAX)) as u16;
     let cache = RenderCache::new();
     let pixmap = hayro::render(
         page,
         &cache,
         &InterpreterSettings::default(),
-        &RenderSettings {
+        &hayro::RenderSettings::default(),
+        &hayro::PixmapSettings {
             x_scale: scale,
             y_scale: scale,
-            width: Some(width),
             bg_color: WHITE,
-            ..Default::default()
         },
     );
     pixmap

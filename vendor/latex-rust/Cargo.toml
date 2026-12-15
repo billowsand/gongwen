@@ -11,9 +11,9 @@
 
 [package]
 edition = "2021"
-rust-version = "1.76"
+rust-version = "1.99"
 name = "latex-rust"
-version = "2.0.1"
+version = "3.0.3"
 authors = ["Jeffrey S Carr <jscarr1964@gmail.com>"]
 build = false
 include = [
@@ -31,6 +31,7 @@ include = [
     "NOTICE",
     "documents/CAPABILITIES.md",
     "documents/SYMBOLS.md",
+    "documents/TEXT_MODE_SPEC.md",
 ]
 autolib = false
 autobins = false
@@ -38,7 +39,7 @@ autoexamples = false
 autotests = false
 autobenches = false
 description = "Pure-Rust LaTeX math renderer. Parse to AST, TeX-faithful layout on exact rationals, emit SVG, PNG, or egui shapes. No JavaScript, no webview, no runtime."
-homepage = "https://github.com/jscarr64/LaTeX-Rust"
+homepage = "https://github.com/jscarr64/latex-rust"
 documentation = "https://docs.rs/latex-rust"
 readme = "README.md"
 keywords = [
@@ -54,7 +55,7 @@ categories = [
     "mathematics",
 ]
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/jscarr64/LaTeX-Rust"
+repository = "https://github.com/jscarr64/latex-rust"
 
 [package.metadata.docs.rs]
 all-features = true
@@ -65,7 +66,10 @@ rustdoc-args = [
 
 [features]
 default = ["std"]
-egui = ["dep:egui"]
+egui = [
+    "dep:egui",
+    "dep:epaint",
+]
 png = ["dep:tiny-skia"]
 std = []
 
@@ -78,8 +82,68 @@ name = "accent_golds"
 path = "tests/accent_golds.rs"
 
 [[test]]
+name = "accent_nucleus_width"
+path = "tests/accent_nucleus_width.rs"
+
+[[test]]
+name = "accumath_golds"
+path = "tests/accumath_golds.rs"
+
+[[test]]
+name = "amsmath_grid"
+path = "tests/amsmath_grid.rs"
+
+[[test]]
+name = "amsmath_substack"
+path = "tests/amsmath_substack.rs"
+
+[[test]]
+name = "array_rules"
+path = "tests/array_rules.rs"
+
+[[test]]
+name = "binding"
+path = "tests/binding.rs"
+
+[[test]]
+name = "canonical_print_props"
+path = "tests/canonical_print_props.rs"
+
+[[test]]
+name = "control_space"
+path = "tests/control_space.rs"
+
+[[test]]
+name = "deep_walk"
+path = "tests/deep_walk.rs"
+
+[[test]]
+name = "delimiter_sizing"
+path = "tests/delimiter_sizing.rs"
+
+[[test]]
+name = "depth_abort"
+path = "tests/depth_abort.rs"
+
+[[test]]
+name = "depth_economy"
+path = "tests/depth_economy.rs"
+
+[[test]]
 name = "depth_limit"
 path = "tests/depth_limit.rs"
+
+[[test]]
+name = "dim_compare"
+path = "tests/dim_compare.rs"
+
+[[test]]
+name = "dim_roundtrip"
+path = "tests/dim_roundtrip.rs"
+
+[[test]]
+name = "dvipsnames_upstream"
+path = "tests/dvipsnames_upstream.rs"
 
 [[test]]
 name = "egui_golds"
@@ -94,12 +158,64 @@ name = "env_golds"
 path = "tests/env_golds.rs"
 
 [[test]]
+name = "equivalence"
+path = "tests/equivalence.rs"
+
+[[test]]
+name = "frac_style"
+path = "tests/frac_style.rs"
+
+[[test]]
+name = "fraction_null_delimiter"
+path = "tests/fraction_null_delimiter.rs"
+
+[[test]]
+name = "fuzz_roundtrip"
+path = "tests/fuzz_roundtrip.rs"
+
+[[test]]
+name = "gathered"
+path = "tests/gathered.rs"
+
+[[test]]
+name = "genfrac_delims"
+path = "tests/genfrac_delims.rs"
+
+[[test]]
 name = "golds"
 path = "tests/golds.rs"
 
 [[test]]
+name = "integral_scripts"
+path = "tests/integral_scripts.rs"
+
+[[test]]
+name = "large_operator_limits"
+path = "tests/large_operator_limits.rs"
+
+[[test]]
 name = "layout_golds"
 path = "tests/layout_golds.rs"
+
+[[test]]
+name = "lexicon_golds"
+path = "tests/lexicon_golds.rs"
+
+[[test]]
+name = "malformed_more"
+path = "tests/malformed_more.rs"
+
+[[test]]
+name = "nested_accent_geometry"
+path = "tests/nested_accent_geometry.rs"
+
+[[test]]
+name = "operators"
+path = "tests/operators.rs"
+
+[[test]]
+name = "over_boundary"
+path = "tests/over_boundary.rs"
 
 [[test]]
 name = "parse_golds"
@@ -110,16 +226,96 @@ name = "png_golds"
 path = "tests/png_golds.rs"
 
 [[test]]
+name = "preprocess_time"
+path = "tests/preprocess_time.rs"
+
+[[test]]
+name = "prime_depth_props"
+path = "tests/prime_depth_props.rs"
+
+[[test]]
+name = "prime_runs"
+path = "tests/prime_runs.rs"
+
+[[test]]
+name = "printer_grouping"
+path = "tests/printer_grouping.rs"
+
+[[test]]
+name = "radical_geometry"
+path = "tests/radical_geometry.rs"
+
+[[test]]
+name = "radical_variant"
+path = "tests/radical_variant.rs"
+
+[[test]]
+name = "relations"
+path = "tests/relations.rs"
+
+[[test]]
+name = "roundtrip"
+path = "tests/roundtrip.rs"
+
+[[test]]
+name = "row_break"
+path = "tests/row_break.rs"
+
+[[test]]
+name = "row_math_italic"
+path = "tests/row_math_italic.rs"
+
+[[test]]
+name = "rustsec_ttf_parser"
+path = "tests/rustsec_ttf_parser.rs"
+
+[[test]]
+name = "script_placement"
+path = "tests/script_placement.rs"
+
+[[test]]
 name = "script_scale"
 path = "tests/script_scale.rs"
+
+[[test]]
+name = "script_space_after"
+path = "tests/script_space_after.rs"
+
+[[test]]
+name = "script_style_alternates"
+path = "tests/script_style_alternates.rs"
+
+[[test]]
+name = "space_content"
+path = "tests/space_content.rs"
 
 [[test]]
 name = "svg_golds"
 path = "tests/svg_golds.rs"
 
 [[test]]
+name = "svg_metrics"
+path = "tests/svg_metrics.rs"
+
+[[test]]
 name = "symbol_golds"
 path = "tests/symbol_golds.rs"
+
+[[test]]
+name = "text_mode"
+path = "tests/text_mode.rs"
+
+[[test]]
+name = "text_mode_props"
+path = "tests/text_mode_props.rs"
+
+[[test]]
+name = "unicode_atoms"
+path = "tests/unicode_atoms.rs"
+
+[[test]]
+name = "wide_accent_math"
+path = "tests/wide_accent_math.rs"
 
 [[bench]]
 name = "layout"
@@ -128,12 +324,22 @@ harness = false
 required-features = []
 
 [dependencies.egui]
-version = "0.28"
+version = "=0.36.2"
 optional = true
+
+[dependencies.epaint]
+version = "=0.36.2"
+optional = true
+
+[dependencies.skrifa]
+version = "=0.39.0"
 
 [dependencies.tiny-skia]
 version = "0.11"
 optional = true
 
-[dependencies.ttf-parser]
-version = "0.25"
+[dev-dependencies.proptest]
+version = "=1.5.0"
+
+[dev-dependencies.tempfile]
+version = "=3.14.0"

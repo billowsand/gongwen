@@ -401,7 +401,7 @@ fn base_input() -> DraftInput {
 
 fn render_pages(bytes: Vec<u8>, dir: &Path) {
     use hayro::{
-        RenderCache, RenderSettings,
+        RenderCache,
         hayro_interpret::{InterpreterSettings, hayro_syntax::Pdf},
     };
     let pdf = Pdf::new(bytes).unwrap();
@@ -412,10 +412,10 @@ fn render_pages(bytes: Vec<u8>, dir: &Path) {
             page,
             &cache,
             &InterpreterSettings::default(),
-            &RenderSettings {
+            &hayro::RenderSettings::default(),
+            &hayro::PixmapSettings {
                 x_scale: scale,
                 y_scale: scale,
-                width: Some(1000),
                 ..Default::default()
             },
         );

@@ -14,11 +14,11 @@ use crate::models::DiagramTheme;
 use crate::storage::MERMAID_CACHE_DIR;
 use anyhow::{Context, Result, anyhow, bail};
 use mdx::figure_size;
-use merman::render::{
-    HeadlessRenderer, HostThemeOutput, HostThemeProfile, HostThemeRoles, TextMeasurer,
-    VendoredFontMetricsTextMeasurer,
+use merman::svg::{
+    CssOverridePolicy, RootBackgroundPostprocessor, ScopedCssPostprocessor, SvgPipeline,
 };
-use merman_render::text::{TextMetrics, TextStyle, WrapMode};
+use merman::{MermaidConfig, Renderer};
+use merman_render::text::TextStyle;
 use resvg::{tiny_skia, usvg};
 use sha2::{Digest, Sha256};
 use skrifa::MetadataProvider;
@@ -35,7 +35,7 @@ const MAX_WARNING_BYTES: u64 = 64 * 1024;
 /// 「一图一文件」的自然上限，超过就按新近程度裁掉旧条目，下次用到再重渲染。
 const MAX_CACHE_ENTRIES: usize = 512;
 /// 配色、字体、画布算法或引擎版本变了都要改这里，旧缓存随之失效。
-const STYLE_VERSION: &str = "gongwen-mermaid-v10/merman-0.7";
+const STYLE_VERSION: &str = "gongwen-mermaid-v11/merman-0.12";
 
 /// 排版用的字号（px）。按 18px 测量中文，再换算到纸面字号；
 /// 原生时间线和饼图的固定几何留白也随之收紧，文字不缩小。
@@ -227,156 +227,85 @@ pub(crate) fn is_close(line: &str) -> bool {
 /// 按随包字体的真实字宽量文字。merman 自带的量法照浏览器常见西文字体的字宽表估，
 /// 对仿宋、方正黑体估得不准：框小了字会撑出菱形，框大了又空。宽度改用画图时
 /// 同一支字体的字宽，行高、折行仍交给 merman。
-struct FontMeasurer {
-    inner: VendoredFontMetricsTextMeasurer,
+fn measure_width(text: &str, style: &TextStyle) -> f64 {
+    let fonts = fonts();
+    let names: Vec<&str> = style
+        .font_family
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(|name| name.trim().trim_matches(['"', '\'']))
+        .filter(|name| !name.is_empty())
+        .collect();
+    let families: Vec<usvg::fontdb::Family> = names
+        .iter()
+        .map(|name| match *name {
+            "serif" => usvg::fontdb::Family::Serif,
+            "sans-serif" => usvg::fontdb::Family::SansSerif,
+            name => usvg::fontdb::Family::Name(name),
+        })
+        .chain([usvg::fontdb::Family::Serif])
+        .collect();
+    let face = fonts.query(&usvg::fontdb::Query {
+        families: &families,
+        ..usvg::fontdb::Query::default()
+    });
+    // 缺字按全角一个字、半角半个字估，与浏览器退回后备字体时相差不大。
+    let fallback = |ch: char| if ch.is_ascii() { 0.5 } else { 1.0 };
+    let ems = |line: &str| -> f64 {
+        face.and_then(|id| {
+            fonts.with_face_data(id, |data, index| {
+                let font = skrifa::FontRef::from_index(data, index).ok()?;
+                let metrics = font.metrics(
+                    skrifa::instance::Size::unscaled(),
+                    skrifa::instance::LocationRef::default(),
+                );
+                let unit = f64::from(metrics.units_per_em);
+                let glyph_metrics = font.glyph_metrics(
+                    skrifa::instance::Size::unscaled(),
+                    skrifa::instance::LocationRef::default(),
+                );
+                Some(
+                    line.chars()
+                        .map(|ch| {
+                            font.charmap()
+                                .map(ch)
+                                .and_then(|glyph| glyph_metrics.advance_width(glyph))
+                                .map_or(fallback(ch), |advance| f64::from(advance) / unit)
+                        })
+                        .sum::<f64>(),
+                )
+            })?
+        })
+        .unwrap_or_else(|| line.chars().map(fallback).sum())
+    };
+    text.lines().map(ems).fold(0.0, f64::max) * style.font_size
 }
 
-impl FontMeasurer {
-    fn width(&self, text: &str, style: &TextStyle) -> f64 {
-        let fonts = fonts();
-        let names: Vec<&str> = style
-            .font_family
-            .as_deref()
-            .unwrap_or("")
-            .split(',')
-            .map(|name| name.trim().trim_matches(['"', '\'']))
-            .filter(|name| !name.is_empty())
-            .collect();
-        let families: Vec<usvg::fontdb::Family> = names
-            .iter()
-            .map(|name| match *name {
-                "serif" => usvg::fontdb::Family::Serif,
-                "sans-serif" => usvg::fontdb::Family::SansSerif,
-                name => usvg::fontdb::Family::Name(name),
-            })
-            .chain([usvg::fontdb::Family::Serif])
-            .collect();
-        let face = fonts.query(&usvg::fontdb::Query {
-            families: &families,
-            ..usvg::fontdb::Query::default()
-        });
-        // 缺字按全角一个字、半角半个字估，与浏览器退回后备字体时相差不大。
-        let fallback = |ch: char| if ch.is_ascii() { 0.5 } else { 1.0 };
-        let ems = |line: &str| -> f64 {
-            face.and_then(|id| {
-                fonts.with_face_data(id, |data, index| {
-                    let font = skrifa::FontRef::from_index(data, index).ok()?;
-                    let metrics = font.metrics(
-                        skrifa::instance::Size::unscaled(),
-                        skrifa::instance::LocationRef::default(),
-                    );
-                    let unit = f64::from(metrics.units_per_em);
-                    let glyph_metrics = font.glyph_metrics(
-                        skrifa::instance::Size::unscaled(),
-                        skrifa::instance::LocationRef::default(),
-                    );
-                    Some(
-                        line.chars()
-                            .map(|ch| {
-                                font.charmap()
-                                    .map(ch)
-                                    .and_then(|glyph| glyph_metrics.advance_width(glyph))
-                                    .map_or(fallback(ch), |advance| f64::from(advance) / unit)
-                            })
-                            .sum::<f64>(),
-                    )
-                })?
-            })
-            .unwrap_or_else(|| line.chars().map(fallback).sum())
-        };
-        text.lines().map(ems).fold(0.0, f64::max) * style.font_size
-    }
-}
-
-impl TextMeasurer for FontMeasurer {
-    fn measure(&self, text: &str, style: &TextStyle) -> TextMetrics {
-        TextMetrics {
-            width: self.width(text, style),
-            ..self.inner.measure(text, style)
-        }
-    }
-
-    fn measure_svg_text_computed_length_px(&self, text: &str, style: &TextStyle) -> f64 {
-        self.width(text, style)
-    }
-
-    fn measure_svg_text_bbox_x(&self, text: &str, style: &TextStyle) -> (f64, f64) {
-        let half = self.width(text, style) / 2.0;
-        (half, half)
-    }
-
-    fn measure_svg_text_bbox_x_with_ascii_overhang(
-        &self,
-        text: &str,
-        style: &TextStyle,
-    ) -> (f64, f64) {
-        self.measure_svg_text_bbox_x(text, style)
-    }
-
-    fn measure_svg_title_bbox_x(&self, text: &str, style: &TextStyle) -> (f64, f64) {
-        self.measure_svg_text_bbox_x(text, style)
-    }
-
-    fn measure_svg_simple_text_bbox_width_px(&self, text: &str, style: &TextStyle) -> f64 {
-        self.width(text, style)
-    }
-
-    fn measure_svg_raw_text_bbox_width_px(&self, text: &str, style: &TextStyle) -> f64 {
-        self.width(text, style)
-    }
-
-    fn measure_svg_simple_text_bbox_width_for_wrap_px(&self, text: &str, style: &TextStyle) -> f64 {
-        self.width(text, style)
-    }
-
-    fn measure_svg_simple_text_bbox_height_px(&self, text: &str, style: &TextStyle) -> f64 {
-        self.inner
-            .measure_svg_simple_text_bbox_height_px(text, style)
-    }
-
-    fn measure_wrapped(
-        &self,
-        text: &str,
-        style: &TextStyle,
-        max_width: Option<f64>,
-        wrap_mode: WrapMode,
-    ) -> TextMetrics {
-        let metrics = self
-            .inner
-            .measure_wrapped(text, style, max_width, wrap_mode);
-        // merman 折了行时各行的宽度量不回来，按限宽封顶。
-        let width = self.width(text, style);
-        TextMetrics {
-            width: max_width.map_or(width, |limit| width.min(limit)),
-            ..metrics
-        }
-    }
-
-    fn measure_wrapped_with_raw_width(
-        &self,
-        text: &str,
-        style: &TextStyle,
-        max_width: Option<f64>,
-        wrap_mode: WrapMode,
-    ) -> (TextMetrics, Option<f64>) {
-        (
-            self.measure_wrapped(text, style, max_width, wrap_mode),
-            Some(self.width(text, style)),
-        )
-    }
-
-    fn measure_wrapped_raw(
-        &self,
-        text: &str,
-        style: &TextStyle,
-        max_width: Option<f64>,
-        wrap_mode: WrapMode,
-    ) -> TextMetrics {
-        self.measure_wrapped(text, style, max_width, wrap_mode)
+fn readable_text_color(hex: &str) -> &'static str {
+    let Some(hex) = hex.strip_prefix('#') else {
+        return "#111111";
+    };
+    let channel = |range: std::ops::Range<usize>| {
+        hex.get(range)
+            .and_then(|part| u8::from_str_radix(part, 16).ok())
+    };
+    let Some((red, green, blue)) = channel(0..2)
+        .zip(channel(2..4))
+        .zip(channel(4..6))
+        .map(|((red, green), blue)| (red, green, blue))
+    else {
+        return "#111111";
+    };
+    let luminance = 0.299 * f64::from(red) + 0.587 * f64::from(green) + 0.114 * f64::from(blue);
+    if luminance > 150.0 {
+        "#111111"
+    } else {
+        "#FFFFFF"
     }
 }
 
-fn renderer(style: Style, theme: DiagramTheme) -> HeadlessRenderer {
+fn renderer(style: Style, theme: DiagramTheme) -> Renderer {
     let palette = palette(theme, style);
     // 线宽按落到纸面上的 pt 定，换算回排版时的 px。
     let scale = style.font_pt() / LAYOUT_FONT_PX;
@@ -406,125 +335,233 @@ fn renderer(style: Style, theme: DiagramTheme) -> HeadlessRenderer {
     // 甘特的「今天」竖线随渲染日期漂移，纸面上没有意义，缓存也会过期，一律不画。
     let css = format!(
         ".node rect,.node circle,.node ellipse,.node polygon,.node path\
-         {{fill:{fill};stroke:{stroke};stroke-width:{node:.2}px;}}\
-         .node polygon{{fill:{decision};}}\
-         .flowchart-link,.edgePath .path{{stroke:{line_color};stroke-width:{line:.2}px;}}\
-         .marker,.marker.cross{{fill:{line_color};stroke:{line_color};}}\
-         .arrowheadPath{{fill:{line_color};}}\
-         marker path{{fill:{line_color};}}\
-         .edgeLabel rect{{opacity:1;fill:#FFFFFF;}}\
-         .cluster rect{{fill:{cluster_fill};stroke:{cluster_stroke};\
-         stroke-width:{line:.2}px;stroke-dasharray:6 3;}}\
-         text{{fill:{text};font-family:{family};font-size:{LAYOUT_FONT_PX}px!important;}}\
-         .cluster-label text,.cluster text{{fill:{stroke};}}\
-         .pieTitleText,.titleText,&>text{{font-size:{title_px}px!important;font-weight:normal;fill:{text};}}\
-         .actor,.note,.labelBox,.activation0,.activation1,.activation2\
-         {{stroke-width:{node:.2}px;}}\
-         .actor-line,.messageLine0,.messageLine1{{stroke-width:{line:.2}px;}}\
-         .loopLine{{stroke:{cluster_stroke};stroke-width:{line:.2}px;stroke-dasharray:6 3;}}\
-         .task{{stroke-width:{node:.2}px;}}\
-         .today{{display:none;}}\
-         .grid .tick line{{stroke:{cluster_stroke};stroke-width:{half:.2}px;opacity:1;}}\
-         .grid .tick text{{fill:{text};font-size:{tick_px}px!important;}}\
-         .timeline-node .node-bkg{{fill:{decision};stroke:{stroke};stroke-width:{node:.2}px;}}\
-         .taskWrapper .timeline-node .node-bkg{{fill:{fill};}}\
-         .eventWrapper .timeline-node .node-bkg{{fill:#FFFFFF;}}\
-         .timeline-node line{{stroke:none;}}\
-         .timeline-node text{{fill:{text};}}\
-         .lineWrapper line{{stroke:{line_color};stroke-width:{line:.2}px;}}",
+         {{fill:{fill};stroke:{stroke};stroke-width:{node:.2}px;}}\n         .node polygon{{fill:{decision};}}\n         .flowchart-link,.edgePath .path{{stroke:{line_color};stroke-width:{line:.2}px;}}\n         .marker,.marker.cross{{fill:{line_color};stroke:{line_color};}}\n         .arrowheadPath{{fill:{line_color};}}\n         marker path{{fill:{line_color};}}\n         .edgeLabel rect{{opacity:1;fill:#FFFFFF;}}\n         .cluster rect{{fill:{cluster_fill};stroke:{cluster_stroke};\
+         stroke-width:{line:.2}px;stroke-dasharray:6 3;}}\n         text{{fill:{text};font-family:{family};font-size:{LAYOUT_FONT_PX}px!important;}}\n         .cluster-label text,.cluster text{{fill:{stroke};}}\n         .pieTitleText,.titleText,&>text{{font-size:{title_px}px!important;font-weight:normal;fill:{text};}}\n         .actor,.note,.labelBox,.activation0,.activation1,.activation2\
+         {{stroke-width:{node:.2}px;}}\n         .actor-line,.messageLine0,.messageLine1{{stroke-width:{line:.2}px;}}\n         .loopLine{{stroke:{cluster_stroke};stroke-width:{line:.2}px;stroke-dasharray:6 3;}}\n         .task{{stroke-width:{node:.2}px;}}\n         .today{{display:none;}}\n         .grid .tick line{{stroke:{cluster_stroke};stroke-width:{half:.2}px;opacity:1;}}\n         .grid .tick text{{fill:{text};font-size:{tick_px}px!important;}}\n         .timeline-node .node-bkg{{fill:{decision};stroke:{stroke};stroke-width:{node:.2}px;}}\n         .taskWrapper .timeline-node .node-bkg{{fill:{fill};}}\n         .eventWrapper .timeline-node .node-bkg{{fill:#FFFFFF;}}\n         .timeline-node line{{stroke:none;}}\n         .timeline-node text{{fill:{text};}}\n         .lineWrapper line{{stroke:{line_color};stroke-width:{line:.2}px;}}",
         half = line / 2.0,
         family = style.font_family(),
     );
-    let theme = HostThemeProfile::builder()
-        .font_family(style.font_family())
-        .font_size(format!("{LAYOUT_FONT_PX}px"))
-        .roles(HostThemeRoles {
-            canvas: Some("#FFFFFF".into()),
-            surface: Some(fill.into()),
-            // 甘特里已完成的任务退成浅底，进行中的任务与判断节点同一个强调色。
-            surface_alt: Some(cluster_fill.into()),
-            surface_muted: Some(decision.into()),
-            text: Some(text.into()),
-            border: Some(stroke.into()),
-            line: Some(line_color.into()),
-            edge_label_background: Some("#FFFFFF".into()),
-            cluster_background: Some(cluster_fill.into()),
-            cluster_border: Some(cluster_stroke.into()),
-            note_background: Some(decision.into()),
-            note_border: Some(stroke.into()),
-            actor_background: Some(fill.into()),
-            activation_background: Some(fill.into()),
-            ..HostThemeRoles::default()
-        })
-        // 饼图扇区、时间线分区按分类色循环。
-        .series_palette(category.iter().copied())
-        // 甘特的关键任务默认填红，换成强调色；饼图不叠透明度，打印不发灰。
-        .theme_variable("critBkgColor", decision)
-        .theme_variable("critBorderColor", stroke)
-        .theme_variable("pieOpacity", "1")
-        .theme_variable("pieStrokeWidth", format!("{node:.2}px"))
-        .theme_variable("pieOuterStrokeWidth", format!("{node:.2}px"))
-        .theme_variable("pieTitleTextSize", format!("{title_px}px"))
-        .theme_variable("pieSectionTextSize", format!("{LAYOUT_FONT_PX}px"))
-        .theme_variable("pieLegendTextSize", format!("{LAYOUT_FONT_PX}px"))
-        .output(HostThemeOutput {
-            scoped_css: Some(css),
-            ..HostThemeOutput::resvg_safe_editor()
-        })
-        // 比 Mermaid 默认的 50 / 50 / 15 收紧：版心窄，图要紧凑。连线用直线段，
-        // 比默认的样条曲线规整；子图标题下多留一点，进来的箭头
-        // 不压字。
-        .site_config("fontSize", LAYOUT_FONT_PX)
-        .site_config("fontFamily", style.font_family())
-        .site_config("htmlLabels", false)
-        .site_config(
-            "flowchart",
-            serde_json::json!({
-                "htmlLabels": false,
-                "curve": "linear",
-                "nodeSpacing": 28,
-                "rankSpacing": 32,
-                "padding": 12,
-                "diagramPadding": 10,
-                "wrappingWidth": 216,
-                "subGraphTitleMargin": { "top": 6, "bottom": 14 },
-            }),
-        )
-        // 甘特按版心宽铺开，任务与分段字号同正文；刻度只写月-日，版心宽里排得下。
-        .site_config(
-            "gantt",
-            serde_json::json!({
-                "useWidth": text_width - 24.0,
-                "fontSize": LAYOUT_FONT_PX,
-                "sectionFontSize": LAYOUT_FONT_PX,
-                "barHeight": 32,
-                "barGap": 10,
-                "topPadding": 48,
-                "leftPadding": 132,
-                "rightPadding": 64,
-                "axisFormat": "%m-%d",
-            }),
-        )
-        // 序列图的角色、消息、备注共用中文字号，角色高度给汉字上下留白。
-        .site_config(
-            "sequence",
-            serde_json::json!({
-                "actorMargin": 36, "width": 140, "height": 48,
-                "messageMargin": 32, "noteMargin": 12,
-                "mirrorActors": false,
-            }),
-        )
-        // 图例放在下方，避免固定直径的饼图加右侧图例后挤出版心。
-        .site_config("pie", serde_json::json!({ "legendPosition": "bottom" }))
-        // 时间线左侧默认留 150 px 空白，收到与标题对齐。
-        .site_config("timeline", serde_json::json!({ "leftMargin": 40 }))
-        .build();
-    HeadlessRenderer::new()
-        .with_host_theme(&theme)
-        .with_text_measurer(Arc::new(FontMeasurer {
-            inner: VendoredFontMetricsTextMeasurer::default(),
-        }))
-        .with_strict_parsing()
+
+    let canvas = "#FFFFFF";
+    let subtle_text = text;
+    let mut theme_variables = serde_json::Map::new();
+    let pairs = [
+        ("background", canvas),
+        ("primaryColor", fill),
+        ("mainBkg", fill),
+        ("secondaryColor", cluster_fill),
+        ("tertiaryColor", decision),
+        ("primaryTextColor", text),
+        ("nodeTextColor", text),
+        ("textColor", text),
+        ("titleColor", text),
+        ("secondaryTextColor", subtle_text),
+        ("tertiaryTextColor", subtle_text),
+        ("primaryBorderColor", stroke),
+        ("nodeBorder", stroke),
+        ("lineColor", line_color),
+        ("arrowheadColor", line_color),
+        ("edgeLabelBackground", canvas),
+        ("clusterBkg", cluster_fill),
+        ("clusterBorder", cluster_stroke),
+        ("noteBkgColor", decision),
+        ("noteBorderColor", stroke),
+        ("noteTextColor", text),
+        ("actorBkg", fill),
+        ("actorBorder", stroke),
+        ("actorTextColor", text),
+        ("actorLineColor", line_color),
+        ("signalColor", line_color),
+        ("signalTextColor", text),
+        ("labelTextColor", text),
+        ("loopTextColor", text),
+        ("labelBoxBkgColor", cluster_fill),
+        ("labelBoxBorderColor", stroke),
+        ("activationBkgColor", fill),
+        ("activationBorderColor", stroke),
+        ("classText", text),
+        ("labelColor", text),
+        ("transitionColor", line_color),
+        ("transitionLabelColor", text),
+        ("stateLabelColor", text),
+        ("stateBkg", fill),
+        ("stateBorder", stroke),
+        ("specialStateColor", line_color),
+        ("compositeBackground", canvas),
+        ("attributeBackgroundColorOdd", fill),
+        ("attributeBackgroundColorEven", cluster_fill),
+        ("rowOdd", fill),
+        ("rowEven", cluster_fill),
+        ("requirementBackground", fill),
+        ("requirementBorderColor", stroke),
+        ("requirementTextColor", text),
+        ("relationColor", line_color),
+        ("relationLabelBackground", canvas),
+        ("relationLabelColor", text),
+        ("requirementEdgeLabelBackground", canvas),
+        ("pieTitleTextColor", text),
+        ("pieSectionTextColor", text),
+        ("pieLegendTextColor", subtle_text),
+        ("pieStrokeColor", stroke),
+        ("pieOuterStrokeColor", stroke),
+        ("commitLabelColor", text),
+        ("commitLabelBackground", fill),
+        ("commitLineColor", line_color),
+        ("tagLabelColor", text),
+        ("tagLabelBackground", fill),
+        ("tagLabelBorder", stroke),
+        ("quadrant1Fill", fill),
+        ("quadrant2Fill", cluster_fill),
+        ("quadrant3Fill", canvas),
+        ("quadrant4Fill", decision),
+        ("quadrant1TextFill", text),
+        ("quadrant2TextFill", text),
+        ("quadrant3TextFill", text),
+        ("quadrant4TextFill", text),
+        ("quadrantPointFill", line_color),
+        ("quadrantPointTextFill", text),
+        ("quadrantTitleFill", text),
+        ("quadrantXAxisTextFill", subtle_text),
+        ("quadrantYAxisTextFill", subtle_text),
+        ("quadrantExternalBorderStrokeFill", stroke),
+        ("quadrantInternalBorderStrokeFill", stroke),
+        ("archEdgeColor", line_color),
+        ("archEdgeArrowColor", line_color),
+        ("archGroupBorderColor", cluster_stroke),
+        ("emUiFill", fill),
+        ("emUiStroke", stroke),
+        ("emRelationStroke", line_color),
+        ("emArrowhead", line_color),
+        ("emSwimlaneBackgroundOdd", cluster_fill),
+        ("emSwimlaneBackgroundStroke", cluster_stroke),
+        ("taskTextDarkColor", text),
+        ("taskTextClickableColor", line_color),
+        ("taskTextColor", text),
+        ("taskTextOutsideColor", subtle_text),
+        ("taskBkgColor", fill),
+        ("taskBorderColor", stroke),
+        ("activeTaskBkgColor", decision),
+        ("activeTaskBorderColor", line_color),
+        ("doneTaskBkgColor", cluster_fill),
+        ("doneTaskBorderColor", stroke),
+        ("critBkgColor", decision),
+        ("critBorderColor", stroke),
+        ("excludeBkgColor", cluster_fill),
+        ("gridColor", stroke),
+        ("todayLineColor", line_color),
+        ("vertLineColor", line_color),
+        ("sectionBkgColor", cluster_fill),
+        ("sectionBkgColor2", decision),
+        ("altSectionBkgColor", canvas),
+        ("errorTextColor", text),
+        ("faceColor", fill),
+        ("border2", cluster_stroke),
+    ];
+    for (key, value) in pairs {
+        theme_variables.insert(
+            key.to_string(),
+            serde_json::Value::String(value.to_string()),
+        );
+    }
+    for (index, color) in category.iter().enumerate() {
+        let label = readable_text_color(color);
+        let entries = [
+            (format!("cScale{index}"), *color),
+            (format!("cScalePeer{index}"), *color),
+            (format!("cScaleLabel{index}"), label),
+            (format!("cScaleInv{index}"), label),
+            (format!("git{index}"), *color),
+            (format!("gitBranchLabel{index}"), label),
+            (format!("pie{}", index + 1), *color),
+            (format!("venn{}", index + 1), *color),
+            (format!("fillType{index}"), *color),
+            (format!("actor{index}"), *color),
+        ];
+        for (key, value) in entries {
+            theme_variables.insert(key, serde_json::Value::String(value.to_string()));
+        }
+    }
+    theme_variables.insert(
+        "xyChart".into(),
+        serde_json::json!({
+            "plotColorPalette": category.join(","),
+            "accentColor": category[0],
+        }),
+    );
+    for (key, value) in [
+        ("critBkgColor", decision.to_string()),
+        ("critBorderColor", stroke.to_string()),
+        ("pieOpacity", "1".to_string()),
+        ("pieStrokeWidth", format!("{node:.2}px")),
+        ("pieOuterStrokeWidth", format!("{node:.2}px")),
+        ("pieTitleTextSize", format!("{title_px}px")),
+        ("pieSectionTextSize", format!("{LAYOUT_FONT_PX}px")),
+        ("pieLegendTextSize", format!("{LAYOUT_FONT_PX}px")),
+    ] {
+        theme_variables.insert(key.to_string(), serde_json::Value::String(value));
+    }
+    let mut root = serde_json::Map::new();
+    root.insert("theme".into(), "base".into());
+    root.insert("darkMode".into(), false.into());
+    root.insert("fontFamily".into(), style.font_family().into());
+    root.insert("fontSize".into(), LAYOUT_FONT_PX.into());
+    root.insert(
+        "themeVariables".into(),
+        serde_json::Value::Object(theme_variables),
+    );
+    root.insert("htmlLabels".into(), false.into());
+    root.insert(
+        "flowchart".into(),
+        serde_json::json!({
+            "htmlLabels": false,
+            "curve": "linear",
+            "nodeSpacing": 28,
+            "rankSpacing": 32,
+            "padding": 12,
+            "diagramPadding": 10,
+            "wrappingWidth": 216,
+            "subGraphTitleMargin": { "top": 6, "bottom": 14 },
+        }),
+    );
+    root.insert(
+        "gantt".into(),
+        serde_json::json!({
+            "useWidth": text_width - 24.0,
+            "fontSize": LAYOUT_FONT_PX,
+            "sectionFontSize": LAYOUT_FONT_PX,
+            "barHeight": 32,
+            "barGap": 10,
+            "topPadding": 48,
+            "leftPadding": 132,
+            "rightPadding": 64,
+            "axisFormat": "%m-%d",
+        }),
+    );
+    root.insert(
+        "sequence".into(),
+        serde_json::json!({
+            "actorMargin": 36, "width": 140, "height": 48,
+            "messageMargin": 32, "noteMargin": 12,
+            "mirrorActors": false,
+        }),
+    );
+    root.insert(
+        "pie".into(),
+        serde_json::json!({ "legendPosition": "bottom" }),
+    );
+    root.insert("timeline".into(), serde_json::json!({ "leftMargin": 40 }));
+    let pipeline = SvgPipeline::resvg_safe()
+        .with_postprocessor(RootBackgroundPostprocessor::new(canvas))
+        .with_postprocessor(
+            ScopedCssPostprocessor::new(css)
+                .with_override_policy(CssOverridePolicy::StripExistingImportant),
+        );
+    Renderer::builder()
+        .with_site_config(MermaidConfig::from_value(serde_json::Value::Object(root)))
+        .with_svg_pipeline(pipeline)
+        .with_line_width_measurer(|text, style| Some(measure_width(text, style)))
+        .build()
+        .expect("Mermaid 渲染器配置有效")
 }
 
 /// 图头：第一个非空、非 `%%` 注释行的首词；空围栏返回空串。
@@ -724,13 +761,37 @@ pub(crate) fn fonts() -> Arc<usvg::fontdb::Database> {
         .clone()
 }
 
+fn krilla_fonts() -> Arc<::usvg::fontdb::Database> {
+    static FONTS: OnceLock<Arc<::usvg::fontdb::Database>> = OnceLock::new();
+    FONTS
+        .get_or_init(|| {
+            let mut database = ::usvg::fontdb::Database::new();
+            match crate::portable_runtime::find_font_dir() {
+                Some(dir) => {
+                    for file in FONT_FILES {
+                        let _ = database.load_font_file(dir.join(file));
+                    }
+                }
+                None => database.load_system_fonts(),
+            }
+            database.set_serif_family("FZShuSong-Z01");
+            database.set_sans_serif_family("FZHei-B01");
+            Arc::new(database)
+        })
+        .clone()
+}
+
 fn to_png(svg: &str) -> Result<Vec<u8>> {
+    let resolver = usvg::FontdbResolver::new(fonts);
+    let resolvers = usvg::Resolvers {
+        font: &resolver,
+        ..Default::default()
+    };
     let options = usvg::Options {
-        fontdb: fonts(),
         font_family: "FZShuSong-Z01".into(),
         ..usvg::Options::default()
     };
-    let tree = usvg::Tree::from_str(svg, &options)
+    let tree = usvg::Tree::from_str(svg, &options, &resolvers)
         .map_err(|error| anyhow!("Mermaid 图形无法光栅化：{error}"))?;
     let zoom = (PNG_DPI / 72.0) as f32;
     let size = tree.size();
@@ -757,7 +818,7 @@ fn to_pdf(svg: &str) -> Result<Vec<u8>> {
     use krilla_svg::{SurfaceExt, SvgSettings};
 
     let options = ::usvg::Options {
-        fontdb: fonts(),
+        fontdb: krilla_fonts(),
         font_family: "FZShuSong-Z01".into(),
         ..::usvg::Options::default()
     };
@@ -788,13 +849,11 @@ fn space_gantt_ticks(svg: &str, style: Style) -> String {
             r#"<g class="tick" opacity="1" transform="translate\(([-0-9.]+),0\)">.*?<text[^>]*>([^<]*)</text></g>"#,
         ).unwrap()
     });
-    let measurer = FontMeasurer {
-        inner: VendoredFontMetricsTextMeasurer::default(),
-    };
     let text_style = TextStyle {
         font_family: Some(style.font_family().into()),
         font_size: LAYOUT_FONT_PX,
         font_weight: None,
+        font_style: None,
     };
     let labels: Vec<_> = ticks.captures_iter(svg).collect();
     if labels.is_empty() {
@@ -802,7 +861,7 @@ fn space_gantt_ticks(svg: &str, style: Style) -> String {
     }
     let bounds = |label: &regex::Captures<'_>| {
         let x: f64 = label[1].parse().unwrap_or(0.0);
-        let width = measurer.width(&label[2], &text_style);
+        let width = measure_width(&label[2], &text_style);
         (x - width / 2.0, x + width / 2.0)
     };
     let mut last_left = 0.0;
@@ -850,13 +909,11 @@ fn compact_pie(svg: &str, style: Style) -> Result<String> {
     let legends = regex(r#"<g class="legend"[^>]*>(<rect[^>]*/>)<text[^>]*>(.*?)</text></g>"#);
     let title = regex(r#"<text[^>]*class="pieTitleText"[^>]*>(.*?)</text>"#);
     let styles = regex(r"(?s)<style>.*?</style>");
-    let measurer = FontMeasurer {
-        inner: VendoredFontMetricsTextMeasurer::default(),
-    };
     let text_style = TextStyle {
         font_family: Some(style.font_family().into()),
         font_size: LAYOUT_FONT_PX,
         font_weight: None,
+        font_style: None,
     };
     let items: Vec<_> = legends.captures_iter(svg).collect();
     if items.is_empty() {
@@ -866,7 +923,7 @@ fn compact_pie(svg: &str, style: Style) -> Result<String> {
     let mut rows: Vec<Vec<(String, String, f64)>> = vec![Vec::new()];
     let mut row_width = 0.0;
     for item in items {
-        let width = 26.0 + measurer.width(&item[2], &text_style) + 20.0;
+        let width = 26.0 + measure_width(&item[2], &text_style) + 20.0;
         if row_width + width > max_width && !rows.last().unwrap().is_empty() {
             rows.push(Vec::new());
             row_width = 0.0;
@@ -968,11 +1025,14 @@ fn compact_timeline(svg: &str) -> Result<String> {
         "{root} width=\"{viewport_width}\" height=\"{viewport_height}\"{}",
         &compressed[root_end..]
     );
-    let options = usvg::Options {
-        fontdb: fonts(),
-        ..usvg::Options::default()
+    let resolver = usvg::FontdbResolver::new(fonts);
+    let resolvers = usvg::Resolvers {
+        font: &resolver,
+        ..Default::default()
     };
-    let tree = usvg::Tree::from_str(&compressed, &options).context("时间线边界测量失败")?;
+    let options = usvg::Options::default();
+    let tree =
+        usvg::Tree::from_str(&compressed, &options, &resolvers).context("时间线边界测量失败")?;
     // 零面积辅助线会污染几何边界，用透明画布的实际绘制外缘定尺寸。
     // 仅测量边界，PDF 中的图形和文字仍保留矢量。
     let zoom = (1200.0 / tree.size().width())
@@ -1061,9 +1121,10 @@ fn chinese_sequence_labels(svg: &str) -> String {
 fn layout_svg(source: &str, style: Style, theme: DiagramTheme) -> Result<String> {
     check(source)?;
     let svg = renderer(style, theme)
-        .render_svg_sync(source)
+        .render_svg(source)
         .map_err(|error| anyhow!("Mermaid 解析或排版失败：{error}"))?
-        .context("Mermaid 围栏里没有图形")?;
+        .svg()
+        .to_string();
     match header(source) {
         "sequenceDiagram" => Ok(chinese_sequence_labels(&svg)),
         "gantt" => Ok(space_gantt_ticks(&svg, style)),
@@ -1508,14 +1569,13 @@ mod tests {
                 let svg = layout_svg(source, style, DiagramTheme::Auto).unwrap();
                 let (width, height) = view_box(&svg).unwrap();
                 let canvas = compose(&svg, placement(style, width, height).unwrap(), None).unwrap();
-                let tree = usvg::Tree::from_str(
-                    &canvas,
-                    &usvg::Options {
-                        fontdb: fonts(),
-                        ..usvg::Options::default()
-                    },
-                )
-                .unwrap();
+                let resolver = usvg::FontdbResolver::new(fonts);
+                let resolvers = usvg::Resolvers {
+                    font: &resolver,
+                    ..Default::default()
+                };
+                let tree =
+                    usvg::Tree::from_str(&canvas, &usvg::Options::default(), &resolvers).unwrap();
                 check_text(tree.root(), style.font_pt()) > 0
             });
         if !any_text {
@@ -1527,14 +1587,13 @@ mod tests {
                 let svg = layout_svg(source, style, DiagramTheme::Auto).unwrap();
                 let (width, height) = view_box(&svg).unwrap();
                 let canvas = compose(&svg, placement(style, width, height).unwrap(), None).unwrap();
-                let tree = usvg::Tree::from_str(
-                    &canvas,
-                    &usvg::Options {
-                        fontdb: fonts(),
-                        ..usvg::Options::default()
-                    },
-                )
-                .unwrap();
+                let resolver = usvg::FontdbResolver::new(fonts);
+                let resolvers = usvg::Resolvers {
+                    font: &resolver,
+                    ..Default::default()
+                };
+                let tree =
+                    usvg::Tree::from_str(&canvas, &usvg::Options::default(), &resolvers).unwrap();
                 let count = check_text(tree.root(), style.font_pt());
                 assert!(count > 0, "{kind} 没有文字");
             }
@@ -1569,14 +1628,13 @@ mod tests {
             let svg = layout_svg(source, style, DiagramTheme::Auto).unwrap();
             let (width, height) = view_box(&svg).unwrap();
             let canvas = compose(&svg, placement(style, width, height).unwrap(), None).unwrap();
-            let tree = usvg::Tree::from_str(
-                &canvas,
-                &usvg::Options {
-                    fontdb: fonts(),
-                    ..usvg::Options::default()
-                },
-            )
-            .unwrap();
+            let resolver = usvg::FontdbResolver::new(fonts);
+            let resolvers = usvg::Resolvers {
+                font: &resolver,
+                ..Default::default()
+            };
+            let tree =
+                usvg::Tree::from_str(&canvas, &usvg::Options::default(), &resolvers).unwrap();
             let mut boxes = Vec::new();
             dates(tree.root(), &mut boxes);
             parsed.push((style, boxes, tree.size().width()));
@@ -1646,9 +1704,10 @@ mod tests {
             .unwrap()
             .1;
         let original = renderer(Style::Research, DiagramTheme::Auto)
-            .render_svg_sync(source)
+            .render_svg(source)
             .unwrap()
-            .unwrap();
+            .svg()
+            .to_string();
         let compact = layout_svg(source, Style::Research, DiagramTheme::Auto).unwrap();
         assert!(view_box(&compact).unwrap().1 < view_box(&original).unwrap().1 * 0.8);
         let regex =
@@ -1783,9 +1842,10 @@ mod tests {
                 .unwrap()
                 .1;
             renderer(Style::Research, DiagramTheme::Navy)
-                .render_svg_sync(sample)
+                .render_svg(sample)
                 .unwrap()
-                .unwrap()
+                .svg()
+                .to_string()
         };
         assert!(svg("pie").contains(palette.category[0]));
         let gantt = svg("gantt");

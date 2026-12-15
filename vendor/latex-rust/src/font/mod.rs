@@ -1,7 +1,14 @@
 //! OpenType math font metrics. Integer font units → [`Dim`](crate::Dim).
 
-use ttf_parser::Face;
+mod math;
 
+use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::prelude::*;
+use skrifa::raw::tables::gsub::SubstitutionSubtables;
+use skrifa::raw::TableProvider;
+use skrifa::MetadataProvider;
+
+use self::math::MathTable;
 use crate::dim::Dim;
 use crate::error::{Error, FontError};
 
@@ -48,7 +55,17 @@ pub struct GlyphMetrics {
     pub depth: Dim,
 }
 
+#[derive(Clone, Copy)]
+struct ScriptAlternateEntry {
+    glyph_id: u16,
+    alternates: [Option<u16>; 2],
+}
+
 /// Loaded math face.
+///
+/// Outlines and horizontal metrics come from [`skrifa`]. The MATH table is
+/// read in this crate: the `skrifa` 0.39 line this toolchain can build does
+/// not expose it.
 ///
 /// # Examples
 ///
@@ -60,25 +77,63 @@ pub struct GlyphMetrics {
 /// ```
 pub struct MathFont {
     raw: &'static [u8],
-    face: Face<'static>,
-    fallback: Option<Face<'static>>,
+    face: FontRef<'static>,
+    fallback: Option<FontRef<'static>>,
     units_per_em: u16,
     ascender_fu: i16,
     descender_fu: i16,
+    x_height_fu: Option<i16>,
+    glyph_count: u16,
+    math: Option<MathTable>,
+    script_alternates: Vec<ScriptAlternateEntry>,
 }
 
-/// 回退字形的 glyph-id 标记位：`MathFont` 设了回退字体时，回退 face 的
-/// glyph id 记上这一位，光栅化据此换用回退 face。两个 face 的字形数都
-/// 必须低于这个值。
+/// 回退字形的 glyph-id 标记位：设置回退字体时，回退字形的 glyph id 记上这一位，
+/// 度量与轮廓据此改用回退字体。两支字体的字形数都必须低于这个值。
 pub const FALLBACK_GLYPH_FLAG: u16 = 0x8000;
 
-/// `glyph_id` 是否来自回退字体（STIX 缺字形时用来兜 CJK 的那支）。
+/// glyph_id 是否来自回退字体（主字体缺字形时用来兜中文字形的那支）。
 #[must_use]
 pub fn is_fallback_glyph(glyph_id: u16) -> bool {
     glyph_id & FALLBACK_GLYPH_FLAG != 0
 }
 
 impl MathFont {
+    fn face_for_glyph(&self, glyph_id: u16) -> Option<(&FontRef<'static>, u16)> {
+        if is_fallback_glyph(glyph_id) {
+            self.fallback
+                .as_ref()
+                .map(|face| (face, glyph_id & !FALLBACK_GLYPH_FLAG))
+        } else {
+            Some((&self.face, glyph_id))
+        }
+    }
+
+    /// glyph 所在字体的 unitsPerEm：回退字体的轮廓与度量按它自己的 em 换算。
+    pub(crate) fn glyph_units_per_em(&self, glyph_id: u16) -> u16 {
+        if is_fallback_glyph(glyph_id) {
+            if let Some(fallback) = &self.fallback {
+                if let Ok(head) = fallback.head() {
+                    return head.units_per_em();
+                }
+            }
+        }
+        self.units_per_em
+    }
+
+    /// 回退 face（主 face 缺字形时兜底用），未设置时为 None。
+    #[must_use]
+    pub fn fallback_face(&self) -> Option<&FontRef<'static>> {
+        self.fallback.as_ref()
+    }
+
+    /// Outline bounds in font units, including horizontal side bearings.
+    pub(crate) fn outline_bounds(&self, gid: u16) -> Option<[Dim; 4]> {
+        let (face, gid) = self.face_for_glyph(gid)?;
+        let metrics = face.glyph_metrics(Size::unscaled(), LocationRef::default());
+        let b = metrics.bounds(GlyphId::new(u32::from(gid)))?;
+        Some([b.x_min, b.y_min, b.x_max, b.y_max].map(|v| Dim::from_ieee32_bits(v.to_bits())))
+    }
     /// Load the embedded STIX Two Math Regular face.
     ///
     /// # Errors
@@ -97,52 +152,55 @@ impl MathFont {
 
     /// Load the embedded STIX Two Math Regular face with a fallback face that
     /// is consulted for characters STIX lacks (CJK, for example). The
-    /// fallback face needs no MATH table: only its glyph advances and
-    /// bounding boxes are read, accents and glyph variants simply do not
-    /// apply to its glyphs.
-    ///
-    /// # Errors
-    ///
-    /// [`crate::FontError::InvalidFace`] if either buffer is not a usable
-    /// OpenType face, or a face has too many glyphs for the fallback
-    /// glyph-id flag.
+    /// fallback face needs no MATH table: only its glyph metrics and outlines
+    /// are used; accents and math variants do not apply to its glyphs.
     pub fn stix_two_math_with_fallback(fallback: &'static [u8]) -> Result<Self, Error> {
         Self::from_bytes_with_fallback(STIX_TWO_MATH_OTF, Some(fallback))
     }
 
-    /// Parse OpenType bytes. Lifetime is `'static` for the embedded font only;
-    /// this constructor requires a static buffer so the face can be rebuilt.
+    /// Parse OpenType bytes. The buffer must be `'static` so the face can
+    /// borrow it for the life of this value.
     pub fn from_bytes(raw: &'static [u8]) -> Result<Self, Error> {
         Self::from_bytes_with_fallback(raw, None)
     }
 
-    /// Parse OpenType bytes with an optional fallback face, see
-    /// [`Self::stix_two_math_with_fallback`].
-    ///
-    /// # Errors
-    ///
-    /// [`crate::FontError::InvalidFace`] on unusable bytes or too many glyphs.
+    /// Parse OpenType bytes with an optional fallback face.
     pub fn from_bytes_with_fallback(
         raw: &'static [u8],
         fallback: Option<&'static [u8]>,
     ) -> Result<Self, Error> {
-        let face = Face::parse(raw, 0).map_err(|_| FontError::InvalidFace)?;
-        let units_per_em = face.units_per_em();
+        let face = FontRef::new(raw).map_err(|_| FontError::InvalidFace)?;
+        let units_per_em = face
+            .head()
+            .map_err(|_| FontError::InvalidFace)?
+            .units_per_em();
         if units_per_em == 0 {
             return Err(FontError::InvalidFace.into());
         }
+        let hhea = face.hhea().map_err(|_| FontError::InvalidFace)?;
+        let ascender_fu = hhea.ascender().to_i16();
+        let descender_fu = hhea.descender().to_i16();
+        let x_height_fu = face.os2().ok().and_then(|os2| os2.sx_height());
+        let glyph_count = face
+            .maxp()
+            .map_err(|_| FontError::InvalidFace)?
+            .num_glyphs();
+        let math = face
+            .table_data(Tag::new(b"MATH"))
+            .and_then(|data| MathTable::parse(data.as_bytes()));
+        let script_alternates = load_script_alternates(&face);
         let fallback = fallback
-            .map(|bytes| Face::parse(bytes, 0).map_err(|_| FontError::InvalidFace))
+            .map(|bytes| FontRef::new(bytes).map_err(|_| FontError::InvalidFace))
             .transpose()?;
-        if face.number_of_glyphs() >= FALLBACK_GLYPH_FLAG
-            || fallback
-                .as_ref()
-                .is_some_and(|fb| fb.number_of_glyphs() >= FALLBACK_GLYPH_FLAG)
+        if glyph_count >= FALLBACK_GLYPH_FLAG
+            || fallback.as_ref().is_some_and(|fb| {
+                fb.maxp()
+                    .is_ok_and(|maxp| maxp.num_glyphs() >= FALLBACK_GLYPH_FLAG)
+            })
         {
             return Err(FontError::InvalidFace.into());
         }
-        let ascender_fu = face.ascender();
-        let descender_fu = face.descender();
+
         Ok(Self {
             raw,
             face,
@@ -150,38 +208,33 @@ impl MathFont {
             units_per_em,
             ascender_fu,
             descender_fu,
+            x_height_fu,
+            glyph_count,
+            math,
+            script_alternates,
         })
     }
 
-    /// 回退 face（主 face 缺字形时兜底用），未设置时为 None。
-    #[must_use]
-    pub fn fallback_face(&self) -> Option<&Face<'static>> {
-        self.fallback.as_ref()
+    pub(crate) fn math_constants(&self) -> Option<math::MathConstants> {
+        self.math.as_ref().and_then(MathTable::constants)
     }
 
-    /// The parsed OpenType face.
-    ///
-    /// An external render backend needs glyph outlines and bounding boxes,
-    /// which this crate does not otherwise expose. Reaching the face here
-    /// rather than re-parsing [`Self::bytes`] guarantees that the glyph ids in
-    /// [`BoxContent::Glyph`](crate::BoxContent::Glyph) are resolved against the
-    /// same face, parsed by the same version of `ttf-parser`, that produced
-    /// them. The crate re-exports [`ttf_parser`] so that a
-    /// consumer can name this type without pinning the version itself.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use latex_rust::{ttf_parser, MathFont};
-    ///
-    /// let font = MathFont::stix_two_math().expect("STIX Two Math");
-    /// let metrics = font.glyph('x').expect("x");
-    /// let id = ttf_parser::GlyphId(metrics.glyph_id);
-    /// assert!(font.face().glyph_bounding_box(id).is_some());
-    /// ```
-    #[must_use]
-    pub fn face(&self) -> &Face<'static> {
-        &self.face
+    pub(crate) fn script_alternate_glyph_id(&self, glyph_id: u16, script_level: u8) -> Option<u16> {
+        if is_fallback_glyph(glyph_id) {
+            return None;
+        }
+        let alternate_index = match script_level {
+            1 => 0,
+            2 => 1,
+            _ => return None,
+        };
+
+        let index = self
+            .script_alternates
+            .binary_search_by_key(&glyph_id, |entry| entry.glyph_id)
+            .ok()?;
+
+        self.script_alternates[index].alternates[alternate_index]
     }
 
     /// OpenType bytes this face was parsed from.
@@ -221,72 +274,57 @@ impl MathFont {
         Dim::from_font_units(-d, self.units_per_em)
     }
 
+    /// Number of glyphs in `maxp`.
+    #[must_use]
+    pub fn glyph_count(&self) -> u16 {
+        self.glyph_count
+    }
+
+    /// OS/2 x-height in font units, when the table version records one.
+    #[must_use]
+    pub fn x_height_fu(&self) -> Option<i16> {
+        self.x_height_fu
+    }
+
     /// Metrics for `ch`, or [`FontError::MissingGlyph`].
-    ///
-    /// 主 face 没有这个字时查回退 face：回退字形的度量按回退 face 的
-    /// unitsPerEm 折算成 em，glyph id 记上 [`FALLBACK_GLYPH_FLAG`]。
     pub fn glyph(&self, ch: char) -> Result<GlyphMetrics, Error> {
-        if let Some(gid) = self.face.glyph_index(ch) {
-            return self.metrics(ch, gid.0, &self.face, self.units_per_em);
+        if let Some(gid) = self.face.charmap().map(ch) {
+            let gid = u16::try_from(gid.to_u32()).map_err(|_| FontError::InvalidFace)?;
+            return self.metrics_for(ch, gid, &self.face, self.units_per_em, self.glyph_count);
         }
-        if let Some(fb) = &self.fallback {
-            if let Some(gid) = fb.glyph_index(ch) {
-                return self.metrics(ch, gid.0 | FALLBACK_GLYPH_FLAG, fb, fb.units_per_em());
+        if let Some(fallback) = &self.fallback {
+            if let Some(gid) = fallback.charmap().map(ch) {
+                let upem = fallback
+                    .head()
+                    .map_err(|_| FontError::InvalidFace)?
+                    .units_per_em();
+                let count = fallback
+                    .maxp()
+                    .map_err(|_| FontError::InvalidFace)?
+                    .num_glyphs();
+                let glyph_id = u16::try_from(gid.to_u32()).map_err(|_| FontError::InvalidFace)?
+                    | FALLBACK_GLYPH_FLAG;
+                return self.metrics_for(ch, glyph_id, fallback, upem, count);
             }
         }
         Err(FontError::MissingGlyph { ch }.into())
     }
 
-    /// `face` 上 `gid`（已带标记位）的度量，font units 与 em 两套。
-    fn metrics(
-        &self,
-        ch: char,
-        glyph_id: u16,
-        face: &Face<'static>,
-        upem: u16,
-    ) -> Result<GlyphMetrics, Error> {
-        let gid = ttf_parser::GlyphId(glyph_id & !FALLBACK_GLYPH_FLAG);
-        let advance_fu = face
-            .glyph_hor_advance(gid)
-            .ok_or(FontError::MissingGlyph { ch })?;
-        let mut height_fu = 0i64;
-        let mut depth_fu = 0i64;
-        if let Some(bbox) = face.glyph_bounding_box(gid) {
-            height_fu = i64::from(bbox.y_max).max(0);
-            depth_fu = i64::from(-bbox.y_min).max(0);
-        }
-        Ok(GlyphMetrics {
-            ch,
-            glyph_id,
-            advance_fu,
-            advance: Dim::from_font_units(i64::from(advance_fu), upem),
-            height: Dim::from_font_units(height_fu, upem),
-            depth: Dim::from_font_units(depth_fu, upem),
-        })
-    }
-
     /// Metrics for OpenType glyph id `gid`, tagged with `ch` for the box payload.
     pub fn glyph_id(&self, ch: char, gid: u16) -> Result<GlyphMetrics, Error> {
-        let face = self.face();
-        let gid = ttf_parser::GlyphId(gid);
-        let advance_fu = face
-            .glyph_hor_advance(gid)
-            .ok_or(FontError::MissingGlyph { ch })?;
-        let mut height_fu = 0i64;
-        let mut depth_fu = 0i64;
-        if let Some(bbox) = face.glyph_bounding_box(gid) {
-            height_fu = i64::from(bbox.y_max).max(0);
-            depth_fu = i64::from(-bbox.y_min).max(0);
-        }
-        let upem = self.units_per_em;
-        Ok(GlyphMetrics {
-            ch,
-            glyph_id: gid.0,
-            advance_fu,
-            advance: Dim::from_font_units(i64::from(advance_fu), upem),
-            height: Dim::from_font_units(height_fu, upem),
-            depth: Dim::from_font_units(depth_fu, upem),
-        })
+        self.metrics_for(ch, gid, &self.face, self.units_per_em, self.glyph_count)
+    }
+
+    /// Draw `glyph_id` in font units. `false` when the face has no outline.
+    pub(crate) fn draw_glyph(&self, glyph_id: u16, pen: &mut impl OutlinePen) -> bool {
+        let Some((face, glyph_id)) = self.face_for_glyph(glyph_id) else {
+            return false;
+        };
+        let Some(outline) = face.outline_glyphs().get(GlyphId::new(u32::from(glyph_id))) else {
+            return false;
+        };
+        let settings = DrawSettings::unhinted(Size::unscaled(), LocationRef::default());
+        outline.draw(settings, pen).is_ok()
     }
 
     /// MATH italic correction for `glyph_id`, or zero.
@@ -294,20 +332,10 @@ impl MathFont {
         if is_fallback_glyph(glyph_id) {
             return Dim::zero();
         }
-        let face = self.face();
-        let Some(math) = face.tables().math else {
+        let Some(value) = self.math.as_ref().and_then(|math| math.italic(glyph_id)) else {
             return Dim::zero();
         };
-        let Some(info) = math.glyph_info else {
-            return Dim::zero();
-        };
-        let Some(table) = info.italic_corrections else {
-            return Dim::zero();
-        };
-        match table.get(ttf_parser::GlyphId(glyph_id)) {
-            Some(v) => Dim::from_font_units(i64::from(v.value), self.units_per_em),
-            None => Dim::zero(),
-        }
+        Dim::from_font_units(i64::from(value), self.units_per_em)
     }
 
     /// MATH top-accent attachment (em from glyph left), if present.
@@ -315,103 +343,46 @@ impl MathFont {
         if is_fallback_glyph(glyph_id) {
             return None;
         }
-        let face = self.face();
-        let math = face.tables().math?;
-        let info = math.glyph_info?;
-        let table = info.top_accent_attachments?;
-        let v = table.get(ttf_parser::GlyphId(glyph_id))?;
-        Some(Dim::from_font_units(i64::from(v.value), self.units_per_em))
+        let value = self.math.as_ref()?.top_accent(glyph_id)?;
+        Some(Dim::from_font_units(i64::from(value), self.units_per_em))
     }
 
     /// Horizontal glyph-assembly parts: `(gid, start_connector, end_connector, advance, extender)`.
     /// Lengths are font units.
     pub fn horizontal_assembly_parts(&self, glyph_id: u16) -> Vec<(u16, u16, u16, u16, bool)> {
-        let mut out = Vec::new();
         if is_fallback_glyph(glyph_id) {
-            return out;
+            return Vec::new();
         }
-        let face = self.face();
-        let Some(math) = face.tables().math else {
-            return out;
-        };
-        let Some(variants) = math.variants else {
-            return out;
-        };
-        let Some(cons) = variants
-            .horizontal_constructions
-            .get(ttf_parser::GlyphId(glyph_id))
+        let Some(found) = self
+            .math
+            .as_ref()
+            .and_then(|math| math.construction(glyph_id, true))
         else {
-            return out;
+            return Vec::new();
         };
-        let Some(assembly) = cons.assembly else {
-            return out;
-        };
-        for i in 0..assembly.parts.len() {
-            if let Some(p) = assembly.parts.get(i) {
-                out.push((
-                    p.glyph_id.0,
-                    p.start_connector_length,
-                    p.end_connector_length,
-                    p.full_advance,
-                    p.part_flags.extender(),
-                ));
-            }
-        }
-        out
+        found
+            .parts
+            .into_iter()
+            .map(|part| {
+                (
+                    part.glyph_id,
+                    part.start_connector,
+                    part.end_connector,
+                    part.full_advance,
+                    part.extender,
+                )
+            })
+            .collect()
     }
 
     /// Horizontal MATH variants of `glyph_id`, including the base glyph first.
     pub fn horizontal_variants(&self, glyph_id: u16) -> Vec<u16> {
-        if is_fallback_glyph(glyph_id) {
-            return Vec::new();
-        }
-        let mut out = vec![glyph_id];
-        let face = self.face();
-        let Some(math) = face.tables().math else {
-            return out;
-        };
-        let Some(variants) = math.variants else {
-            return out;
-        };
-        let Some(cons) = variants
-            .horizontal_constructions
-            .get(ttf_parser::GlyphId(glyph_id))
-        else {
-            return out;
-        };
-        for i in 0..cons.variants.len() {
-            if let Some(v) = cons.variants.get(i) {
-                out.push(v.variant_glyph.0);
-            }
-        }
-        out
+        self.variants(glyph_id, true)
     }
 
     /// Vertical MATH variants of `glyph_id`, including the base glyph first.
     pub fn vertical_variants(&self, glyph_id: u16) -> Vec<u16> {
-        if is_fallback_glyph(glyph_id) {
-            return Vec::new();
-        }
-        let mut out = vec![glyph_id];
-        let face = self.face();
-        let Some(math) = face.tables().math else {
-            return out;
-        };
-        let Some(variants) = math.variants else {
-            return out;
-        };
-        let Some(cons) = variants
-            .vertical_constructions
-            .get(ttf_parser::GlyphId(glyph_id))
-        else {
-            return out;
-        };
-        for i in 0..cons.variants.len() {
-            if let Some(v) = cons.variants.get(i) {
-                out.push(v.variant_glyph.0);
-            }
-        }
-        out
+        self.variants(glyph_id, false)
     }
 
     /// SHA-256 hex of the raw face bytes.
@@ -424,14 +395,161 @@ impl MathFont {
         }
         s
     }
+
+    fn variants(&self, glyph_id: u16, horizontal: bool) -> Vec<u16> {
+        if is_fallback_glyph(glyph_id) {
+            return Vec::new();
+        }
+        let mut out = vec![glyph_id];
+        if let Some(found) = self
+            .math
+            .as_ref()
+            .and_then(|math| math.construction(glyph_id, horizontal))
+        {
+            out.extend(found.variants);
+        }
+        out
+    }
+
+    fn metrics_for(
+        &self,
+        ch: char,
+        glyph_id: u16,
+        face: &FontRef<'static>,
+        upem: u16,
+        glyph_count: u16,
+    ) -> Result<GlyphMetrics, Error> {
+        let gid = glyph_id & !FALLBACK_GLYPH_FLAG;
+        if gid >= glyph_count {
+            return Err(FontError::MissingGlyph { ch }.into());
+        }
+        let advance_fu = self
+            .advance_fu(face, glyph_count, gid)
+            .ok_or(FontError::MissingGlyph { ch })?;
+        let (height_fu, depth_fu) = self.ink_extents(face, gid);
+        Ok(GlyphMetrics {
+            ch,
+            glyph_id,
+            advance_fu,
+            advance: Dim::from_font_units(i64::from(advance_fu), upem),
+            height: Dim::from_font_units(height_fu, upem),
+            depth: Dim::from_font_units(depth_fu, upem),
+        })
+    }
+
+    fn advance_fu(&self, face: &FontRef<'static>, glyph_count: u16, gid: u16) -> Option<u16> {
+        let hmtx = face.hmtx().ok()?;
+        let metrics = hmtx.h_metrics();
+        if metrics.is_empty() {
+            return None;
+        }
+        if usize::from(gid) < metrics.len() {
+            Some(metrics[usize::from(gid)].advance())
+        } else if gid < glyph_count {
+            metrics.last().map(|metric| metric.advance())
+        } else {
+            None
+        }
+    }
+
+    fn ink_extents(&self, face: &FontRef<'static>, gid: u16) -> (i64, i64) {
+        let metrics = face.glyph_metrics(Size::unscaled(), LocationRef::default());
+        let Some(bounds) = metrics.bounds(GlyphId::new(u32::from(gid))) else {
+            return (0, 0);
+        };
+        let height = trunc_i64(bounds.y_max).max(0);
+        let depth = (-trunc_i64(bounds.y_min)).max(0);
+        (height, depth)
+    }
+}
+
+fn trunc_i64(v: f32) -> i64 {
+    if !v.is_finite() {
+        0
+    } else {
+        v as i64
+    }
+}
+
+fn load_script_alternates(font: &FontRef<'static>) -> Vec<ScriptAlternateEntry> {
+    let Ok(gsub) = font.gsub() else {
+        return Vec::new();
+    };
+    let Ok(features) = gsub.feature_list() else {
+        return Vec::new();
+    };
+    let Ok(lookups) = gsub.lookup_list() else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for rec in features.feature_records() {
+        if rec.feature_tag() != Tag::new(b"ssty") {
+            continue;
+        }
+        let Ok(feature) = rec.feature(features.offset_data()) else {
+            continue;
+        };
+        for idx in feature.lookup_list_indices() {
+            let Ok(lookup) = lookups.lookups().get(usize::from(idx.get())) else {
+                continue;
+            };
+            let Ok(subtables) = lookup.subtables() else {
+                continue;
+            };
+            let SubstitutionSubtables::Alternate(tables) = subtables else {
+                continue;
+            };
+            for table in tables.iter().flatten() {
+                let Ok(coverage) = table.coverage() else {
+                    continue;
+                };
+                let sets = table.alternate_sets();
+                for glyph in coverage.iter() {
+                    let Some(index) = coverage.get(glyph) else {
+                        continue;
+                    };
+                    let Ok(set) = sets.get(usize::from(index)) else {
+                        continue;
+                    };
+                    let ids = set.alternate_glyph_ids();
+                    let alternates = [
+                        ids.first().map(|id| id.get().to_u16()),
+                        ids.get(1).map(|id| id.get().to_u16()),
+                    ];
+                    if alternates.iter().all(Option::is_none) {
+                        continue;
+                    }
+                    insert_alternate(&mut entries, glyph.to_u16(), alternates);
+                }
+            }
+        }
+    }
+    entries
+}
+
+fn insert_alternate(
+    entries: &mut Vec<ScriptAlternateEntry>,
+    glyph_id: u16,
+    alternates: [Option<u16>; 2],
+) {
+    match entries.binary_search_by_key(&glyph_id, |entry| entry.glyph_id) {
+        Ok(_) => {}
+        Err(index) => entries.insert(
+            index,
+            ScriptAlternateEntry {
+                glyph_id,
+                alternates,
+            },
+        ),
+    }
 }
 
 fn hex_byte(b: u8) -> String {
     const H: &[u8; 16] = b"0123456789abcdef";
-    let hi = H[(b >> 4) as usize];
-    let lo = H[(b & 0xf) as usize];
+    let hi = H[usize::from(b >> 4)];
+    let lo = H[usize::from(b & 0xf)];
     let mut out = String::with_capacity(2);
-    out.push(hi as char);
-    out.push(lo as char);
+    out.push(char::from(hi));
+    out.push(char::from(lo));
     out
 }

@@ -592,7 +592,12 @@ fn rotate_landscape_pages(pdf: Vec<u8>) -> Result<Vec<u8>> {
         parts.push(Object::Reference(suffix));
         let page = doc.get_dictionary_mut(id).context("PDF 页面对象损坏")?;
         page.set("Contents", Object::Array(parts));
-        let portrait = vec![0.into(), 0.into(), Object::Real(h), Object::Real(w)];
+        let portrait = vec![
+            0.into(),
+            0.into(),
+            Object::Real(f64::from(h)),
+            Object::Real(f64::from(w)),
+        ];
         page.set("MediaBox", Object::Array(portrait.clone()));
         if page.has(b"CropBox") {
             page.set("CropBox", Object::Array(portrait));

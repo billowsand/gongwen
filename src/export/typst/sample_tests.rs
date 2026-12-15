@@ -851,8 +851,8 @@ fn typst_samples() {
 
 /// 把 PDF 每页渲染成 `page-N.png`（宽 1240 像素，约 150dpi）。
 fn save_page_images(pdf: &[u8], dir: &Path) {
+    use hayro::RenderCache;
     use hayro::hayro_interpret::{InterpreterSettings, hayro_syntax::Pdf};
-    use hayro::{RenderCache, RenderSettings};
     let pdf = Pdf::new(std::sync::Arc::new(pdf.to_vec())).unwrap();
     for (index, page) in pdf.pages().iter().enumerate() {
         let scale = 1240.0 / page.render_dimensions().0;
@@ -860,11 +860,11 @@ fn save_page_images(pdf: &[u8], dir: &Path) {
             page,
             &RenderCache::new(),
             &InterpreterSettings::default(),
-            &RenderSettings {
+            &hayro::RenderSettings::default(),
+            &hayro::PixmapSettings {
                 x_scale: scale,
                 y_scale: scale,
                 bg_color: hayro::vello_cpu::color::palette::css::WHITE,
-                ..Default::default()
             },
         );
         image::RgbaImage::from_raw(
@@ -948,8 +948,8 @@ fn typst_samples_us_defense() {
 }
 
 fn write_unit_name_sample(input: &DraftInput, markdown: &str, display: &UnitDisplay, dir: &Path) {
+    use hayro::RenderCache;
     use hayro::hayro_interpret::{InterpreterSettings, hayro_syntax::Pdf};
-    use hayro::{RenderCache, RenderSettings};
     let fonts = FontConfig::default();
     let json = super::document_json(
         input,
@@ -980,12 +980,11 @@ fn write_unit_name_sample(input: &DraftInput, markdown: &str, display: &UnitDisp
         page,
         &RenderCache::new(),
         &InterpreterSettings::default(),
-        &RenderSettings {
+        &hayro::RenderSettings::default(),
+        &hayro::PixmapSettings {
             x_scale: scale,
             y_scale: scale,
-            width: Some(1600),
             bg_color: hayro::vello_cpu::color::palette::css::WHITE,
-            ..Default::default()
         },
     );
     image::RgbaImage::from_raw(
@@ -1263,9 +1262,9 @@ fn shipped_runtime_typesets_every_kind() {
 #[test]
 #[ignore = "临时调试"]
 fn debug_latin_subsets() {
+    use hayro::RenderCache;
     use hayro::hayro_interpret::{InterpreterSettings, hayro_syntax::Pdf};
     use hayro::vello_cpu::color::palette::css::WHITE;
-    use hayro::{RenderCache, RenderSettings};
     let markdown = "# 拉丁调试\n\n<!-- [正文] -->\n\n《研究报告全格式测试》（星科函〔2026〕25号）及 wiki 库的对比。\n\n做好①普查登记。②整编加工。③突出重点。④动态更新。\n\n半角括号(2026)25号、全角括号（2026）25号、ABCabc123。\n";
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tmp/latin-debug");
     std::fs::create_dir_all(&dir).unwrap();
@@ -1303,12 +1302,11 @@ fn debug_latin_subsets() {
             page,
             &RenderCache::new(),
             &InterpreterSettings::default(),
-            &RenderSettings {
+            &hayro::RenderSettings::default(),
+            &hayro::PixmapSettings {
                 x_scale: scale,
                 y_scale: scale,
-                width: Some(1600),
                 bg_color: WHITE,
-                ..Default::default()
             },
         );
         image::RgbaImage::from_raw(

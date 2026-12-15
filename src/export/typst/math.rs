@@ -233,7 +233,14 @@ mod tests {
         for node in data["blocks"].as_array().unwrap() {
             assert!(node.get("err").is_none(), "{node}");
             let svg = &files[node["f"].as_str().unwrap()];
-            assert!(resvg::usvg::Tree::from_data(svg, &Default::default()).is_ok());
+            assert!(
+                resvg::usvg::Tree::from_data(
+                    svg,
+                    &Default::default(),
+                    &resvg::usvg::Resolvers::default()
+                )
+                .is_ok()
+            );
         }
     }
 

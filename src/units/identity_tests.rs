@@ -403,11 +403,11 @@ fn typst_samples_identity() {
             page,
             &hayro::RenderCache::new(),
             &hayro::hayro_interpret::InterpreterSettings::default(),
-            &hayro::RenderSettings {
+            &hayro::RenderSettings::default(),
+            &hayro::PixmapSettings {
                 x_scale: 2.0,
                 y_scale: 2.0,
                 bg_color: hayro::vello_cpu::color::palette::css::WHITE,
-                ..Default::default()
             },
         );
         image::RgbaImage::from_raw(

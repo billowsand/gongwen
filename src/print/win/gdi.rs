@@ -2,7 +2,7 @@
 
 use super::super::raster::{DeviceGeometry, place_page, rgba_to_bgra, rotate_ccw, turns_for_paper};
 use hayro::{
-    RenderCache, RenderSettings,
+    RenderCache,
     hayro_interpret::{InterpreterSettings, hayro_syntax::Pdf},
     hayro_syntax::page::Rotation,
     vello_cpu::color::palette::css::WHITE,
@@ -276,12 +276,11 @@ fn render_page<'a>(
         page,
         cache,
         &InterpreterSettings::default(),
-        &RenderSettings {
+        &hayro::RenderSettings::default(),
+        &hayro::PixmapSettings {
             x_scale: scale,
             y_scale: scale,
-            width: Some(width),
             bg_color: WHITE,
-            ..Default::default()
         },
     );
     let rotate_degrees = match page.rotation() {

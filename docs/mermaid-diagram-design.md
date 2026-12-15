@@ -3,7 +3,7 @@
 ## 当前进度与边界
 
 图种已接入五种：flowchart / graph（含泳道分组）、sequenceDiagram、gantt、pie、
-timeline，全部由 merman 0.7 渲染（Rust 原生，不依赖 Node.js / Chromium；与 Zed
+timeline，全部由 merman 0.12 渲染（Rust 原生，不依赖 Node.js / Chromium；与 Zed
 编辑器 Markdown 预览用的是同一个引擎）。曾经把序列、甘特、饼、时间线交给第二个
 引擎 mermaid-rs-renderer，两套引擎的配色、线宽、标题字号各成一路，已撤掉，
 只留 merman 一套主题。
@@ -86,7 +86,7 @@ flowchart LR
 | 时间线 | 分段标题框用强调色、分期框用主色、事件框白底，都带主色边框；去掉 Mermaid 按分段上色的彩色底线；主轴与虚线同线色、线宽；左侧 150 px 留白收到 40 px |
 
 作用域 CSS 里用到的类名（`.timeline-node`、`.taskWrapper`、`.grid .tick`、
-`.today`、`.loopLine` 等）是 merman 0.7 的 SVG 结构，升级 merman 时要重跑
+`.today`、`.loopLine` 等）是 merman 0.12 的 SVG 结构，升级 merman 时要重跑
 `every_theme_renders_sample` 核对样图。
 
 ## 尺寸：字号不随图变
@@ -136,11 +136,11 @@ Markdown Mermaid 围栏 + 可选图题／锚点
   → 解析器：MarkdownBlock::Diagram { 源码、图题 }，源码范围覆盖整块；
     没有结束围栏时不认成图，免得后文从预览里消失
   → 围栏首行核对图种白名单
-  → merman 0.7：配色（DiagramTheme）+ 分类色 + 作用域 CSS + 文种字体
-      + 真实字宽的 TextMeasurer → SVG
+  → merman 0.12：配色（DiagramTheme）+ 分类色 + 作用域 CSS + 文种字体
+      + 真实字宽的线宽测量回调 → SVG
   → 按文种算画布，嵌入 SVG
       ├─ 预览：300 DPI PNG，与 Word 共用一份缓存
-      ├─ TeX／PDF：svg2pdf 单页矢量 PDF（1 单位 = 1 pt），\includegraphics 引入
+      ├─ TeX／PDF：krilla-svg 单页矢量 PDF（1 单位 = 1 pt），\includegraphics 引入
       └─ DOCX：300 DPI PNG，docx-rs 嵌图
 ```
 

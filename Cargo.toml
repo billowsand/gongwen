@@ -29,7 +29,7 @@ linux-portal-dialogs = ["rfd/xdg-portal", "rfd/wayland"]
 
 [dependencies]
 aho-corasick = "1.1.5"
-anydoc = "0.2.4"
+anydoc = "0.2.5"
 anyhow = "1.0"
 # 应用锁：Argon2id 派生密钥 + AES-256-GCM 验证器（见 docs/security-lock-design.md）。
 argon2 = "0.6"
@@ -77,7 +77,7 @@ encoding_rs = "0.8.41"
 # 文献著录预览：与 Typst 排 PDF 参考文献表同一个库、同一份 GB/T 7714 样式，
 # 版本钉在 typst 所用的 0.10.1，不多编一份。
 hayagriva = "0.10.1"
-hayro = { version = "0.7.1", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
+hayro = { version = "0.10.0", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 jieba-rs = "0.12.0"
 # 研究报告公式的预览渲染：纯 Rust 排版 + PNG 光栅化（STIX Two Math），不走 tectonic。
@@ -85,13 +85,13 @@ jieba-rs = "0.12.0"
 latex-rust = { path = "vendor/latex-rust", features = ["png"] }
 # 送批材料合并导出：把逐件编译的 PDF 合成一个、补双面打印的空白页。
 # 只用读写与对象操作，关掉默认的 rayon / chrono-clock。
-lopdf = { version = "0.45.0", default-features = false }
+lopdf = { version = "0.48.0", default-features = false }
 # 随仓库分发的副本，见 vendor/mdx/README.md：构建不依赖 GitHub 可达，
 # 离线也能从零编译。同步上游的办法写在那份 README 里。
 mdx = { path = "vendor/mdx" }
-merman = { version = "0.7.0", features = ["raster"] }
+merman = "0.12.4"
 # 只为实现 merman 的 TextMeasurer：它的 TextStyle / TextMetrics 没有经 merman 重导出。
-merman-render = "0.7.0"
+merman-render = "0.12.4"
 nucleo-matcher = "0.3.1"
 pinyin = { version = "0.11", default-features = false, features = ["plain", "heteronym"] }
 regex = "1.11"
@@ -99,7 +99,7 @@ regex = "1.11"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls", "socks", "system-proxy"], optional = true }
 # Mermaid 的 SVG 由本进程自己转 PNG / PDF：随包字体只建一次字体库反复复用，
 # 并把图按版心宽落到画布上。两者版本与 merman 内部所用的一致，不多引入副本。
-resvg = "0.46"
+resvg = "0.51"
 # Linux 文件选择器后端由上面的 crate feature 选择。不能同时把两种后端写在这里，
 # 因为 rfd 在启用 gtk3 时会固定选择 GTK3，而不会在运行时退回 portal。
 rfd = { version = "0.18.0", default-features = false }
@@ -114,7 +114,7 @@ serde = { version = "1.0", features = ["derive"] }
 # 下界锁到修复 RUSTSEC-2026-0650 / RUSTSEC-2026-0649 的版本：解析不可信输入
 # 可能栈溢出，且从 Map 反序列化 RawValue 会跳过 JSON 校验。下界写死是为了不让
 # 将来某次 cargo update 把 serde_json 带回有漏洞的版本。
-serde_json = ">= 1.0.157"
+serde_json = { version = ">= 1.0.157", features = ["preserve_order"] }
 # 技能文件（SKILL.md）的 YAML 开头。原 serde_yaml 已停止维护、仓库归档，改用兼容分支 serde_yaml_ng，
 # 依赖键仍叫 serde_yaml，原 API 与调用代码保持不变。
 serde_yaml = { package = "serde_yaml_ng", version = "0.10", optional = true }

@@ -132,8 +132,8 @@ fn typst_samples_print_trace() {
 
 /// 从最终 PDF 的实际渲染像素取回模块，再解码；防止只验证编码器却漏掉缩放、裁切或旋转。
 fn decode_rendered_trace(pdf: &[u8]) -> Vec<u8> {
+    use hayro::RenderCache;
     use hayro::hayro_interpret::{InterpreterSettings, hayro_syntax::Pdf};
-    use hayro::{RenderCache, RenderSettings};
     let document = Pdf::new(std::sync::Arc::new(pdf.to_vec())).unwrap();
     let page = &document.pages()[0];
     let scale = 300.0 / 72.0;
@@ -142,11 +142,11 @@ fn decode_rendered_trace(pdf: &[u8]) -> Vec<u8> {
         page,
         &RenderCache::new(),
         &InterpreterSettings::default(),
-        &RenderSettings {
+        &hayro::RenderSettings::default(),
+        &hayro::PixmapSettings {
             x_scale: scale,
             y_scale: scale,
             bg_color: hayro::vello_cpu::color::palette::css::WHITE,
-            ..Default::default()
         },
     );
     let mm = 72.0 / 25.4;

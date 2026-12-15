@@ -19,7 +19,7 @@ use crate::print::PreviewPage;
 use crate::theme;
 use eframe::egui;
 use hayro::{
-    RenderCache, RenderSettings,
+    RenderCache,
     hayro_interpret::{InterpreterCache, InterpreterSettings, hayro_syntax::Pdf},
     vello_cpu::color::palette::css::WHITE,
 };
@@ -1684,12 +1684,11 @@ fn render_loop(
                 page,
                 &cache,
                 &InterpreterSettings::default(),
-                &RenderSettings {
+                &hayro::RenderSettings::default(),
+                &hayro::PixmapSettings {
                     x_scale: scale,
                     y_scale: scale,
-                    width: Some(width),
                     bg_color: WHITE,
-                    ..Default::default()
                 },
             );
             // hayro 出的是预乘 alpha，直接按预乘读；顺带把逐像素转换留在这条线程上。

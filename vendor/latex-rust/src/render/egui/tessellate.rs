@@ -1,13 +1,13 @@
 //! TrueType outline → triangle mesh in font units (y-up).
 //!
-//! `ttf-parser` delivers `f32` outline points; those bits become [`Dim`]
+//! The scaler delivers `f32` outline points; those bits become [`Dim`]
 //! immediately, then integer millifont-units for flatten / earcut (render path,
 //! not layout). Vertices are stored as [`Dim`] for emission.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use ttf_parser::{GlyphId, OutlineBuilder};
+use skrifa::outline::OutlinePen;
 
 use crate::dim::Dim;
 use crate::error::{Error, FontError};
@@ -46,9 +46,8 @@ pub(super) fn tessellate(font: &MathFont, glyph_id: u16) -> Result<GlyphTris, Er
 }
 
 fn tessellate_uncached(font: &MathFont, glyph_id: u16) -> Result<GlyphTris, Error> {
-    let face = font.face();
     let mut b = ContourBuilder::new();
-    if face.outline_glyph(GlyphId(glyph_id), &mut b).is_none() {
+    if !font.draw_glyph(glyph_id, &mut b) {
         return Err(FontError::MissingGlyph { ch: '\u{FFFD}' }.into());
     }
     b.close_current();
@@ -75,6 +74,21 @@ fn tessellation_error() -> Error {
     Error::Unsupported {
         what: "glyph tessellation".into(),
     }
+}
+
+fn tessellation_index_error() -> Error {
+    Error::Unsupported {
+        what: "glyph tessellation exceeds u32 index range".into(),
+    }
+}
+
+fn tessellation_index(index: usize) -> Result<u32, Error> {
+    u32::try_from(index).map_err(|_| tessellation_index_error())
+}
+
+fn tessellation_index_offset(base: u32, offset: u32) -> Result<u32, Error> {
+    base.checked_add(offset)
+        .ok_or_else(tessellation_index_error)
 }
 
 fn from_fix(p: Ipt) -> (Dim, Dim) {
@@ -151,7 +165,7 @@ impl ContourBuilder {
     }
 }
 
-impl OutlineBuilder for ContourBuilder {
+impl OutlinePen for ContourBuilder {
     fn move_to(&mut self, x: f32, y: f32) {
         self.close_current();
         let p = Self::pt(x, y);
@@ -413,7 +427,11 @@ fn earcut(poly: &[Ipt]) -> Result<Vec<[u32; 3]>, Error> {
             if !empty {
                 continue;
             }
-            tris.push([prev as u32, cur as u32, next as u32]);
+            tris.push([
+                tessellation_index(prev)?,
+                tessellation_index(cur)?,
+                tessellation_index(next)?,
+            ]);
             idx.remove(i);
             clipped = true;
             break;
@@ -425,7 +443,11 @@ fn earcut(poly: &[Ipt]) -> Result<Vec<[u32; 3]>, Error> {
         }
     }
     if idx.len() == 3 {
-        tris.push([idx[0] as u32, idx[1] as u32, idx[2] as u32]);
+        tris.push([
+            tessellation_index(idx[0])?,
+            tessellation_index(idx[1])?,
+            tessellation_index(idx[2])?,
+        ]);
     }
     Ok(tris)
 }
@@ -449,18 +471,22 @@ fn ear_mesh(contours: Vec<Vec<Ipt>>) -> Option<(Vec<Ipt>, Vec<u32>)> {
     let mut indices = Vec::new();
     for poly in polys {
         let tris = earcut(&poly).ok()?;
+        let base = tessellation_index(vertices.len()).ok()?;
+        if let Some(last) = poly.len().checked_sub(1) {
+            let last = tessellation_index(last).ok()?;
+            tessellation_index_offset(base, last).ok()?;
+        }
         if tris
             .iter()
             .any(|&[a, b, c]| cross(poly[a as usize], poly[b as usize], poly[c as usize]) < 0)
         {
             return None;
         }
-        let base = vertices.len() as u32;
         vertices.extend(poly);
         for [a, b, c] in tris {
-            indices.push(base + a);
-            indices.push(base + b);
-            indices.push(base + c);
+            indices.push(tessellation_index_offset(base, a).ok()?);
+            indices.push(tessellation_index_offset(base, b).ok()?);
+            indices.push(tessellation_index_offset(base, c).ok()?);
         }
     }
     Some((vertices, indices))
@@ -712,14 +738,17 @@ fn trapezoid(l: &Edge, r: &Edge, lo: Frac, hi: Frac, out: &mut FracMesh) -> Opti
     if !bottom && !top {
         return Some(());
     }
-    let base = u32::try_from(out.vertices.len()).ok()?;
+    let base = tessellation_index(out.vertices.len()).ok()?;
+    let i1 = tessellation_index_offset(base, 1).ok()?;
+    let i2 = tessellation_index_offset(base, 2).ok()?;
+    let i3 = tessellation_index_offset(base, 3).ok()?;
     out.vertices
         .extend([(bl, lo), (br, lo), (tr, hi), (tl, hi)]);
     if bottom {
-        out.indices.extend([base, base + 1, base + 2]);
+        out.indices.extend([base, i1, i2]);
     }
     if top {
-        out.indices.extend([base, base + 2, base + 3]);
+        out.indices.extend([base, i2, i3]);
     }
     Some(())
 }
@@ -734,13 +763,20 @@ mod tests {
 
     type P = (Frac, Frac);
 
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn tessellation_index_rejects_u32_overflow() {
+        assert!(tessellation_index(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn tessellation_index_offset_rejects_u32_overflow() {
+        assert!(tessellation_index_offset(u32::MAX, 1).is_err());
+    }
+
     fn outline(font: &MathFont, glyph_id: u16) -> Vec<Vec<Ipt>> {
         let mut b = ContourBuilder::new();
-        if font
-            .face()
-            .outline_glyph(GlyphId(glyph_id), &mut b)
-            .is_none()
-        {
+        if !font.draw_glyph(glyph_id, &mut b) {
             return Vec::new();
         }
         b.close_current();
@@ -899,7 +935,7 @@ mod tests {
     fn every_glyph_in_the_embedded_font_tessellates() {
         let font = MathFont::stix_two_math().expect("STIX Two Math");
         let (mut ear, mut scan) = (0, 0);
-        for gid in 0..font.face().number_of_glyphs() {
+        for gid in 0..font.glyph_count() {
             let contours = outline(&font, gid);
             if contours.is_empty() {
                 continue;

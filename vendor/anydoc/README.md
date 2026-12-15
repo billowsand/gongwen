@@ -6,7 +6,7 @@
 
 ## 来源
 
-- crates.io `anydoc` **0.2.4**
+- crates.io `anydoc` **0.2.5**
 - 上游：<https://github.com/firecrawl/anydoc>，许可证 MIT（见同目录 `LICENSE`）
 - 只拷了 `src/`、`LICENSE` 与 `Cargo.toml`（crates.io 规范化后的版本，删掉了指向
   未拷贝的 `examples/convert.rs` 的 `[[example]]` 一节）；本 README 是本仓库写的说明。
