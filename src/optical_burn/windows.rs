@@ -75,11 +75,11 @@ fn inspect(recorder: &IDiscRecorder2, writer: &IDiscFormat2Data) -> Result<Drive
         };
         let sectors = writer.FreeSectorsOnMedia()?;
         ensure!(sectors > 0, "无法确认空白光盘容量");
-        let id = recorder.ActiveDiscRecorder()?.to_string();
+        let id = recorder.ActiveDiscRecorder()?.display().to_string();
         ensure!(!id.is_empty(), "无法取得刻录机标识");
-        let vendor = recorder.VendorId()?.to_string();
-        let product = recorder.ProductId()?.to_string();
-        let revision = recorder.ProductRevision()?.to_string();
+        let vendor = recorder.VendorId()?.display().to_string();
+        let product = recorder.ProductId()?.display().to_string();
+        let revision = recorder.ProductRevision()?.display().to_string();
         let number = recorder.LegacyDeviceNumber()?;
         ensure!(number >= 0, "无法取得刻录机编号");
         Ok(Drive {

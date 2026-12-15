@@ -96,7 +96,7 @@ nucleo-matcher = "0.3.1"
 pinyin = { version = "0.11", default-features = false, features = ["plain", "heteronym"] }
 regex = "1.11"
 # 仅 AI 版：模型服务、知识库检索、数据接口与关于窗「检查更新」都走它。
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "socks", "system-proxy"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls", "socks", "system-proxy"], optional = true }
 # Mermaid 的 SVG 由本进程自己转 PNG / PDF：随包字体只建一次字体库反复复用，
 # 并把图按版心宽落到画布上。两者版本与 merman 内部所用的一致，不多引入副本。
 resvg = "0.46"
@@ -149,7 +149,7 @@ rand09 = { package = "rand", version = "0.9" }
 raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_Storage_Imapi",
@@ -165,7 +165,7 @@ windows = { version = "0.62.2", features = [
 # Graphics_Printing 用于打印对话框列打印机、查状态、改 DEVMODE。
 # DataExchange / Memory 用于把导出成品以 CF_HDROP 放进剪贴板（复制文件）。
 # WindowsAndMessaging 用于单实例转交时让出前台权（AllowSetForegroundWindow）。
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Printing",
@@ -198,9 +198,9 @@ x11-dl = "2.21"
 [target.'cfg(target_os = "macos")'.dependencies]
 # winit 的窗口图标命令在 macOS 上无效；用 AppKit 同步更新 Dock 图标。
 # NSPasteboard / NSURL 用于把导出成品放进剪贴板（复制文件）。
-objc2 = "0.5.2"
-objc2-app-kit = { version = "0.2.2", default-features = false, features = ["NSApplication", "NSButton", "NSControl", "NSImage", "NSPasteboard", "NSResponder", "NSView", "NSWindow"] }
-objc2-foundation = { version = "0.2.2", default-features = false, features = ["NSArray", "NSData", "NSGeometry", "NSString", "NSURL", "NSUserDefaults"] }
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSButton", "NSControl", "NSImage", "NSPasteboard", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSData", "NSGeometry", "NSString", "NSURL", "NSUserDefaults"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1.31"
