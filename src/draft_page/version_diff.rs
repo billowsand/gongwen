@@ -1115,7 +1115,7 @@ impl DraftPage<'_> {
                 .push(crate::app::DraftAction::ConfirmPlaintextOutput {
                     operation: format!("导出花脸稿（含删除和新增的内容）\n输出位置：{location}"),
                     warning: crate::app::output_guard::DOCUMENT_WARNING,
-                    marking: Some(input.profile.security_level.clone()),
+                    marking: Some(input.security_marking().0.to_owned()),
                     action: Box::new(move |app| {
                         if let Some(index) = app.doc_index_of_key(key) {
                             app.draft_page_at(index).export_redline_confirmed(
@@ -1149,9 +1149,8 @@ impl DraftPage<'_> {
         let guard = if print_preview {
             None
         } else {
-            match crate::export::protection::DocumentGuard::for_marking(
-                &input.profile.security_level,
-            ) {
+            match crate::export::protection::DocumentGuard::for_marking(input.security_marking().0)
+            {
                 Ok(guard) => Some(guard),
                 Err(error) => {
                     *self.status = format!("无法导出：{error:#}");

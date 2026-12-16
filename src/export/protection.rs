@@ -304,13 +304,23 @@ pub(crate) fn write_final_with(
 }
 
 /// 文档出口的密级闸门（2026-12-06 用户确认）：只有秘密、机密、绝密必须用导出密码
-/// 加密；「内部」与未标密直接明文导出，不需要密码。
+/// 加密；「内部」、研究报告的「公开」与未标密直接明文导出，不需要密码。
 ///
 /// 认不出的非空写法（如「商密」）按涉密处理：拿不准时偏向加密，不能因为写法
 /// 不规范就把涉密件放成明文。
 pub(crate) fn marking_requires_password(marking: &str) -> bool {
     let marking = marking.trim();
-    !marking.is_empty() && SecurityLevel::from_marking(marking) != SecurityLevel::Internal
+    // 研究报告封面密级默认写「公开」，也接受同样明确的非涉密写法；这些都不该要求
+    // 导出密码，其它认不出的非空写法仍按涉密处理。
+    if marking.is_empty()
+        || matches!(
+            marking,
+            "公开" | "公开级" | "非密级" | "非密级公开" | "非涉密" | "非涉密公开"
+        )
+    {
+        return false;
+    }
+    SecurityLevel::from_marking(marking) != SecurityLevel::Internal
 }
 
 /// 加密工作区里获准明文写出的凭据。
@@ -1321,10 +1331,24 @@ mod tests {
         assert!(protection.encode(Path::new("x.pdf"), &pdf()).is_err());
     }
 
-    /// 密级闸门：只有秘密、机密、绝密（以及认不出的写法）必须用导出密码。
+    /// 密级闸门：只有秘密、机密、绝密（以及认不出的写法）必须用导出密码；
+    /// 「公开」是研究报告的默认非密级写法，与「内部」、未标密一样不需要密码。
     #[test]
     fn only_classified_markings_require_the_export_password() {
-        for marking in ["", "   ", "内部", "内部资料", "工作秘密"] {
+        for marking in [
+            "",
+            "   ",
+            "公开",
+            " 公开 ",
+            "公开级",
+            "非密级",
+            "非密级公开",
+            "非涉密",
+            "非涉密公开",
+            "内部",
+            "内部资料",
+            "工作秘密",
+        ] {
             assert!(
                 !marking_requires_password(marking),
                 "{marking:?} 应可明文导出"
@@ -1442,6 +1466,78 @@ mod tests {
         secret.profile.security_period = "10年".into();
         let Err(error) = export(&secret) else {
             panic!("秘密件缺导出密码时不得导出");
+        };
+        assert!(format!("{error:#}").contains("导出密码"), "{error:#}");
+    }
+
+    /// 研究报告的密级在 `research.security`，不能用通用 `profile.security_level`
+    /// 的默认「机密」代替：公开、内部都能明文导出，涉密报告仍必须用导出密码。
+    #[test]
+    fn research_report_exports_use_its_own_public_or_internal_marking() {
+        use crate::models::{DraftInput, ExportSelection, TemplateKind, TemplateProfile};
+        let workspace = Workspace::new();
+        let mut input = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            profile: TemplateProfile::for_kind(TemplateKind::ResearchReport),
+            title_hint: "测试研究报告".into(),
+            ..Default::default()
+        };
+        // 研究报告表单不显示 profile 的密级，默认值仍是「机密」；出口必须读封面密级。
+        assert_eq!(input.profile.security_level, "机密");
+        let selection = ExportSelection {
+            markdown: true,
+            docx: true,
+            pdf: false,
+            ..Default::default()
+        };
+        for (index, marking) in ["公开", "内部"].into_iter().enumerate() {
+            input.research.security = marking.into();
+            input.research.security_years.clear();
+            let output_dir = workspace.0.path().join(format!("research-{index}"));
+            let artifacts = crate::export::export_artifacts(
+                &output_dir,
+                &input,
+                "# 测试研究报告\n\n## 一、研究背景\n\n正文。",
+                &selection,
+                &crate::units::UnitDisplay::new(&[]),
+                &Default::default(),
+                &Default::default(),
+                None,
+                &Default::default(),
+            )
+            .unwrap_or_else(|error| panic!("{marking} 应能明文导出：{error:#}"));
+            assert!(
+                artifacts
+                    .files
+                    .iter()
+                    .any(|path| path.extension().is_some_and(|ext| ext == "docx")),
+                "{marking} 应生成 Word：{:?}",
+                artifacts.files
+            );
+            for path in &artifacts.files {
+                let bytes = std::fs::read(path).unwrap();
+                match path.extension().unwrap().to_str().unwrap() {
+                    "docx" | "zip" => assert!(bytes.starts_with(b"PK"), "{path:?}"),
+                    ext => panic!("不得生成加密产物：{ext}"),
+                }
+            }
+        }
+
+        input.research.security = "秘密".into();
+        input.research.security_years = "10年".into();
+        let output_dir = workspace.0.path().join("research-secret");
+        let Err(error) = crate::export::export_artifacts(
+            &output_dir,
+            &input,
+            "# 测试研究报告\n\n## 一、研究背景\n\n正文。",
+            &selection,
+            &crate::units::UnitDisplay::new(&[]),
+            &Default::default(),
+            &Default::default(),
+            None,
+            &Default::default(),
+        ) else {
+            panic!("秘密研究报告缺导出密码时不得导出");
         };
         assert!(format!("{error:#}").contains("导出密码"), "{error:#}");
     }

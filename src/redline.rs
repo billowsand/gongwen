@@ -107,8 +107,7 @@ pub fn export_files(
         anyhow::bail!("工作区正在锁定或切换，已取消导出");
     }
     if !mdx::memory_files::output_is_captured()
-        && let guard =
-            export::protection::DocumentGuard::for_marking(&input.profile.security_level)?
+        && let guard = export::protection::DocumentGuard::for_marking(input.security_marking().0)?
         && guard.captures()
     {
         let (result, outputs) = mdx::memory_files::capture_outputs(|| {

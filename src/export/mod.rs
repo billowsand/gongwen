@@ -449,9 +449,10 @@ pub(crate) fn export_artifacts(
         anyhow::bail!("工作区正在锁定或切换，已取消导出");
     }
     // 捕获整批成品后再写出（加密或获准明文），附属清单也不能绕过；预览/打印的
-    // 内存捕获不落盘。密级为「内部」或未标密时不加密，也就不需要导出密码。
+    // 内存捕获不落盘。按稿件实际生效的密级判定（研究报告在 research.security）：
+    // 「内部」、公开或未标密时不加密，也就不需要导出密码。
     if !mdx::memory_files::output_is_captured()
-        && let guard = protection::DocumentGuard::for_marking(&input.profile.security_level)?
+        && let guard = protection::DocumentGuard::for_marking(input.security_marking().0)?
         && guard.captures()
     {
         let (result, outputs) = mdx::memory_files::capture_outputs(|| {

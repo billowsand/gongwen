@@ -1084,7 +1084,7 @@ impl GongwenApp {
             .manuscript_detail
             .as_ref()
             .filter(|detail| detail.pdfs.iter().any(|pdf| pdf.id == id))
-            .map(|detail| detail.snapshot.profile.security_level.clone());
+            .map(|detail| detail.snapshot.security_marking().0.to_owned());
         let operation = format!("另存 PDF 附件：{file_name}");
         let file_marking = marking.clone();
         let action = move |app: &mut Self| {

@@ -628,10 +628,11 @@ impl GongwenApp {
                 }
                 #[cfg(feature = "ai-workbench")]
                 DraftAction::ExportWritingArtifact { key, name, text } => {
-                    // 写作成果按所属稿件的密级走：涉密件加密，「内部」与未标密明文。
+                    // 写作成果按所属稿件实际生效的密级走（研究报告看 research.security）：
+                    // 涉密件加密，「内部」、公开与未标密明文。
                     let marking = self
                         .doc_index_of_key(key)
-                        .map(|index| self.docs[index].draft.profile.security_level.clone());
+                        .map(|index| self.docs[index].draft.security_marking().0.to_owned());
                     let file_marking = marking.clone();
                     let save = move |app: &mut Self| {
                         let guard = match file_marking.as_deref() {
@@ -706,8 +707,9 @@ impl GongwenApp {
                             return;
                         };
                         // 密级决定加密还是明文；保存框的默认文件名跟着落盘扩展名走。
+                        // 研究报告的密级在 research.security，不能读通用的 profile 默认值。
                         let guard = match crate::export::protection::DocumentGuard::for_marking(
-                            &app.docs[index].draft.profile.security_level,
+                            app.docs[index].draft.security_marking().0,
                         ) {
                             Ok(guard) => guard,
                             Err(error) => {
@@ -799,7 +801,7 @@ fn memory_pdf_marking(app: &GongwenApp, key: Option<PdfKey>) -> Option<String> {
         .pdfs
         .iter()
         .any(|attachment| attachment.id == id)
-        .then(|| detail.snapshot.profile.security_level.clone())
+        .then(|| detail.snapshot.security_marking().0.to_owned())
 }
 
 #[cfg(test)]

@@ -314,13 +314,14 @@ impl DraftPage<'_> {
             self.doc.result_drawer_open = true;
         }
 
-        // 按密级决定加密还是明文：秘密/机密/绝密必须用导出密码，「内部」与未标密直接
-        // 明文。打印只在内存里排版，不走这里。
+        // 按稿件实际生效的密级决定加密还是明文（研究报告看 research.security）：
+        // 秘密/机密/绝密必须用导出密码，「内部」、公开与未标密直接明文。打印只在
+        // 内存里排版，不走这里。
         let guard = if print {
             None
         } else {
             match export::protection::DocumentGuard::for_marking(
-                &self.doc.draft.profile.security_level,
+                self.doc.draft.security_marking().0,
             ) {
                 Ok(guard) => Some(guard),
                 Err(error) => {

@@ -44,7 +44,8 @@ impl GongwenApp {
     }
 
     /// 密级已知的文档出口：任一密级涉密就按加密文档走（加密工作区直接用已保存的
-    /// 导出密码）；「内部」与未标密按明文出口处理，每次先确认风险（2026-12-06 口径）。
+    /// 导出密码）；「内部」、研究报告的「公开」与未标密按明文出口处理，每次先确认风险
+    /// （2026-12-06 口径）。
     pub(crate) fn request_document_output_for<'a>(
         &mut self,
         markings: impl IntoIterator<Item = &'a str>,
@@ -583,7 +584,7 @@ mod tests {
         assert!(h.app.pending_output.is_none());
         assert!(h.app.status.contains("导出密码"), "{}", h.app.status);
 
-        for marking in ["内部", ""] {
+        for marking in ["公开", "内部", ""] {
             h.app.request_document_output_for([marking], "导出", |app| {
                 app.status = "已执行".into()
             });
@@ -599,6 +600,47 @@ mod tests {
         h.click("确认风险并继续");
         assert_eq!(h.app.status, "已执行");
         assert!(h.app.pending_output.is_none());
+    }
+
+    /// 研究报告表单改的是 `research.security`，通用 `profile.security_level` 仍是默认
+    /// 「机密」。交付方式按钮和后续密级闸门都必须按封面密级走，不能因此要求导出密码。
+    #[test]
+    fn research_report_public_or_internal_uses_plaintext_delivery() {
+        use crate::models::TemplateKind;
+        use egui_kittest::kittest::Queryable;
+
+        for marking in ["公开", "非密级公开", "内部"] {
+            let mut h = Harness::new(true);
+            {
+                let doc = &mut h.app.docs[0];
+                doc.draft.kind = TemplateKind::ResearchReport;
+                doc.draft.profile.kind = TemplateKind::ResearchReport;
+                doc.draft.profile.security_level = "机密".into();
+                doc.draft.research.security = marking.into();
+                doc.generated_markdown = "# 测试研究报告\n\n正文。".into();
+            }
+            h.app.draft_page().start_export_and_open(ExportKind::Pdf);
+            h.app.apply_draft_actions(&h.ctx);
+            assert!(h.app.media_export.is_some(), "{marking} 应先选择交付方式");
+
+            let mut ui = crate::test_support::harness_ui_state(
+                |ui, app: &mut &mut GongwenApp| app.media_export_window(ui.ctx()),
+                &mut h.app,
+            );
+            ui.run_steps(2);
+            ui.get_by_label("明文导出文件…").click();
+            ui.run_steps(2);
+            drop(ui);
+
+            let pending = h.app.pending_output.as_ref().unwrap_or_else(|| {
+                panic!(
+                    "{marking} 应先确认明文风险，而不是要求导出密码：{}",
+                    h.app.status
+                )
+            });
+            assert_eq!(pending.warning, DOCUMENT_WARNING);
+            assert!(!h.app.status.contains("导出密码"), "{}", h.app.status);
+        }
     }
 
     #[test]

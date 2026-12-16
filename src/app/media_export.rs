@@ -131,10 +131,11 @@ impl GongwenApp {
         } else {
             "导出当前稿件"
         };
-        // 密级为「内部」或未标密时不加密，按钮照实写成明文。
+        // 按稿件实际生效的密级判定：研究报告看 research.security，其它文种看
+        // profile.security_level。公开、内部或未标密时不加密，按钮照实写成明文。
         let markings = self
             .doc_index_of_key(document)
-            .map(|index| vec![self.docs[index].draft.profile.security_level.clone()]);
+            .map(|index| vec![self.docs[index].draft.security_marking().0.to_owned()]);
         let file_label = delivery_file_label(markings.as_deref());
         self.choose_document_delivery(
             ctx,

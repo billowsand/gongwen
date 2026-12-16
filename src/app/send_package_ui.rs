@@ -1790,7 +1790,7 @@ fn send_package_markings(plan: &SendPackagePlan) -> Option<Vec<String>> {
             entry
                 .revision
                 .as_ref()
-                .map(|revision| revision.snapshot.profile.security_level.clone())
+                .map(|revision| revision.snapshot.security_marking().0.to_owned())
         })
         .collect()
 }
