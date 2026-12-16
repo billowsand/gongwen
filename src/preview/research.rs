@@ -825,6 +825,40 @@ mod tests {
         assert!(!text.contains("第1章"), "公文格式不应出现“第1章”：{text}");
     }
 
+    /// 目录条目与正文标题来自同一个源码块。两处必须注册不同的 egui widget id，
+    /// 否则预览会在标题上画红框与 “First use of widget ID …” 告警，交互也会串。
+    #[test]
+    fn toc_and_body_headings_do_not_share_widget_ids() {
+        use crate::models::ResearchTemplate;
+        for (template, chapter, section) in [
+            (ResearchTemplate::Official, "一、研究背景", "（一）政策脉络"),
+            (ResearchTemplate::Classic, "第1章　研究背景", "1.1 政策脉络"),
+        ] {
+            let mut input = DraftInput {
+                kind: TemplateKind::ResearchReport,
+                title_hint: "报告".into(),
+                ..Default::default()
+            };
+            input.research.template = template;
+            input.research.toc = Some(true);
+            let shapes = drawn_shapes_input(
+                &input,
+                "<!-- [摘要] -->\n\n摘要正文。\n\n<!-- [正文] -->\n\n## 研究背景\n\n正文。\n\n### 政策脉络\n\n内容。\n",
+            );
+            let text = flat_text(&shapes);
+            for expected in ["目录", chapter, section] {
+                assert!(
+                    text.contains(expected),
+                    "{template:?} 缺 {expected}：{text}"
+                );
+            }
+            assert!(
+                !text.contains("widget ID"),
+                "{template:?} 目录与正文标题不应共用 widget id：{text}"
+            );
+        }
+    }
+
     #[test]
     fn official_heading_numbers_follow_user_settings_in_preview() {
         use crate::models::HeadingNumbering;

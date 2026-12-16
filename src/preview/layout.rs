@@ -2374,6 +2374,32 @@ pub(crate) fn clickable_rows(
     clicked: &mut Option<Range<usize>>,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
+    clickable_rows_scoped(
+        ui,
+        metrics,
+        "",
+        range,
+        anchor,
+        scroll_to_anchor,
+        clicked,
+        add_contents,
+    );
+}
+
+/// 同 [`clickable_rows`]，另给同一个源码块在一帧里画出的多处（例如目录条目与
+/// 正文标题）一个区分标记。两处若共用同一个 egui widget id，交互区会互相抢占，
+/// 调试绘制还会在标题上叠出 “First use of widget ID …” 的告警框。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn clickable_rows_scoped(
+    ui: &mut egui::Ui,
+    metrics: &Metrics,
+    scope: &'static str,
+    range: &Range<usize>,
+    anchor: Option<&Range<usize>>,
+    scroll_to_anchor: &mut bool,
+    clicked: &mut Option<Range<usize>>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
     let backdrop = ui.painter().add(egui::Shape::Noop);
     metrics.enter_source(Some(range.clone()));
     metrics.begin_tints();
@@ -2405,11 +2431,12 @@ pub(crate) fn clickable_rows(
     let selection_active = text_selection(ui).is_some();
     let mut shapes = Vec::new();
     for (index, rect) in tints.iter().enumerate() {
-        let response = ui.interact(
-            *rect,
-            egui::Id::unique(("gw-preview-row", range.start, range.end, index)),
-            egui::Sense::click(),
-        );
+        let id = if scope.is_empty() {
+            egui::Id::unique(("gw-preview-row", range.start, range.end, index))
+        } else {
+            egui::Id::unique(("gw-preview-row", scope, range.start, range.end, index))
+        };
+        let response = ui.interact(*rect, id, egui::Sense::click());
         if response.clicked() {
             *clicked = Some(range.clone());
         }

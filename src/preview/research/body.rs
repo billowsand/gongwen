@@ -8,7 +8,7 @@ use crate::export::crossref;
 use crate::export::{LocatedBlock, MarkdownBlock, ResearchSection, parse_research_marker};
 use crate::models::{DraftInput, NumberingConfig};
 use crate::preview::cull::Cull;
-use crate::preview::layout::{clickable_rows, line_block, sheet};
+use crate::preview::layout::{clickable_rows, clickable_rows_scoped, line_block, sheet};
 use crate::preview::render::{BlockShape, PreviewOutput, anchored};
 use crate::preview::research::{Kind, body_item, chapter_title, cover_sheet, title_line};
 use crate::preview::{Metrics, PreviewScale, RESEARCH_BODY_PT, gutter};
@@ -339,9 +339,12 @@ fn report_toc(
             metrics.body_family
         };
         let mut no_scroll = false;
-        clickable_rows(
+        // 目录条目和正文标题指向同一段源码；目录这一份必须用自己的 widget id，
+        // 否则两处会抢同一个交互区，预览上会叠出 ID 重复的告警框。
+        clickable_rows_scoped(
             ui,
             metrics,
+            "research-toc",
             &entry.source,
             None,
             &mut no_scroll,
