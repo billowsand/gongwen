@@ -776,7 +776,7 @@ impl GongwenApp {
         if ui
             .add(theme::menu_item(theme::Icon::FileUp, "从文件新建文档…"))
             .on_hover_text(format!(
-                "把 Word / Excel / PPT / ODF / RTF / EPUB / CSV 转成 Markdown 新开一篇稿件（可导入 {}）",
+                "把 Markdown / Word / 纯文本 / PDF 等文档转成 Markdown 新开一篇稿件（可导入 {}）；也可以把文件直接拖进窗口",
                 doc_import::supported_summary()
             ))
             .clicked()

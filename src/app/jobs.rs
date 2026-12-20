@@ -60,6 +60,11 @@ pub(crate) enum WorkerResult {
     },
     /// 稿件包已复制到私有暂存目录；导入只在主线程继续排队。
     ImportPackageStaged(Result<PathBuf, String>),
+    /// 拖入或选中的文档在后台转换成了新稿件的 Markdown。
+    DocumentImported {
+        path: PathBuf,
+        result: Result<crate::doc_import::DraftImport, String>,
+    },
     /// 探测一家提供商：连接结果与已加载模型清单。
     /// `probed_kinds` 是服务原生接口自报的模型用途（目前只有 LM Studio 给），
     /// 写回配置前还要过一遍 `classify_model` 补名字启发式。
@@ -679,6 +684,10 @@ impl GongwenApp {
                         Err(error) => self.status = format!("无法导入稿件包：{error}"),
                     }
                     self.pump_package_staging();
+                }
+                WorkerResult::DocumentImported { path, result } => {
+                    ctx.request_repaint();
+                    self.finish_document_import(&path, result);
                 }
                 WorkerResult::SmartPasteDone { key } => {
                     let Some(index) = self.doc_index_of_key(key) else {

@@ -344,6 +344,10 @@ pub struct GongwenApp {
     /// 尚未暂存的包串行复制，避免多个大文件同时读写，也保持接收顺序。
     pending_package_staging: VecDeque<PathBuf>,
     package_staging_busy: bool,
+    /// 拖进窗口或从菜单选中的文档：按「从文件新建文档」在后台逐个转换，
+    /// 每个打开为新的稿件标签。
+    pending_document_imports: VecDeque<PathBuf>,
+    document_import_busy: bool,
     import_preparation: Option<manuscript_ui::ImportPreparation>,
     /// 正在口令框或导入预览里处理的那个副本，处理完删掉。
     active_import: Option<PathBuf>,
@@ -968,6 +972,8 @@ impl GongwenApp {
             pending_imports: VecDeque::new(),
             pending_package_staging: VecDeque::new(),
             package_staging_busy: false,
+            pending_document_imports: VecDeque::new(),
+            document_import_busy: false,
             import_preparation: None,
             active_import: None,
             forwarded_requests: forwarded_requests.or_else(|| {
@@ -1230,11 +1236,14 @@ impl GongwenApp {
         self.handle_shortcuts(&ctx);
         self.poll_workspace_results(&ctx);
         self.poll_file_dialogs(&ctx);
-        if self.package_staging_busy || self.import_preparation.is_some() {
+        if self.package_staging_busy
+            || self.import_preparation.is_some()
+            || self.document_import_busy
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         self.receive_forwarded_requests(&ctx);
-        self.receive_dropped_packages(&ctx);
+        self.receive_dropped_files(&ctx);
         self.pump_pending_imports();
         #[cfg(feature = "ai-workbench")]
         if let Some(elapsed) = crate::rag::take_retrieval_elapsed() {

@@ -1143,20 +1143,7 @@ impl GongwenApp {
             let Some(path) = path else {
                 return;
             };
-            match doc_import::to_draft_markdown(&path, true) {
-                Ok(imported) => {
-                    let chars = imported.markdown.chars().count();
-                    let session = DraftSession::with_markdown(0, &app.config, imported.markdown);
-                    app.open_doc(session);
-                    app.status = format!(
-                        "已从 {} 新建稿件（{chars} 字）：请核对正文结构并补齐左侧文档要素。",
-                        doc_import::file_label(&path)
-                    );
-                    app.status.push_str(doc_import::import_notice(&path));
-                    app.status.push_str(&imported.images.notice());
-                }
-                Err(error) => app.status = format!("导入失败：{error:#}"),
-            }
+            app.queue_manuscript_from_document(path);
         });
     }
 

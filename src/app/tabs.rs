@@ -521,6 +521,7 @@ impl GongwenApp {
             || self.manuscript_attachment_busy
             || self.manuscript_import_busy
             || self.package_staging_busy
+            || self.document_import_busy
             || self.import_preparation.is_some()
             || self.send_package_exporting()
     }

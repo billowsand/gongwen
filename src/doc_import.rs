@@ -181,6 +181,16 @@ pub(crate) fn import_research_folder(folder: &Path) -> Result<ResearchFolderImpo
     })
 }
 
+/// 路径是否是「从文件新建文档」能导入的格式（按扩展名判断）。
+/// 拖进窗口的文件按这个分类，`.gwx` 稿件包另走稿件导入。
+pub(crate) fn is_document_path(path: &Path) -> bool {
+    let extension = extension_of(path);
+    !extension.is_empty()
+        && FILTER_GROUPS
+            .iter()
+            .any(|(_, extensions)| extensions.contains(&extension.as_str()))
+}
+
 /// 供界面提示用的格式清单。
 pub(crate) fn supported_summary() -> String {
     FILTER_GROUPS

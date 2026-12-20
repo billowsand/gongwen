@@ -9,6 +9,7 @@ use crate::app::manuscript_ui::{
     ZipPasswordPurpose,
 };
 use crate::app::{GongwenApp, NavPage, WorkerResult};
+use crate::doc_import;
 use crate::draft_page::DraftSession;
 use crate::manuscript::{ManuscriptFilter, ManuscriptStore, ManuscriptUpdate};
 use crate::manuscript_io;
@@ -472,31 +473,155 @@ impl GongwenApp {
         }
     }
 
-    /// 每帧调用：把拖进窗口的稿件包收进导入队列；拖着稿件包悬停在窗口上时盖一层提示。
-    /// 别的文件类型不处理（目前窗口没有别的拖放入口）。
-    pub(crate) fn receive_dropped_packages(&mut self, ctx: &egui::Context) {
-        let (hovering, dropped) = ctx.input(|input| {
-            let hovering = input.raw.hovered_files.iter().any(|file| {
-                file.path
-                    .as_deref()
-                    .is_some_and(package_file::is_package_path)
-            });
+    /// 每帧调用：接收拖进窗口的稿件包与文档。稿件包（`.gwx` / `.zip` / `.7z`）
+    /// 进稿件导入队列，Markdown / Word / 纯文本等文档按「从文件新建文档」在后台
+    /// 转换后打开为新的稿件标签；悬停时盖一层对应的整窗提示。
+    pub(crate) fn receive_dropped_files(&mut self, ctx: &egui::Context) {
+        let (hover_package, hover_documents, dropped) = ctx.input(|input| {
+            let mut hover_package = false;
+            let mut hover_documents = Vec::new();
+            for file in &input.raw.hovered_files {
+                let Some(path) = file.path.as_deref() else {
+                    continue;
+                };
+                if package_file::is_package_path(path) {
+                    hover_package = true;
+                } else if doc_import::is_document_path(path) {
+                    hover_documents.push(doc_import::file_label(path));
+                }
+            }
             let dropped = input
                 .raw
                 .dropped_files
                 .iter()
                 .map(|file| file.path())
-                .filter(|path| package_file::is_package_path(path))
                 .map(PathBuf::from)
                 .collect::<Vec<_>>();
-            (hovering, dropped)
+            (hover_package, hover_documents, dropped)
         });
-        if hovering {
+        let document_hovering = !hover_documents.is_empty();
+        let fade = ctx.animate_bool_with_time(
+            egui::Id::unique("gw-document-drop-fade"),
+            document_hovering,
+            theme::anim::MEDIUM,
+        );
+        if hover_package {
             paint_drop_hint(ctx);
+        } else if document_hovering || fade > 0.0 {
+            paint_document_drop_hint(ctx, &hover_documents, fade);
+            if document_hovering {
+                ctx.request_repaint();
+            }
         }
-        for path in dropped {
+        if !dropped.is_empty() {
+            self.receive_dropped_paths(dropped);
+        }
+    }
+
+    /// 把一次拖放的文件按类型分流：稿件包走导入，文档排队新建稿件，其余给出提示。
+    fn receive_dropped_paths(&mut self, paths: Vec<PathBuf>) {
+        let DroppedPaths {
+            packages,
+            documents,
+            unsupported,
+        } = classify_dropped_paths(paths);
+        if !unsupported.is_empty() && packages.is_empty() && documents.is_empty() {
+            self.status = format!(
+                "不支持拖入的文件：{}。可拖入 Markdown、Word、纯文本等文档，或 .gwx 稿件包。",
+                unsupported.join("、")
+            );
+            return;
+        }
+        for path in packages {
             self.receive_import_package(path);
         }
+        if !documents.is_empty() {
+            for path in documents {
+                self.pending_document_imports.push_back(path);
+            }
+            self.pump_document_imports();
+        }
+    }
+
+    /// 按「从文件新建文档」打开一个文档：排队后交给后台线程转换。
+    pub(crate) fn queue_manuscript_from_document(&mut self, path: PathBuf) {
+        if !doc_import::is_document_path(&path) {
+            self.status = format!(
+                "{} 不是支持的文档格式：可导入 {}。",
+                doc_import::file_label(&path),
+                doc_import::supported_summary()
+            );
+            return;
+        }
+        self.pending_document_imports.push_back(path);
+        self.pump_document_imports();
+    }
+
+    /// 每帧与任务结束时调用：串行地把排队文档放到后台转换成 Markdown。
+    /// 文档转换（尤其带图片的 Word / 大 PDF）可能几百毫秒以上，不能占住主线程。
+    pub(crate) fn pump_document_imports(&mut self) {
+        if self.document_import_busy {
+            return;
+        }
+        let Some(path) = self.pending_document_imports.pop_front() else {
+            return;
+        };
+        self.document_import_busy = true;
+        self.status = format!("正在从 {} 新建文档…", doc_import::file_label(&path));
+        let workspace_slot = storage::current_slot();
+        let workspace_unlock = crate::vault::key_handle();
+        let tx = self.sender.clone();
+        let worker_path = path.clone();
+        thread::spawn(move || {
+            #[cfg(test)]
+            if let Some(handle) = workspace_unlock.as_ref() {
+                crate::vault::set_key_handle_for_slot(
+                    *handle.dek(),
+                    handle.db_active(),
+                    handle.slot(),
+                );
+            }
+            let result =
+                if crate::vault::workspace_matches(workspace_unlock.as_ref(), workspace_slot) {
+                    doc_import::to_draft_markdown(&worker_path, true)
+                        .map_err(|error| format!("{error:#}"))
+                } else {
+                    Err("工作区已锁定或切换，已取消导入".into())
+                };
+            let _ = tx.send(WorkerResult::DocumentImported {
+                path: worker_path,
+                result,
+            });
+        });
+    }
+
+    /// 后台转换完成：在主线程开一篇新稿件并切过去，随后接着处理队列里的下一个。
+    pub(crate) fn finish_document_import(
+        &mut self,
+        path: &std::path::Path,
+        result: Result<doc_import::DraftImport, String>,
+    ) {
+        self.document_import_busy = false;
+        match result {
+            Ok(imported) => {
+                let chars = imported.markdown.chars().count();
+                let name = doc_import::file_label(path);
+                let session = DraftSession::with_markdown(0, &self.config, imported.markdown);
+                self.open_doc(session);
+                self.status = format!(
+                    "已从 {name} 新建稿件（{chars} 字）：请核对正文结构并补齐左侧文档要素。"
+                );
+                self.status.push_str(doc_import::import_notice(path));
+                self.status.push_str(&imported.images.notice());
+            }
+            Err(error) => {
+                self.status = format!(
+                    "从文件新建文档失败（{}）：{error}",
+                    doc_import::file_label(path)
+                );
+            }
+        }
+        self.pump_document_imports();
     }
 
     /// 口令框、导入预览或待处理分支合并框是否开着。开着时新来的包先排队。
@@ -1184,6 +1309,288 @@ fn purge_staged_print_files() -> std::io::Result<()> {
     Ok(())
 }
 
+/// 一次拖放里的文件按用途分好的三类。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DroppedPaths {
+    packages: Vec<PathBuf>,
+    documents: Vec<PathBuf>,
+    unsupported: Vec<String>,
+}
+
+/// 文件扩展名优先认稿件包；文档要求是存在的普通文件（拖入文件夹不当作文档）。
+fn classify_dropped_paths(paths: Vec<PathBuf>) -> DroppedPaths {
+    let mut out = DroppedPaths::default();
+    for path in paths {
+        if package_file::is_package_path(&path) {
+            out.packages.push(path);
+        } else if doc_import::is_document_path(&path) && path.is_file() {
+            out.documents.push(path);
+        } else {
+            out.unsupported.push(doc_import::file_label(&path));
+        }
+    }
+    out
+}
+
+/// 把主题色按绝对透明度重组成带 alpha 的颜色。
+fn with_alpha(color: egui::Color32, alpha: u8) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+/// 按缩放后的透明度换算 0–255。
+fn scaled_alpha(alpha: u8, opacity: f32) -> u8 {
+    (f32::from(alpha) * opacity.clamp(0.0, 1.0)).round() as u8
+}
+
+/// 拖入文档悬停在窗口上时的整窗设计：暗化遮罩 + 强调色取景框 + 居中卡片。
+/// 卡片上依次是图标徽章、标题与说明、三种常用格式的小卡片、正在拖动的文件名
+/// 和底部提示；按 `opacity`（0–1）淡入并轻微上浮。
+fn paint_document_drop_hint(ctx: &egui::Context, names: &[String], opacity: f32) {
+    if opacity <= 0.01 {
+        return;
+    }
+    let screen = ctx.content_rect();
+    if screen.width() < 80.0 || screen.height() < 80.0 {
+        return;
+    }
+    let accent = theme::accent();
+    let text_main = theme::text();
+    let text_soft = theme::text_soft();
+    let text_muted = theme::text_muted();
+    let radius = theme::chrome_radius(18);
+    let inner_radius = theme::chrome_radius(12);
+
+    // 先在卡片外算好文字与尺寸（Galley 不依赖卡片位置），再统一决定卡片高度。
+    let card_w = (screen.width() - 56.0).clamp(320.0, 560.0);
+    let text_w = card_w - 64.0;
+    let title_color = with_alpha(text_main, scaled_alpha(255, opacity));
+    let soft_color = with_alpha(text_soft, scaled_alpha(235, opacity));
+    let muted_color = with_alpha(text_muted, scaled_alpha(220, opacity));
+    let accent_color = with_alpha(accent, scaled_alpha(255, opacity));
+
+    egui::Area::new(egui::Id::unique("gw-document-drop-hint"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(screen.min)
+        .interactable(false)
+        .show(ctx, |ui| {
+            ui.set_min_size(screen.size());
+            let painter = ui.painter();
+
+            // 整窗暗化与内缩取景框，让「整个窗口都能接住文档」一眼可见。
+            painter.rect_filled(
+                screen,
+                0.0,
+                egui::Color32::from_rgba_unmultiplied(10, 14, 22, scaled_alpha(156, opacity)),
+            );
+            let guide = screen.shrink(16.0);
+            painter.rect_stroke(
+                guide,
+                radius,
+                egui::Stroke::new(1.5, with_alpha(accent, scaled_alpha(120, opacity))),
+                egui::StrokeKind::Inside,
+            );
+
+            let title = painter.layout_no_wrap(
+                "松开即新建文档".to_owned(),
+                egui::FontId::new(24.0, egui::FontFamily::Name(theme::FONT_BOLD.into())),
+                title_color,
+            );
+            let subtitle = painter.layout(
+                "按「从文件新建文档」打开为独立的新稿件标签，自动转换并保留原文件".to_owned(),
+                egui::FontId::proportional(13.0),
+                soft_color,
+                text_w,
+            );
+            let formats = painter.layout_no_wrap(
+                "也支持 PDF、Excel、PPT、RTF、EPUB 等文档格式".to_owned(),
+                egui::FontId::proportional(11.5),
+                muted_color,
+            );
+            let file_line = if names.is_empty() {
+                None
+            } else {
+                let text = if names.len() == 1 {
+                    format!("将打开：{}", truncate_file_name(&names[0], 40))
+                } else {
+                    format!("将打开 {} 个文件，分别建为新文档", names.len())
+                };
+                Some(painter.layout_no_wrap(text, egui::FontId::proportional(13.0), accent_color))
+            };
+            let hint = painter.layout_no_wrap(
+                "松开鼠标开始转换 · 可同时拖入多个文件".to_owned(),
+                egui::FontId::proportional(11.5),
+                muted_color,
+            );
+
+            let badge_size = 64.0;
+            let tile_h = 52.0;
+            let gap_title = 14.0;
+            let gap_subtitle = 6.0;
+            let gap_tiles = 18.0;
+            let gap_formats = 12.0;
+            let gap_file = 10.0;
+            let gap_hint = 8.0;
+            let padding_top = 26.0;
+            let padding_bottom = 22.0;
+            let content_h = padding_top
+                + badge_size
+                + gap_title
+                + title.size().y
+                + gap_subtitle
+                + subtitle.size().y
+                + gap_tiles
+                + tile_h
+                + gap_formats
+                + formats.size().y
+                + file_line
+                    .as_ref()
+                    .map_or(0.0, |line| gap_file + line.size().y)
+                + gap_hint
+                + hint.size().y
+                + padding_bottom;
+            let slide = (1.0 - opacity.clamp(0.0, 1.0)) * 18.0;
+            let card = egui::Rect::from_center_size(
+                screen.center() + egui::vec2(0.0, slide),
+                egui::vec2(card_w, content_h),
+            );
+            painter.add(
+                theme::float_shadow(if theme::current().dark { 110 } else { 46 })
+                    .as_shape(card, radius),
+            );
+            painter.rect_filled(
+                card,
+                radius,
+                with_alpha(theme::surface(), scaled_alpha(255, opacity)),
+            );
+            painter.rect_stroke(
+                card,
+                radius,
+                egui::Stroke::new(1.5, with_alpha(accent, scaled_alpha(210, opacity))),
+                egui::StrokeKind::Inside,
+            );
+
+            let center_x = card.center().x;
+            let mut y = card.top() + padding_top;
+
+            // 图标徽章：强调色淡底圆角方块 + FilePlus 线稿图标。
+            let badge = egui::Rect::from_min_size(
+                egui::pos2(center_x - badge_size / 2.0, y),
+                egui::vec2(badge_size, badge_size),
+            );
+            painter.rect_filled(
+                badge,
+                theme::chrome_radius(20),
+                with_alpha(theme::accent_soft(), scaled_alpha(255, opacity)),
+            );
+            painter.rect_stroke(
+                badge,
+                theme::chrome_radius(20),
+                egui::Stroke::new(1.5, with_alpha(accent, scaled_alpha(110, opacity))),
+                egui::StrokeKind::Inside,
+            );
+            let icon_size = 34.0;
+            theme::Icon::FilePlus
+                .image_sized(icon_size)
+                .tint(accent_color)
+                .paint_at(
+                    ui,
+                    egui::Rect::from_center_size(badge.center(), egui::vec2(icon_size, icon_size)),
+                );
+            y += badge_size + gap_title;
+
+            let title_h = title.size().y;
+            paint_centered_galley(painter, &title, center_x, y, title_color);
+            y += title_h + gap_subtitle;
+            paint_centered_galley(painter, &subtitle, center_x, y, soft_color);
+            y += subtitle.size().y + gap_tiles;
+
+            // 三种常用格式的小卡片：扩展名在上，格式名在下。
+            let tiles = [(".md", "Markdown"), (".docx", "Word"), (".txt", "纯文本")];
+            let tile_gap = 8.0;
+            let tiles_w = text_w.clamp(240.0, 336.0);
+            let tile_w = (tiles_w - tile_gap * 2.0) / 3.0;
+            let tiles_left = center_x - tiles_w / 2.0;
+            for (index, (extension, label)) in tiles.iter().enumerate() {
+                let tile = egui::Rect::from_min_size(
+                    egui::pos2(tiles_left + index as f32 * (tile_w + tile_gap), y),
+                    egui::vec2(tile_w, tile_h),
+                );
+                painter.rect_filled(
+                    tile,
+                    inner_radius,
+                    with_alpha(theme::accent_soft(), scaled_alpha(220, opacity)),
+                );
+                painter.rect_stroke(
+                    tile,
+                    inner_radius,
+                    egui::Stroke::new(1.0, with_alpha(accent, scaled_alpha(70, opacity))),
+                    egui::StrokeKind::Inside,
+                );
+                let ext_galley = painter.layout_no_wrap(
+                    (*extension).to_owned(),
+                    egui::FontId::new(15.0, egui::FontFamily::Name(theme::FONT_BOLD.into())),
+                    accent_color,
+                );
+                let label_galley = painter.layout_no_wrap(
+                    (*label).to_owned(),
+                    egui::FontId::proportional(11.0),
+                    soft_color,
+                );
+                let ext_y = tile.top() + 9.0;
+                paint_centered_galley(painter, &ext_galley, tile.center().x, ext_y, accent_color);
+                paint_centered_galley(
+                    painter,
+                    &label_galley,
+                    tile.center().x,
+                    tile.top() + 30.0,
+                    soft_color,
+                );
+            }
+            y += tile_h + gap_formats;
+
+            paint_centered_galley(painter, &formats, center_x, y, muted_color);
+            y += formats.size().y;
+            if let Some(line) = file_line {
+                y += gap_file;
+                paint_centered_galley(painter, &line, center_x, y, accent_color);
+                y += line.size().y;
+            }
+            y += gap_hint;
+            paint_centered_galley(painter, &hint, center_x, y, muted_color);
+        });
+}
+
+/// 居中画一把 galley，返回它的高度。
+fn paint_centered_galley(
+    painter: &egui::Painter,
+    galley: &std::sync::Arc<egui::Galley>,
+    center_x: f32,
+    top: f32,
+    color: egui::Color32,
+) -> f32 {
+    let size = galley.size();
+    painter.galley(
+        egui::pos2(center_x - size.x / 2.0, top),
+        galley.clone(),
+        color,
+    );
+    size.y
+}
+
+/// 过长的拖入文件名保留头尾，避免把卡片撑宽。
+fn truncate_file_name(name: &str, max_chars: usize) -> String {
+    let count = name.chars().count();
+    if count <= max_chars || max_chars < 7 {
+        return name.to_owned();
+    }
+    let head: String = name.chars().take(max_chars / 2 - 1).collect();
+    let tail: String = name
+        .chars()
+        .skip(count - (max_chars - head.chars().count() - 1))
+        .collect();
+    format!("{head}…{tail}")
+}
+
 /// 拖着稿件包悬停在窗口上时的整窗提示：半透明遮罩 + 居中一句话。
 fn paint_drop_hint(ctx: &egui::Context) {
     let painter = ctx.layer_painter(egui::LayerId::new(
@@ -1215,4 +1622,89 @@ fn package_save_spec(default_name: &str) -> FileDialogSpec {
     FileDialogSpec::save_file()
         .filter(package_file::FILTER_NAME, &[package_file::EXTENSION])
         .file_name(default_name)
+}
+
+#[cfg(test)]
+mod document_drop_tests {
+    use super::*;
+    use crate::app::management_samples::fixture;
+
+    #[test]
+    fn document_extensions_match_the_new_from_file_menu() {
+        for name in ["通知.md", "报告.docx", "备注.txt", "材料.pdf"] {
+            assert!(
+                doc_import::is_document_path(std::path::Path::new(name)),
+                "{name}"
+            );
+        }
+        for name in ["稿件.gwx", "备份.zip", "图片.png", "没有扩展名"] {
+            assert!(
+                !doc_import::is_document_path(std::path::Path::new(name)),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn dropped_files_are_split_into_packages_documents_and_unsupported() {
+        let root = std::env::temp_dir().join(format!(
+            "gongwen-document-drop-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let md = root.join("通知.md");
+        let docx = root.join("报告.docx");
+        let txt = root.join("备注.txt");
+        let package = root.join("稿件.gwx");
+        let image = root.join("图片.png");
+        let folder = root.join("文件夹.md");
+        for file in [&md, &docx, &txt, &package, &image] {
+            std::fs::write(file, b"test").unwrap();
+        }
+        std::fs::create_dir(&folder).unwrap();
+        let classified = classify_dropped_paths(vec![
+            md.clone(),
+            package.clone(),
+            folder,
+            docx.clone(),
+            image,
+            txt.clone(),
+        ]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(classified.documents, vec![md, docx, txt]);
+        assert_eq!(classified.packages, vec![package]);
+        assert_eq!(classified.unsupported, vec!["文件夹.md", "图片.png"]);
+    }
+
+    #[test]
+    fn imported_document_opens_as_a_new_tab() {
+        let mut app = fixture();
+        app.document_import_busy = true;
+        let before = app.docs.len();
+        app.finish_document_import(
+            std::path::Path::new("通知.md"),
+            Ok(doc_import::DraftImport {
+                markdown: "# 通知\n\n正文内容".into(),
+                images: doc_import::embedded::ImageReport::default(),
+            }),
+        );
+        assert_eq!(app.docs.len(), before + 1);
+        assert_eq!(app.doc().generated_markdown, "# 通知\n\n正文内容");
+        assert!(!app.document_import_busy);
+        assert!(app.status.contains("已从 通知.md 新建稿件"));
+    }
+
+    #[test]
+    fn failed_document_import_keeps_current_document_and_reports_error() {
+        let mut app = fixture();
+        app.document_import_busy = true;
+        let before = app.docs.len();
+        app.finish_document_import(
+            std::path::Path::new("坏文件.docx"),
+            Err("无法识别文件内容".into()),
+        );
+        assert_eq!(app.docs.len(), before);
+        assert!(!app.document_import_busy);
+        assert!(app.status.contains("从文件新建文档失败（坏文件.docx）"));
+    }
 }
