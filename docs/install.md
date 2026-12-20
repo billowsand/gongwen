@@ -6,7 +6,7 @@ GitHub Release 当前提供 Windows x64 的默认版「公文助手」安装程�
 
 ## 在银河麒麟 V10 上安装（Linux ARM64）
 
-> 本版 Release 不发布 Linux ARM64 deb：需要 deb 的麒麟用户可从上一版 Release（v0.10.19）下载，或按下文从源码构建后用 `scripts/package-deb.sh` 自行打包。
+> 本版 Release 不发布 Linux ARM64 deb：需要 deb 的麒麟用户可从上一版 Release（v0.10.20）下载，或按下文从源码构建后用 `scripts/package-deb.sh` 自行打包。
 
 deb 按 **GLIBC 2.28** 基线构建，在银河麒麟 V10（ARM64）与 Ubuntu 20.04 上均可安装。包名、依赖与压缩格式都按老系统的实际情形处理：依赖里的改名包按「新名 | 旧名」两种写法都声明（如 `libgdk-pixbuf-2.0-0 | libgdk-pixbuf2.0-0`），软件渲染兜底所需的 `libgl1-mesa-dri` 是硬依赖，deb 固定用 xz 压缩（老 dpkg 不认 zstd）。
 
