@@ -204,11 +204,11 @@ impl DraftPage<'_> {
         selection.referenced_vocabulary = !print && self.config.export.referenced_vocabulary;
         if self.doc.busy || self.doc.generated_markdown.trim().is_empty() || !selection.any() {
             // 沿用原入口的错误提示，不为不会启动的任务弹风险框。
-            self.start_confirmed_export(selection, open, print);
+            self.start_confirmed_export(selection, open, print, false);
             return;
         }
         if print {
-            self.start_confirmed_export(selection, None, true);
+            self.start_confirmed_export(selection, None, true, false);
             return;
         }
         if crate::vault::key_handle().is_some() {
@@ -260,7 +260,7 @@ impl DraftPage<'_> {
                 action: Box::new(move |app| {
                     if let Some(index) = app.doc_index_of_key(key) {
                         app.draft_page_at(index)
-                            .start_confirmed_export(selection, open, print);
+                            .start_confirmed_export(selection, open, print, false);
                     }
                 }),
             });
@@ -273,6 +273,7 @@ impl DraftPage<'_> {
         selection: ExportSelection,
         open: Option<ExportKind>,
         print: bool,
+        external_open_confirmed: bool,
     ) {
         if self.doc.busy {
             return;
@@ -333,6 +334,7 @@ impl DraftPage<'_> {
         let (key, seq) = self.begin_job();
         *self.status = "正在导出当前审校稿…".into();
         self.doc.open_after_export = open;
+        self.doc.open_after_export_external_confirmed = open.is_some() && external_open_confirmed;
         if print {
             *self.status = "正在内存中排版 PDF，排好后打开打印对话框…".into();
         } else if let Some(kind) = open {
@@ -685,6 +687,7 @@ impl DraftPage<'_> {
         }
         let (key, seq) = self.begin_job();
         self.doc.open_after_export = None;
+        self.doc.open_after_export_external_confirmed = false;
         self.doc.output_files.clear();
         self.doc.export_error = None;
         *self.status = "正在按当前内容重新导出…".into();

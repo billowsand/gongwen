@@ -357,6 +357,9 @@ impl GongwenApp {
                     // 附件跟着所属稿件的密级走；认不出所属稿件时按涉密处理。
                     let marking = memory_pdf_marking(self, request.pdf_key);
                     let operation = format!("另存并系统打开 PDF 附件：{}", request.title);
+                    let plaintext_external_open = marking.as_deref().is_some_and(|marking| {
+                        !crate::export::protection::marking_requires_password(marking)
+                    });
                     let file_marking = marking.clone();
                     let action = move |app: &mut Self| {
                         let guard = match file_marking.as_deref() {
@@ -382,22 +385,39 @@ impl GongwenApp {
                                     app.status = format!("保存 PDF 附件失败：{error:#}");
                                     return;
                                 }
-                                app.request_output_with_warning(
-                                    format!("用系统程序打开 PDF 附件：{}", path.display()),
-                                    super::output_guard::EXTERNAL_OPEN_WARNING,
-                                    move |app| {
-                                        app.status = match open_in_os(&path) {
-                                            Ok(()) => "已保存 PDF 附件并用系统程序打开。".into(),
-                                            Err(error) => {
-                                                format!("PDF 已保存，但系统打开失败：{error}")
-                                            }
-                                        };
-                                    },
-                                );
+                                if plaintext_external_open {
+                                    app.status = match open_in_os(&path) {
+                                        Ok(()) => "已保存 PDF 附件并用系统程序打开。".into(),
+                                        Err(error) => {
+                                            format!("PDF 已保存，但系统打开失败：{error}")
+                                        }
+                                    };
+                                } else {
+                                    app.request_output_with_warning(
+                                        format!("用系统程序打开 PDF 附件：{}", path.display()),
+                                        super::output_guard::EXTERNAL_OPEN_WARNING,
+                                        move |app| {
+                                            app.status = match open_in_os(&path) {
+                                                Ok(()) => {
+                                                    "已保存 PDF 附件并用系统程序打开。".into()
+                                                }
+                                                Err(error) => {
+                                                    format!("PDF 已保存，但系统打开失败：{error}")
+                                                }
+                                            };
+                                        },
+                                    );
+                                }
                             },
                         );
                     };
                     match marking.as_deref() {
+                        Some(marking) if plaintext_external_open => self
+                            .request_document_output_for_external_open(
+                                [marking],
+                                operation,
+                                action,
+                            ),
                         Some(marking) => {
                             self.request_document_output_for([marking], operation, action)
                         }

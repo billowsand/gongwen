@@ -2278,8 +2278,9 @@ impl GongwenApp {
                     }
                 }
                 // 「输出」分区的成品图标：导完直接打开这份成品，不必再去翻目录。
-                if let Some(kind) = self.docs[index].take_open_after_export() {
-                    self.open_exported(index, kind);
+                if let Some((kind, external_confirmed)) = self.docs[index].take_open_after_export()
+                {
+                    self.open_exported(index, kind, external_confirmed);
                 }
             }
             DocJob::RedlineExported(Ok(files)) => {
@@ -2348,7 +2349,12 @@ impl GongwenApp {
 
     /// 打开刚导出的一种成品：PDF 在应用内、Word 用系统程序、Typst 包在文件管理器里
     /// 定位。结果缀在导出状态后面。
-    fn open_exported(&mut self, index: usize, kind: crate::draft_page::ExportKind) {
+    pub(crate) fn open_exported(
+        &mut self,
+        index: usize,
+        kind: crate::draft_page::ExportKind,
+        external_open_confirmed: bool,
+    ) {
         use crate::draft_page::ExportKind;
         let Some(path) = kind.find_in(&self.docs[index].output_files).cloned() else {
             self.status
@@ -2365,6 +2371,13 @@ impl GongwenApp {
                 Ok("已在应用内打开。")
             }
             ExportKind::Word | ExportKind::Wps => {
+                if external_open_confirmed {
+                    match crate::app::open_in_os(&path) {
+                        Ok(()) => self.status.push_str(" 已用系统程序打开。"),
+                        Err(error) => self.status.push_str(&format!(" 打开失败：{error}")),
+                    }
+                    return;
+                }
                 self.request_output_with_warning(
                     format!("用系统程序打开 {}：{}", kind.label(), path.display()),
                     super::output_guard::EXTERNAL_OPEN_WARNING,
@@ -2386,6 +2399,13 @@ impl GongwenApp {
                     .map(|()| "已在文件管理器里定位（OFD 在独立密码 7z 内，请解压后打开）。")
             }
             ExportKind::Ofd => {
+                if external_open_confirmed {
+                    match crate::app::open_in_os(&path) {
+                        Ok(()) => self.status.push_str(" 已用系统程序打开。"),
+                        Err(error) => self.status.push_str(&format!(" 打开失败：{error}")),
+                    }
+                    return;
+                }
                 self.request_output_with_warning(
                     format!("用系统程序打开 {}：{}", kind.label(), path.display()),
                     super::output_guard::EXTERNAL_OPEN_WARNING,

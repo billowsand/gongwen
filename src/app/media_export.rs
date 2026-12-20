@@ -59,6 +59,8 @@ pub(super) struct Chooser {
     file_label: &'static str,
     /// 本次文档出口涉及的密级；`None` 表示密级无从判断，一律按涉密处理。
     markings: Option<Vec<String>>,
+    /// 明文出口完成后还会立刻用系统程序打开：把打开风险并入同一次明文确认。
+    plaintext_external_open: bool,
     file: OutputAction,
     burn: BurnAction,
     chosen: Option<Medium>,
@@ -117,12 +119,30 @@ impl GongwenApp {
         open: Option<ExportKind>,
         copy: Option<OutputAction>,
     ) {
+        // 按稿件实际生效的密级判定：研究报告看 research.security，其它文种看
+        // profile.security_level。公开、内部或未标密时不加密，按钮照实写成明文。
+        let markings = self
+            .doc_index_of_key(document)
+            .map(|index| vec![self.docs[index].draft.security_marking().0.to_owned()]);
+        // Word / WPS / 明文 OFD 导完会自动交给系统程序打开；明文出口在第一次确认里
+        // 就把外部打开的风险一起说明，成品打开时不再弹第二次确认。
+        let plaintext_external_open = open.is_some_and(|kind| {
+            matches!(kind, ExportKind::Word | ExportKind::Wps | ExportKind::Ofd)
+        }) && markings.as_ref().is_some_and(|markings| {
+            !markings
+                .iter()
+                .any(|marking| crate::export::protection::marking_requires_password(marking))
+        });
         let file_selection = selection.clone();
         let file = copy.unwrap_or_else(|| {
             Box::new(move |app| {
                 if let Some(index) = app.doc_index_of_key(document) {
-                    app.draft_page_at(index)
-                        .start_confirmed_export(file_selection, open, false);
+                    app.draft_page_at(index).start_confirmed_export(
+                        file_selection,
+                        open,
+                        false,
+                        plaintext_external_open,
+                    );
                 }
             })
         });
@@ -131,16 +151,11 @@ impl GongwenApp {
         } else {
             "导出当前稿件"
         };
-        // 按稿件实际生效的密级判定：研究报告看 research.security，其它文种看
-        // profile.security_level。公开、内部或未标密时不加密，按钮照实写成明文。
-        let markings = self
-            .doc_index_of_key(document)
-            .map(|index| vec![self.docs[index].draft.security_marking().0.to_owned()]);
         let file_label = delivery_file_label(markings.as_deref());
         self.choose_document_delivery(
             ctx,
             file_label,
-            markings,
+            markings.map(|markings| (markings, plaintext_external_open)),
             operation.into(),
             file,
             move |app, medium, key, ctx| {
@@ -154,11 +169,13 @@ impl GongwenApp {
         );
     }
 
+    /// `markings` 为稿件密级与「明文完成后是否自动外部打开」的组合；`None` 表示
+    /// 密级无从判断，按涉密处理。
     pub(super) fn choose_document_delivery(
         &mut self,
         ctx: &egui::Context,
         file_label: &'static str,
-        markings: Option<Vec<String>>,
+        markings: Option<(Vec<String>, bool)>,
         operation: String,
         file: OutputAction,
         burn: impl FnOnce(&mut Self, Medium, KeyHandle, egui::Context) + 'static,
@@ -171,12 +188,17 @@ impl GongwenApp {
             self.status = "当前已锁定，已取消导出。".into();
             return;
         };
+        let (markings, plaintext_external_open) = match markings {
+            Some((markings, external_open)) => (Some(markings), external_open),
+            None => (None, false),
+        };
         self.media_export = Some(Chooser {
             scan: Some(start_scan(ctx, crate::vault::key_handle())),
             key,
             operation,
             file_label,
             markings,
+            plaintext_external_open,
             file,
             burn: Box::new(burn),
             chosen: None,
@@ -257,7 +279,14 @@ impl GongwenApp {
                 return;
             };
             if encrypted {
+                let plaintext_external_open = chooser.plaintext_external_open;
                 match chooser.markings.as_deref() {
+                    Some(markings) if plaintext_external_open => self
+                        .request_document_output_for_external_open(
+                            markings.iter().map(String::as_str),
+                            chooser.operation,
+                            chooser.file,
+                        ),
                     Some(markings) => self.request_document_output_for(
                         markings.iter().map(String::as_str),
                         chooser.operation,

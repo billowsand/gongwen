@@ -465,6 +465,9 @@ pub(crate) struct DraftSession {
     /// （PDF 在应用内、Word 交给系统程序、Typst 包在文件管理器里定位）。
     /// 导出失败或没出这种成品时由外壳清掉。
     pub(crate) open_after_export: Option<ExportKind>,
+    /// 这次「导出后打开」已在导出前的明文确认里一并告知系统程序打开风险，
+    /// 成品出来后直接打开，不再弹第二次确认。
+    pub(crate) open_after_export_external_confirmed: bool,
     /// 当前编辑内容来自的版本（起草页横幅）。
     pub(crate) loaded_version: Option<LoadedVersion>,
     /// 起草页“版本对照”模式的状态。
@@ -652,6 +655,7 @@ impl DraftSession {
             export_error: None,
             print_after_export: false,
             open_after_export: None,
+            open_after_export_external_confirmed: false,
             loaded_version: None,
             draft_diff: DraftDiffState::default(),
             manual_fields: BTreeSet::new(),
@@ -756,9 +760,10 @@ impl DraftSession {
         std::mem::take(&mut self.print_after_export)
     }
 
-    /// 取走「导出后打开」的成品种类：取一次就清。
-    pub(crate) fn take_open_after_export(&mut self) -> Option<ExportKind> {
-        self.open_after_export.take()
+    /// 取走「导出后打开」的成品种类与「外部打开风险已确认」标记：取一次就清。
+    pub(crate) fn take_open_after_export(&mut self) -> Option<(ExportKind, bool)> {
+        let confirmed = std::mem::take(&mut self.open_after_export_external_confirmed);
+        self.open_after_export.take().map(|kind| (kind, confirmed))
     }
 
     /// 相对稿件库里的记录有没有未写入的改动。尚未入库的稿子，只要动过就算脏。

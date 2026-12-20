@@ -1524,7 +1524,7 @@ impl GongwenApp {
             self.choose_document_delivery(
                 ctx,
                 super::media_export::delivery_file_label(markings.as_deref()),
-                markings,
+                markings.map(|markings| (markings, false)),
                 operation,
                 file,
                 move |app, medium, key, wake| {

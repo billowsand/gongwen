@@ -8,6 +8,9 @@ use eframe::egui;
 pub(crate) const CLIPBOARD_WARNING: &str = "此操作会把内容交给系统剪贴板；系统历史记录、跨设备同步或第三方剪贴板工具可能保存副本，不受应用锁保护。锁定或清空当前剪贴板不能保证删除历史副本。";
 pub(crate) const PLAINTEXT_WARNING: &str = "此次导出的文件将以明文保存，可能包含正文、图片、附件、人员和单位等敏感信息，不受应用锁或导出密码保护。复制、同步、发送或由其他软件打开后，可能留下无法撤回的副本。请确认保存位置、接收范围及传输方式。";
 pub(crate) const DOCUMENT_WARNING: &str = "已选择不加密导出。此次 Word、WPS、PDF、OFD、源码包及随行单据将以普通文件保存，正文、图片、人员、单位和份号等敏感信息不受密码保护。复制、发送或同步后可能导致信息泄露，锁定应用不能撤回文件。请确认保存位置、接收范围与传输方式。";
+/// 明文导出后还会立刻交给系统程序打开时，两项风险合并在一次确认里说明，
+/// 避免同一个动作连续弹两次标题相同的确认框。
+pub(crate) const DOCUMENT_EXTERNAL_OPEN_WARNING: &str = "已选择不加密导出，并在导出完成后用系统程序打开。此次导出的文件将以普通文件保存，正文、图片、附件、人员、单位和份号等敏感信息不受密码保护；阅读器、Office/WPS 还可能生成最近记录、缩略图、恢复文件或交换文件等明文副本。复制、发送或同步后可能导致信息泄露，锁定应用不能撤回文件。请确认保存位置、接收范围与传输方式。";
 pub(crate) const PDF_ARCHIVE_WARNING: &str = "当前工作区已启用加密。此次导出的 7z 压缩包由独立密码保护，包内文件名也已加密，但解压后的 PDF 是普通文件，不受应用密码和本地加密保护。PDF 可能包含正文、图片、附件及人员等敏感信息；解压、复制、同步或发送后，可能导致信息泄露。压缩包自身的文件名和大小仍可见，请妥善保管导出密码并确认接收范围。";
 pub(crate) const PRINT_WARNING: &str = "当前工作区已启用加密。打印会把明文 PDF 交给系统打印队列和打印机：队列可能自行保存副本，打印机缓存、纸件与后续处置都可能留下敏感信息，这些都不受应用密码和本地加密保护。若选择「打印到文件」或 PDF 虚拟打印机，会直接生成普通 PDF 文件，等同于明文导出。请确认接收范围与纸件/队列记录的处置方式。";
 pub(crate) const EXTERNAL_OPEN_WARNING: &str = "用系统程序打开会把文档交给外部软件处理；阅读器、Office/WPS 可能生成最近记录、缩略图、恢复文件或交换文件等明文副本，不受应用锁或导出密码保护。应用无法撤回这些副本，请确认当前环境与文档接收范围。";
@@ -16,6 +19,10 @@ pub(crate) const PII_EXPORT_WARNING: &str = "当前工作区已启用加密。�
 pub(crate) const BACKUP_WARNING: &str = "全量备份的内容和包内文件名均由独立备份密码保护，内部数据还保留应用锁加密。恢复需要备份密码和备份当时的应用锁密码；程序不保存备份密码，遗失后无法恢复。外层文件名和总大小仍可见，请使用中性名称并妥善保管。";
 
 pub(crate) type OutputAction = Box<dyn FnOnce(&mut GongwenApp)>;
+
+fn warning_is_document(warning: &str) -> bool {
+    warning == DOCUMENT_WARNING || warning == DOCUMENT_EXTERNAL_OPEN_WARNING
+}
 
 pub(super) struct PendingOutput {
     operation: String,
@@ -52,15 +59,37 @@ impl GongwenApp {
         operation: impl Into<String>,
         action: impl FnOnce(&mut Self) + 'static,
     ) {
+        self.request_document_output_for_inner(markings, operation, action, false);
+    }
+
+    /// 与 [`Self::request_document_output_for`] 相同，但这次导出完成后还会立即用系统程序
+    /// 打开成品（Word / WPS / 明文 OFD、另存并打开 PDF 附件）。明文出口把两项风险合并为
+    /// 一次确认；加密出口仍不弹明文确认，是否允许外部打开由后续出口单独确认。
+    pub(crate) fn request_document_output_for_external_open<'a>(
+        &mut self,
+        markings: impl IntoIterator<Item = &'a str>,
+        operation: impl Into<String>,
+        action: impl FnOnce(&mut Self) + 'static,
+    ) {
+        self.request_document_output_for_inner(markings, operation, action, true);
+    }
+
+    fn request_document_output_for_inner<'a>(
+        &mut self,
+        markings: impl IntoIterator<Item = &'a str>,
+        operation: impl Into<String>,
+        action: impl FnOnce(&mut Self) + 'static,
+        external_open: bool,
+    ) {
         let classified = markings
             .into_iter()
             .any(crate::export::protection::marking_requires_password);
-        self.request_sensitive_output_with(
-            operation.into(),
-            DOCUMENT_WARNING,
-            Box::new(action),
-            classified,
-        );
+        let warning = if external_open && !classified {
+            DOCUMENT_EXTERNAL_OPEN_WARNING
+        } else {
+            DOCUMENT_WARNING
+        };
+        self.request_sensitive_output_with(operation.into(), warning, Box::new(action), classified);
     }
 
     pub(crate) fn request_pdf_archive_output(
@@ -97,7 +126,7 @@ impl GongwenApp {
         warning: &'static str,
         action: OutputAction,
     ) {
-        let document = warning == DOCUMENT_WARNING;
+        let document = warning_is_document(warning);
         self.request_sensitive_output_with(operation, warning, action, document);
     }
 
@@ -110,7 +139,7 @@ impl GongwenApp {
         action: OutputAction,
         encrypted_document: bool,
     ) {
-        let document = warning == DOCUMENT_WARNING;
+        let document = warning_is_document(warning);
         let unlock = crate::vault::key_handle();
         let has_key = unlock.is_some();
         if self.vault_locked && !has_key {
@@ -641,6 +670,58 @@ mod tests {
             assert_eq!(pending.warning, DOCUMENT_WARNING);
             assert!(!h.app.status.contains("导出密码"), "{}", h.app.status);
         }
+    }
+
+    /// 内部件导出 Word 等会自动交给系统程序打开的成品时，明文风险和外部打开风险
+    /// 合并在同一次确认里，不能连续弹两次标题相同的确认框。
+    #[test]
+    fn internal_quick_export_combines_plaintext_and_external_open_warning() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut h = Harness::new(true);
+        {
+            let doc = &mut h.app.docs[0];
+            doc.draft.profile.security_level = "内部".into();
+            doc.generated_markdown = "# 测试\n\n正文。".into();
+        }
+        h.app.draft_page().start_export_and_open(ExportKind::Word);
+        h.app.apply_draft_actions(&h.ctx);
+        assert!(h.app.media_export.is_some());
+
+        let mut ui = crate::test_support::harness_ui_state(
+            |ui, app: &mut &mut GongwenApp| app.media_export_window(ui.ctx()),
+            &mut h.app,
+        );
+        ui.run_steps(2);
+        ui.get_by_label("明文导出文件…").click();
+        ui.run_steps(2);
+        drop(ui);
+
+        let pending = h.app.pending_output.as_ref().expect("应先确认一次合并风险");
+        assert_eq!(pending.warning, DOCUMENT_EXTERNAL_OPEN_WARNING);
+        h.click("取消");
+        assert!(h.app.pending_output.is_none());
+    }
+
+    /// 已在明文确认里一并告知外部打开风险后，成品出来直接打开，不再要求第二次确认；
+    /// 加密件的自动打开仍需单独确认外部打开风险。
+    #[test]
+    fn confirmed_external_open_after_export_does_not_prompt_again() {
+        let mut h = Harness::new(true);
+        h.app.docs[0].output_files = vec![h.dir.path().join("missing.docx")];
+        h.app.open_exported(0, ExportKind::Word, true);
+        assert!(
+            h.app.pending_output.is_none(),
+            "已并入明文确认，不应再弹外部打开确认：{}",
+            h.app.status
+        );
+        h.app.open_exported(0, ExportKind::Word, false);
+        let pending = h
+            .app
+            .pending_output
+            .as_ref()
+            .expect("未合并确认的加密件仍应确认外部打开风险");
+        assert_eq!(pending.warning, EXTERNAL_OPEN_WARNING);
     }
 
     #[test]
