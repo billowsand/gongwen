@@ -100,11 +100,9 @@ impl DraftPage<'_> {
             prepared.cursor,
         );
         self.doc.pending_source_jump = Some(prepared.cursor);
-        self.revalidate();
+        // 粘贴只负责把内容插入正文：不自动跑词表 / 规则审校，也不因旧提示而
+        // 弹出审校抽屉。需要审校时由用户点功能区里的「重新校验」。
         *self.status = prepared.notice;
-        if !self.doc.warnings.is_empty() || !self.doc.revisions.is_empty() {
-            self.open_result_drawer();
-        }
     }
 }
 
@@ -568,5 +566,54 @@ mod ui_tests {
         });
         harness.settle_paste();
         assert_eq!(harness.doc.generated_markdown, "通知");
+    }
+
+    /// 粘贴完成后不自动审校：旧的审校建议保留到用户手动「重新校验」，
+    /// 审校抽屉也不会自己弹出来。
+    #[test]
+    fn paste_does_not_run_proofreading_or_open_the_result_drawer() {
+        let mut harness = Harness::new("请及时布署工作。\n");
+        harness.with_page(|page| page.revalidate());
+        assert!(
+            harness
+                .doc
+                .revisions
+                .items()
+                .iter()
+                .any(|item| item.before() == "布署"),
+            "测试稿必须先命中「布署 → 部署」这条必错规则"
+        );
+        // 造一条一定会触发自动弹抽屉的旧提示；它同时用来确认整份审校结果
+        // 在粘贴前后原封不动。
+        harness
+            .doc
+            .warnings
+            .push("粘贴前留下的审校提示".to_string().into());
+        let warnings_before = harness.doc.warnings.len();
+        harness.doc.result_drawer_open = false;
+
+        let chars = harness.doc.generated_markdown.chars().count();
+        harness.select(0, chars);
+        harness.paste("请及时部署工作。\n");
+
+        assert_eq!(harness.doc.generated_markdown, "请及时部署工作。");
+        assert!(
+            harness
+                .doc
+                .revisions
+                .items()
+                .iter()
+                .any(|item| item.before() == "布署"),
+            "粘贴后旧建议应原样保留，说明没有偷偷重跑审校"
+        );
+        assert_eq!(harness.doc.warnings.len(), warnings_before);
+        assert!(
+            harness
+                .doc
+                .warnings
+                .iter()
+                .any(|warning| warning.message == "粘贴前留下的审校提示")
+        );
+        assert!(!harness.doc.result_drawer_open, "粘贴不能自动弹出审校抽屉");
     }
 }
