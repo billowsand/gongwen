@@ -38,6 +38,7 @@ impl PasswordSettings {
             Ok(_) => {
                 ui.weak(
                     "加密工作区导出到普通文件时，秘密、机密、绝密件直接使用已保存的导出密码，不再逐次输入；\
+                     尚未设置时，导出前会弹出密码设置对话框，可选择只本次使用或顺便保存。\
                      密级为「内部」或未标密的稿件不加密，导出前只确认一次明文风险。",
                 );
             }
@@ -161,7 +162,7 @@ impl PasswordSettings {
                 .on_hover_text(if configured {
                     "加密导出直接使用这个密码，不再逐次输入；忘记时可点上方「查看已保存的密码」。"
                 } else {
-                    "加密导出前需要先保存密码。"
+                    "尚未设置密码；导出涉密文件时会提示设置，也可以先在这里保存。"
                 });
                 save
             });
@@ -257,19 +258,7 @@ impl PasswordSettings {
 }
 
 fn save_password(password: &str, handle: &crate::vault::KeyHandle) -> anyhow::Result<()> {
-    use anyhow::ensure;
-    crate::export::protection::validate_password(password)?;
-    // 对两个验证器只做只读验证，不切换槽位，也不返回哪一个命中。
-    ensure!(
-        !crate::vault::Vault::load()?.accepts_password(password),
-        "导出密码不能与登录密码相同，请另设一个密码"
-    );
-    let current =
-        crate::vault::key_handle().ok_or_else(|| anyhow::anyhow!("当前已锁定，未保存导出密码"))?;
-    ensure!(current.same_unlock(handle), "工作区已变化，未保存导出密码");
-    let mut policy = crate::export::protection::ExportPolicy::load()?;
-    policy.password = password.to_owned();
-    policy.save(handle)
+    crate::export::protection::save_password(password, handle)
 }
 
 #[cfg(test)]

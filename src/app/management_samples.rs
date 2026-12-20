@@ -45,6 +45,8 @@ pub(crate) fn fixture() -> GongwenApp {
         next_print_dialog: 1,
         pending_file_dialogs: Vec::new(),
         pending_output: None,
+        pending_export_password: None,
+        active_export_credential: None,
         media_export: None,
         clipboard: super::clipboard::Clipboard::default(),
         send_package: None,

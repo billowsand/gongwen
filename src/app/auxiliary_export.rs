@@ -3,7 +3,6 @@
 use super::GongwenApp;
 use super::file_dialog::FileDialogSpec;
 use super::jobs::WorkerResult;
-use crate::export::protection::Protection;
 use std::path::Path;
 
 impl GongwenApp {
@@ -16,7 +15,8 @@ impl GongwenApp {
     ) {
         let default_name = file_name.as_ref().with_extension("7z");
         self.request_document_output(operation, move |app| {
-            let protection = match Protection::current() {
+            let credential = app.export_credential();
+            let protection = match credential.protection() {
                 Ok(Some(protection)) => protection,
                 Ok(None) => {
                     app.status = "加密工作区已锁定，已取消导出。".into();

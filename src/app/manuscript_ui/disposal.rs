@@ -79,7 +79,9 @@ impl GongwenApp {
     }
 
     pub(crate) fn disposal_forms_window(&mut self, ctx: &egui::Context) {
-        let can_act = self.pending_file_dialogs.is_empty() && self.pending_output.is_none();
+        let can_act = self.pending_file_dialogs.is_empty()
+            && self.pending_output.is_none()
+            && self.pending_export_password.is_none();
         let Some(dialog) = self.manuscript_disposal.as_mut() else {
             return;
         };
@@ -133,9 +135,12 @@ impl GongwenApp {
             markings.iter().map(String::as_str),
             "导出销毁审批表（Word）",
             move |app| {
-                let settings =
-                    DocumentGuard::for_markings(file_markings.iter().map(String::as_str))
-                        .and_then(|guard| Ok((guard, storage::manuscript_db_path()?)));
+                let credential = app.export_credential();
+                let settings = DocumentGuard::for_markings_with(
+                    file_markings.iter().map(String::as_str),
+                    &credential,
+                )
+                .and_then(|guard| Ok((guard, storage::manuscript_db_path()?)));
                 let (guard, db_path) = match settings {
                     Ok(settings) => settings,
                     Err(error) => {
@@ -170,6 +175,7 @@ impl GongwenApp {
             },
         );
         if self.pending_output.is_none()
+            && self.pending_export_password.is_none()
             && let Some(DisposalDialog::Review(review)) = self.manuscript_disposal.as_mut()
         {
             review.notice = Some(self.status.clone());

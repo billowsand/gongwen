@@ -1541,7 +1541,8 @@ impl GongwenApp {
     }
 
     fn choose_send_package_file(&mut self, confirm: ExportConfirm, wake: egui::Context) {
-        let guard = match send_package_guard(&confirm.plan) {
+        let credential = self.export_credential();
+        let guard = match send_package_guard(&confirm.plan, &credential) {
             Ok(guard) => guard,
             Err(error) => {
                 self.status = format!("无法导出：{error:#}");
@@ -1796,10 +1797,15 @@ fn send_package_markings(plan: &SendPackagePlan) -> Option<Vec<String>> {
 }
 
 /// 送批材料的写出方式：任一件涉密就整份用导出密码加密。
-fn send_package_guard(plan: &SendPackagePlan) -> anyhow::Result<DocumentGuard> {
+fn send_package_guard(
+    plan: &SendPackagePlan,
+    credential: &crate::export::protection::ExportCredential,
+) -> anyhow::Result<DocumentGuard> {
     match send_package_markings(plan) {
-        Some(markings) => DocumentGuard::for_markings(markings.iter().map(String::as_str)),
-        None => DocumentGuard::classified(),
+        Some(markings) => {
+            DocumentGuard::for_markings_with(markings.iter().map(String::as_str), credential)
+        }
+        None => DocumentGuard::classified_with(credential),
     }
 }
 

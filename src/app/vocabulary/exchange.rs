@@ -248,38 +248,32 @@ impl GongwenApp {
         let vocabulary = self.config.vocabulary.clone();
         let file_vocabulary = vocabulary.clone();
         let save = Box::new(move |app: &mut Self| {
-            // 文件出口与其它文档一致：加密工作区直接用已保存的导出密码，
-            // 不再逐次输入；普通工作区的明文风险已由调用方确认过，这里直接开保存框。
-            let run = move |app: &mut Self| {
-                let protection = match Protection::current() {
-                    Ok(protection) => protection,
-                    Err(error) => {
-                        app.status = format!("无法导出：{error:#}");
-                        return;
-                    }
-                };
-                app.request_file_with_context(
-                    FileDialogSpec::save_file()
-                        .filter("Excel", &["xlsx"])
-                        .file_name(filename),
-                    move |app, path, ctx| {
-                        if let Some(path) = path {
-                            app.start_vocabulary_workbook_export(
-                                ctx,
-                                file_vocabulary,
-                                filename,
-                                blank,
-                                WorkbookDestination::File(path.with_extension("xlsx"), protection),
-                            );
-                        }
-                    },
-                );
+            // 文件出口与其它文档一致：加密工作区使用本次导出凭据（已保存密码或本次
+            // 临时设置的密码）；普通工作区的明文风险已由调用方确认过，这里直接开保存框。
+            let credential = app.export_credential();
+            let protection = match credential.protection() {
+                Ok(protection) => protection,
+                Err(error) => {
+                    app.status = format!("无法导出：{error:#}");
+                    return;
+                }
             };
-            if protection::encryption_enabled() {
-                app.request_document_output(operation, run);
-            } else {
-                run(app);
-            }
+            app.request_file_with_context(
+                FileDialogSpec::save_file()
+                    .filter("Excel", &["xlsx"])
+                    .file_name(filename),
+                move |app, path, ctx| {
+                    if let Some(path) = path {
+                        app.start_vocabulary_workbook_export(
+                            ctx,
+                            file_vocabulary,
+                            filename,
+                            blank,
+                            WorkbookDestination::File(path.with_extension("xlsx"), protection),
+                        );
+                    }
+                },
+            );
         });
         if protection::encryption_enabled() {
             self.choose_document_delivery(
@@ -311,7 +305,10 @@ impl GongwenApp {
     pub(super) fn export_address_book_xlsx(&mut self) {
         let vocabulary = self.config.vocabulary.clone();
         if protection::encryption_enabled() {
-            self.open_address_book_save(vocabulary);
+            self.request_document_output(
+                "导出通讯录 Excel",
+                Box::new(move |app: &mut Self| app.open_address_book_save(vocabulary)),
+            );
         } else {
             self.request_output_with_warning(
                 "导出通讯录 Excel",
@@ -322,7 +319,8 @@ impl GongwenApp {
     }
 
     fn open_address_book_save(&mut self, vocabulary: Vec<VocabularyEntry>) {
-        let protection = match Protection::current() {
+        let credential = self.export_credential();
+        let protection = match credential.protection() {
             Ok(protection) => protection,
             Err(error) => {
                 self.status = format!("无法导出通讯录：{error:#}");

@@ -137,11 +137,13 @@ impl GongwenApp {
         let file = copy.unwrap_or_else(|| {
             Box::new(move |app| {
                 if let Some(index) = app.doc_index_of_key(document) {
+                    let credential = app.export_credential();
                     app.draft_page_at(index).start_confirmed_export(
                         file_selection,
                         open,
                         false,
                         plaintext_external_open,
+                        credential,
                     );
                 }
             })
@@ -180,7 +182,10 @@ impl GongwenApp {
         file: OutputAction,
         burn: impl FnOnce(&mut Self, Medium, KeyHandle, egui::Context) + 'static,
     ) {
-        if self.media_export.is_some() || self.pending_output.is_some() {
+        if self.media_export.is_some()
+            || self.pending_output.is_some()
+            || self.pending_export_password.is_some()
+        {
             self.status = "请先处理当前的导出请求。".into();
             return;
         }

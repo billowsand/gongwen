@@ -2,8 +2,10 @@
 //! 这里只排队，不在确认前创建目录、打开保存框或启动导出线程。
 
 use super::GongwenApp;
+use crate::export::protection::{ExportCredential, Protection, SavedExportPassword};
 use crate::modal::{self, Dismiss};
 use eframe::egui;
+use zeroize::Zeroizing;
 
 pub(crate) const CLIPBOARD_WARNING: &str = "此操作会把内容交给系统剪贴板；系统历史记录、跨设备同步或第三方剪贴板工具可能保存副本，不受应用锁保护。锁定或清空当前剪贴板不能保证删除历史副本。";
 pub(crate) const PLAINTEXT_WARNING: &str = "此次导出的文件将以明文保存，可能包含正文、图片、附件、人员和单位等敏感信息，不受应用锁或导出密码保护。复制、同步、发送或由其他软件打开后，可能留下无法撤回的副本。请确认保存位置、接收范围及传输方式。";
@@ -32,7 +34,52 @@ pub(super) struct PendingOutput {
     action: OutputAction,
 }
 
+pub(super) struct PendingExportPassword {
+    operation: String,
+    slot: crate::storage::DataSlot,
+    unlock: crate::vault::KeyHandle,
+    action: OutputAction,
+    password: Zeroizing<String>,
+    confirm: Zeroizing<String>,
+    show: bool,
+    save_to_settings: bool,
+    notice: String,
+    checking: Option<std::sync::mpsc::Receiver<anyhow::Result<()>>>,
+}
+
+impl PendingExportPassword {
+    fn new(operation: String, action: OutputAction, unlock: crate::vault::KeyHandle) -> Self {
+        Self {
+            operation,
+            slot: crate::storage::current_slot(),
+            unlock,
+            action,
+            password: Zeroizing::new(String::new()),
+            confirm: Zeroizing::new(String::new()),
+            show: false,
+            save_to_settings: true,
+            notice: String::new(),
+            checking: None,
+        }
+    }
+
+    fn matches_workspace(&self) -> bool {
+        self.slot == crate::storage::current_slot()
+            && crate::vault::key_handle().is_some_and(|current| current.same_unlock(&self.unlock))
+    }
+}
+
 impl GongwenApp {
+    /// 本次导出动作使用的凭据；没有显式设置时沿用已保存密码的旧路径。
+    pub(crate) fn export_credential(&self) -> ExportCredential {
+        self.active_export_credential.clone().unwrap_or_default()
+    }
+
+    fn run_output_action(&mut self, action: OutputAction, credential: ExportCredential) {
+        let previous = self.active_export_credential.replace(credential);
+        action(self);
+        self.active_export_credential = previous;
+    }
     #[cfg(test)]
     pub(crate) fn request_plaintext_output(
         &mut self,
@@ -151,27 +198,43 @@ impl GongwenApp {
             || warning == PACKAGE_ARCHIVE_WARNING
             || warning == BACKUP_WARNING
         {
-            action(self);
+            self.run_output_action(action, ExportCredential::default());
+            return;
+        }
+        // 不覆盖另一项待处理的导出对话框，避免用户确认的对象与执行的对象不一致。
+        if self.pending_export_password.is_some() {
+            self.status = "请先处理当前的导出密码设置。".into();
             return;
         }
         if document && has_key && encrypted_document {
-            match crate::export::protection::Protection::current() {
+            match Protection::saved_state() {
                 // 导出密码已在设置里保存，导出直接用它，不再逐次输入。
-                Ok(Some(_)) => {
-                    action(self);
+                SavedExportPassword::Ready(_) => {
+                    self.run_output_action(action, ExportCredential::default());
                     return;
                 }
-                Ok(None) => {
-                    self.status = "当前无法使用加密导出。".into();
+                // 尚未设置：弹出密码设置对话框；确认后直接用本次凭据导出。
+                SavedExportPassword::Missing => {
+                    if self.pending_output.is_some() {
+                        self.status = "请先处理当前的导出风险确认。".into();
+                        return;
+                    }
+                    let Some(unlock) = unlock else {
+                        self.status = "当前已锁定，已取消导出。".into();
+                        return;
+                    };
+                    self.pending_export_password =
+                        Some(PendingExportPassword::new(operation, action, unlock));
                     return;
                 }
-                Err(error) => {
+                // 设置损坏、失钥等不可用状态保持 fail-closed，不自动覆盖。
+                SavedExportPassword::Unavailable(error) => {
                     self.status = format!("无法导出：{error:#}");
                     return;
                 }
             }
         } else if !document && !has_key && warning != CLIPBOARD_WARNING {
-            action(self);
+            self.run_output_action(action, ExportCredential::default());
             return;
         }
         // 不覆盖另一项待确认操作，避免用户确认的对象与执行的对象不一致。
@@ -238,7 +301,204 @@ impl GongwenApp {
             }
             .into();
         } else if confirmed && let Some(pending) = self.pending_output.take() {
-            (pending.action)(self);
+            self.run_output_action(pending.action, ExportCredential::default());
+        }
+    }
+
+    /// 导出时补设密码：尚未保存导出密码的涉密件在这里完成设置或仅本次使用，
+    /// 校验/保存在后台线程进行，确认前不创建文件、不开保存框。
+    pub(super) fn output_password_window(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_export_password.as_ref() else {
+            return;
+        };
+        if !pending.matches_workspace() {
+            self.pending_export_password = None;
+            self.status = "加密状态已变化，本次导出已取消。".into();
+            return;
+        }
+
+        let mut completed = None;
+        {
+            let pending = self
+                .pending_export_password
+                .as_mut()
+                .expect("password dialog exists");
+            if let Some(rx) = &pending.checking {
+                match rx.try_recv() {
+                    Ok(result) => completed = Some(result),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        pending.checking = None;
+                        pending.notice = "密码校验任务中断，请重试。".into();
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                    }
+                }
+            }
+        }
+        if let Some(result) = completed {
+            let pending = self
+                .pending_export_password
+                .as_mut()
+                .expect("password dialog exists");
+            pending.checking = None;
+            match result {
+                Ok(()) => {
+                    let pending = self
+                        .pending_export_password
+                        .take()
+                        .expect("password dialog exists");
+                    if !pending.matches_workspace() {
+                        self.status = "加密状态已变化，本次导出已取消。".into();
+                        return;
+                    }
+                    let committed = if pending.save_to_settings {
+                        crate::export::protection::save_validated_password(
+                            pending.password.as_str(),
+                            &pending.unlock,
+                        )
+                        .map(|()| ExportCredential::default())
+                    } else {
+                        crate::export::protection::prepare_unsaved_password_validated(
+                            pending.password.as_str(),
+                            &pending.unlock,
+                        )
+                        .map(ExportCredential::OneTime)
+                    };
+                    match committed {
+                        Ok(credential) => self.run_output_action(pending.action, credential),
+                        Err(error) => {
+                            let mut pending = pending;
+                            pending.notice = format!("{error:#}");
+                            self.pending_export_password = Some(pending);
+                        }
+                    }
+                }
+                Err(error) => {
+                    pending.notice = format!("{error:#}");
+                }
+            }
+            return;
+        }
+
+        let mut cancel = false;
+        let mut confirm = false;
+        let response = {
+            let pending = self
+                .pending_export_password
+                .as_mut()
+                .expect("password dialog exists");
+            let checking = pending.checking.is_some();
+            modal::dialog(
+                ctx,
+                egui::Id::unique("export_password_setup"),
+                "设置导出密码",
+                520.0,
+                Dismiss::EscOnly,
+                |ui| {
+                    ui.label(&pending.operation);
+                    ui.add_space(8.0);
+                    ui.label("本次导出的文件需要独立导出密码；该密码不能与登录密码相同。");
+                    ui.add_space(8.0);
+                    ui.add_enabled_ui(!checking, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("新导出密码");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut *pending.password)
+                                    .password(!pending.show)
+                                    .desired_width(280.0),
+                            )
+                            .on_hover_text(crate::password_policy::EXPORT_HINT);
+                            if ui
+                                .button("随机生成")
+                                .on_hover_text(
+                                    "按音节拼读的三个词，含大小写字母、数字与符号，便于口述与记忆",
+                                )
+                                .clicked()
+                            {
+                                *pending.password = crate::export::protection::generated_password();
+                                *pending.confirm = pending.password.to_string();
+                                pending.show = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("确认密码");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut *pending.confirm)
+                                    .password(!pending.show)
+                                    .desired_width(280.0),
+                            );
+                            ui.checkbox(&mut pending.show, "显示输入");
+                        });
+                        ui.add_space(6.0);
+                        ui.checkbox(
+                            &mut pending.save_to_settings,
+                            "同时保存到导出加密设置，以后导出继续使用",
+                        );
+                        ui.weak(if pending.save_to_settings {
+                            "保存后可在「设置 → 导出」查看和修改，以后加密导出不再弹出密码设置。"
+                        } else {
+                            "仅本次导出使用，不写入磁盘；下次导出会再次询问。"
+                        });
+                        ui.add_space(8.0);
+                        if !pending.notice.is_empty() && !checking {
+                            ui.colored_label(crate::theme::danger(), &pending.notice);
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            cancel = ui.button("取消").clicked();
+                            confirm = ui.button("确认并导出").clicked();
+                        });
+                    });
+                    if checking {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("正在校验密码…");
+                        });
+                    }
+                },
+            )
+        };
+        let checking = self
+            .pending_export_password
+            .as_ref()
+            .is_some_and(|pending| pending.checking.is_some());
+        // 后台校验/保存尚未返回时，Esc 不能关掉对话框造成状态不清。
+        if cancel || (response.dismissed && !checking) {
+            self.pending_export_password = None;
+            self.status = "已取消导出，未生成文件。".into();
+            return;
+        }
+        if confirm && !checking {
+            let Some(pending) = self.pending_export_password.as_mut() else {
+                return;
+            };
+            if pending.password != pending.confirm {
+                pending.notice = "两次输入的导出密码不一致。".into();
+                return;
+            }
+            let vault = match crate::vault::Vault::load() {
+                Ok(vault) => vault,
+                Err(error) => {
+                    pending.notice = format!("无法校验导出密码：{error:#}");
+                    return;
+                }
+            };
+            let password = pending.password.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            pending.checking = Some(rx);
+            pending.notice = "正在校验密码…".into();
+            std::thread::spawn(move || {
+                // 后台只做耗时的 Argon2 登录密码比对；保存/内存凭据在界面线程提交，
+                // 以便用当前线程的配置目录与密钥句柄做槽位与锁状态核对。
+                let result = crate::export::protection::validate_password_with_vault(
+                    password.as_str(),
+                    &vault,
+                );
+                let _ = tx.send(result);
+            });
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
 }
@@ -349,6 +609,7 @@ mod tests {
                 |_| {
                     self.app.print_dialog_window(&self.ctx);
                     self.app.output_risk_window(&self.ctx);
+                    self.app.output_password_window(&self.ctx);
                 },
             )
         }
@@ -394,6 +655,34 @@ mod tests {
                 std::fs::write(output, b"sensitive document").unwrap();
             });
             path
+        }
+
+        fn create_test_vault(&mut self) {
+            let (_, unlocked) =
+                crate::vault::Vault::create("Harbor!Stone8Pine", None, false).unwrap();
+            crate::vault::set_key_handle(*unlocked.unwrap().dek, true);
+        }
+
+        fn wait_for_password_dialog(&mut self) {
+            for _ in 0..300 {
+                if self.app.pending_export_password.is_none() {
+                    return;
+                }
+                self.frame(Vec::new());
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("密码设置对话框等待超时：{}", self.app.status);
+        }
+
+        fn fill_password_dialog(&mut self, password: &str, confirm: &str, save: bool) {
+            let pending = self
+                .app
+                .pending_export_password
+                .as_mut()
+                .expect("应弹出密码设置对话框");
+            pending.password = Zeroizing::new(password.to_owned());
+            pending.confirm = Zeroizing::new(confirm.to_owned());
+            pending.save_to_settings = save;
         }
     }
 
@@ -564,17 +853,181 @@ mod tests {
         }
     }
 
+    /// 未设置导出密码：涉密件弹出密码设置对话框；取消不生成文件。
     #[test]
-    fn missing_export_password_refuses_document_export_before_any_dialog() {
+    fn missing_export_password_opens_setup_dialog_and_cancel_writes_nothing() {
         let mut h = Harness::new(true);
         let path = h.dir.path().join("blocked.pdf");
         let target = path.clone();
-        h.app.request_document_output("导出", move |_| {
-            std::fs::write(target, b"must not be written").unwrap();
-        });
+        h.app
+            .request_document_output_for(["秘密"], "导出测试", move |_| {
+                std::fs::write(target, b"must not be written").unwrap();
+            });
+        assert!(h.app.pending_export_password.is_some());
         assert!(h.app.pending_output.is_none());
-        assert!(h.app.status.contains("导出密码"), "{}", h.app.status);
         assert!(!path.exists());
+        h.click("取消");
+        assert!(h.app.pending_export_password.is_none());
+        assert!(h.app.status.contains("取消"), "{}", h.app.status);
+        assert!(!path.exists());
+    }
+
+    /// 不勾选保存：只用本次内存密码导出，不写入导出设置；下次导出仍会弹框。
+    #[test]
+    fn one_time_export_password_encrypts_without_saving() {
+        const EXPORT: &str = "Jade!River7Cloud";
+        let mut h = Harness::new(true);
+        h.create_test_vault();
+        let logical = h.dir.path().join("one-time.md");
+        let expected = logical.with_extension("7z");
+        let target = logical.clone();
+        h.app
+            .request_document_output_for(["秘密"], "导出测试", move |app| {
+                let credential = app.export_credential();
+                let result =
+                    crate::export::protection::DocumentGuard::for_marking_with("秘密", &credential)
+                        .and_then(|guard| guard.write(&target, b"secret body"));
+                app.status = match result {
+                    Ok(path) => format!("已导出 {}", path.display()),
+                    Err(error) => format!("导出失败：{error:#}"),
+                };
+            });
+        assert!(h.app.pending_export_password.is_some());
+        h.fill_password_dialog(EXPORT, EXPORT, false);
+        h.click("确认并导出");
+        h.wait_for_password_dialog();
+        assert!(h.app.status.contains("已导出"), "{}", h.app.status);
+        assert!(expected.exists());
+        assert!(!logical.exists());
+        let policy_path = crate::storage::slot_file_for(
+            crate::vault::key_handle().unwrap().slot(),
+            crate::export::protection::PASSWORD_FILE,
+        )
+        .unwrap();
+        assert!(!policy_path.exists(), "不保存时不能写入导出设置");
+        let bytes = std::fs::read(&expected).unwrap();
+        let mut cursor = std::io::Cursor::new(&bytes);
+        let archive =
+            sevenz_rust2::Archive::read(&mut cursor, &sevenz_rust2::Password::from(EXPORT))
+                .unwrap();
+        assert_eq!(archive.files.len(), 1);
+        assert!(
+            crate::export::protection::Protection::saved_password().is_err(),
+            "一次性密码不能变成已保存密码"
+        );
+
+        // 再次导出仍需重新设置密码。
+        h.app
+            .request_document_output_for(["秘密"], "再次导出", |app| {
+                app.status = "已再次执行".into()
+            });
+        assert!(h.app.pending_export_password.is_some());
+    }
+
+    /// 勾选保存：写入槽位密封导出设置，后续导出不再弹框。
+    #[test]
+    fn password_setup_can_save_to_settings_and_later_exports_skip_dialog() {
+        const EXPORT: &str = "Jade!River7Cloud";
+        let mut h = Harness::new(true);
+        h.create_test_vault();
+        h.app
+            .request_document_output_for(["机密"], "导出测试", |app| {
+                app.status = "已执行".into()
+            });
+        assert!(h.app.pending_export_password.is_some());
+        h.fill_password_dialog(EXPORT, EXPORT, true);
+        h.click("确认并导出");
+        h.wait_for_password_dialog();
+        assert_eq!(h.app.status, "已执行");
+        let policy_path = crate::storage::slot_file_for(
+            crate::vault::key_handle().unwrap().slot(),
+            crate::export::protection::PASSWORD_FILE,
+        )
+        .unwrap();
+        assert!(policy_path.exists());
+        assert!(
+            crate::export::protection::Protection::saved_password()
+                .unwrap()
+                .is_some()
+        );
+
+        h.app
+            .request_document_output_for(["机密"], "再次导出", |app| {
+                app.status = "已再次执行".into()
+            });
+        assert!(h.app.pending_export_password.is_none());
+        assert_eq!(h.app.status, "已再次执行");
+    }
+
+    #[test]
+    fn password_setup_rejects_mismatch_weak_and_login_password() {
+        const LOGIN: &str = "Harbor!Stone8Pine";
+        const EXPORT: &str = "Jade!River7Cloud";
+        let mut h = Harness::new(true);
+        h.create_test_vault();
+        h.app
+            .request_document_output_for(["秘密"], "导出测试", |app| {
+                app.status = "不应执行".into()
+            });
+        h.fill_password_dialog(EXPORT, "Jade!River7ClouX", false);
+        h.click("确认并导出");
+        let pending = h.app.pending_export_password.as_ref().unwrap();
+        assert!(pending.notice.contains("不一致"), "{}", pending.notice);
+        assert!(pending.checking.is_none());
+
+        h.fill_password_dialog(LOGIN, LOGIN, false);
+        h.click("确认并导出");
+        for _ in 0..300 {
+            if h.app
+                .pending_export_password
+                .as_ref()
+                .is_some_and(|pending| pending.checking.is_none())
+            {
+                break;
+            }
+            h.frame(Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let pending = h.app.pending_export_password.as_ref().unwrap();
+        assert!(pending.notice.contains("登录密码"), "{}", pending.notice);
+        assert_ne!(h.app.status, "不应执行", "校验失败不能启动导出");
+    }
+
+    /// 导出设置损坏仍 fail-closed：不弹出补设对话框，直接在状态栏报错。
+    #[test]
+    fn corrupt_export_policy_does_not_offer_setup_dialog() {
+        let mut h = Harness::new(true);
+        let handle = crate::vault::key_handle().unwrap();
+        let path =
+            crate::storage::slot_file_for(handle.slot(), crate::export::protection::PASSWORD_FILE)
+                .unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"corrupted").unwrap();
+        h.app
+            .request_document_output_for(["秘密"], "导出测试", |app| {
+                app.status = "不应执行".into()
+            });
+        assert!(h.app.pending_export_password.is_none());
+        assert!(h.app.status.contains("无法导出"), "{}", h.app.status);
+        assert!(!h.app.status.contains("不应执行"));
+    }
+
+    /// 对话框打开期间锁定或切槽，自动取消且不执行导出。
+    #[test]
+    fn locking_closes_password_setup_dialog_without_running_export() {
+        let mut h = Harness::new(true);
+        let path = h.dir.path().join("locked.pdf");
+        let target = path.clone();
+        h.app
+            .request_document_output_for(["秘密"], "导出测试", move |_| {
+                std::fs::write(target, b"must not be written").unwrap();
+            });
+        assert!(h.app.pending_export_password.is_some());
+        crate::vault::clear_key_handle();
+        h.frame(Vec::new());
+        assert!(h.app.pending_export_password.is_none());
+        assert!(!path.exists());
+        assert!(h.app.status.contains("加密状态已变化"), "{}", h.app.status);
     }
 
     #[test]
@@ -603,15 +1056,17 @@ mod tests {
         }
     }
 
-    /// 密级闸门：加密工作区里「内部」与未标密按明文出口走一次风险确认；涉密件仍直接
-    /// 用已保存的导出密码，缺密码就拒绝。
+    /// 密级闸门：加密工作区里「内部」与未标密按明文出口走一次风险确认；涉密件
+    /// 缺密码时弹出密码设置对话框。
     #[test]
     fn internal_documents_wait_for_plaintext_confirmation_in_an_encrypted_workspace() {
         let mut h = Harness::new(true);
         h.app
             .request_document_output_for(["秘密"], "导出", |app| app.status = "已执行".into());
         assert!(h.app.pending_output.is_none());
-        assert!(h.app.status.contains("导出密码"), "{}", h.app.status);
+        assert!(h.app.pending_export_password.is_some());
+        h.click("取消");
+        assert!(h.app.pending_export_password.is_none());
 
         for marking in ["公开", "内部", ""] {
             h.app.request_document_output_for([marking], "导出", |app| {

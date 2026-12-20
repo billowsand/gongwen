@@ -242,6 +242,9 @@ pub struct GongwenApp {
     /// 还没问完结果的系统文件对话框；后台线程开窗，主线程每帧问一次。
     pending_file_dialogs: Vec<file_dialog::PendingFileDialog>,
     pending_output: Option<output_guard::PendingOutput>,
+    pending_export_password: Option<output_guard::PendingExportPassword>,
+    /// 正在执行的导出动作所使用的导出密码凭据；只在输出闸门调用动作期间存在。
+    active_export_credential: Option<crate::export::protection::ExportCredential>,
     media_export: Option<media_export::Chooser>,
     clipboard: clipboard::Clipboard,
     /// 送批材料面板；None 表示未打开。
@@ -853,6 +856,8 @@ impl GongwenApp {
             next_print_dialog: 1,
             pending_file_dialogs: Vec::new(),
             pending_output: None,
+            pending_export_password: None,
+            active_export_credential: None,
             media_export: None,
             clipboard: clipboard::Clipboard::default(),
             send_package: None,
@@ -1432,6 +1437,7 @@ impl GongwenApp {
         self.data_safety_windows(&ctx);
         self.media_export_window(&ctx);
         self.output_risk_window(&ctx);
+        self.output_password_window(&ctx);
         self.vocabulary_import_window(&ctx);
         // 缩放边框放在最后：它要盖在所有浮窗之上，贴边那几像素归窗口缩放。
         self.window_resize_borders(&ctx);

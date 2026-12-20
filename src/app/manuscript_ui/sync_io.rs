@@ -1213,9 +1213,12 @@ impl GongwenApp {
         let operation = format!("另存 PDF 附件：{file_name}");
         let file_marking = marking.clone();
         let action = move |app: &mut Self| {
+            let credential = app.export_credential();
             let guard = match file_marking.as_deref() {
-                Some(marking) => crate::export::protection::DocumentGuard::for_marking(marking),
-                None => crate::export::protection::DocumentGuard::classified(),
+                Some(marking) => {
+                    crate::export::protection::DocumentGuard::for_marking_with(marking, &credential)
+                }
+                None => crate::export::protection::DocumentGuard::classified_with(&credential),
             };
             let guard = match guard {
                 Ok(guard) => guard,

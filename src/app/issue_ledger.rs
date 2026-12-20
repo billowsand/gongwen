@@ -586,8 +586,10 @@ impl GongwenApp {
             .any(|entry| protection::marking_requires_password(&entry.security));
         let file_entries = entries.clone();
         let save = move |app: &mut Self| {
-            let guard = match DocumentGuard::for_markings(
+            let credential = app.export_credential();
+            let guard = match DocumentGuard::for_markings_with(
                 file_entries.iter().map(|entry| entry.security.as_str()),
+                &credential,
             ) {
                 Ok(guard) => guard,
                 Err(error) => {
@@ -613,7 +615,7 @@ impl GongwenApp {
             );
         };
         if protection::encryption_enabled() && classified {
-            save(self);
+            self.request_document_output("导出发文登记簿 Excel", save);
         } else {
             self.request_output_with_warning("导出发文登记簿 Excel", PII_EXPORT_WARNING, save);
         }

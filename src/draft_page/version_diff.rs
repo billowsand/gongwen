@@ -1118,18 +1118,26 @@ impl DraftPage<'_> {
                     marking: Some(input.security_marking().0.to_owned()),
                     action: Box::new(move |app| {
                         if let Some(index) = app.doc_index_of_key(key) {
+                            let credential = app.export_credential();
                             app.draft_page_at(index).export_redline_confirmed(
                                 doc,
                                 input,
                                 formats,
                                 print_preview,
+                                credential,
                             );
                         }
                     }),
                 });
             return;
         }
-        self.export_redline_confirmed(doc, input, formats, print_preview);
+        self.export_redline_confirmed(
+            doc,
+            input,
+            formats,
+            print_preview,
+            crate::export::protection::ExportCredential::default(),
+        );
     }
 
     pub(crate) fn export_redline_confirmed(
@@ -1138,6 +1146,7 @@ impl DraftPage<'_> {
         input: DraftInput,
         formats: RedlineFormats,
         print_preview: bool,
+        credential: crate::export::protection::ExportCredential,
     ) {
         if self.doc.busy {
             return;
@@ -1149,8 +1158,10 @@ impl DraftPage<'_> {
         let guard = if print_preview {
             None
         } else {
-            match crate::export::protection::DocumentGuard::for_marking(input.security_marking().0)
-            {
+            match crate::export::protection::DocumentGuard::for_marking_with(
+                input.security_marking().0,
+                &credential,
+            ) {
                 Ok(guard) => Some(guard),
                 Err(error) => {
                     *self.status = format!("无法导出：{error:#}");

@@ -204,11 +204,23 @@ impl DraftPage<'_> {
         selection.referenced_vocabulary = !print && self.config.export.referenced_vocabulary;
         if self.doc.busy || self.doc.generated_markdown.trim().is_empty() || !selection.any() {
             // 沿用原入口的错误提示，不为不会启动的任务弹风险框。
-            self.start_confirmed_export(selection, open, print, false);
+            self.start_confirmed_export(
+                selection,
+                open,
+                print,
+                false,
+                export::protection::ExportCredential::default(),
+            );
             return;
         }
         if print {
-            self.start_confirmed_export(selection, None, true, false);
+            self.start_confirmed_export(
+                selection,
+                None,
+                true,
+                false,
+                export::protection::ExportCredential::default(),
+            );
             return;
         }
         if crate::vault::key_handle().is_some() {
@@ -259,8 +271,9 @@ impl DraftPage<'_> {
                 marking: None,
                 action: Box::new(move |app| {
                     if let Some(index) = app.doc_index_of_key(key) {
+                        let credential = app.export_credential();
                         app.draft_page_at(index)
-                            .start_confirmed_export(selection, open, print, false);
+                            .start_confirmed_export(selection, open, print, false, credential);
                     }
                 }),
             });
@@ -274,6 +287,7 @@ impl DraftPage<'_> {
         open: Option<ExportKind>,
         print: bool,
         external_open_confirmed: bool,
+        credential: export::protection::ExportCredential,
     ) {
         if self.doc.busy {
             return;
@@ -321,8 +335,9 @@ impl DraftPage<'_> {
         let guard = if print {
             None
         } else {
-            match export::protection::DocumentGuard::for_marking(
+            match export::protection::DocumentGuard::for_marking_with(
                 self.doc.draft.security_marking().0,
+                &credential,
             ) {
                 Ok(guard) => Some(guard),
                 Err(error) => {

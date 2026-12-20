@@ -1666,6 +1666,7 @@ impl GongwenApp {
         ui.add_space(8.0);
         let can_change_export = !self.any_busy()
             && self.pending_output.is_none()
+            && self.pending_export_password.is_none()
             && self.media_export.is_none()
             && self.pending_file_dialogs.is_empty();
         ui.add_enabled_ui(can_change_export, |ui| self.vault_page.export.ui(ui));

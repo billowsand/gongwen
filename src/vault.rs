@@ -484,6 +484,17 @@ pub(crate) struct KeyHandle {
     slot: DataSlot,
 }
 
+impl Clone for KeyHandle {
+    fn clone(&self) -> Self {
+        Self {
+            dek: self.dek.clone(),
+            db_active: self.db_active,
+            unlock_id: self.unlock_id,
+            slot: self.slot,
+        }
+    }
+}
+
 impl KeyHandle {
     pub(crate) fn from_unlock(unlocked: &Unlocked, db_active: bool) -> Self {
         Self {

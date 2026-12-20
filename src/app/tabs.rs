@@ -362,11 +362,17 @@ impl GongwenApp {
                     });
                     let file_marking = marking.clone();
                     let action = move |app: &mut Self| {
+                        let credential = app.export_credential();
                         let guard = match file_marking.as_deref() {
                             Some(marking) => {
-                                crate::export::protection::DocumentGuard::for_marking(marking)
+                                crate::export::protection::DocumentGuard::for_marking_with(
+                                    marking,
+                                    &credential,
+                                )
                             }
-                            None => crate::export::protection::DocumentGuard::classified(),
+                            None => crate::export::protection::DocumentGuard::classified_with(
+                                &credential,
+                            ),
                         };
                         let guard = match guard {
                             Ok(guard) => guard,
@@ -656,11 +662,17 @@ impl GongwenApp {
                         .map(|index| self.docs[index].draft.security_marking().0.to_owned());
                     let file_marking = marking.clone();
                     let save = move |app: &mut Self| {
+                        let credential = app.export_credential();
                         let guard = match file_marking.as_deref() {
                             Some(marking) => {
-                                crate::export::protection::DocumentGuard::for_marking(marking)
+                                crate::export::protection::DocumentGuard::for_marking_with(
+                                    marking,
+                                    &credential,
+                                )
                             }
-                            None => crate::export::protection::DocumentGuard::classified(),
+                            None => crate::export::protection::DocumentGuard::classified_with(
+                                &credential,
+                            ),
                         };
                         let guard = match guard {
                             Ok(guard) => guard,
@@ -729,8 +741,10 @@ impl GongwenApp {
                         };
                         // 密级决定加密还是明文；保存框的默认文件名跟着落盘扩展名走。
                         // 研究报告的密级在 research.security，不能读通用的 profile 默认值。
-                        let guard = match crate::export::protection::DocumentGuard::for_marking(
+                        let credential = app.export_credential();
+                        let guard = match crate::export::protection::DocumentGuard::for_marking_with(
                             app.docs[index].draft.security_marking().0,
+                            &credential,
                         ) {
                             Ok(guard) => guard,
                             Err(error) => {

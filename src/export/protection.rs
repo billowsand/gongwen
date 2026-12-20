@@ -96,9 +96,39 @@ fn plaintext_workspace() -> bool {
     )
 }
 
+#[derive(Clone)]
 pub(crate) struct Protection {
     password: Zeroizing<String>,
     handle: crate::vault::KeyHandle,
+}
+
+/// 读取已保存导出密码的结果。只有「尚未设置」需要由导出闸门弹出补设对话框；
+/// 损坏、失钥等不可用状态继续 fail-closed，不自动覆盖。
+pub(crate) enum SavedExportPassword {
+    Ready(Protection),
+    Missing,
+    Unavailable(anyhow::Error),
+}
+
+/// 本次导出使用的凭据：已保存的密码，或导出时临时设置的一次性密码。
+#[derive(Clone, Default)]
+pub(crate) enum ExportCredential {
+    #[default]
+    Saved,
+    OneTime(Protection),
+}
+
+impl ExportCredential {
+    /// 取本次导出的加密保护。一次性密码绑定当前槽位与解锁身份，状态变了即失败。
+    pub(crate) fn protection(&self) -> Result<Option<Protection>> {
+        match self {
+            Self::Saved => Protection::current(),
+            Self::OneTime(protection) => {
+                protection.check_slot()?;
+                Ok(Some(protection.clone()))
+            }
+        }
+    }
 }
 
 impl Protection {
@@ -113,18 +143,37 @@ impl Protection {
         Self::saved_password()
     }
 
-    /// 预览旧加密成果、登录改密校验与导出开关无关。
-    pub(crate) fn saved_password() -> Result<Option<Self>> {
+    /// 已保存密码的类型化读取结果；未设置与设置损坏必须分开处理。
+    pub(crate) fn saved_state() -> SavedExportPassword {
         let Some(handle) = crate::vault::key_handle() else {
-            return Ok(None);
+            return SavedExportPassword::Unavailable(anyhow::anyhow!("请先解锁应用"));
         };
-        let policy = ExportPolicy::load()?;
+        let policy = match ExportPolicy::load() {
+            Ok(policy) => policy,
+            Err(error) => return SavedExportPassword::Unavailable(error),
+        };
         if policy.password.is_empty() {
-            anyhow::bail!("请先到「设置 → 导出」单独设置导出密码");
+            return SavedExportPassword::Missing;
         }
         let password = Zeroizing::new(policy.password.clone());
-        validate_password(&password)?;
-        Ok(Some(Self { password, handle }))
+        if let Err(error) = validate_password(&password) {
+            return SavedExportPassword::Unavailable(error);
+        }
+        SavedExportPassword::Ready(Self { password, handle })
+    }
+
+    /// 预览旧加密成果、登录改密校验与导出开关无关。
+    pub(crate) fn saved_password() -> Result<Option<Self>> {
+        if crate::vault::key_handle().is_none() {
+            return Ok(None);
+        }
+        match Self::saved_state() {
+            SavedExportPassword::Ready(protection) => Ok(Some(protection)),
+            SavedExportPassword::Missing => {
+                anyhow::bail!("请先到「设置 → 导出」单独设置导出密码")
+            }
+            SavedExportPassword::Unavailable(error) => Err(error),
+        }
     }
 
     fn check_slot(&self) -> Result<()> {
@@ -410,20 +459,28 @@ pub(crate) enum DocumentGuard {
 
 impl DocumentGuard {
     pub(crate) fn for_marking(marking: &str) -> Result<Self> {
-        Self::for_markings([marking])
+        Self::for_marking_with(marking, &ExportCredential::default())
+    }
+
+    /// 按本次导出的凭据判定；一次性密码只供这一条导出链使用。
+    pub(crate) fn for_marking_with(marking: &str, credential: &ExportCredential) -> Result<Self> {
+        Self::for_markings_with([marking], credential)
     }
 
     /// 多件合成一份成品（送批材料、销毁审批表、发文登记簿）：任一件涉密就整份加密。
-    pub(crate) fn for_markings<'a>(markings: impl IntoIterator<Item = &'a str>) -> Result<Self> {
+    pub(crate) fn for_markings_with<'a>(
+        markings: impl IntoIterator<Item = &'a str>,
+        credential: &ExportCredential,
+    ) -> Result<Self> {
         if markings.into_iter().any(marking_requires_password) {
-            return Self::classified();
+            return Self::classified_with(credential);
         }
         Ok(Self::Plaintext(PlaintextGrant::new()?))
     }
 
     /// 密级无从判断的出口（外来 PDF、附件所属稿件已关闭）：按涉密处理，必须加密。
-    pub(crate) fn classified() -> Result<Self> {
-        Ok(match Protection::current()? {
+    pub(crate) fn classified_with(credential: &ExportCredential) -> Result<Self> {
+        Ok(match credential.protection()? {
             Some(protection) => Self::Encrypted(protection),
             None => Self::Plaintext(PlaintextGrant::new()?),
         })
@@ -548,6 +605,63 @@ pub(crate) fn validate_password(password: &str) -> Result<()> {
         "导出密码不能超过 127 个 UTF-8 字节（中文通常每字 3 字节）"
     );
     Ok(())
+}
+
+/// 新设导出密码的强度、长度与登录密码只读比对（ensures 密码与登录密码不同）。
+/// 传入已加载的锁，方便在后台线程只跑 Argon2 比对、不重复读取配置目录。
+pub(crate) fn validate_password_with_vault(
+    password: &str,
+    vault: &crate::vault::Vault,
+) -> Result<()> {
+    validate_password(password)?;
+    // 对两个验证器只做只读验证，不切换槽位，也不返回哪一个命中。
+    ensure!(
+        !vault.accepts_password(password),
+        "导出密码不能与登录密码相同，请另设一个密码"
+    );
+    Ok(())
+}
+
+/// 新设导出密码的统一校验：强度、长度，以及不能与任一登录密码相同。
+/// 设置页与导出时弹出的密码设置对话框共用这一处（含登录密码只读比对）。
+pub(crate) fn validate_new_password(password: &str) -> Result<()> {
+    let vault = crate::vault::Vault::load()?;
+    validate_password_with_vault(password, &vault)
+}
+
+/// 把已经通过校验的新密码保存到当前槽位密文文件。
+pub(crate) fn save_validated_password(
+    password: &str,
+    handle: &crate::vault::KeyHandle,
+) -> Result<()> {
+    let current = crate::vault::key_handle().context("当前已锁定，未保存导出密码")?;
+    ensure!(current.same_unlock(handle), "工作区已变化，未保存导出密码");
+    let mut policy = ExportPolicy::load()?;
+    policy.password = password.to_owned();
+    policy.save(handle)
+}
+
+/// 保存导出密码到当前槽位密文文件；设置页与导出对话框共用。
+pub(crate) fn save_password(password: &str, handle: &crate::vault::KeyHandle) -> Result<()> {
+    validate_new_password(password)?;
+    save_validated_password(password, handle)
+}
+
+/// 构造只供本次导出使用的内存密码，不写盘；调用前须已完成校验与登录密码比对。
+pub(crate) fn prepare_unsaved_password_validated(
+    password: &str,
+    handle: &crate::vault::KeyHandle,
+) -> Result<Protection> {
+    let current = crate::vault::key_handle().context("当前已锁定，已取消导出")?;
+    ensure!(current.same_unlock(handle), "工作区已变化，已取消导出");
+    ensure!(
+        current.slot() == handle.slot() && crate::storage::current_slot() == handle.slot(),
+        "工作区已变化，已取消导出"
+    );
+    Ok(Protection {
+        password: Zeroizing::new(password.to_owned()),
+        handle: handle.clone(),
+    })
 }
 
 /// 随机导出密码：按音节拼读，混入大小写、数字与符号，便于口述与手抄。
