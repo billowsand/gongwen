@@ -4,6 +4,8 @@
 
 2026-11-06 安全存储收尾：host 升至 **0.4.0 / 协议 4**。加密工作区中，Rust 与 Node 的 Pi 材料、工作文件、来源、接口缓存、进度、交付和 Durable 会话统一使用 GWA2；Durable 生产状态由 `session.sqlite` 改为 `pi/session/` 下的加密 JSONL。DEK 只经 stdin 的 init 传递。旧协议/旧 host 的中间任务不能续跑，已有交付回执仍可重放。详细边界见 [加密资源全生命周期](encrypted-resource-lifecycle.md)。
 
+2026-12-22 维护升级：Pi 三包保持上游最新 **1.10.0**（2026-12-11 发布，2026-12-15 已锁定），host 仍为 **0.5.2 / 协议 4**。`typebox` 由 1.4.9 升至 **1.4.10**；`ws` 由 8.21.0 升至 **8.23.4**（修复 GHSA-37g9-w4hg-h9qr 高危拒绝服务，`npm audit --omit=dev` 为 0 漏洞）。win-x64 随包运行时已按新锁文件重建，AI 版安装包同步重新打包。
+
 2026-11-10 上游升级：`@earendil-works/chord` / `pi-ai` / `pi-durable` 由 1.4.0 升至 **1.5.0**（三包锁定同升），host 升至 **0.4.2 / 协议 4**（协议不变）。`watchEvents()` 上游移除，host 改挂 `Conversation.watch()` 会话视图；`onReport` 改单 report 参数，`task_parked` 报告被移除（restart-limited 任务改为明确终结，映射见下文升级节）。TypeBox 不再由 pi-ai 导出，host 直依赖 `typebox@1.3.27`。升级记录与破坏性变更清单见下文「Pi 1.5 升级」一节。
 
 2026-11-05 退役审查收尾：host 补丁升至 0.3.6（协议仍为 3），常规领域工具额度 60，分阶段按阶段追加到绝对上限 84；常规任务转分阶段后也可追加，拒绝的调用不占用未发出的额度。Rust/host 与实际握手版本由回归对账。旧 0.3.5 中间任务按既有版本保护不能在原工作区接着写，已有成品仍可查看/取回或从头写。验证与本机运行时状态见 [收尾记录](pi-implementation/retirement-fixes-2026-11-05.md)。
@@ -44,7 +46,9 @@ runtime/pi/
 | --- | --- |
 | 平台 | `win-x64`、`linux-arm64`、`linux-x64`、`darwin-arm64`、`darwin-x64`（macOS 用官方 `.tar.gz`） |
 | Node | `22.22.3`（与本机已验版本一致，不跟随 latest） |
-| `@earendil-works/chord` / `pi-ai` / `pi-durable` | `1.5.1` |
+| `@earendil-works/chord` / `pi-ai` / `pi-durable` | `1.10.0` |
+| `typebox` | `1.4.10` |
+| `ws`（间接依赖） | `8.23.4` |
 | host | `0.5.2`，协议 `4` |
 | lockfile | `pi-host/package-lock.json` 的 SHA-256 写进 manifest |
 
