@@ -68,6 +68,10 @@ pub(crate) struct State {
     /// 正在就地更新进展的任务；不在编辑时详情里按正文显示当前进展。
     pub progress_editing: Option<String>,
     progress_focus: bool,
+    /// 详情滚动到顶：记住上次滚动归零对应的选中任务，换任务时置回顶部。
+    detail_scrolled_for: Option<String>,
+    /// 展开全部历史记录对应的任务；没展开时只显示最近几条。
+    history_expanded_for: Option<String>,
     #[cfg(feature = "ai-workbench")]
     pub candidate_targets: HashMap<String, String>,
     #[cfg(feature = "ai-workbench")]
@@ -90,10 +94,9 @@ pub(crate) struct State {
     prerequisite_query: String,
     replace_draft: Option<Replace>,
     source_view: Option<(String, String)>,
-    categories_open: bool,
+    category_adding: bool,
     category_rename: Option<(String, String)>,
-    category_delete: Option<(String, String)>,
-    pub new_category: String,
+    pub(super) new_category: String,
     #[cfg(feature = "ai-workbench")]
     pub source_title: String,
     #[cfg(feature = "ai-workbench")]
@@ -399,7 +402,7 @@ fn page(
                     egui::ScrollArea::vertical()
                         .id_salt("task_nav")
                         .auto_shrink([false, false])
-                        .show(ui, |ui| nav::sidebar(ui, state, data));
+                        .show(ui, |ui| nav::sidebar(ui, store, state, data));
                 });
                 ui.separator();
             }
@@ -501,10 +504,17 @@ fn right(ui: &mut egui::Ui, store: &mut Store, state: &mut State, data: &Snapsho
         return;
     }
     {
-        egui::ScrollArea::vertical()
+        let reset_scroll = state.detail_scrolled_for != state.selected;
+        if reset_scroll {
+            state.detail_scrolled_for = state.selected.clone();
+        }
+        let mut area = egui::ScrollArea::vertical()
             .id_salt("task_detail")
-            .auto_shrink([false, false])
-            .show(ui, |ui| detail::show(ui, store, state, data));
+            .auto_shrink([false, false]);
+        if reset_scroll {
+            area = area.vertical_scroll_offset(0.0);
+        }
+        area.show(ui, |ui| detail::show(ui, store, state, data));
     }
 }
 
@@ -592,18 +602,12 @@ fn top_bar(
             state.query.clear();
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            #[cfg(feature = "ai-workbench")]
             egui::containers::menu::MenuButton::from_button(theme::secondary_icon_button(
                 theme::Icon::Menu,
                 "更多",
             ))
-            .ui(ui, |ui| {
-                more_menu(
-                    ui,
-                    #[cfg(feature = "ai-workbench")]
-                    store,
-                    state,
-                )
-            });
+            .ui(ui, |ui| more_menu(ui, store, state));
             if theme::primary_icon_button(ui, theme::Icon::Plus, "新建任务").clicked() {
                 state.open_draft(Replace::Blank);
             }
@@ -623,39 +627,25 @@ fn top_bar(
     });
 }
 
-fn more_menu(
-    ui: &mut egui::Ui,
-    #[cfg(feature = "ai-workbench")] store: &mut Store,
-    state: &mut State,
-) {
+#[cfg(feature = "ai-workbench")]
+fn more_menu(ui: &mut egui::Ui, store: &mut Store, state: &mut State) {
     ui.set_min_width(220.0);
+    let mut auto = state.cache.auto;
     if ui
-        .add(theme::menu_item(theme::Icon::Folder, "管理分类…"))
-        .clicked()
+        .checkbox(&mut auto, "新入库资料自动整理")
+        .on_hover_text("只处理之后新入库的资料，结果进「待整理建议」，不会自动采纳")
+        .changed()
     {
-        state.categories_open = true;
-        ui.close();
-    }
-    #[cfg(feature = "ai-workbench")]
-    {
-        ui.separator();
-        let mut auto = state.cache.auto;
-        if ui
-            .checkbox(&mut auto, "新入库资料自动整理")
-            .on_hover_text("只处理之后新入库的资料，结果进「待整理建议」，不会自动采纳")
-            .changed()
-        {
-            match store.set_auto(auto) {
-                Ok(()) => state.ok(if auto {
-                    "已开启：之后新入库的资料会自动整理"
-                } else {
-                    "已关闭新入库资料自动整理"
-                }),
-                Err(e) => state.fail(format!("保存自动整理设置失败：{e:#}")),
-            }
+        match store.set_auto(auto) {
+            Ok(()) => state.ok(if auto {
+                "已开启：之后新入库的资料会自动整理"
+            } else {
+                "已关闭新入库资料自动整理"
+            }),
+            Err(e) => state.fail(format!("保存自动整理设置失败：{e:#}")),
         }
-        ui.checkbox(&mut state.history_candidates, "显示已处理的建议");
     }
+    ui.checkbox(&mut state.history_candidates, "显示已处理的建议");
 }
 
 /// 页顶只放常驻可关的错误；成功提示在 [`toast`] 里浮在页面底部，几秒后自己消失。
@@ -904,7 +894,6 @@ fn dialogs(ui: &mut egui::Ui, store: &mut Store, state: &mut State, data: &Snaps
             state.source_view = None;
         }
     }
-    categories::window(ui, store, state, data);
     #[cfg(feature = "ai-workbench")]
     materials::delete_dialog(ui, store, state, data);
 }

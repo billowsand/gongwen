@@ -144,7 +144,12 @@ fn count_color(view: View, data: &Snapshot) -> egui::Color32 {
     }
 }
 
-pub(super) fn sidebar(ui: &mut egui::Ui, state: &mut State, data: &Snapshot) {
+pub(super) fn sidebar(
+    ui: &mut egui::Ui,
+    store: &mut crate::task_assistant::Store,
+    state: &mut State,
+    data: &Snapshot,
+) {
     ui.spacing_mut().item_spacing.y = 2.0;
     for &view in MAIN {
         view_row(ui, state, data, view);
@@ -155,37 +160,7 @@ pub(super) fn sidebar(ui: &mut egui::Ui, state: &mut State, data: &Snapshot) {
         view_row(ui, state, data, view);
     }
     ui.add_space(8.0);
-    theme::caption(ui, "分类");
-    for name in &data.categories {
-        let n = data
-            .tasks
-            .iter()
-            .filter(|t| &t.category == name && View::Active.matches(&data.tasks, t, &data.today))
-            .count();
-        let selected = &state.category == name;
-        if row(
-            ui,
-            selected,
-            theme::Icon::Folder,
-            name,
-            (n > 0).then(|| (n, theme::text_muted())),
-        )
-        .clicked()
-        {
-            state.category = if selected {
-                String::new()
-            } else {
-                name.clone()
-            };
-            #[cfg(feature = "ai-workbench")]
-            if matches!(state.view, View::Inbox | View::Materials) {
-                state.view = View::Active;
-            }
-        }
-    }
-    if row(ui, false, theme::Icon::Settings, "管理分类…", None).clicked() {
-        state.categories_open = true;
-    }
+    super::categories::section(ui, store, state, data);
 }
 
 fn view_row(ui: &mut egui::Ui, state: &mut State, data: &Snapshot, view: View) {
@@ -202,7 +177,7 @@ fn view_row(ui: &mut egui::Ui, state: &mut State, data: &Snapshot, view: View) {
 }
 
 /// 视图栏的一行：整行可点，左图标、中文字、右数量。
-fn row(
+pub(super) fn row(
     ui: &mut egui::Ui,
     selected: bool,
     icon: theme::Icon,

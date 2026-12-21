@@ -201,6 +201,10 @@ fn sqlite_reopen_and_category_migration_preserve_tasks() {
     {
         let mut s = Store::open(&path).unwrap();
         s.add_category("试点").unwrap();
+        s.add_category("专项").unwrap();
+        let categories = s.categories().unwrap();
+        assert_eq!(categories.len(), 3);
+        assert_eq!(categories.last().map(String::as_str), Some("未分类"));
         let mut t = task("A");
         t.category = "试点".into();
         s.save(&t, "创建", "手工").unwrap();
@@ -213,6 +217,22 @@ fn sqlite_reopen_and_category_migration_preserve_tasks() {
         assert_eq!(rows[0].category, "未分类");
         assert_eq!(rows[0].revision, 2);
     }
+}
+#[test]
+fn editing_task_stays_out_of_history_but_progress_update_is_recorded() {
+    let mut store = Store::open(":memory:").unwrap();
+    let t = task("A");
+    store.save(&t, "创建", "").unwrap();
+    let before = store.history_entries(&t.id).unwrap().len();
+    let mut current = store.list(true).unwrap().remove(0);
+    current.next_step = "改一步".into();
+    store.save_edit(&current, "用户保存").unwrap();
+    assert_eq!(store.history_entries(&t.id).unwrap().len(), before);
+    assert_eq!(store.list(true).unwrap().remove(0).next_step, "改一步");
+    store.record_progress(&t.id, "推进了一点").unwrap();
+    let entries = store.history_entries(&t.id).unwrap();
+    assert_eq!(entries[0].action, "进展更新");
+    assert_eq!(entries[0].detail, "推进了一点");
 }
 #[test]
 fn invalid_real_calendar_date_and_name_only_is_valid() {

@@ -26,9 +26,11 @@ pub(super) fn show(
         } else {
             "编辑任务"
         });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            theme::caption(ui, "未保存");
-        });
+        if is_dirty(d, data) {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                theme::caption(ui, "有未保存修改");
+            });
+        }
     });
     #[cfg(feature = "ai-workbench")]
     if state.candidate_create_id.is_some() {
@@ -65,28 +67,33 @@ pub(super) fn show(
             } else {
                 "用户保存".to_owned()
             };
+            let creating = d.revision == 0;
             #[cfg(feature = "ai-workbench")]
             let result = if let Some(candidate_id) = state.candidate_create_id.as_deref() {
                 store.create_from_candidate(candidate_id, d)
-            } else if let Some(src) = state
-                .fill_source
-                .as_deref()
-                .filter(|_| !state.fill_marks.is_empty())
-            {
-                let title =
-                    crate::task_assistant::extract::auto_title(src, crate::time_util::Local::now());
-                store.save_with_source(
-                    d,
-                    if d.revision == 0 { "创建" } else { "编辑" },
-                    &detail,
-                    &title,
-                    src,
-                )
+            } else if creating {
+                if let Some(src) = state
+                    .fill_source
+                    .as_deref()
+                    .filter(|_| !state.fill_marks.is_empty())
+                {
+                    let title = crate::task_assistant::extract::auto_title(
+                        src,
+                        crate::time_util::Local::now(),
+                    );
+                    store.save_with_source(d, "创建", &detail, &title, src)
+                } else {
+                    store.save(d, "创建", &detail)
+                }
             } else {
-                store.save(d, if d.revision == 0 { "创建" } else { "编辑" }, &detail)
+                store.save_edit(d, &detail)
             };
             #[cfg(not(feature = "ai-workbench"))]
-            let result = store.save(d, if d.revision == 0 { "创建" } else { "编辑" }, &detail);
+            let result = if creating {
+                store.save(d, "创建", &detail)
+            } else {
+                store.save_edit(d, &detail)
+            };
             match result {
                 Ok(()) => {
                     state.selected = Some(d.id.clone());
@@ -106,6 +113,25 @@ pub(super) fn show(
         }
     });
     keep
+}
+
+/// 是否已有未保存改动：已有任务与库中版本比较，新任务看是否填了任何内容。
+fn is_dirty(d: &Task, data: &Snapshot) -> bool {
+    if d.revision == 0 {
+        !d.name.trim().is_empty()
+            || !d.next_step.trim().is_empty()
+            || !d.progress.trim().is_empty()
+            || !d.risks.trim().is_empty()
+            || !d.owner_name.trim().is_empty()
+            || d.deadline.is_some()
+            || d.status != Status::Todo
+            || d.category != "未分类"
+            || d.needs_review
+            || d.parent_id.is_some()
+            || !d.prerequisites.is_empty()
+    } else {
+        data.task(&d.id).is_none_or(|saved| saved != d)
+    }
 }
 
 fn group(ui: &mut egui::Ui, title: &str) {

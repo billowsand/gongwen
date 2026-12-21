@@ -131,7 +131,18 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        save_task(&tx, t, action, detail, None)?;
+        save_task(&tx, t, action, detail, None, true)?;
+        tx.commit()?;
+        Ok(())
+    }
+    /// 保存已有任务的编辑：只更新任务本身，不追加历史记录。
+    /// 历史只记「更新进展」等专门动作，普通编辑不占时间线。
+    pub fn save_edit(&mut self, t: &Task, detail: &str) -> Result<()> {
+        valid_task(t).map_err(anyhow::Error::msg)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        save_task(&tx, t, "编辑", detail, None, false)?;
         tx.commit()?;
         Ok(())
     }
@@ -168,14 +179,14 @@ impl Store {
             [fingerprint],
             |r| r.get(0),
         )?;
-        save_task(&tx, t, action, detail, Some(&source_id))?;
+        save_task(&tx, t, action, detail, Some(&source_id), t.revision == 0)?;
         tx.commit()?;
         Ok(())
     }
     pub fn categories(&self) -> Result<Vec<String>> {
         let mut s = self
             .conn
-            .prepare("SELECT name FROM task_categories ORDER BY name")?;
+            .prepare("SELECT name FROM task_categories ORDER BY (name = '未分类') ASC, name")?;
         Ok(s.query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -859,6 +870,7 @@ fn save_task(
     action: &str,
     detail: &str,
     source_id: Option<&str>,
+    record_history: bool,
 ) -> Result<()> {
     valid_task(t).map_err(anyhow::Error::msg)?;
     let current = load_tasks(tx, true)?;
@@ -926,7 +938,8 @@ fn save_task(
             tx.execute("INSERT INTO task_history(task_id,happened_at,action,detail) VALUES(?1,?2,'依赖复核',?3)",params![id,now,format!("关联任务「{}」已重开或待核对，请重新检查安排",t.name)])?;
         }
     }
-    tx.execute(
+    if record_history {
+        tx.execute(
             "INSERT INTO task_history(task_id,happened_at,action,detail,source_id) VALUES(?1,?2,?3,?4,?5)",
             params![
                 t.id,
@@ -936,6 +949,7 @@ fn save_task(
                 source_id
             ],
         )?;
+    }
     Ok(())
 }
 

@@ -1,7 +1,7 @@
 //! 中栏任务列表：一行表头（视图与数量在左，负责人筛选、排序在右）+ 整行可点的任务行。
 //!
 //! 任务行只用三行：名称与期限、下一步、负责人与状态。标签只留给要人注意的
-//! 情况（待核对、阻塞、有风险），负责人、状态、分类用淡色文字，不再一排五个同样的标签。
+//! 情况（待核对、阻塞、有风险），负责人、状态用淡色文字，不再一排五个同样的标签。
 use super::{Replace, Snapshot, State, View, days_from, short_date};
 use crate::task_assistant::{Store, Task};
 use crate::theme;
@@ -83,15 +83,8 @@ pub(super) fn show(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            let show_category = state.category.is_empty();
             for t in rows {
-                if row(
-                    ui,
-                    t,
-                    data,
-                    state.selected.as_deref() == Some(&t.id),
-                    show_category,
-                ) {
+                if row(ui, t, data, state.selected.as_deref() == Some(&t.id)) {
                     clicked = Some(t.id.clone());
                 }
             }
@@ -147,36 +140,35 @@ fn filters(ui: &mut egui::Ui, state: &mut State, tasks: &[Task]) {
             });
     };
     // 分段按钮里的横排随外层方向，右到左时倒着加，读起来仍是「按期限 · 按更新」。
+    // 外框与内部按钮合计 30px，与旁边的负责人下拉框同高、文字同一条中线。
     let sort = |ui: &mut egui::Ui, sort_deadline: &mut bool| {
-        theme::segmented(ui, |ui| {
-            let options = [(true, "按期限"), (false, "按更新")];
-            let mut add = |(value, label): (bool, &str)| {
-                ui.selectable_value(sort_deadline, value, label);
-            };
-            if right_to_left {
-                options.into_iter().rev().for_each(&mut add);
-            } else {
-                options.into_iter().for_each(&mut add);
-            }
-        });
+        egui::Frame::new()
+            .fill(theme::surface_sunk())
+            .stroke(egui::Stroke::new(1.0, theme::border()))
+            .corner_radius(theme::chrome_radius(8))
+            .inner_margin(egui::Margin::same(1))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().button_padding = egui::vec2(9.0, 4.0);
+                ui.spacing_mut().interact_size.y = theme::CONTROL_HEIGHT - 2.0;
+                ui.horizontal(|ui| {
+                    let options = [(true, "按期限"), (false, "按更新")];
+                    let mut add = |(value, label): (bool, &str)| {
+                        ui.selectable_value(sort_deadline, value, label);
+                    };
+                    if right_to_left {
+                        options.into_iter().rev().for_each(&mut add);
+                    } else {
+                        options.into_iter().for_each(&mut add);
+                    }
+                });
+            });
     };
-    let category = |ui: &mut egui::Ui, category: &mut String| {
-        if !category.is_empty()
-            && ui
-                .add(theme::removable_tag_button(category, false))
-                .on_hover_text("取消分类筛选")
-                .clicked()
-        {
-            category.clear();
-        }
-    };
-    // 视觉顺序固定为：分类标签、负责人、排序。
+    // 视觉顺序固定为：负责人、排序。当前分类只在视图栏显示，不再在工具栏重复标签。
     if right_to_left {
         sort(ui, &mut state.sort_deadline);
         owner(ui);
-        category(ui, &mut state.category);
     } else {
-        category(ui, &mut state.category);
         owner(ui);
         sort(ui, &mut state.sort_deadline);
     }
@@ -220,8 +212,8 @@ fn empty(ui: &mut egui::Ui, state: &mut State, data: &Snapshot, searching: bool)
     }
 }
 
-/// 一行任务。返回是否被点选。`show_category`：没按分类筛选时才在行里写分类。
-fn row(ui: &mut egui::Ui, t: &Task, data: &Snapshot, selected: bool, show_category: bool) -> bool {
+/// 一行任务。返回是否被点选。
+fn row(ui: &mut egui::Ui, t: &Task, data: &Snapshot, selected: bool) -> bool {
     let frame = egui::Frame::new()
         .fill(if selected {
             theme::accent_soft()
@@ -261,7 +253,7 @@ fn row(ui: &mut egui::Ui, t: &Task, data: &Snapshot, selected: bool, show_catego
                     .size(theme::font_sizes::SMALL)
                     .color(color)
             };
-            // 淡色的事实：负责人 · 状态 · 分类。
+            // 淡色的事实：负责人 · 状态。分类只在详情里显示。
             if t.owner_name.trim().is_empty() {
                 ui.label(small("未指定负责人", theme::text_muted()));
             } else {
@@ -282,10 +274,6 @@ fn row(ui: &mut egui::Ui, t: &Task, data: &Snapshot, selected: bool, show_catego
             if !held {
                 ui.label(small("·", theme::text_muted()));
                 ui.label(small(t.status.as_str(), theme::text_soft()));
-            }
-            if show_category && t.category != "未分类" {
-                ui.label(small("·", theme::text_muted()));
-                ui.label(small(&t.category, theme::text_soft()));
             }
             // 要人注意的才用标签。
             if t.needs_review || held || !t.risks.trim().is_empty() {

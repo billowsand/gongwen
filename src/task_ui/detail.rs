@@ -24,9 +24,20 @@ pub(super) fn show(ui: &mut egui::Ui, store: &mut Store, state: &mut State, data
     };
     let t = t.clone();
     let readonly = t.archived || t.deleted;
-    ui.add(egui::Label::new(egui::RichText::new(&t.name).heading()).wrap());
-    ui.add_space(4.0);
-    header_actions(ui, store, state, &t, readonly);
+    if ui.available_width() >= 560.0 {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                header_actions(ui, store, state, &t, readonly);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(&t.name).heading()).wrap());
+                });
+            });
+        });
+    } else {
+        ui.add(egui::Label::new(egui::RichText::new(&t.name).heading()).wrap());
+        ui.add_space(4.0);
+        header_actions(ui, store, state, &t, readonly);
+    }
     status_feedback(ui, store, state, &t);
     if t.needs_review && !readonly {
         let reason = state
@@ -87,14 +98,19 @@ pub(super) fn show(ui: &mut egui::Ui, store: &mut Store, state: &mut State, data
         sync_progress_box(state, &t);
     }
     progress(ui, store, state, &t, readonly);
-    section(ui, "下一步工作", |_| {});
+    section(ui, "下一步工作", SectionTone::Normal, |_| {});
     body(ui, &t.next_step, "还没有安排下一步。");
-    section(ui, "风险问题及应对措施", |ui| {
-        if !t.risks.trim().is_empty() {
+    let has_risks = !t.risks.trim().is_empty();
+    section(ui, "风险问题及应对措施", SectionTone::Warn, |ui| {
+        if has_risks {
             theme::chip(ui, "有风险", theme::warn(), theme::warn_soft());
         }
     });
-    body(ui, &t.risks, "未填");
+    if has_risks {
+        warn_callout(ui, t.risks.trim());
+    } else {
+        body(ui, "", "未填写风险或应对措施。");
+    }
     relations(ui, state, &t, data);
     ui.add_space(14.0);
     theme::hairline(ui);
@@ -109,6 +125,7 @@ fn header_actions(
     t: &Task,
     readonly: bool,
 ) {
+    let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
     ui.horizontal_wrapped(|ui| {
         if readonly {
             let (label, action) = if t.deleted {
@@ -116,86 +133,113 @@ fn header_actions(
             } else {
                 ("已归档 · 只读", "移出归档")
             };
-            theme::chip(ui, label, theme::text_soft(), theme::surface_sunk());
-            if ui
-                .add(theme::secondary_icon_button(theme::Icon::RotateCcw, action))
-                .clicked()
-            {
-                match store.restore_task(&t.id) {
-                    Ok(()) => {
-                        state.ok("任务已恢复，原有关系请重新核对");
-                        state.view = View::Active;
-                    }
-                    Err(e) => state.fail(format!("恢复失败：{e:#}")),
-                }
+            if rtl {
+                restore_button(ui, store, state, t, action);
+                theme::chip(ui, label, theme::text_soft(), theme::surface_sunk());
+            } else {
+                theme::chip(ui, label, theme::text_soft(), theme::surface_sunk());
+                restore_button(ui, store, state, t, action);
             }
             return;
         }
-        let mut chosen = t.status;
-        egui::ComboBox::from_id_salt(("task_status", &t.id))
-            .selected_text(format!("状态：{}", t.status.as_str()))
-            .show_ui(ui, |ui| {
-                for s in [
-                    Status::Todo,
-                    Status::InProgress,
-                    Status::Waiting,
-                    Status::Blocked,
-                    Status::Done,
-                    Status::Cancelled,
-                ] {
-                    ui.selectable_value(&mut chosen, s, s.as_str());
-                }
-            });
-        if chosen != t.status {
-            state.status_error = None;
-            if chosen == Status::Cancelled {
-                state.status_cancel = Some(t.id.clone());
-                state.cancel_reason.clear();
-            } else {
-                let mut update = t.clone();
-                update.status = chosen;
-                match store.save(&update, "状态变更", chosen.as_str()) {
-                    Ok(()) => state.ok(format!("状态已改为「{}」", chosen.as_str())),
-                    Err(e) => state.status_error = Some((t.id.clone(), format!("{e:#}"))),
-                }
-            }
+        if rtl {
+            more_menu(ui, store, state, t);
+            edit_button(ui, state, t);
+            status_control(ui, store, state, t);
+        } else {
+            status_control(ui, store, state, t);
+            edit_button(ui, state, t);
+            more_menu(ui, store, state, t);
         }
-        if ui
-            .add(theme::secondary_icon_button(theme::Icon::Edit, "编辑"))
-            .clicked()
-        {
-            state.open_draft(Replace::Edit(Box::new(t.clone())));
-        }
-        ui.menu_button("更多", |ui| {
-            let archive = ui
-                .add_enabled(
-                    t.status.terminal(),
-                    theme::menu_item(theme::Icon::Archive, "归档"),
-                )
-                .on_disabled_hover_text("完成或取消后才能归档");
-            if archive.clicked() {
-                let mut update = t.clone();
-                update.archived = true;
-                match store.save(&update, "归档", "用户归档") {
-                    Ok(()) => state.ok("任务已归档，可在「归档」视图里移出"),
-                    Err(e) => state.fail(format!("归档失败：{e:#}")),
-                }
-                ui.close();
+    });
+}
+
+fn restore_button(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &Task, action: &str) {
+    if ui
+        .add(theme::secondary_icon_button(theme::Icon::RotateCcw, action))
+        .clicked()
+    {
+        match store.restore_task(&t.id) {
+            Ok(()) => {
+                state.ok("任务已恢复，原有关系请重新核对");
+                state.view = View::Active;
             }
-            if ui
-                .add(
-                    egui::Button::image_and_text(
-                        theme::Icon::Trash.image().tint(theme::danger()),
-                        egui::RichText::new("移入回收站…").color(theme::danger()),
-                    )
-                    .min_size(egui::vec2(0.0, 26.0)),
-                )
-                .clicked()
-            {
-                state.delete_confirm = Some(t.id.clone());
-                ui.close();
+            Err(e) => state.fail(format!("恢复失败：{e:#}")),
+        }
+    }
+}
+
+fn status_control(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &Task) {
+    let mut chosen = t.status;
+    egui::ComboBox::from_id_salt(("task_status", &t.id))
+        .selected_text(format!("状态：{}", t.status.as_str()))
+        .show_ui(ui, |ui| {
+            for s in [
+                Status::Todo,
+                Status::InProgress,
+                Status::Waiting,
+                Status::Blocked,
+                Status::Done,
+                Status::Cancelled,
+            ] {
+                ui.selectable_value(&mut chosen, s, s.as_str());
             }
         });
+    if chosen != t.status {
+        state.status_error = None;
+        if chosen == Status::Cancelled {
+            state.status_cancel = Some(t.id.clone());
+            state.cancel_reason.clear();
+        } else {
+            let mut update = t.clone();
+            update.status = chosen;
+            match store.save(&update, "状态变更", chosen.as_str()) {
+                Ok(()) => state.ok(format!("状态已改为「{}」", chosen.as_str())),
+                Err(e) => state.status_error = Some((t.id.clone(), format!("{e:#}"))),
+            }
+        }
+    }
+}
+
+fn edit_button(ui: &mut egui::Ui, state: &mut State, t: &Task) {
+    if ui
+        .add(theme::secondary_icon_button(theme::Icon::Edit, "编辑"))
+        .clicked()
+    {
+        state.open_draft(Replace::Edit(Box::new(t.clone())));
+    }
+}
+
+fn more_menu(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &Task) {
+    ui.menu_button("更多", |ui| {
+        let archive = ui
+            .add_enabled(
+                t.status.terminal(),
+                theme::menu_item(theme::Icon::Archive, "归档"),
+            )
+            .on_disabled_hover_text("完成或取消后才能归档");
+        if archive.clicked() {
+            let mut update = t.clone();
+            update.archived = true;
+            match store.save(&update, "归档", "用户归档") {
+                Ok(()) => state.ok("任务已归档，可在「归档」视图里移出"),
+                Err(e) => state.fail(format!("归档失败：{e:#}")),
+            }
+            ui.close();
+        }
+        if ui
+            .add(
+                egui::Button::image_and_text(
+                    theme::Icon::Trash.image().tint(theme::danger()),
+                    egui::RichText::new("移入回收站…").color(theme::danger()),
+                )
+                .min_size(egui::vec2(0.0, 26.0)),
+            )
+            .clicked()
+        {
+            state.delete_confirm = Some(t.id.clone());
+            ui.close();
+        }
     });
 }
 
@@ -268,18 +312,26 @@ fn info(ui: &mut egui::Ui, t: &Task, today: &str, vocabulary: &[crate::models::V
         },
         None => muted("未定"),
     };
-    // 「谁、何时、归哪类」是一眼要看的事实，横排成一条；窄了自动折行。
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(28.0, 8.0);
-        fact(ui, "负责人", owner);
-        fact(ui, "任务期限", deadline);
-        fact(ui, "分类", egui::RichText::new(t.category.clone()));
-    });
+    // 「谁、何时、归哪类」是一眼要看的事实，收进一条紧凑的信息条；窄了自动折行。
+    egui::Frame::new()
+        .fill(theme::surface())
+        .stroke(egui::Stroke::new(1.0, theme::border()))
+        .corner_radius(theme::chrome_radius(8))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(24.0, 6.0);
+                fact(ui, "负责人", owner);
+                fact(ui, "任务期限", deadline);
+                fact(ui, "分类", egui::RichText::new(t.category.clone()));
+            });
+        });
 }
 
 fn fact(ui: &mut egui::Ui, label: &str, value: egui::RichText) {
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.spacing_mut().item_spacing.y = 1.0;
         theme::caption(ui, label);
         ui.label(value);
     });
@@ -289,14 +341,66 @@ fn muted(text: &str) -> egui::RichText {
     egui::RichText::new(text).color(theme::text_muted())
 }
 
-/// 正文区块的标题行：左边标题，右边可放一个就地操作。
-fn section(ui: &mut egui::Ui, title: &str, trailing: impl FnOnce(&mut egui::Ui)) {
+#[derive(Clone, Copy)]
+enum SectionTone {
+    Normal,
+    Accent,
+    Warn,
+}
+
+/// 分割线式区块标题：细线分块、左侧短色条、字号略大于正文，右侧放就地操作。
+fn section(
+    ui: &mut egui::Ui,
+    title: &str,
+    tone: SectionTone,
+    trailing: impl FnOnce(&mut egui::Ui),
+) {
     ui.add_space(14.0);
+    theme::hairline(ui);
+    ui.add_space(10.0);
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(title).strong());
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let color = match tone {
+            SectionTone::Normal => theme::border_strong(),
+            SectionTone::Accent => theme::accent(),
+            SectionTone::Warn => theme::warn(),
+        };
+        let (bar, _) = ui.allocate_exact_size(egui::vec2(3.0, 15.0), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(bar, theme::chrome_radius(2), color);
+        ui.label(
+            egui::RichText::new(title)
+                .size(theme::font_sizes::BODY + 1.0)
+                .strong()
+                .color(theme::text()),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), trailing);
     });
-    ui.add_space(2.0);
+    ui.add_space(4.0);
+}
+
+/// 有内容的风险块：警示浅底 + 左侧警示色条，正文保持正常文字色，避免整段红字。
+fn warn_callout(ui: &mut egui::Ui, text: &str) {
+    let output = egui::Frame::new()
+        .fill(theme::warn_soft())
+        .corner_radius(theme::chrome_radius(8))
+        .inner_margin(egui::Margin {
+            left: 14,
+            right: 10,
+            top: 8,
+            bottom: 8,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(egui::Label::new(text).wrap().selectable(true));
+        });
+    let rect = output.response.rect;
+    let bar = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 6.0, rect.top() + 8.0),
+        egui::vec2(3.0, (rect.height() - 16.0).max(4.0)),
+    );
+    ui.painter()
+        .rect_filled(bar, theme::chrome_radius(2), theme::warn());
 }
 
 /// 区块正文：有内容按正文字号换行显示，没有就给一句淡色提示。
@@ -334,7 +438,7 @@ fn relations(ui: &mut egui::Ui, state: &mut State, t: &Task, data: &Snapshot) {
     if links.is_empty() {
         return;
     }
-    section(ui, "关系", |_| {});
+    section(ui, "关系", SectionTone::Normal, |_| {});
     ui.horizontal_wrapped(|ui| {
         for (kind, other) in links {
             let done = other.status == Status::Done;
@@ -377,7 +481,8 @@ pub(super) fn sync_progress_box(state: &mut State, t: &Task) {
 /// 当前进展：平时按正文显示，点「更新进展」就地变成编辑框，不再另起一个重复的框。
 fn progress(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &Task, readonly: bool) {
     let editing = !readonly && state.progress_editing.as_deref() == Some(t.id.as_str());
-    section(ui, "当前进展", |ui| {
+    let mut start_edit = false;
+    section(ui, "当前进展", SectionTone::Accent, |ui| {
         if !readonly
             && !editing
             && ui
@@ -385,22 +490,41 @@ fn progress(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &Task, r
                 .on_hover_text("改写当前进展，旧进展留在历史里")
                 .clicked()
         {
-            state.progress_editing = Some(t.id.clone());
-            state.progress_text = t.progress.clone();
-            state.progress_task = Some((t.id.clone(), t.progress.clone()));
-            state.progress_focus = true;
+            start_edit = true;
+        }
+        if !editing && !t.updated_at.is_empty() {
+            theme::caption(ui, &format!("最近更新 {}", short_time(&t.updated_at)));
         }
     });
+    if start_edit {
+        state.progress_editing = Some(t.id.clone());
+        state.progress_text = t.progress.clone();
+        state.progress_task = Some((t.id.clone(), t.progress.clone()));
+        state.progress_focus = true;
+    }
     if !editing {
-        body(ui, &t.progress, "还没有记录进展。");
+        let empty = if readonly {
+            "还没有记录进展。"
+        } else {
+            "还没有记录进展，点右侧「更新进展」补充。"
+        };
+        body(ui, &t.progress, empty);
         return;
     }
-    let response = ui.add(
-        egui::TextEdit::multiline(&mut state.progress_text)
-            .hint_text("如：已收到两家单位反馈，还差三家")
-            .desired_rows(3)
-            .desired_width(f32::INFINITY),
-    );
+    let response = egui::Frame::new()
+        .fill(theme::surface())
+        .stroke(egui::Stroke::new(1.0, theme::accent()))
+        .corner_radius(theme::chrome_radius(7))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut state.progress_text)
+                    .hint_text("如：已收到两家单位反馈，还差三家")
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY),
+            )
+        })
+        .inner;
     if std::mem::take(&mut state.progress_focus) {
         response.request_focus();
     }
@@ -441,7 +565,9 @@ fn progress(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &Task, r
     });
 }
 
-/// 历史按时间线排：左列时间，右边动作与说明，扫一眼就能看出先后。
+/// 历史按竖向时间线排：默认只显示最近几条，可展开全部；点与线让先后关系更直观。
+const HISTORY_PAGE: usize = 5;
+
 fn history(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &Task) {
     let entries = match state.cache.history(store, &t.id) {
         Ok(entries) => entries
@@ -461,34 +587,36 @@ fn history(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &Task) {
         }
     };
     let count = entries.len();
-    section(ui, "历史", |ui| {
+    let expanded = state.history_expanded_for.as_deref() == Some(t.id.as_str());
+    let shown = if expanded {
+        count
+    } else {
+        count.min(HISTORY_PAGE)
+    };
+    section(ui, "历史", SectionTone::Normal, |ui| {
         if count > 0 {
             theme::caption(ui, &format!("{count} 条，新的在前"));
         }
     });
     if entries.is_empty() {
-        theme::caption(ui, "还没有记录。");
+        theme::caption(ui, "还没有进展或状态记录。");
         return;
     }
-    for (index, (at, action, detail, source)) in entries.into_iter().enumerate() {
-        ui.add_space(if index == 0 { 2.0 } else { 8.0 });
+    for (index, (at, action, detail, source)) in entries.into_iter().take(shown).enumerate() {
+        ui.add_space(if index == 0 { 2.0 } else { 6.0 });
         ui.push_id(("task_history", index), |ui| {
-            // 时间列与动作那一行同高、同样居中，两者落在一条基线上。
-            let line = ui.spacing().interact_size.y;
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(84.0, line),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.set_width(84.0);
-                        ui.set_min_height(line);
-                        theme::caption(ui, &at);
-                    },
+            let mut open_source = None;
+            let row = ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (marker, _) = ui.allocate_exact_size(
+                    egui::vec2(12.0, theme::CONTROL_HEIGHT),
+                    egui::Sense::hover(),
                 );
-                ui.vertical(|ui| {
+                let content = ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.horizontal(|ui| {
-                        ui.set_min_height(line);
+                        ui.set_min_height(theme::CONTROL_HEIGHT);
+                        theme::caption(ui, &at);
                         ui.label(egui::RichText::new(&action).strong());
                         if let Some(source) = &source
                             && ui
@@ -496,10 +624,7 @@ fn history(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &Task) {
                                 .on_hover_text("查看当时依据的材料快照")
                                 .clicked()
                         {
-                            match store.source(source) {
-                                Ok(view) => state.source_view = Some(view),
-                                Err(e) => state.fail(format!("读取来源失败：{e:#}")),
-                            }
+                            open_source = Some(source.clone());
                         }
                     });
                     let detail = detail.trim();
@@ -514,7 +639,48 @@ fn history(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &Task) {
                         );
                     }
                 });
+                (marker, content.response.rect)
             });
+            let (marker, content_rect) = row.inner;
+            let x = marker.center().x;
+            let dot = egui::pos2(x, marker.top() + theme::CONTROL_HEIGHT / 2.0);
+            if index + 1 < shown {
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(x, dot.y + 5.0),
+                        egui::pos2(x, content_rect.bottom() + 6.0),
+                    ],
+                    egui::Stroke::new(1.0, theme::border()),
+                );
+            }
+            let dot_color = if index == 0 {
+                theme::accent()
+            } else {
+                theme::text_muted()
+            };
+            ui.painter().circle_filled(dot, 3.0, dot_color);
+            if let Some(source) = open_source {
+                match store.source(&source) {
+                    Ok(view) => state.source_view = Some(view),
+                    Err(e) => state.fail(format!("读取来源失败：{e:#}")),
+                }
+            }
         });
+    }
+    if count > HISTORY_PAGE {
+        ui.add_space(4.0);
+        let label = if expanded {
+            "收起历史".to_owned()
+        } else {
+            format!("展开全部（{count} 条）")
+        };
+        if ui
+            .add(egui::Button::new(
+                egui::RichText::new(label).size(theme::font_sizes::SMALL),
+            ))
+            .clicked()
+        {
+            state.history_expanded_for = if expanded { None } else { Some(t.id.clone()) };
+        }
     }
 }

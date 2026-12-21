@@ -61,6 +61,7 @@ pub enum Icon {
     List,
     ListOrdered,
     Lock,
+    #[cfg(any(test, feature = "ai-workbench"))]
     Menu,
     Open,
     Package,
@@ -241,6 +242,7 @@ impl Icon {
                 include_bytes!("../../assets/icons/list-ordered.svg"),
             ),
             Self::Lock => ("lock", include_bytes!("../../assets/icons/lock.svg")),
+            #[cfg(any(test, feature = "ai-workbench"))]
             Self::Menu => ("menu", include_bytes!("../../assets/icons/menu.svg")),
             Self::Open => (
                 "external-link",
