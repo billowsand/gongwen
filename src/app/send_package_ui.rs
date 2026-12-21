@@ -1662,11 +1662,14 @@ impl GongwenApp {
                                         workbook,
                                     );
                                 }
-                                let image =
-                                    zeroize::Zeroizing::new(crate::optical_image::build(files)?);
-                                progress("正在刻录并回读校验…");
-                                medium.burn(&workspace, &image)?;
-                                DeliveryReceipt::Medium(medium.label())
+                                progress("正在读取光盘并刻录校验…");
+                                let report = medium.burn_files(&workspace, files)?;
+                                DeliveryReceipt::Medium(format!(
+                                    "{}（{} 个文件{}）",
+                                    medium.label(),
+                                    report.file_count,
+                                    report.renamed_note()
+                                ))
                             }
                         })
                     },

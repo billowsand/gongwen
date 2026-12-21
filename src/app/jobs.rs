@@ -368,7 +368,7 @@ pub(crate) enum DocJob {
     /// 花脸稿打印预览：只出 PDF、落在临时目录，编完在内置查看器里打开。
     RedlinePrintPreview(Result<Vec<u8>, String>),
     MemoryPrintPdf(Result<Vec<u8>, String>),
-    MediaExported(Result<usize, String>),
+    MediaExported(Result<crate::app::media_export::BurnReport, String>),
     /// 小模型逐句文字复核的结果。只产出待确认的建议，不碰正文。
     #[cfg(feature = "ai-workbench")]
     Reviewed(Result<crate::revise_model::ReviewOutcome, String>),
@@ -2314,7 +2314,11 @@ impl GongwenApp {
             }
             DocJob::MediaExported(result) => {
                 self.status = match result {
-                    Ok(count) => format!("{prefix}已刻录并回读校验 {count} 个文件。"),
+                    Ok(report) => format!(
+                        "{prefix}已刻录并回读校验 {} 个文件{}。",
+                        report.file_count,
+                        report.renamed_note()
+                    ),
                     // 写入已经开始后失败，介质里可能已有数据；用「未完成」而不是
                     // 简单的「失败」，避免把已经写好的盘误报成没写。
                     Err(error) => format!("{prefix}刻录未完成：{error}"),

@@ -1,17 +1,31 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
 use anyhow::{Context, Result, ensure};
 use windows::Win32::Foundation::{VARIANT_FALSE, VARIANT_TRUE};
+use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, QueryDosDeviceW};
 use windows::Win32::Storage::Imapi::{
     IBurnVerification, IDiscFormat2Data, IDiscMaster2, IDiscRecorder2, IDiscRecorder2Ex,
-    IMAPI_BURN_VERIFICATION_FULL, IMAPI_MEDIA_TYPE_CDR, IMAPI_MEDIA_TYPE_DVDDASHR,
-    IMAPI_MEDIA_TYPE_DVDPLUSR, MsftDiscFormat2Data, MsftDiscMaster2, MsftDiscRecorder2,
+    IMAPI_BURN_VERIFICATION_FULL, IMAPI_FORMAT2_DATA_MEDIA_STATE_APPENDABLE,
+    IMAPI_FORMAT2_DATA_MEDIA_STATE_BLANK, IMAPI_FORMAT2_DATA_MEDIA_STATE_FINALIZED,
+    IMAPI_FORMAT2_DATA_MEDIA_STATE_UNSUPPORTED_MEDIA, IMAPI_MEDIA_TYPE_CDR,
+    IMAPI_MEDIA_TYPE_DVDDASHR, IMAPI_MEDIA_TYPE_DVDPLUSR, MsftDiscFormat2Data, MsftDiscMaster2,
+    MsftDiscRecorder2,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::Shell::SHCreateMemStream;
-use windows::core::{BSTR, Interface};
+use windows::core::{BSTR, Interface, PCWSTR};
+use zeroize::Zeroizing;
 
-use super::{Drive, Media};
+use super::{DiscState, Drive, Media};
+
+const DRIVE_CDROM: u32 = 5;
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
 
 struct Com;
 
@@ -63,18 +77,49 @@ fn writer(recorder: &IDiscRecorder2) -> Result<IDiscFormat2Data> {
 fn inspect(recorder: &IDiscRecorder2, writer: &IDiscFormat2Data) -> Result<Drive> {
     // SAFETY: Both objects are initialized and refer to the same recorder.
     unsafe {
+        let status = writer.CurrentMediaStatus()?.0;
         ensure!(
-            writer.MediaPhysicallyBlank()? == VARIANT_TRUE,
-            "请插入空白一次写入光盘"
+            status & IMAPI_FORMAT2_DATA_MEDIA_STATE_UNSUPPORTED_MEDIA.0 == 0,
+            "刻录机中的介质不受支持"
         );
+        ensure!(
+            status & IMAPI_FORMAT2_DATA_MEDIA_STATE_FINALIZED.0 == 0,
+            "光盘已封盘，无法继续写入，请使用空白光盘"
+        );
+        let blank = writer.MediaHeuristicallyBlank()? == VARIANT_TRUE
+            || status & IMAPI_FORMAT2_DATA_MEDIA_STATE_BLANK.0 != 0;
+        let state = if blank {
+            DiscState::Blank
+        } else {
+            ensure!(
+                status & IMAPI_FORMAT2_DATA_MEDIA_STATE_APPENDABLE.0 != 0,
+                "请插入空白或可追加的一次写入光盘"
+            );
+            DiscState::Appendable
+        };
         let media = match writer.CurrentPhysicalMediaType()? {
             IMAPI_MEDIA_TYPE_CDR => Media::CdR,
             IMAPI_MEDIA_TYPE_DVDDASHR => Media::DvdR,
             IMAPI_MEDIA_TYPE_DVDPLUSR => Media::DvdPlusR,
-            _ => anyhow::bail!("只接受空白 CD-R、DVD-R 或 DVD+R"),
+            _ => anyhow::bail!("只接受 CD-R、DVD-R 或 DVD+R"),
         };
         let sectors = writer.FreeSectorsOnMedia()?;
-        ensure!(sectors > 0, "无法确认空白光盘容量");
+        ensure!(
+            sectors > 0,
+            if state == DiscState::Blank {
+                "无法确认空白光盘容量"
+            } else {
+                "光盘没有剩余可写空间"
+            }
+        );
+        let next_lba = match state {
+            DiscState::Blank => 0,
+            DiscState::Appendable => {
+                let next = writer.NextWritableAddress()?;
+                ensure!(next >= 0, "无法取得光盘下一可写地址");
+                next as u64
+            }
+        };
         let id = recorder.ActiveDiscRecorder()?.display().to_string();
         ensure!(!id.is_empty(), "无法取得刻录机标识");
         let vendor = recorder.VendorId()?.display().to_string();
@@ -82,19 +127,77 @@ fn inspect(recorder: &IDiscRecorder2, writer: &IDiscFormat2Data) -> Result<Drive
         let revision = recorder.ProductRevision()?.display().to_string();
         let number = recorder.LegacyDeviceNumber()?;
         ensure!(number >= 0, "无法取得刻录机编号");
-        Ok(Drive {
-            label: format!(
+        let label = match state {
+            DiscState::Blank => format!(
                 "{} {} {} · {} · CD-ROM {number}",
                 vendor.trim(),
                 product.trim(),
                 revision.trim(),
                 media.label()
             ),
+            DiscState::Appendable => format!(
+                "{} {} {} · {} · 可追加（剩余 {} MiB） · CD-ROM {number}",
+                vendor.trim(),
+                product.trim(),
+                revision.trim(),
+                media.label(),
+                (sectors as u64 * 2048) / (1024 * 1024)
+            ),
+        };
+        Ok(Drive {
+            label,
             id,
             connection: number as u64,
             media,
             sectors: sectors as u64,
+            state,
+            next_lba,
         })
+    }
+}
+
+pub(super) fn read_existing(target: &Drive) -> Result<BTreeMap<String, Zeroizing<Vec<u8>>>> {
+    let _com = Com::initialize()?;
+    let recorder = recorder(&BSTR::from(target.id.as_str())).context("找不到之前选定的刻录机")?;
+    let writer = writer(&recorder)?;
+    // SAFETY: COM and recorder/writer are live.
+    unsafe {
+        ensure!(
+            inspect(&recorder, &writer)? == *target,
+            "刻录机或光盘状态已变化"
+        );
+        let number = recorder.LegacyDeviceNumber()?;
+        ensure!(number >= 0, "无法取得刻录机编号");
+        let expected = format!(r"\Device\CdRom{number}");
+        // SAFETY: GetLogicalDrives takes no arguments.
+        let mask = GetLogicalDrives();
+        let mut root = None;
+        for index in 0..26u32 {
+            if mask & (1 << index) == 0 {
+                continue;
+            }
+            let disk = format!("{}:", char::from(b'A' + index as u8));
+            let root_path = wide(&format!("{disk}\\"));
+            // SAFETY: root_path is a live NUL-terminated UTF-16 string.
+            if GetDriveTypeW(PCWSTR(root_path.as_ptr())) != DRIVE_CDROM {
+                continue;
+            }
+            let device = wide(&disk);
+            let mut buffer = [0u16; 512];
+            // SAFETY: device is NUL-terminated and buffer is a valid writable slice.
+            let length = QueryDosDeviceW(PCWSTR(device.as_ptr()), Some(&mut buffer));
+            if length < 2 {
+                continue;
+            }
+            let name = String::from_utf16_lossy(&buffer[..length as usize - 1]);
+            if name.eq_ignore_ascii_case(&expected) {
+                root = Some(PathBuf::from(format!("{disk}\\")));
+                break;
+            }
+        }
+        let root =
+            root.context("无法找到已挂载的可追加光盘卷；请确认系统已挂载该光盘，或改用空白光盘")?;
+        super::read_directory_files(&root)
     }
 }
 
@@ -183,7 +286,7 @@ pub(super) fn burn(target: &Drive, iso: &[u8], authorize: &dyn Fn() -> Result<()
         let writer = writer(&recorder)?;
         writer.SetClientName(&client)?;
         writer.SetForceOverwrite(VARIANT_FALSE)?;
-        writer.SetForceMediaToBeClosed(VARIANT_TRUE)?;
+        writer.SetForceMediaToBeClosed(VARIANT_FALSE)?;
         let verification = writer
             .cast::<IBurnVerification>()
             .context("刻录环境不支持回读校验")?;
@@ -195,7 +298,7 @@ pub(super) fn burn(target: &Drive, iso: &[u8], authorize: &dyn Fn() -> Result<()
         let stream = SHCreateMemStream(Some(iso)).context("无法创建刻录内存流")?;
         ensure!(
             inspect(&recorder, &writer)? == *target,
-            "刻录机或空白盘状态已变化"
+            "刻录机或光盘状态已变化"
         );
         authorize()?;
         // Write 是同步的：返回成功时 IStream 已录制完成；IBurnVerification=FULL

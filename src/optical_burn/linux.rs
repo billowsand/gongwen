@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::fs;
 use std::os::fd::{AsFd, IntoRawFd};
@@ -10,10 +11,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use zeroize::Zeroizing;
 
-use super::{Drive, Media, SECTOR_SIZE};
+use super::{DiscState, Drive, Media, SECTOR_SIZE};
 
 type Handle = *mut c_void;
 const DISC_BLANK: c_int = 1;
+const DISC_APPENDABLE: c_int = 3;
 const DISC_FULL: c_int = 4;
 const DRIVE_IDLE: c_int = 0;
 const DRIVE_MMC: c_int = 1;
@@ -115,6 +117,8 @@ api! {
     drive_cancel: fn(Handle),
     disc_get_status: fn(Handle) -> c_int,
     disc_get_profile: fn(Handle, *mut c_int, *mut c_char) -> c_int,
+    disc_get_msc1: fn(Handle, *mut c_int) -> c_int,
+    disc_track_lba_nwa: fn(Handle, Handle, c_int, *mut c_int, *mut c_int) -> c_int,
     disc_available_space: fn(Handle, Handle) -> i64,
     disc_create: fn() -> Handle,
     disc_free: fn(Handle),
@@ -206,10 +210,12 @@ impl<'a> LockedDrive<'a> {
     fn inspect(&self, path: &str, connection: u64) -> Result<Drive> {
         // SAFETY: The drive remains grabbed for all of these calls.
         unsafe {
-            ensure!(
-                (self.api.disc_get_status)(self.ptr) == DISC_BLANK,
-                "请插入空白一次写入光盘"
-            );
+            let state = match (self.api.disc_get_status)(self.ptr) {
+                DISC_BLANK => DiscState::Blank,
+                DISC_APPENDABLE => DiscState::Appendable,
+                DISC_FULL => anyhow::bail!("光盘已封盘，无法继续写入，请使用空白光盘"),
+                _ => anyhow::bail!("请插入空白或可追加的一次写入光盘"),
+            };
             let mut profile = 0;
             let mut profile_name = [0; 80];
             ensure!(
@@ -220,23 +226,61 @@ impl<'a> LockedDrive<'a> {
                 0x09 => Media::CdR,
                 0x11 => Media::DvdR,
                 0x1b => Media::DvdPlusR,
-                _ => anyhow::bail!("只接受空白 CD-R、DVD-R 或 DVD+R"),
+                _ => anyhow::bail!("只接受 CD-R、DVD-R 或 DVD+R"),
             };
             let sectors =
                 (self.api.disc_available_space)(self.ptr, ptr::null_mut()) / SECTOR_SIZE as i64;
-            ensure!(sectors > 0, "无法确认空白光盘容量");
+            ensure!(
+                sectors > 0,
+                if state == DiscState::Blank {
+                    "无法确认空白光盘容量"
+                } else {
+                    "光盘没有剩余可写空间"
+                }
+            );
+            let next_lba = match state {
+                DiscState::Blank => 0,
+                DiscState::Appendable => {
+                    let mut lba = 0;
+                    let mut nwa = 0;
+                    ensure!(
+                        (self.api.disc_track_lba_nwa)(
+                            self.ptr,
+                            ptr::null_mut(),
+                            0,
+                            &mut lba,
+                            &mut nwa
+                        ) > 0
+                            && nwa >= 0,
+                        "无法取得光盘下一可写地址"
+                    );
+                    nwa as u64
+                }
+            };
             let info = self.info.as_ref();
-            Ok(Drive {
-                id: path.to_owned(),
-                label: format!(
+            let label = match state {
+                DiscState::Blank => format!(
                     "{} {} · {} · {path}",
                     field(&info.vendor),
                     field(&info.product),
                     media.label()
                 ),
+                DiscState::Appendable => format!(
+                    "{} {} · {} · 可追加（剩余 {} MiB） · {path}",
+                    field(&info.vendor),
+                    field(&info.product),
+                    media.label(),
+                    (sectors as u64 * SECTOR_SIZE as u64) / (1024 * 1024)
+                ),
+            };
+            Ok(Drive {
+                id: path.to_owned(),
+                label,
                 connection,
                 media,
                 sectors: sectors as u64,
+                state,
+                next_lba,
             })
         }
     }
@@ -323,9 +367,72 @@ pub(super) fn burn(target: &Drive, iso: &[u8], authorize: &dyn Fn() -> Result<()
     let drive = LockedDrive::acquire(&library.0, &target.id)?;
     ensure!(
         drive.inspect(&target.id, connection(path)?)? == *target,
-        "刻录机或空白盘状态已变化"
+        "刻录机或光盘状态已变化"
     );
     write(&drive, target, iso, authorize)
+}
+
+struct LibburnSectorSource<'a> {
+    api: &'a Api,
+    drive: Handle,
+}
+
+impl crate::optical_image::SectorSource for LibburnSectorSource<'_> {
+    fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
+        ensure!(
+            !buf.is_empty() && buf.len().is_multiple_of(SECTOR_SIZE),
+            "光盘读取缓冲区无效"
+        );
+        let bytes = lba
+            .checked_mul(SECTOR_SIZE as u64)
+            .and_then(|value| i64::try_from(value).ok())
+            .context("光盘读取地址溢出")?;
+        let mut actual = 0i64;
+        // SAFETY: The drive remains grabbed for the lifetime of this source and the
+        // buffer is valid for the synchronous read request.
+        let result = unsafe {
+            (self.api.read_data)(
+                self.drive,
+                bytes,
+                buf.as_mut_ptr().cast(),
+                buf.len() as i64,
+                &mut actual,
+                0,
+            )
+        };
+        ensure!(
+            result > 0 && actual as usize == buf.len(),
+            "无法读取光盘已有数据，请将此光盘按可能含明文处置"
+        );
+        Ok(())
+    }
+}
+
+pub(super) fn read_existing(target: &Drive) -> Result<BTreeMap<String, Zeroizing<Vec<u8>>>> {
+    let _guard = LIBBURN
+        .lock()
+        .map_err(|_| anyhow::anyhow!("刻录状态不可用"))?;
+    let library = BurnLibrary::open()?;
+    let path = Path::new(&target.id);
+    ensure!(connection(path)? == target.connection, "刻录机连接已变化");
+    let drive = LockedDrive::acquire(&library.0, &target.id)?;
+    ensure!(
+        drive.inspect(&target.id, target.connection)? == *target,
+        "刻录机或光盘状态已变化"
+    );
+    let mut start_lba = 0;
+    // SAFETY: The drive is grabbed and the output pointer is valid.
+    let located = unsafe { (drive.api.disc_get_msc1)(drive.ptr, &mut start_lba) };
+    ensure!(
+        located > 0 && start_lba >= 0,
+        "无法定位光盘上一次写入的会话"
+    );
+    let mut source = LibburnSectorSource {
+        api: drive.api,
+        drive: drive.ptr,
+    };
+    let files = crate::optical_image::read_session(&mut source, start_lba as u64)?;
+    Ok(files)
 }
 
 fn write(
@@ -370,7 +477,7 @@ fn write(
             (api.disc_add_session)(disc.ptr, session.ptr, POS_END) > 0,
             "无法添加光盘会话"
         );
-        (api.write_opts_set_multi)(opts.ptr, 0);
+        (api.write_opts_set_multi)(opts.ptr, 1);
         let mut reasons = [0; REASONS_LEN];
         ensure!(
             (api.write_opts_auto_write_type)(opts.ptr, disc.ptr, reasons.as_mut_ptr(), 0)
@@ -420,13 +527,27 @@ fn write(
         })?;
         ensure!(
             (api.drive_re_assess)(drive.ptr, 0) > 0
-                && (api.disc_get_status)(drive.ptr) == DISC_FULL,
-            "刻录后无法验证光盘已封盘，请将此光盘按可能含明文处置"
+                && (api.disc_get_status)(drive.ptr) == DISC_APPENDABLE,
+            "刻录后无法验证光盘保持可追加状态，请将此光盘按可能含明文处置"
         );
+        let mut session_lba = 0;
+        ensure!(
+            (api.disc_get_msc1)(drive.ptr, &mut session_lba) > 0 && session_lba >= 0,
+            "无法定位新写入的会话，请将此光盘按可能含明文处置"
+        );
+        ensure!(
+            session_lba as u64 == target.next_lba,
+            "新写入会话的起始地址与预览不一致，请将此光盘按可能含明文处置"
+        );
+        let base = i64::from(session_lba)
+            .checked_mul(SECTOR_SIZE as i64)
+            .context("新会话地址溢出")?;
         let mut readback = Zeroizing::new(vec![0u8; 32 * SECTOR_SIZE]);
         for (index, expected) in iso.chunks(readback.len()).enumerate() {
             let mut actual = 0;
-            let address = (index * readback.len()) as i64;
+            let address = base
+                .checked_add((index * readback.len()) as i64)
+                .context("回读地址溢出")?;
             ensure!(
                 (api.read_data)(
                     drive.ptr,

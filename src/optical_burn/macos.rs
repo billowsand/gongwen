@@ -4,8 +4,9 @@ use std::ptr;
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, ensure};
+use zeroize::Zeroizing;
 
-use super::{Drive, Media, SECTOR_SIZE};
+use super::{DiscState, Drive, Media, SECTOR_SIZE};
 
 type Cf = *const c_void;
 type Device = Cf;
@@ -209,6 +210,7 @@ fn inspect(device: Device) -> Option<Drive> {
             cf_text(CFDictionaryGetValue(info.0, kDRDeviceVendorNameKey)).unwrap_or_default();
         let product =
             cf_text(CFDictionaryGetValue(info.0, kDRDeviceProductNameKey)).unwrap_or_default();
+        // macOS 的多会话追加读取与下一可写地址接入前仍只提供空白盘单会话写入。
         Some(Drive {
             label: format!(
                 "{} {} · {} · {:x}",
@@ -221,6 +223,8 @@ fn inspect(device: Device) -> Option<Drive> {
             connection,
             media,
             sectors: sectors as u64,
+            state: DiscState::Blank,
+            next_lba: 0,
         })
     }
 }
@@ -257,6 +261,10 @@ impl Drop for Exclusive {
         // SAFETY: This guard is created only after successful acquisition of a live device.
         unsafe { DRDeviceReleaseExclusiveAccess(self.0) }
     }
+}
+
+pub(super) fn read_existing(_target: &Drive) -> Result<BTreeMap<String, Zeroizing<Vec<u8>>>> {
+    anyhow::bail!("macOS 暂不支持读取已有数据光盘进行追加，请使用空白光盘")
 }
 
 pub(super) fn burn(target: &Drive, iso: &[u8], authorize: &dyn Fn() -> Result<()>) -> Result<()> {

@@ -398,9 +398,13 @@ impl GongwenApp {
                     }
                     WorkbookDestination::Disc(medium, key) => {
                         let files = [(filename.to_owned(), std::mem::take(&mut *workbook))].into();
-                        let image = Zeroizing::new(crate::optical_image::build(files)?);
-                        medium.burn(&key, &image)?;
-                        Ok(format!("Excel 已刻录并回读校验：{}。", medium.label()))
+                        let report = medium.burn_files(&key, files)?;
+                        Ok(format!(
+                            "Excel 已刻录并回读校验：{}（{} 个文件{}）。",
+                            medium.label(),
+                            report.file_count,
+                            report.renamed_note()
+                        ))
                     }
                 }
             })()

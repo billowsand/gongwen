@@ -17,6 +17,26 @@ pub(crate) enum Medium {
     Optical(crate::optical_burn::Drive),
 }
 
+pub(crate) struct BurnReport {
+    pub(crate) file_count: usize,
+    pub(crate) renamed: Vec<(String, String)>,
+}
+
+impl BurnReport {
+    pub(crate) fn renamed_note(&self) -> String {
+        if self.renamed.is_empty() {
+            return String::new();
+        }
+        let pairs = self
+            .renamed
+            .iter()
+            .map(|(original, written)| format!("{original} → {written}"))
+            .collect::<Vec<_>>()
+            .join("、");
+        format!("；自动重命名：{pairs}")
+    }
+}
+
 impl Medium {
     pub(super) fn label(&self) -> String {
         match self {
@@ -25,15 +45,43 @@ impl Medium {
         }
     }
 
-    pub(crate) fn burn(&self, key: &KeyHandle, image: &[u8]) -> Result<()> {
+    pub(crate) fn burn_files(
+        &self,
+        key: &KeyHandle,
+        files: std::collections::BTreeMap<String, Vec<u8>>,
+    ) -> Result<BurnReport> {
         let authorize = || require_workspace(key);
         authorize()?;
         match self {
-            Self::Is903(target) => crate::is903_writer::write_iso(target, image, || {
-                authorize()?;
-                super::export_devices::require_approved(key, target)
-            }),
-            Self::Optical(drive) => crate::optical_burn::burn(drive, image, authorize),
+            Self::Is903(target) => {
+                let built = crate::optical_image::build_merged(Default::default(), files)?;
+                crate::is903_writer::write_iso(target, &built.image, || {
+                    authorize()?;
+                    super::export_devices::require_approved(key, target)
+                })?;
+                Ok(BurnReport {
+                    file_count: built.file_count,
+                    renamed: built
+                        .renamed
+                        .into_iter()
+                        .map(|item| (item.original, item.written))
+                        .collect(),
+                })
+            }
+            Self::Optical(drive) => {
+                let existing = crate::optical_burn::read_existing(drive)?;
+                let built =
+                    crate::optical_image::build_merged_at(drive.next_lba(), existing, files)?;
+                crate::optical_burn::burn(drive, &built.image, authorize)?;
+                Ok(BurnReport {
+                    file_count: built.file_count,
+                    renamed: built
+                        .renamed
+                        .into_iter()
+                        .map(|item| (item.original, item.written))
+                        .collect(),
+                })
+            }
         }
     }
 }
@@ -85,9 +133,9 @@ fn start_scan(ctx: &egui::Context, key: Option<KeyHandle>) -> Receiver<MediaScan
             Err(error) => scan.notices.push(format!("IS903：{error:#}")),
         }
         match crate::optical_burn::scan() {
-            Ok(drives) if drives.is_empty() => {
-                scan.notices.push("未检测到可刻录的空白光盘。".into())
-            }
+            Ok(drives) if drives.is_empty() => scan
+                .notices
+                .push("未检测到可刻录的空白或可追加光盘。".into()),
             Ok(drives) => scan.devices.extend(drives.into_iter().map(Medium::Optical)),
             Err(error) => scan.notices.push(format!("实体光盘：{error:#}")),
         }
@@ -247,7 +295,7 @@ impl GongwenApp {
                 encrypted = ui.button(chooser.file_label).clicked();
                 ui.separator();
                 ui.strong("刻录明文");
-                ui.weak("获得介质的人可以读取并复制其内容。写入 IS903 会覆盖原光盘内容。刻录完成前请保持所选介质插入。");
+                ui.weak("获得介质的人可以读取并复制其内容。写入 IS903 会覆盖原光盘内容；实体光盘已有数据时会保留旧文件，同名新文件自动重命名，支持的刻录机写入后保持可追加状态。刻录完成前请保持所选介质插入。");
                 ui.horizontal(|ui| {
                     if chooser.scan.is_some() {
                         ui.spinner();

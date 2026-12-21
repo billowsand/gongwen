@@ -506,16 +506,14 @@ impl DraftPage<'_> {
                         "刻录文件同名：{name}"
                     );
                 }
-                let count = files.len();
-                let image = zeroize::Zeroizing::new(crate::optical_image::build(files)?);
                 let _ = tx.send(WorkerResult::Doc {
                     key,
                     seq,
-                    job: DocJob::ExportProgress("正在刻录并回读校验…".into()),
+                    job: DocJob::ExportProgress("正在读取光盘并刻录校验…".into()),
                 });
                 wake.request_repaint();
-                medium.burn(&workspace, &image)?;
-                Ok::<_, anyhow::Error>(count)
+                let report = medium.burn_files(&workspace, files)?;
+                Ok::<_, anyhow::Error>(report)
             })()
             .map_err(|error| format!("{error:#}"));
             let _ = tx.send(WorkerResult::Doc {
