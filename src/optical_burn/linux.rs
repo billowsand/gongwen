@@ -257,6 +257,21 @@ impl<'a> LockedDrive<'a> {
                     nwa as u64
                 }
             };
+            let format = match state {
+                DiscState::Blank => None,
+                DiscState::Appendable => {
+                    let mut start_lba = 0;
+                    ensure!(
+                        (self.api.disc_get_msc1)(self.ptr, &mut start_lba) > 0 && start_lba >= 0,
+                        "无法定位光盘上一次写入的会话"
+                    );
+                    let mut source = LibburnSectorSource {
+                        api: self.api,
+                        drive: self.ptr,
+                    };
+                    Some(super::detect_format(&mut source, start_lba as u64)?)
+                }
+            };
             let info = self.info.as_ref();
             let label = match state {
                 DiscState::Blank => format!(
@@ -266,10 +281,11 @@ impl<'a> LockedDrive<'a> {
                     media.label()
                 ),
                 DiscState::Appendable => format!(
-                    "{} {} · {} · 可追加（剩余 {} MiB） · {path}",
+                    "{} {} · {} · 可追加（{}，剩余 {} MiB） · {path}",
                     field(&info.vendor),
                     field(&info.product),
                     media.label(),
+                    format.map(super::DiscFormat::label).unwrap_or("未知格式"),
                     (sectors as u64 * SECTOR_SIZE as u64) / (1024 * 1024)
                 ),
             };
@@ -280,6 +296,7 @@ impl<'a> LockedDrive<'a> {
                 media,
                 sectors: sectors as u64,
                 state,
+                format,
                 next_lba,
             })
         }
@@ -406,6 +423,18 @@ impl crate::optical_image::SectorSource for LibburnSectorSource<'_> {
         );
         Ok(())
     }
+}
+
+pub(super) fn read_existing_udf(_target: &Drive) -> Result<BTreeMap<String, Zeroizing<Vec<u8>>>> {
+    anyhow::bail!("当前系统暂不支持 UDF 追加，请使用空白光盘")
+}
+
+pub(super) fn append_udf(
+    _target: &Drive,
+    _files: BTreeMap<String, Vec<u8>>,
+    _authorize: &dyn Fn() -> Result<()>,
+) -> Result<super::BurnOutcome> {
+    anyhow::bail!("当前系统暂不支持 UDF 追加，请使用空白光盘")
 }
 
 pub(super) fn read_existing(target: &Drive) -> Result<BTreeMap<String, Zeroizing<Vec<u8>>>> {

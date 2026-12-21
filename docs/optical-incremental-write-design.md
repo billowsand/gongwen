@@ -8,8 +8,31 @@
   读取旧文件、`disc_track_lba_nwa` 取下一会话地址、`multi = 1` 追加保持可追加状态、从新会话
   起始 LBA 回读校验。2026-12-21 已用真实刻录机 + DVD+R 验证：多次追加、合并旧文件与自动改名，
   并用 xorriso 读取最后一会话核对文件与绝对 LBA。
-- 已接入 Windows（IMAPI2）扫描可追加盘、`NextWritableAddress`、`ForceMediaToBeClosed(false)`、
-  挂载卷读取旧文件（尚未真机验收）。
+- 已完成 Windows（IMAPI2）扫描可追加盘、`NextWritableAddress`、`ForceMediaToBeClosed(false)`、
+  用 `IDiscRecorder2Ex::SendCommandGetDataFromDevice` 发 READ(10) 原始扇区读取最后一会话
+  （`StartAddressOfPreviousSession` + `optical_image::read_session`），全程内存、不依赖
+  挂载卷；随后扩展为按最后一会话自动识别 ISO 9660 / Joliet 与 UDF 并选择追加方式。2026-12-21 已用真实刻录机（Lenovo GP70 Pro
+  USB DVD 刻录机）+ DVD+R 真机验证：多次追加、保留旧文件、同名自动改名、写后保持可追加，
+  并从新会话起始 LBA 回读校验全部文件；另用界面同一条内存导出链生成的公函 PDF / DOCX /
+  WPS / Markdown 源码包连续追加两次，逐字节回读并由盘上数据验证 PDF 头尾、Word 正文标题与
+  源码包内容，重名副本依次生成 `(2)`、`(3)`。2026-12-21 又用空白 DVD+R 验证首次写入保持可追加、
+  再用同一条导出链追加一次：盘上六个会话依次衔接，Windows 资源管理器挂载最后一会话后能直接列出
+  8 个文件，PDF 头尾、Word 正文与 Markdown 源码包内容均正确。另发现外来 UDF 多会话盘若被追加
+  ISO 9660 会话，Windows 资源管理器仍挂载旧 UDF 会话；因此改为按最后一会话文件系统类型追加
+  （UDF 盘继续写 UDF 会话），不再混写文件系统。自动识别落地后又用一张新的空白 CD-R 验证：
+  首次写入被识别为 ISO 9660 / Joliet 可追加盘，连续追加两次共 8 个导出文件，Windows 资源管理器
+  挂载 CDFS（卷标 `GONGWEN`）后全部可见，PDF / Word / Markdown 源码包内容校验通过。
+- 已完成自动识别已有光盘类型：追加前读取最后一会话的卷描述符，区分 ISO 9660 / Joliet 与 UDF
+  （同时存在时按 UDF 处理），设备标签显示文件系统类型，再选择对应追加方式。Linux 检测到 UDF
+  会明确拒绝；Windows 走下面的 UDF 追加路径。
+- 已完成 Windows UDF 追加（IMAPI2FS）：自动导入最后一会话 UDF 文件树，已有文件原样保留；
+  新文件通过内存 `IStream` 添加，忽略大小写重名时自动改名为 `主名 (2).扩展名`；
+  `IFileSystemImage` 以 `StageFiles(false)` 生成增量新会话镜像（不重写旧文件数据、不落暂存
+  文件），再交给现有 IMAPI2 保持可追加写入与 FULL 回读校验。2026-12-21 真机用 UDF 可追加
+  CD-R 验证：原有 UDF 文件保留，公函 PDF / DOCX / WPS / Markdown 源码包连续追加两次，第二次
+  全部自动改名 `(2)`，应用内回读 12 个文件内容一致，Windows 资源管理器直接挂载最新会话并
+  全部可见，盘上导出的 PDF 头尾、Word 正文与源码包内容均通过独立校验。Linux / macOS 暂不支持
+  UDF 追加，遇到 UDF 盘会提示改用空白光盘。
 - macOS 暂保持空白盘单会话写入，读取旧会话与追加待接入（需真机确认下一可写地址获取与校验回调地址）。
 - 多会话 ISO 的重要格式点：新会话卷描述符里的目录/文件 extent 与路径表位置必须是**盘上绝对
   LBA**（新会话起始地址 + 会话内偏移），卷空间大小仍是本会话块数；已用 `xorriso -as mkisofs
@@ -79,7 +102,7 @@
 | --- | --- | --- | --- |
 | 判定空白/可追加 | `IDiscFormat2Data::get_MediaHeuristicallyBlank` 判断是否空白；`get_CurrentMediaStatus` 位掩码：`BLANK(0x2)`、`APPENDABLE(0x4)`、`FINAL_SESSION(0x8)`、`FINALIZED(0x4000)`、`UNSUPPORTED_MEDIA(0x8000)` 等。可追加要求未封盘且 `APPENDABLE` / 仍有 `FreeSectorsOnMedia > 0`。不能只看 `MediaPhysicallyBlank`。 | `burn_disc_get_status`：`BURN_DISC_BLANK(1)`、`BURN_DISC_APPENDABLE(3)`、`BURN_DISC_FULL(4)`（已封盘/只读）。可追加仅接受 `APPENDABLE`；并用 `burn_disc_get_multi_caps`（`multi_session`）确认当前介质/写入模式支持保持可追加。 | `kDRDeviceMediaInfoKey` 里 `kDRDeviceMediaIsBlankKey` 判断空白，`kDRDeviceMediaIsAppendableKey` 判断可追加（系统文档明确表示可以写新会话），`kDRDeviceMediaBlocksFreeKey` 为可用块数。|
 | 剩余空间 | `get_TotalSectorsOnMedia`、`get_FreeSectorsOnMedia`（增量写入剩余扇区）、`get_NextWritableAddress`、`get_StartAddressOfPreviousSession`、`get_LastWrittenAddressOfPreviousSession`。 | `burn_disc_available_space(d, opts)`（带写入选项时估算更准），`burn_disc_get_msc1` 取最后一会话起始 LBA，`burn_disc_track_lba_nwa` / `_v2` 取下一可写地址。`burn_precheck_write` 做最终容量/能力检查。 | `kDRDeviceMediaBlocksFreeKey` 等媒体信息块数；同时以镜像块数上限校验。 |
-| 读取已有会话 | IMAPI2 提供 `IDiscFormat2Data::get_MultisessionInterfaces`（及 `IMultisessionSequential` 的会话地址），原生导入可用 `MsftFileSystemImage` 的 `ImportFileSystem` / `ImportSpecificFileSystem`；但当前导出走自建内存镜像，必须确认导入路径不会落明文临时文件。实现上建议：优先用系统挂载的最后一会话卷（按 `LegacyDeviceNumber`/盘符与 `DRIVE_CDROM` 核对目标设备）或原始扇区读取 ISO；若只能依赖会落盘的 IMAPI 暂存则拒绝增量。 | 最完整：已 grab 的驱动机直接用 `burn_read_data` 按绝对 LBA 读取最后一会话；`burn_disc_get_msc1` 定位起始 LBA，再解析卷描述符/目录项/文件内容。无需挂载，也不受桌面 automounter 影响。 | DiscRecording 没有现成的 ISO 导入接口；可从系统挂载的最后一会话卷读取（用 `getmntinfo`/`statfs` 与设备 BSD 名匹配），或按 `/dev/rdiskN` 原始读取（受权限限制）。读不到就拒绝增量，提示挂载或换空白盘。 |
+| 读取已有会话 | 已实现：用 `IDiscRecorder2Ex::SendCommandGetDataFromDevice` 发 SCSI READ(10) 按 `StartAddressOfPreviousSession` 读取最后一会话，经 `optical_image::read_session` 解析 ISO 9660 / Joliet，全程内存。不使用系统挂载卷——真机发现混合 UDF 多会话盘会被 Windows 挂到旧 UDF 会话；非 ISO 9660 / Joliet 盘在写入前拒绝。 | 最完整：已 grab 的驱动机直接用 `burn_read_data` 按绝对 LBA 读取最后一会话；`burn_disc_get_msc1` 定位起始 LBA，再解析卷描述符/目录项/文件内容。无需挂载，也不受桌面 automounter 影响。 | DiscRecording 没有现成的 ISO 导入接口；可从系统挂载的最后一会话卷读取（用 `getmntinfo`/`statfs` 与设备 BSD 名匹配），或按 `/dev/rdiskN` 原始读取（受权限限制）。读不到就拒绝增量，提示挂载或换空白盘。 |
 | 追加写入 | `SetForceMediaToBeClosed(VARIANT_FALSE)` 以保留后续追加；`SetForceOverwrite(VARIANT_FALSE)`；`Write(stream)` 写入新会话。不要再要求写后状态必须出现 `FINALIZED`（现有注释已说明很多盘只报 `WRITE_PROTECTED` 等位）。是否真的追加到 NWA 由 IMAPI 处理，写入前检查 `NextWritableAddress`/会话地址并做状态复核。 | `burn_write_opts_set_multi(opts, 1)` 让新会话写完后仍为 `APPENDABLE`；`burn_disc_add_session(..., POS_END)` 追加会话；`burn_write_opts_auto_write_type` 选择 TAO（DVD+R / sequential DVD-R 也走其支持的追加模式）。注意：DVD-R 在 SAO/DAO 模式下不能保持可追加，DVD-R DL 完全不支持多会话，CD-R 每轨有 300 扇区最小长度与 TAO run-out 余量。写后 `drive_re_assess`，按目标策略接受 `APPENDABLE`（保留追加）或 `FULL`（显式封盘）。 | `DRBurn` 属性 `kDRBurnAppendableKey = true`（写完仍可追加）、`kDRBurnOverwriteDiscKey = false`（不覆盖已有会话）、`kDRBurnVerifyDiscKey = true`。已有数据的盘只有在 `kDRDeviceMediaIsAppendableKey` 为真时才可追加；`DRBurnWriteLayout` 写入新会话。保留 `kDRBurnFailureActionNone`，媒体状态复核沿用现有 `inspect` 逻辑。 |
 | 回读校验 | 保留 `IBurnVerification::FULL`；写后重新读取状态确认仍在可追加状态（或按选择已封盘）。 | 现有回读从 LBA 0 读整段镜像，追加时**必须改为从新会话起始 LBA 读**（写前记录 NWA / 写后重新 grab 用 `burn_disc_get_msc1` 确认），否则会读到上一会话而误报失败。 | 保留 `kDRBurnVerifyDiscKey` 与 `SourceGuard` 的 `prod`/`vrfy` 回调；需真机确认追加会话时回调地址是轨内相对地址还是盘上绝对地址，并据此校验 `verified == iso.len()`（必要时按起始会话地址换算）。 |
 | 系统挂载/设备占用 | 读取挂载卷后要释放句柄再独占刻录机；IMAPI 独占失败时提示关闭资源管理器占用。 | libburn grab 可能与 automounter 冲突；读取后释放句柄，写入前重新 grab 并复核 `diskseq`/设备状态。 | 读取挂载卷后释放；DiscRecording 独占失败按现有错误提示处理。 |
@@ -147,6 +170,8 @@
 
 - 已经封盘的旧盘无法追加；以前版本写出的盘全部已封盘。
 - 一次写入盘不能覆盖或删除旧文件；同名文件会产生改名副本。
-- 第一阶段不接受带子目录/多区段/UDF-only 的外来盘；若产品需要，另做目录树读取与构建扩展。
+- 外来 UDF 盘目前只有 Windows 支持继续追加，且要求最后一会话为平铺根目录；Linux / macOS 遇到
+  UDF 盘会拒绝并提示使用空白盘。含子目录、多区段文件或非 ISO / 非 UDF 的盘仍然拒绝，若产品
+  需要再扩展目录树读取与构建。
 - Windows IMAPI 的 `ImportFileSystem` 是否会在系统临时目录落明文、macOS 追加时校验回调地址含义、
   三平台 `FreeSectorsOnMedia` 与真实会话开销的差值，都需要真机验证后再定最终默认封盘策略。

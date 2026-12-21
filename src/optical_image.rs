@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use zeroize::Zeroizing;
 
 const BLOCK: usize = 2048;
-const MAX_FILES: usize = 4096;
+pub(crate) const MAX_FILES: usize = 4096;
 pub(crate) const MAX_IMAGE_BYTES: usize = 512 * 1024 * 1024;
 const MIN_TRACK_BLOCKS: usize = 300;
 const PRIMARY_DESCRIPTOR: usize = 16;
@@ -466,7 +466,7 @@ fn validate_existing_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn joliet_name(name: &str) -> Result<String> {
+pub(crate) fn joliet_name(name: &str) -> Result<String> {
     validate_joliet_encoding(name)?;
     let name = if name.chars().count() > 64 {
         let (stem, extension) = name
@@ -499,7 +499,7 @@ fn joliet_name(name: &str) -> Result<String> {
     Ok(name)
 }
 
-fn renamed_joliet_name(base: &str, counter: u32) -> Result<String> {
+pub(crate) fn renamed_joliet_name(base: &str, counter: u32) -> Result<String> {
     let suffix = format!(" ({counter})");
     let (stem, extension) = match base.rsplit_once('.') {
         Some((stem, suffix)) if !stem.is_empty() && !suffix.is_empty() => {

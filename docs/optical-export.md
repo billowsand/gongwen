@@ -10,7 +10,7 @@
 - macOS 的 IS903 写入需要独立安装签名的 `gongwen-is903` 和同架构 libusb 1.0.30 或以上。发布时用 `scripts/package-macos-is903.sh` 从可信构建产物生成签名并公证的安装包，系统负责安装到 `/Library/PrivilegedHelperTools/org.gongwen.is903`。普通公文助手以当前用户运行，写入时系统授权启动专用助手。
 - Linux 的 Debian 和 Arch 包安装专用助手并声明可选运行依赖。IS903 需要 `sg` 内核模块、`usb-storage` 驱动、`pkexec`，已挂载介质的卸载还需要 UDisks。实体光盘依赖 `libburn.so.4`、带 `diskseq` 的内核和刻录机的访问权限。
 - Windows 的 IS903 走系统 SCSI 直通。实体光盘走 IMAPI2。是否可用取决于终端设备和访问策略。
-- 实体盘支持 CD-R、DVD-R、DVD+R。Linux（libburn）和 Windows（IMAPI2）支持空白盘首次写入以及向未封盘的可追加盘继续写入：写入前读取最后一会话的 ISO 9660 / Joliet 文件，合并旧文件与新文件后重建完整新会话镜像，卷内地址使用盘上绝对 LBA；新文件与已有文件重名时自动改名为 `名称 (2).扩展名`、`名称 (3).扩展名`，不覆盖旧文件。写入默认保持可追加状态。macOS 目前仍只支持空白盘单会话封盘，已有数据盘追加待接入。三平台均要求回读验证成功才报告完成。详见 `docs/optical-incremental-write-design.md`。
+- 实体盘支持 CD-R、DVD-R、DVD+R。写入前自动识别已有光盘最后一会话的文件系统：Linux（libburn）和 Windows（IMAPI2）支持空白盘首次写入以及向 ISO 9660 / Joliet 可追加盘继续写入，读取旧文件合并后重建完整新会话镜像，卷内地址使用盘上绝对 LBA；Windows 还支持向已有 UDF 可追加盘继续写入（IMAPI2FS 导入旧会话并生成增量 UDF 新会话，不重写旧文件数据），Linux 遇到 UDF 盘会提示暂不支持。新文件与已有文件重名时自动改名为 `名称 (2).扩展名`、`名称 (3).扩展名`，不覆盖旧文件。写入默认保持可追加状态。macOS 目前仍只支持空白盘单会话封盘，已有数据盘追加待接入。三平台均要求回读验证成功才报告完成。详见 `docs/optical-incremental-write-design.md`。
 
 ## 数据边界和验收
 

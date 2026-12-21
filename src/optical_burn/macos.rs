@@ -224,6 +224,7 @@ fn inspect(device: Device) -> Option<Drive> {
             media,
             sectors: sectors as u64,
             state: DiscState::Blank,
+            format: None,
             next_lba: 0,
         })
     }
@@ -265,6 +266,18 @@ impl Drop for Exclusive {
 
 pub(super) fn read_existing(_target: &Drive) -> Result<BTreeMap<String, Zeroizing<Vec<u8>>>> {
     anyhow::bail!("macOS 暂不支持读取已有数据光盘进行追加，请使用空白光盘")
+}
+
+pub(super) fn read_existing_udf(_target: &Drive) -> Result<BTreeMap<String, Zeroizing<Vec<u8>>>> {
+    anyhow::bail!("macOS 暂不支持读取已有数据光盘进行追加，请使用空白光盘")
+}
+
+pub(super) fn append_udf(
+    _target: &Drive,
+    _files: BTreeMap<String, Vec<u8>>,
+    _authorize: &dyn Fn() -> Result<()>,
+) -> Result<super::BurnOutcome> {
+    anyhow::bail!("macOS 暂不支持追加写入已有数据光盘，请使用空白光盘")
 }
 
 pub(super) fn burn(target: &Drive, iso: &[u8], authorize: &dyn Fn() -> Result<()>) -> Result<()> {

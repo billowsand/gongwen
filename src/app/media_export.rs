@@ -69,17 +69,10 @@ impl Medium {
                 })
             }
             Self::Optical(drive) => {
-                let existing = crate::optical_burn::read_existing(drive)?;
-                let built =
-                    crate::optical_image::build_merged_at(drive.next_lba(), existing, files)?;
-                crate::optical_burn::burn(drive, &built.image, authorize)?;
+                let report = crate::optical_burn::append_files(drive, files, authorize)?;
                 Ok(BurnReport {
-                    file_count: built.file_count,
-                    renamed: built
-                        .renamed
-                        .into_iter()
-                        .map(|item| (item.original, item.written))
-                        .collect(),
+                    file_count: report.file_count,
+                    renamed: report.renamed,
                 })
             }
         }
@@ -295,7 +288,7 @@ impl GongwenApp {
                 encrypted = ui.button(chooser.file_label).clicked();
                 ui.separator();
                 ui.strong("刻录明文");
-                ui.weak("获得介质的人可以读取并复制其内容。写入 IS903 会覆盖原光盘内容；实体光盘已有数据时会保留旧文件，同名新文件自动重命名，支持的刻录机写入后保持可追加状态。刻录完成前请保持所选介质插入。");
+                ui.weak("获得介质的人可以读取并复制其内容。写入 IS903 会覆盖原光盘内容；实体光盘会自动识别已有数据为 ISO 9660 / Joliet 或 UDF 并继续追加（UDF 追加目前支持 Windows），同名新文件自动重命名，支持的刻录机写入后保持可追加状态。刻录完成前请保持所选介质插入。");
                 ui.horizontal(|ui| {
                     if chooser.scan.is_some() {
                         ui.spinner();
