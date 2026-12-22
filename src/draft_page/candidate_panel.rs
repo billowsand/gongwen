@@ -158,6 +158,7 @@ impl DraftPage<'_> {
             &self.doc.generated_markdown,
             &self.config.numbering,
             self.doc.draft.kind,
+            self.doc.draft.research.template,
         );
         if state
             .selected

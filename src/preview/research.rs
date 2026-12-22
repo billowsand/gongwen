@@ -197,7 +197,11 @@ mod tests {
             let text = drawn_input(&input, markdown);
             assert!(text.contains("研究终端"));
             assert!(text.contains("研究标题"));
-            assert!(text.contains("BOM") && text.contains("PART 1"));
+            assert!(text.contains("PART 1"));
+            assert!(
+                !text.contains("研究目录"),
+                "预览正文不排目录，目录改由右侧悬浮导航承担：{text}"
+            );
             assert!(text.contains("章节明细") && text.contains("P1"));
             assert!(text.contains("第1章"));
             // 终端的节号在独立方框里，绘制文字不再与标题合成同一个 galley。
@@ -825,14 +829,15 @@ mod tests {
         assert!(!text.contains("第1章"), "公文格式不应出现“第1章”：{text}");
     }
 
-    /// 目录条目与正文标题来自同一个源码块。两处必须注册不同的 egui widget id，
-    /// 否则预览会在标题上画红框与 “First use of widget ID …” 告警，交互也会串。
+    /// 预览正文一律不排目录：目录开关只管导出的 PDF / Word，起草页的目录
+    /// 交给右侧悬浮导航。各模板的正文标题仍照常按各自版式排出。
     #[test]
-    fn toc_and_body_headings_do_not_share_widget_ids() {
+    fn preview_never_draws_the_toc_in_the_body() {
         use crate::models::ResearchTemplate;
         for (template, chapter, section) in [
             (ResearchTemplate::Official, "一、研究背景", "（一）政策脉络"),
             (ResearchTemplate::Classic, "第1章　研究背景", "1.1 政策脉络"),
+            (ResearchTemplate::Terminal, "第1章", "1.1"),
         ] {
             let mut input = DraftInput {
                 kind: TemplateKind::ResearchReport,
@@ -843,18 +848,22 @@ mod tests {
             input.research.toc = Some(true);
             let shapes = drawn_shapes_input(
                 &input,
-                "<!-- [摘要] -->\n\n摘要正文。\n\n<!-- [正文] -->\n\n## 研究背景\n\n正文。\n\n### 政策脉络\n\n内容。\n",
+                "<!-- [目录] -->\n\n<!-- [摘要] -->\n\n摘要正文。\n\n<!-- [正文] -->\n\n## 研究背景\n\n正文。\n\n### 政策脉络\n\n内容。\n",
             );
             let text = flat_text(&shapes);
-            for expected in ["目录", chapter, section] {
+            assert!(
+                !text.contains("目录"),
+                "{template:?} 预览正文不应排目录：{text}"
+            );
+            for expected in [chapter, section] {
                 assert!(
                     text.contains(expected),
-                    "{template:?} 缺 {expected}：{text}"
+                    "{template:?} 缺正文标题 {expected}：{text}"
                 );
             }
             assert!(
                 !text.contains("widget ID"),
-                "{template:?} 目录与正文标题不应共用 widget id：{text}"
+                "{template:?} 不应出现重复 widget id 告警：{text}"
             );
         }
     }
@@ -894,44 +903,101 @@ mod tests {
         assert!(!text.contains("一、研究背景"), "{text}");
     }
 
+    /// 公文格式的目录开关只影响导出，不改变预览正文：预览正文从封面直接
+    /// 进主标题与摘要，目录只由右侧导航呈现。
     #[test]
-    fn official_toc_is_drawn_before_the_front_matter_and_can_be_disabled() {
+    fn official_toc_switch_does_not_draw_a_body_toc_in_preview() {
         let mut input = DraftInput {
             kind: TemplateKind::ResearchReport,
             title_hint: "正文首部题名".into(),
             ..Default::default()
         };
         input.research.template = crate::models::ResearchTemplate::Official;
-        input.research.toc = Some(true);
-        let markdown = "# 正文首部题名\n\n<!-- [摘要] -->\n\n摘要正文。\n\n<!-- [正文] -->\n\n## 研究背景\n\n正文。\n";
-        let text = drawn_input(&input, markdown);
-        let toc = text
-            .find("目录")
-            .unwrap_or_else(|| panic!("缺目录：{text}"));
-        let after_toc = &text[toc..];
-        let title = after_toc
-            .find("正文首部题名")
-            .expect("目录后应排正文主标题");
-        let abstract_body = after_toc.find("摘要正文。").expect("应排摘要正文");
-        assert!(title < abstract_body, "目录应在主标题与摘要之前：{text}");
-
-        input.research.toc = Some(false);
-        let without = drawn_input(&input, markdown);
-        assert!(!without.contains("目录"), "关闭后预览不应排目录：{without}");
+        let markdown = "# 正文首部题名\n\n<!-- [目录] -->\n\n<!-- [摘要] -->\n\n摘要正文。\n\n<!-- [正文] -->\n\n## 研究背景\n\n正文。\n";
+        for toc in [None, Some(true), Some(false)] {
+            input.research.toc = toc;
+            let text = drawn_input(&input, markdown);
+            assert!(
+                !text.contains("目录"),
+                "toc={toc:?} 时预览也不排目录：{text}"
+            );
+            let title = text.find("正文首部题名").expect("应排正文主标题");
+            let abstract_body = text.find("摘要正文。").expect("应排摘要正文");
+            assert!(title < abstract_body, "主标题应在摘要之前：{text}");
+        }
     }
 
     #[test]
-    fn terminal_toc_enabled_without_marker_is_visible_in_preview() {
+    fn terminal_toc_switch_does_not_draw_a_body_toc_in_preview() {
         let mut input = DraftInput {
             kind: TemplateKind::ResearchReport,
             title_hint: "终端报告".into(),
             ..Default::default()
         };
         input.research.template = crate::models::ResearchTemplate::Terminal;
-        input.research.toc = Some(true);
-        let text = drawn_input(&input, "# 终端报告\n\n## 研究背景\n\n正文。\n");
-        assert!(text.contains("CONTENTS / 研究目录"), "缺自动目录：{text}");
-        assert!(text.contains("研究背景"), "{text}");
+        for toc in [None, Some(true), Some(false)] {
+            input.research.toc = toc;
+            let text = drawn_input(
+                &input,
+                "<!-- [目录] -->\n\n# 终端报告\n\n## 研究背景\n\n正文。\n",
+            );
+            assert!(
+                !text.contains("CONTENTS / 研究目录") && !text.contains("目录"),
+                "toc={toc:?} 时预览都不排目录：{text}"
+            );
+            assert!(text.contains("研究背景"), "{text}");
+        }
+    }
+
+    /// 研究报告大纲按当前模板生成：公文格式的编号、前缀和字面都跟正文实际
+    /// 排版一致，部分标题在公文格式下只排题目，不硬加"第N部分"。
+    #[test]
+    fn official_outline_matches_the_printed_headings() {
+        use crate::models::ResearchTemplate;
+        let markdown = concat!(
+            "<!-- [摘要] -->\n\n摘要正文。\n\n",
+            "<!-- [正文] -->\n\n## 研究背景\n\n### 政策脉络\n\n#### 小节\n\n##### 四级\n\n",
+            "<!-- [部分] -->\n\n# 现状分析\n\n## 子章\n\n正文。\n",
+        );
+        let entries = outline_for(
+            markdown,
+            ResearchTemplate::Official,
+            &NumberingConfig::default(),
+        );
+        let shape: Vec<(u8, Option<String>, String)> = entries
+            .iter()
+            .map(|entry| (entry.level, entry.number.clone(), entry.text.clone()))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                (2, None, "摘要".to_string()),
+                (2, Some("一、".into()), "研究背景".to_string()),
+                (3, Some("（一）".into()), "政策脉络".to_string()),
+                (4, Some("1.".into()), "小节".to_string()),
+                (5, Some("(1)".into()), "四级".to_string()),
+                (2, None, "现状分析".to_string()),
+                (2, Some("二、".into()), "子章".to_string()),
+            ]
+        );
+        let mut input = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            title_hint: "公文格式报告".into(),
+            ..Default::default()
+        };
+        input.research.template = ResearchTemplate::Official;
+        let text = drawn_input(&input, markdown);
+        for entry in entries.iter().filter(|entry| entry.level >= 2) {
+            let label = format!("{}{}", entry.number.as_deref().unwrap_or(""), entry.text);
+            assert!(
+                text.contains(&label),
+                "导航条目“{label}”在正文里找不到同号标题：{text}"
+            );
+        }
+        assert!(!text.contains("第一部分"), "{text}");
+        assert_eq!(entries[1].family, theme::FONT_HEITI);
+        assert_eq!(entries[2].family, theme::FONT_KAITI);
+        assert_eq!(entries[3].family, theme::FONT_FANGSONG);
     }
 
     #[test]

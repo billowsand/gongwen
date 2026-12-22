@@ -20,7 +20,7 @@ impl DraftPage<'_> {
                 row_label_with_info(
                     ui,
                     "格式",
-                    "经典研究报告与研究终端按研究报告规范排版；公文格式的正文按普通公文排版（仿宋三号、公文标题层级，标题编号跟“标题编号”设置），封面、目录、摘要、参考文献与公式保留。文件类型仍决定封面阶段、署名与外文原题。",
+                    "经典研究报告与研究终端按研究报告规范排版；公文格式的正文按普通公文排版（仿宋三号、公文标题层级，标题编号跟“标题编号”设置），封面、摘要、参考文献与公式保留。文件类型仍决定封面阶段、署名与外文原题。",
                 );
                 egui::ComboBox::from_id_salt("research_template")
                     .selected_text(self.doc.draft.research.template.label())
@@ -49,7 +49,7 @@ impl DraftPage<'_> {
                 row_label_with_info(
                     ui,
                     "目录",
-                    "目录开关：勾选后在封面之后排目录；“正文已有标记时排在标记处”只适用于经典与终端模板，公文格式固定在封面之后、摘要之前。取消勾选则不排目录。未改过开关的旧稿件仍按正文标记决定。",
+                    "目录开关只影响导出的 PDF / Word：勾选后在封面之后排目录；“正文已有标记时排在标记处”只适用于经典与终端模板，公文格式固定在封面之后、摘要之前。取消勾选则不排目录；未改过开关的旧稿件仍按正文标记决定。起草页的版式预览不在正文里排目录，标题统一见右侧悬浮导航。",
                 );
                 let has_marker = crate::export::research::has_toc_marker(&self.doc.generated_markdown);
                 let mut toc_on = self.doc.draft.research.toc.unwrap_or(has_marker);

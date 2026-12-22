@@ -50,8 +50,8 @@ pub(crate) use red::{BodyRun, red_approval_print_preview};
 #[cfg(feature = "ai-workbench")]
 pub(crate) use render::wiki_figure;
 pub(crate) use render::{clickable_content_block, official_preview, paragraph_source_segments};
+pub(crate) use research::outline_for as research_outline_for;
 pub(crate) use research::{LabelKind, LabelTarget, label_targets as research_label_targets};
-pub(crate) use research::{outline as research_outline, outline_for as research_outline_for};
 pub(crate) use research_anchor::{AnchorRefusal, suggest as suggest_research_anchor};
 
 /// 研究报告正文引过的文献（序号、处数），正文与文献库没动就复用上一次的结果。

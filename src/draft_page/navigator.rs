@@ -31,10 +31,12 @@
 //! [`paint_panel`]。
 //!
 //! 编号一律与版面同源，不另算一遍：公文走 [`export::HeadingCounters`]，研究报告
-//! 走 [`preview::research_outline`]（内部就是排版那一遍）。导航里写「三、」而预览里
-//! 排出「四、」是最难查的那类 bug，共用计数器从根上排除它。两套模板的编号体系
-//! 完全不同——公文是「一、（一）1.」，研究报告是「第1章 / 1.1 / 附录A」，而且后者
-//! 不受设置里的编号样式影响——所以 [`collect_entries`] 在入口处就按模板分流。
+//! 走 [`preview::research_outline_for`]（内部就是排版那一遍，按当前
+//! [`ResearchTemplate`] 选编号与字面）。导航里写「三、」而预览里排出「四、」是最难查
+//! 的那类 bug，共用计数器从根上排除它。公文与研究报告的编号体系完全不同——公文是
+//! 「一、（一）1.」，经典／终端研究报告是「第1章 / 1.1 / 附录A」，研究报告的
+//! 公文格式又回到公文编号——所以 [`collect_entries_for`] 在入口处就按文种与
+//! 当前版式分流，不能只按文种硬写一套。
 //!
 //! 整块可以关掉：「视图 → 导航」或设置页里那一项，对应
 //! `AppConfig::show_preview_navigator`。默认开——刻度只占右缘十几个点，
@@ -118,6 +120,7 @@ pub(crate) struct PreviewScroll {
 ///
 /// 编号由 [`export::HeadingCounters`] 推进，因此区段标记 `<!--附件-->` 处的计数器
 /// 重置、附件区的独立编号、旧格式 `# 附件1` 的降级，全都与导出和预览保持一致。
+#[cfg(test)]
 pub(crate) fn collect_entries(
     markdown: &str,
     numbering: &NumberingConfig,
@@ -138,7 +141,7 @@ pub(crate) fn collect_entries_for(
     // 样式无关，也不该被公文计数器排成「一、」。公文格式例外：它的标题编号
     // 跟用户的公文标题编号设置走，与版面预览和导出共用同一套样式。
     if kind.is_research() {
-        return research_entries(markdown, numbering, research_template);
+        return research_entries(markdown, numbering, research_template.unwrap_or_default());
     }
     let mut counters = export::HeadingCounters::with_numbering(*numbering);
     let mut section = export::MarkdownSection::Body;
@@ -183,24 +186,19 @@ pub(crate) fn collect_entries_for(
     entries
 }
 
-/// 研究报告的标题：编号由 [`preview::research_outline`] 推算，与版式预览共用
-/// 同一遍走法，所以刻度上写的号就是纸上印的号。
+/// 研究报告的标题：编号与字面由 [`preview::research_outline_for`] 按当前版式推算，
+/// 与版式预览共用同一遍走法，所以刻度上写的号就是纸上印的号。
 ///
 /// 最浅的 level 1 是正文区段的 `#` 报告题名。它不落在正文纸上——题名印在封面
 /// 上，正文不排第二遍——但进刻度：这是整篇的根，点它能跳回源码首行。章从
-/// level 2 起算。各级标题在纸上都是黑体（`md2tex.cls` 的 `chapter/format` 与
-/// 三条 `\titleformat` 全用 `\heiti`），不像公文那样按层级换字面。
+/// level 2 起算。字面由大纲条目自己带回来，导航不按模板另写一套：经典用
+/// 研究报告黑体，终端用终端字面，公文格式则按公文层级换黑体／楷体／仿宋。
 fn research_entries(
     markdown: &str,
     numbering: &NumberingConfig,
-    research_template: Option<ResearchTemplate>,
+    research_template: ResearchTemplate,
 ) -> Vec<NavEntry> {
-    let entries = if research_template.is_some_and(|template| template.is_official()) {
-        preview::research_outline_for(markdown, true, numbering)
-    } else {
-        preview::research_outline(markdown)
-    };
-    entries
+    preview::research_outline_for(markdown, research_template, numbering)
         .into_iter()
         .map(|entry| NavEntry {
             level: entry.level,
@@ -208,7 +206,7 @@ fn research_entries(
             text: entry.text,
             is_attachment_title: false,
             line: entry.line,
-            family: theme::FONT_RESEARCH_HEI,
+            family: entry.family,
         })
         .collect()
 }
@@ -318,17 +316,24 @@ fn tick_length(level: u8) -> f32 {
 }
 
 impl DraftPage<'_> {
+    /// 当前稿件的导航条目：文种、编号设置与研究报告版式都取自当前稿件，
+    /// 导航、源码大纲与候选区共用这一份入口，免得哪一处忘了带版式。
+    pub(crate) fn nav_entries(&self) -> Vec<NavEntry> {
+        collect_entries_for(
+            &self.doc.generated_markdown,
+            &self.config.numbering,
+            self.doc.draft.kind,
+            Some(self.doc.draft.research.template),
+        )
+    }
+
     /// 在 `region` 的右缘画导航刻度。必须在版式预览画完之后调用——
     /// 标题的屏幕位置是回查预览本帧注册的 widget 得来的。
     pub(crate) fn navigator_overlay(&mut self, ui: &mut egui::Ui, region: egui::Rect) {
         if !self.config.show_preview_navigator {
             return;
         }
-        let entries = collect_entries(
-            &self.doc.generated_markdown,
-            &self.config.numbering,
-            self.doc.draft.kind,
-        );
+        let entries = self.nav_entries();
         // 只有一个文档标题不值得画刻度：全文就一处，还在最顶上。
         if !entries.iter().any(|entry| entry.level >= 2) {
             return;
@@ -1054,6 +1059,49 @@ mod tests {
                 "附录A　调查问卷",
                 "A.1 问卷说明",
             ]
+        );
+    }
+
+    #[test]
+    fn official_research_navigation_matches_official_headings_by_default() {
+        let markdown = concat!(
+            "<!-- [摘要] -->\n\n摘要正文。\n\n",
+            "<!-- [正文] -->\n\n## 研究背景\n\n### 政策脉络\n\n",
+            "<!-- [部分] -->\n\n# 现状分析\n\n## 子章\n\n正文。\n",
+        );
+        let entries = collect_entries_for(
+            markdown,
+            &NumberingConfig::default(),
+            TemplateKind::ResearchReport,
+            Some(ResearchTemplate::Official),
+        );
+        let labels: Vec<_> = entries.iter().map(label_text).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "摘要",
+                "一、研究背景",
+                "（一）政策脉络",
+                "现状分析",
+                "二、子章"
+            ]
+        );
+        assert_eq!(entries[1].family, theme::FONT_HEITI);
+        assert_eq!(entries[2].family, theme::FONT_KAITI);
+        // 经典与终端研究报告仍用研究报告自己的编号。
+        let classic = collect_entries_for(
+            markdown,
+            &NumberingConfig::default(),
+            TemplateKind::ResearchReport,
+            Some(ResearchTemplate::Classic),
+        );
+        assert!(
+            classic
+                .iter()
+                .map(label_text)
+                .any(|label| label.starts_with("第1章")),
+            "{:?}",
+            classic.iter().map(label_text).collect::<Vec<_>>()
         );
     }
 

@@ -1025,6 +1025,38 @@ fn clicking_a_tick_jumps_to_that_heading() {
     );
 }
 
+/// 研究报告的公文格式：右缘悬浮导航必须按当前模板的公文编号显示，不能
+/// 仍按经典研究报告的「第1章」来写；并且标签要与正文标题编号一致。
+#[test]
+fn research_official_navigator_matches_official_headings() {
+    let mut harness = Harness::new();
+    harness.doc.draft.kind = crate::models::TemplateKind::ResearchReport;
+    harness.doc.draft.research.template = crate::models::ResearchTemplate::Official;
+    harness.doc.generated_markdown = concat!(
+        "<!-- [正文] -->\n\n## 研究背景\n\n正文内容。\n\n",
+        "### 政策脉络\n\n内容。\n",
+    )
+    .into();
+    let page = DraftPage {
+        doc: &mut harness.doc,
+        config: &mut harness.config,
+        store: None,
+        sender: &harness.sender,
+        status: &mut harness.status,
+        version_switch: &mut harness.version_switch,
+        revert_confirm: &mut harness.revert_confirm,
+        actions: &mut harness.actions,
+        export_links: &mut harness.export_links,
+        metrics: &mut harness.metrics,
+    };
+    let labels: Vec<_> = page
+        .nav_entries()
+        .iter()
+        .map(navigator::label_text)
+        .collect();
+    assert_eq!(labels, vec!["一、研究背景", "（一）政策脉络"]);
+}
+
 /// 靠近右缘时，整篇大纲要一次铺开；而且每一条的高度只跟层级走——指针沿
 /// 刻度带从上划到下，同一条标题不许变高变矮。曾经按指针远近逐档放大的
 /// 那版就是在这里露馅的：一列字忽大忽小，看着晃眼。

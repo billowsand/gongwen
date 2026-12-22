@@ -12,7 +12,7 @@ use crate::draft_page::markdown::byte_at_char;
 use crate::draft_page::{DraftPage, PreviewMode, editor_id, editor_selection, navigator};
 use crate::manuscript::ManuscriptStore;
 use crate::manuscript::candidates::CandidateRecord;
-use crate::models::{NumberingConfig, TemplateKind};
+use crate::models::{NumberingConfig, ResearchTemplate, TemplateKind};
 use crate::time_util::Datelike;
 use eframe::egui;
 use std::hash::{Hash, Hasher};
@@ -84,6 +84,7 @@ pub(crate) struct SectionCache {
     fingerprint: u64,
     numbering: Option<NumberingConfig>,
     kind: Option<TemplateKind>,
+    research_template: Option<ResearchTemplate>,
     pub(crate) tops: Vec<(String, String)>,
 }
 
@@ -93,6 +94,7 @@ impl SectionCache {
         markdown: &str,
         numbering: &NumberingConfig,
         kind: TemplateKind,
+        research_template: ResearchTemplate,
     ) {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         markdown.hash(&mut hasher);
@@ -100,13 +102,16 @@ impl SectionCache {
         if self.fingerprint == fingerprint
             && self.numbering == Some(*numbering)
             && self.kind == Some(kind)
+            && self.research_template == Some(research_template)
         {
             return;
         }
         self.fingerprint = fingerprint;
         self.numbering = Some(*numbering);
         self.kind = Some(kind);
-        let entries = navigator::collect_entries(markdown, numbering, kind);
+        self.research_template = Some(research_template);
+        let entries =
+            navigator::collect_entries_for(markdown, numbering, kind, Some(research_template));
         self.tops = top_entries(&entries)
             .map(|entry| {
                 (
@@ -349,10 +354,11 @@ impl DraftPage<'_> {
             return;
         }
         let before = self.undo_snapshot(ctx);
-        let entries = navigator::collect_entries(
+        let entries = navigator::collect_entries_for(
             &self.doc.generated_markdown,
             &self.config.numbering,
             self.doc.draft.kind,
+            Some(self.doc.draft.research.template),
         );
         let (section, section_label, subsection) = section_at(&entries, range.start);
         let (updated, cursor) = cut_range(&self.doc.generated_markdown, range);

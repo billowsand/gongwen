@@ -7,7 +7,7 @@ use crate::export;
 use crate::export::crossref;
 use crate::export::crossref::ResearchMarks;
 use crate::export::{LocatedBlock, MarkdownBlock};
-use crate::models::NumberingConfig;
+use crate::models::{NumberingConfig, ResearchTemplate};
 use crate::preview::research::numbering::walk_for;
 use crate::preview::research::{CHAPTER_GAP, Kind, SECTION_GAP};
 use std::borrow::Cow;
@@ -296,20 +296,29 @@ pub(crate) struct OutlineEntry {
     pub(crate) text: String,
     /// 标题那一块在源码里的字节范围，导航靠它跳转和回查版面位置。
     pub(crate) line: Range<usize>,
+    /// 这个标题在纸上实际用的字面，随模板走：经典研究报告用研究报告黑体，
+    /// 研究终端用终端字体，公文格式按公文标题层级换黑体／楷体／仿宋。
+    pub(crate) family: &'static str,
 }
 
 /// 扫一遍源码，按研究报告的规则取出全部标题与编号。
 pub(crate) fn outline(markdown: &str) -> Vec<OutlineEntry> {
-    outline_for(markdown, false, &NumberingConfig::default())
+    outline_for(
+        markdown,
+        ResearchTemplate::Classic,
+        &NumberingConfig::default(),
+    )
 }
 
-/// 按当前模板与编号设置取导航大纲：公文格式的标题编号与预览、导出一致，
-/// 其他研究报告模板仍使用自己的编号规则。
+/// 按当前模板与编号设置取导航大纲：编号、前缀与字面都跟当前模板的版式
+/// 走同一遍推算——公文格式用公文编号，经典／终端用研究报告编号，不让导航
+/// 自己另猜一套。
 pub(crate) fn outline_for(
     markdown: &str,
-    official: bool,
+    template: ResearchTemplate,
     numbering: &NumberingConfig,
 ) -> Vec<OutlineEntry> {
+    let official = template.is_official();
     // 大纲只看标题，不看文献库。
     let marks = collect_marks_for(
         &export::parse_markdown_located_report(markdown, numbering),
@@ -327,6 +336,8 @@ pub(crate) fn outline_for(
         official,
         numbering,
         |located, kind, _| {
+            let report_title = matches!(&kind, Kind::ReportTitle(_));
+            let abstract_heading = matches!(&kind, Kind::AbstractHeading(_));
             let (level, number, text) = match kind {
                 // "摘要"那行标题来自 `\begin{abstract}`，不对应任何一行源码，只能挂在
                 // 摘要首块内容上——跳过去落在标题正下方，够用。
@@ -341,13 +352,14 @@ pub(crate) fn outline_for(
                 }
                 Kind::ChapterStar(text) => (2, None, text),
                 // 部分与章同级：导航只分到"章"这一层缩进，部分靠编号区分。
+                // 公文格式的正文只排题目、不排"第N部分"前缀，导航也不该多出前缀。
                 Kind::Part { heading, text, .. } => {
                     let number = if official {
-                        heading
+                        None
                     } else {
-                        format!("{heading}{CHAPTER_GAP}")
+                        Some(format!("{heading}{CHAPTER_GAP}"))
                     };
-                    (2, Some(number), text)
+                    (2, number, text)
                 }
                 Kind::PartStar(text) => (2, None, text),
                 // 报告题名是大纲的根，不占章号。
@@ -372,11 +384,21 @@ pub(crate) fn outline_for(
             if text.is_empty() && number.is_none() {
                 return;
             }
+            let family = match template {
+                ResearchTemplate::Official if report_title => crate::theme::FONT_BIAOSONG,
+                ResearchTemplate::Official if abstract_heading || level <= 2 => {
+                    crate::theme::FONT_HEITI
+                }
+                ResearchTemplate::Official => crate::preview::heading_family(level),
+                ResearchTemplate::Terminal => crate::theme::FONT_RESEARCH_TERMINAL,
+                ResearchTemplate::Classic => crate::theme::FONT_RESEARCH_HEI,
+            };
             entries.push(OutlineEntry {
                 level,
                 number,
                 text: crossref::strip_superscript(&text).into_owned(),
                 line: located.range.clone(),
+                family,
             });
         },
     );

@@ -148,12 +148,6 @@ pub(crate) fn has_toc_marker(markdown: &str) -> bool {
     false
 }
 
-/// 目录开关最终是否显示目录。`None` 沿用正文标记；`Some(true)` 即使正文
-/// 没有标记也显示；`Some(false)` 始终隐藏。预览、PDF 与 Word 共用这一口径。
-pub(crate) fn toc_enabled(markdown: &str, toc: Option<bool>) -> bool {
-    toc.unwrap_or_else(|| has_toc_marker(markdown))
-}
-
 /// 目录开关对导出正文的影响：
 /// - `None`：沿用旧行为，只认正文里的 `<!-- [目录] -->`；
 /// - `Some(false)`：去掉正文里的目录标记，不排目录；

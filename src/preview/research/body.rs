@@ -8,7 +8,7 @@ use crate::export::crossref;
 use crate::export::{LocatedBlock, MarkdownBlock, ResearchSection, parse_research_marker};
 use crate::models::{DraftInput, NumberingConfig};
 use crate::preview::cull::Cull;
-use crate::preview::layout::{clickable_rows, clickable_rows_scoped, line_block, sheet};
+use crate::preview::layout::{clickable_rows, sheet};
 use crate::preview::render::{BlockShape, PreviewOutput, anchored};
 use crate::preview::research::{Kind, body_item, chapter_title, cover_sheet, title_line};
 use crate::preview::{Metrics, PreviewScale, RESEARCH_BODY_PT, gutter};
@@ -90,17 +90,6 @@ fn draw_research(
     let terminal_entries = terminal.then(|| {
         crate::preview::research_terminal::structure_for(&located, markdown, false, numbering, true)
     });
-    let show_toc = export::research::toc_enabled(markdown, input.research.toc);
-    let toc_entries = show_toc.then(|| {
-        crate::preview::research_terminal::structure_for(
-            &located, markdown, official, numbering, terminal,
-        )
-    });
-    // 公文格式的目录固定在封面之后；其他模板在 Some(true) 补出来的标记
-    // 位于文首，没有原标记时也只是没有可以落点的块。已有标记的经典/终端
-    // 模板仍在标记所在处排目录。
-    let toc_at_top = show_toc && (official || !export::research::has_toc_marker(markdown));
-    let mut toc_done = false;
 
     if terminal {
         crate::preview::research_terminal::cover(ui, &metrics, input, markdown);
@@ -126,16 +115,6 @@ fn draw_research(
         ))
     };
     sheet(ui, &metrics, |ui| {
-        if let Some(entries) = &toc_entries
-            && toc_at_top
-        {
-            toc_done = true;
-            if terminal {
-                crate::preview::research_terminal::toc(ui, &metrics, entries, &mut clicked);
-            } else {
-                report_toc(ui, &metrics, entries, &mut clicked, official);
-            }
-        }
         if official {
             draw_official_front(ui, &metrics, input, markdown);
         }
@@ -145,32 +124,6 @@ fn draw_research(
             official,
             numbering,
             |located, kind, _| {
-                if let Some(entries) = &toc_entries
-                    && !toc_done
-                    && crate::preview::research_terminal::is_toc(&markdown[located.range.clone()])
-                {
-                    toc_done = true;
-                    cull.block(
-                        ui,
-                        &metrics,
-                        crate::preview::memo::key(("research-toc", entries)),
-                        &located.range,
-                        false,
-                        None,
-                        |ui| {
-                            if terminal {
-                                crate::preview::research_terminal::toc(
-                                    ui,
-                                    &metrics,
-                                    entries,
-                                    &mut clicked,
-                                );
-                            } else {
-                                report_toc(ui, &metrics, entries, &mut clicked, official);
-                            }
-                        },
-                    );
-                }
                 if let Some(next) = section_marker(markdown, located) {
                     if bib.in_references && !bib.done && !cited.is_empty() {
                         bib.done = true;
@@ -263,7 +216,7 @@ fn draw_research(
 }
 
 /// 公文格式的正文首部：可选密级行 + 方正小标宋二号主标题。它必须与正文
-/// 同在一张 `sheet` 内，并排在可选目录之后，顺序与 PDF/Word 一致。
+/// 同在一张 `sheet` 内，紧接封面，顺序与 PDF/Word 一致。
 fn draw_official_front(ui: &mut egui::Ui, metrics: &Metrics, input: &DraftInput, markdown: &str) {
     let security = input.research.security.trim();
     if !security.is_empty() && security != "公开" {
@@ -296,75 +249,6 @@ fn draw_official_front(ui: &mut egui::Ui, metrics: &Metrics, input: &DraftInput,
         );
         ui.add_space(metrics.line);
     }
-}
-
-/// 经典/公文格式的目录：连续预览不印物理页码，只排标题与可点击条目。
-/// 条目直接来自同一遍 `walk_for`，编号、层级和导出不另算一套。
-fn report_toc(
-    ui: &mut egui::Ui,
-    metrics: &Metrics,
-    entries: &[crate::preview::research_terminal::Entry],
-    clicked: &mut Option<Range<usize>>,
-    official: bool,
-) {
-    ui.add_space(metrics.line);
-    title_line(
-        ui,
-        metrics,
-        "目录",
-        theme::FONT_HEITI,
-        crate::preview::RESEARCH_CHAPTER_PT,
-        egui::Align::Center,
-        "",
-    );
-    ui.add_space(metrics.line);
-    for entry in entries {
-        let indent = match entry.level {
-            1 | 2 => "",
-            3 => "　",
-            _ => "　　",
-        };
-        let mut label = String::from(indent);
-        if let Some(prefix) = &entry.prefix {
-            label.push_str(prefix);
-            let has_gap = prefix.ends_with(['、', '.', '．', '　', ' ']);
-            if !official && !has_gap {
-                label.push(if entry.level <= 2 { '　' } else { ' ' });
-            }
-        }
-        label.push_str(&entry.text);
-        let family = if entry.level <= 2 {
-            theme::FONT_HEITI
-        } else {
-            metrics.body_family
-        };
-        let mut no_scroll = false;
-        // 目录条目和正文标题指向同一段源码；目录这一份必须用自己的 widget id，
-        // 否则两处会抢同一个交互区，预览上会叠出 ID 重复的告警框。
-        clickable_rows_scoped(
-            ui,
-            metrics,
-            "research-toc",
-            &entry.source,
-            None,
-            &mut no_scroll,
-            clicked,
-            |ui| {
-                line_block(
-                    ui,
-                    metrics,
-                    &label,
-                    family,
-                    metrics.body_pt,
-                    egui::Align::LEFT,
-                );
-            },
-        );
-        if entry.level <= 2 {
-            ui.add_space(metrics.line * 0.25);
-        }
-    }
-    ui.add_space(metrics.line);
 }
 
 /// 参考文献表排到哪了：当前是否在参考文献区段、区段里的标题排过没有、表排过没有。

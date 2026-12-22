@@ -129,7 +129,7 @@ pub(crate) fn chapter_title(ui: &mut egui::Ui, metrics: &Metrics, text: &str) {
                 .trim_end_matches("章")
                 .trim_start_matches("附录")
         });
-        crate::preview::research_terminal::heading(ui, metrics, title, number, prefix, false);
+        crate::preview::research_terminal::heading(ui, metrics, title, number, prefix);
         return;
     }
     title_line(

@@ -22,8 +22,6 @@ pub(super) struct Entry {
     /// 普通研究报告目录的缩进层级：1 部分、2 章、3–5 节。
     pub level: u8,
     pub number: Option<String>,
-    /// 纸面上印在标题前的完整前缀（含标点/间隔），普通目录直接拼接。
-    pub prefix: Option<String>,
     pub text: String,
     pub source: Range<usize>,
 }
@@ -63,25 +61,15 @@ pub(super) fn structure_for(
             if backmatter {
                 return;
             }
-            let (kind, number, text, level, prefix) = match kind {
-                Kind::Part { heading, text, .. } => {
+            let (kind, number, text, level) = match kind {
+                Kind::Part { text, .. } => {
                     part += 1;
-                    (
-                        EntryKind::Part,
-                        Some(part.to_string()),
-                        text,
-                        1,
-                        Some(heading),
-                    )
+                    (EntryKind::Part, Some(part.to_string()), text, 1)
                 }
-                Kind::PartStar(text) => (EntryKind::Part, None, text, 1, None),
-                Kind::Chapter {
-                    heading,
-                    number,
-                    text,
-                } => (EntryKind::Chapter, Some(number), text, 2, Some(heading)),
-                Kind::ChapterStar(text) => (EntryKind::Chapter, None, text, 2, None),
-                Kind::AbstractOpen => (EntryKind::Chapter, None, "摘要".into(), 2, None),
+                Kind::PartStar(text) => (EntryKind::Part, None, text, 1),
+                Kind::Chapter { number, text, .. } => (EntryKind::Chapter, Some(number), text, 2),
+                Kind::ChapterStar(text) => (EntryKind::Chapter, None, text, 2),
+                Kind::AbstractOpen => (EntryKind::Chapter, None, "摘要".into(), 2),
                 Kind::Section {
                     number,
                     text,
@@ -90,8 +78,7 @@ pub(super) fn structure_for(
                     if terminal && !official && number.matches('.').count() != 1 {
                         return;
                     }
-                    let prefix = number.clone();
-                    (EntryKind::Section, Some(number), text, level, Some(prefix))
+                    (EntryKind::Section, Some(number), text, level)
                 }
                 Kind::SectionStar(text, level) => {
                     if terminal
@@ -100,7 +87,7 @@ pub(super) fn structure_for(
                     {
                         return;
                     }
-                    (EntryKind::Section, None, text, level, None)
+                    (EntryKind::Section, None, text, level)
                 }
                 _ => return,
             };
@@ -108,7 +95,6 @@ pub(super) fn structure_for(
                 kind,
                 level,
                 number,
-                prefix,
                 text,
                 source: block.range.clone(),
             });
@@ -130,23 +116,6 @@ pub(super) fn children<'a>(entries: &'a [Entry], source: &Range<usize>) -> Vec<&
         })
         .filter(|e| e.kind == EntryKind::Chapter)
         .collect()
-}
-
-pub(super) fn is_toc(raw: &str) -> bool {
-    raw.trim()
-        .strip_prefix("<!--")
-        .and_then(|s| s.strip_suffix("-->"))
-        .is_some_and(|s| {
-            matches!(
-                s.trim()
-                    .trim_start_matches(['[', '【'])
-                    .trim_end_matches([']', '】'])
-                    .trim()
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "目录" | "toc" | "contents" | "tableofcontents"
-            )
-        })
 }
 
 fn text_block(ui: &mut egui::Ui, metrics: &Metrics, value: &str, pt: f32, width: f32) {
@@ -213,15 +182,12 @@ pub(super) fn heading(
     title: &str,
     number: Option<&str>,
     prefix: Option<&str>,
-    toc: bool,
 ) {
     ui.add_space(metrics.mm(8.0));
     stamp(
         ui,
         metrics,
-        &if toc {
-            "CONTENTS / 研究目录".into()
-        } else if let Some(prefix) = prefix {
+        &if let Some(prefix) = prefix {
             format!("{prefix} / CHAPTER {}", number.unwrap_or("—"))
         } else {
             "RESEARCH / 研究报告".into()
@@ -229,21 +195,14 @@ pub(super) fn heading(
     );
     ui.add_space(metrics.mm(7.0));
     let id = number.map_or_else(
-        || if toc { "BOM".into() } else { "※".into() },
+        || "※".into(),
         |n| {
             n.parse::<usize>()
                 .map_or_else(|_| n.into(), |n| format!("{n:02}"))
         },
     );
     ui.horizontal_top(|ui| {
-        badge(
-            ui,
-            metrics,
-            &id,
-            15.0,
-            number.is_some(),
-            if toc { 13.0 } else { 19.0 },
-        );
+        badge(ui, metrics, &id, 15.0, number.is_some(), 19.0);
         ui.add_space(metrics.mm(5.0));
         text_block(ui, metrics, title, 25.0, metrics.content - metrics.mm(21.0));
     });
@@ -328,89 +287,6 @@ fn dashed_rule(ui: &mut egui::Ui, metrics: &Metrics) {
         );
         x += metrics.mm(2.5);
     }
-}
-
-/// 连续预览没有物理页码；目录仍按相同层级排，可点击回到对应源码。
-pub(super) fn toc(
-    ui: &mut egui::Ui,
-    metrics: &Metrics,
-    entries: &[Entry],
-    clicked: &mut Option<Range<usize>>,
-) {
-    heading(ui, metrics, "目录", None, None, true);
-    for e in entries {
-        let response = ui
-            .horizontal_top(|ui| {
-                let section = e.kind == EntryKind::Section;
-                if section {
-                    ui.add_space(metrics.mm(14.0));
-                }
-                let width = if e.kind == EntryKind::Part {
-                    22.0
-                } else {
-                    14.0
-                };
-                ui.allocate_ui(egui::vec2(metrics.mm(width), metrics.mm(5.0)), |ui| {
-                    if e.kind == EntryKind::Part {
-                        let _ink = theme::paper::report_ink(accent());
-                        text_block(
-                            ui,
-                            metrics,
-                            &format!("PART {}", e.number.as_deref().unwrap_or("—")),
-                            10.0,
-                            metrics.mm(width),
-                        );
-                    } else if section {
-                        let _ink = theme::paper::report_ink(theme::paper::ink_muted());
-                        text_block(
-                            ui,
-                            metrics,
-                            e.number.as_deref().unwrap_or(""),
-                            10.0,
-                            metrics.mm(width),
-                        );
-                    } else {
-                        badge(
-                            ui,
-                            metrics,
-                            e.number.as_deref().unwrap_or("—"),
-                            4.0,
-                            true,
-                            7.0,
-                        );
-                    }
-                });
-                text_block(
-                    ui,
-                    metrics,
-                    &e.text,
-                    12.0,
-                    metrics.content - metrics.mm(width + if section { 15.0 } else { 1.0 }),
-                );
-            })
-            .response;
-        if ui
-            .interact(
-                response.rect,
-                response.id.with("toc-target"),
-                egui::Sense::click(),
-            )
-            .clicked()
-        {
-            *clicked = Some(e.source.clone());
-        }
-        if e.kind == EntryKind::Part {
-            rule(ui, metrics);
-        }
-        ui.add_space(metrics.mm(if e.kind == EntryKind::Section {
-            1.0
-        } else {
-            3.0
-        }));
-    }
-    let _ink = theme::paper::report_ink(theme::paper::ink_muted());
-    text_block(ui, metrics, "页码与引线见 PDF 排版", 8.0, metrics.content);
-    ui.add_space(metrics.mm(12.0));
 }
 
 pub(super) fn part(ui: &mut egui::Ui, metrics: &Metrics, entry: &Entry, entries: &[Entry]) {
@@ -848,19 +724,5 @@ mod tests {
                 .iter()
                 .any(|e| e.text == "版本历史" || e.text == "文献列表")
         );
-    }
-
-    #[test]
-    fn toc_marker_matches_export_variants_without_matching_body_text() {
-        for marker in [
-            "<!-- [目录] -->",
-            "<!-- 【TOC】 -->",
-            "<!-- contents -->",
-            "<!-- tableofcontents -->",
-        ] {
-            assert!(is_toc(marker));
-        }
-        assert!(!is_toc("正文中的目录"));
-        assert!(!is_toc("```\n<!-- [目录] -->\n```"));
     }
 }

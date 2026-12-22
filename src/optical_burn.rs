@@ -225,7 +225,7 @@ pub(crate) fn burn(target: &Drive, iso: &[u8], authorize: impl Fn() -> Result<()
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
+mod real_drive_tests {
     use super::*;
     use crate::optical_image::{build_merged, build_merged_at};
 
