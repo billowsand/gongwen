@@ -38,6 +38,7 @@ pub(crate) fn numbered_body_runs(text: &str, numbers: &[Range<usize>]) -> Runs {
             t: Some(piece.segment.text),
             b: piece.segment.bold,
             k: piece.segment.parenthesized,
+            e: piece.segment.kai && !piece.segment.bold && !piece.segment.parenthesized,
             m: mark_of(piece.kind),
             ..Run::default()
         })
@@ -73,6 +74,7 @@ pub(crate) fn cell_runs(text: &str) -> Runs {
             out.push(Run {
                 t: Some(segment.text),
                 b: segment.bold,
+                e: segment.kai && !segment.bold,
                 m: mark_of(chunk.kind),
                 ..Run::default()
             });
@@ -355,6 +357,26 @@ mod tests {
             .filter_map(|r| r.t.clone())
             .collect();
         assert_eq!(kai, ["（办法另行印发）"]);
+    }
+
+    #[test]
+    fn single_markers_become_body_size_kai_not_italic() {
+        let runs = body_runs("正文*重点*与_要点_。");
+        let kai: Vec<_> = runs
+            .iter()
+            .filter(|r| r.e)
+            .filter_map(|r| r.t.clone())
+            .collect();
+        assert_eq!(kai, ["重点", "要点"]);
+        assert!(runs.iter().filter(|r| r.e).all(|r| !r.b && !r.k));
+        assert_eq!(
+            runs.iter().filter_map(|r| r.t.clone()).collect::<String>(),
+            "正文重点与要点。"
+        );
+        // 强调与加粗同时出现时加粗优先，标成强调会让预览/Word 各排各的。
+        let runs = body_runs("***双重***");
+        assert!(runs.iter().any(|r| r.b && !r.e));
+        assert!(runs.iter().all(|r| !r.e), "加粗优先，不再标强调：{runs:?}");
     }
 
     #[test]

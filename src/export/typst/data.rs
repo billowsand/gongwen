@@ -22,6 +22,9 @@ pub(crate) struct Run {
     /// 会议纪要段内「一是……。」：楷体，字号随正文（三号）。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub h: bool,
+    /// 行内强调 `*…*` / `_…_`：楷体，字号随所在语境，不排斜体。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub e: bool,
     /// 中西文间隙（pt）：对应 xeCJK 的 CJKecglue。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub g: Option<f64>,

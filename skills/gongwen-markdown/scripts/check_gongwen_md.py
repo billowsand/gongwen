@@ -511,6 +511,17 @@ def selftest() -> int:
             None,
         ),
         (
+            # 行首 *重点* 是楷体强调，不是 * 开头的列表项。
+            "official-letter",
+            "# 关于××××的函\n\n<!-- [正文] -->\n\n*重点*内容与**加粗**、_要点_混排。\n",
+            None,
+        ),
+        (
+            "white-paper",
+            "# 关于××××的请示\n\n*重点*内容。\n",
+            None,
+        ),
+        (
             "official-letter",
             "# 关于××××的函\n\n<!-- [正文] -->\n\n```mermaid\nflowchart LR\n  A[收文] -->|是| B[会签]\n```\n\n图：办理流程\n",
             None,
@@ -548,6 +559,11 @@ def selftest() -> int:
         (
             "research-report",
             "# 报告题名\n\n<!-- [正文] -->\n\n## 章标题 {#sec:one}\n\n如 {@sec:one} 所述。\n",
+            None,
+        ),
+        (
+            "research-report",
+            "# 报告题名\n\n<!-- [正文] -->\n\n## 章标题\n\n正文*楷体强调*与_下划线强调_。\n",
             None,
         ),
     ]

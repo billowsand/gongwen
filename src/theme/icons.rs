@@ -57,6 +57,7 @@ pub enum Icon {
     Hash,
     Heading,
     History,
+    Italic,
     Library,
     List,
     ListOrdered,
@@ -235,6 +236,7 @@ impl Icon {
             Self::Hash => ("hash", include_bytes!("../../assets/icons/hash.svg")),
             Self::Heading => ("heading", include_bytes!("../../assets/icons/heading.svg")),
             Self::History => ("history", include_bytes!("../../assets/icons/history.svg")),
+            Self::Italic => ("italic", include_bytes!("../../assets/icons/italic.svg")),
             Self::Library => ("library", include_bytes!("../../assets/icons/library.svg")),
             Self::List => ("list", include_bytes!("../../assets/icons/list.svg")),
             Self::ListOrdered => (

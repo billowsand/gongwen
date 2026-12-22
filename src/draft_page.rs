@@ -95,7 +95,7 @@ pub(crate) use form::{
     required_row_label, section_header_ui,
 };
 #[cfg(test)]
-pub(crate) use markdown::{map_lines, set_heading, toggle_bold};
+pub(crate) use markdown::{map_lines, set_heading, toggle_bold, toggle_emphasis};
 #[cfg(test)]
 pub(crate) use table::{
     NUMBERED_TABLE_MARKER, blank_table, numbered_table_at, numbered_table_skeleton, render_table,

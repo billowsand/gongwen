@@ -169,10 +169,15 @@ impl FlowStyle {
         line: f32,
         width: f32,
     ) -> Self {
+        let kai = Some(egui::FontId::new(
+            normal.size,
+            egui::FontFamily::Name(theme::FONT_KAITI.into()),
+        ));
         Self {
             normal,
             bold,
             paren: None,
+            kai,
             math_pt,
             line,
             left: 0.0,
@@ -340,6 +345,8 @@ pub(crate) struct FlowStyle {
     pub(crate) bold: egui::FontId,
     /// 括号内文字的字面（正文的括号楷体规则）；`None` 表示不套这条规则。
     pub(crate) paren: Option<egui::FontId>,
+    /// 行内强调 `*…*` / `_…_` 的楷体字面；`None` 表示不套这条规则。
+    pub(crate) kai: Option<egui::FontId>,
     /// 公式字号（磅，未缩放）。
     pub(crate) math_pt: f32,
     pub(crate) line: f32,
@@ -360,6 +367,7 @@ impl FlowStyle {
             normal: metrics.body_font(),
             bold: metrics.body_bold_font(),
             paren: Some(metrics.font(theme::FONT_KAITI, super::PAREN_PT)),
+            kai: Some(metrics.font(theme::FONT_KAITI, metrics.body_pt)),
             math_pt: metrics.body_pt,
             line: metrics.line,
             left: 0.0,
@@ -384,6 +392,7 @@ impl FlowStyle {
             normal: font.clone(),
             bold: font.clone(),
             paren: None,
+            kai: Some(metrics.font(theme::FONT_KAITI, size)),
             math_pt: size,
             line,
             left: 0.0,
@@ -468,6 +477,7 @@ fn atoms(
             let font = match &style.paren {
                 Some(paren) if segment.parenthesized => paren.clone(),
                 _ if segment.bold => style.bold.clone(),
+                Some(kai) if segment.kai => kai.clone(),
                 _ => style.normal.clone(),
             };
             let mut word = String::new();
@@ -904,7 +914,13 @@ pub(crate) fn append_with_math(
     for chunk in export::redline_chunks(&joined) {
         let mut gap = marks::chunk_gap(metrics, previous, chunk.kind);
         for segment in export::inline_segments(&chunk.text) {
-            let font = if segment.bold { bold } else { normal };
+            let font = if segment.bold {
+                bold
+            } else if segment.kai {
+                style.kai.as_ref().unwrap_or(normal)
+            } else {
+                normal
+            };
             let format = marks::mark_format(text_format(font.clone(), line), chunk.kind);
             for (index, part) in segment.text.split(MATH_SLOT).enumerate() {
                 if index > 0

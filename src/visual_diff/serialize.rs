@@ -539,8 +539,8 @@ fn mark_fragments(fragments: &[Fragment]) -> String {
 /// 文本块的标注投影：把纯文本上算出的片段投影回带样式的原文。
 ///
 /// 坐标系是**新版纯文本**：Same / Added 片段逐字对到原文里的可见字符，
-/// 取它带转义的原文切片（[`inline_char_spans`]），加粗不照搬原文里的
-/// `**`，而是按每个字的加粗状态重新开合；Deleted 片段是旧文字，不在新版
+/// 取它带转义的原文切片（[`inline_char_spans`]），加粗与强调不照搬原文里的
+/// `**` / `*`，而是按每个字的样式状态重新开合；Deleted 片段是旧文字，不在新版
 /// 原文里，按纯文本转义后包哨兵，不推进坐标。
 ///
 /// 哨兵只在「加粗已闭合」时开合，所以 `**` 永远不会跨过哨兵——导出器先按
@@ -587,8 +587,9 @@ fn project(fragments: &[Fragment], raw: &str, splits: &[usize]) -> Vec<String> {
             }
             writer.set_kind(fragment.kind);
             match spans.get(pos) {
-                Some((source, visible, bold)) if *visible == ch => {
-                    writer.set_bold(*bold);
+                Some((source, visible, bold, kai)) if *visible == ch => {
+                    // 加粗优先于强调：两样同时存在时只保留加粗，避免导出侧按加粗排版。
+                    writer.set_style(*bold, *kai && !*bold);
                     writer.out.push_str(&raw[source.clone()]);
                 }
                 // 对不上号（不该发生）：退回纯文本，宁可丢样式也不丢字。
@@ -601,19 +602,33 @@ fn project(fragments: &[Fragment], raw: &str, splits: &[usize]) -> Vec<String> {
     parts
 }
 
-/// 逐字写出带哨兵、带加粗的 Markdown；维护当前哨兵类型与加粗开合。
+/// 逐字写出带哨兵、带加粗与强调的 Markdown；维护当前哨兵类型与行内样式开合。
 #[derive(Default)]
 struct MarkWriter {
     out: String,
     kind: Option<RedlineKind>,
     bold: bool,
+    kai: bool,
 }
 
 impl MarkWriter {
-    fn set_bold(&mut self, bold: bool) {
-        if self.bold != bold {
+    fn set_style(&mut self, bold: bool, kai: bool) {
+        if self.bold == bold && self.kai == kai {
+            return;
+        }
+        if self.kai {
+            self.out.push('*');
+        }
+        if self.bold {
             self.out.push_str("**");
-            self.bold = bold;
+        }
+        self.bold = bold;
+        self.kai = kai;
+        if bold {
+            self.out.push_str("**");
+        }
+        if kai {
+            self.out.push('*');
         }
     }
 
@@ -622,7 +637,7 @@ impl MarkWriter {
         if current == kind {
             return;
         }
-        self.set_bold(false);
+        self.set_style(false, false);
         self.close_mark();
         match kind {
             RedlineKind::Same => {}
@@ -645,7 +660,7 @@ impl MarkWriter {
     /// 公式（`$…$` / `$$…$$`）原样写：公式源码不是 Markdown，转义了下标 `_`、
     /// 命令 `\` 就变成字面字符，纸上印出「w_i」。
     fn push_plain(&mut self, text: &str) {
-        self.set_bold(false);
+        self.set_style(false, false);
         let mut rest = text;
         while !rest.is_empty() {
             let (plain, formula) = match super::tokenize::find_formula(rest) {
@@ -664,7 +679,7 @@ impl MarkWriter {
     }
 
     fn finish(&mut self) -> String {
-        self.set_bold(false);
+        self.set_style(false, false);
         self.close_mark();
         std::mem::take(&mut self.out)
     }
@@ -734,6 +749,41 @@ mod tests {
         let text = "第一段。\n\n| 事项 | 时限 |\n| --- | --- |\n| 备案 | 8月 |\n\n第二段。";
         let marked = marked(text, text);
         assert_eq!(marked, text, "未改动的文档必须原样往返");
+    }
+
+    #[test]
+    fn emphasis_style_survives_marked_projection() {
+        let old = "甲*重点*乙**加粗**丙。";
+        let new = "甲*重点*乙**加粗**丁*强调*。";
+        let marked = marked(old, new);
+        let readable = readable(&marked);
+        assert!(
+            readable.contains("~丙~[丁*强调*]"),
+            "改动照常标注：{readable}"
+        );
+        let clean = strip_redline(&marked);
+        // 花脸稿保留旧字「丙」，删掉的文字仍在标注里，样式按新版字符投影。
+        assert_eq!(
+            clean, "甲*重点*乙**加粗**丙丁*强调*。",
+            "强调标记不能丢或错位：{marked}"
+        );
+        let segments = crate::export::inline_segments(&clean);
+        assert_eq!(
+            segments
+                .iter()
+                .filter(|segment| segment.kai)
+                .map(|segment| segment.text.as_str())
+                .collect::<Vec<_>>(),
+            ["重点", "强调"]
+        );
+        assert_eq!(
+            segments
+                .iter()
+                .filter(|segment| segment.bold)
+                .map(|segment| segment.text.as_str())
+                .collect::<Vec<_>>(),
+            ["加粗"]
+        );
     }
 
     #[test]

@@ -69,7 +69,7 @@ Ctrl+V（起草页 Markdown 编辑框有焦点、可编辑）
 | Word 列表段落（`mso-list:l0 level1 lfo1`，编号在 `mso-list:Ignore` 的 span 里） | 保留编号文字 | 交给 structure 判标题还是列表 |
 | `ul` / `ol` / `li` | `- ` / `1. ` | 公文只认两级，第二期按文种压平 |
 | `b` / `strong` / `font-weight≥600` | `**…**` | 整段加粗的短行由 `bold_unnumbered` 处理 |
-| `i` / `em` | 去掉标记留文字 | 公文和研究报告都不识别斜体（技能包 markdown-syntax 第 4 节） |
+| `i` / `em` | `*…*` | 公文和研究报告都排楷体、不排斜体；加粗斜体成 `***…***`（技能包 markdown-syntax 第 4 节） |
 | `del` / `s` / `strike` | 连文字一起丢 | Word 修订的删除、网页划掉的旧内容 |
 | `ins` | 留文字 | |
 | `blockquote`、Word「引用」样式 | 研究报告 `> `；其余文种拆成普通段落 | 公文不收引用块 |

@@ -89,10 +89,10 @@ pub(crate) use text::{
     REDLINE_ADD_CLOSE, REDLINE_ADD_OPEN, REDLINE_DEL_CLOSE, REDLINE_DEL_OPEN, RedlineKind,
     attachment_names, attachment_title_name, balance_line_marks, chinese_date_parts,
     inline_char_spans, inline_math_spans, inline_segments, inline_visible_char_index,
-    inline_visible_char_indices, is_redline_sentinel, legacy_attachment_label, mark_added,
-    mark_deleted, normalize_chinese_quotes, number_to_chinese, numbered_inline_segments,
-    plain_text, redline_chunks, redline_slice_lines, strip_redline, table_columns,
-    whole_chunk_kind,
+    inline_visible_char_indices, is_redline_sentinel, leading_emphasis_span,
+    legacy_attachment_label, mark_added, mark_deleted, normalize_chinese_quotes, number_to_chinese,
+    numbered_inline_segments, plain_text, redline_chunks, redline_slice_lines, strip_redline,
+    table_columns, whole_chunk_kind,
 };
 
 pub(crate) fn joint_main_index(input: &DraftInput) -> Option<usize> {
@@ -2894,36 +2894,43 @@ mod tests {
                 InlineSegment {
                     text: "正文".into(),
                     bold: false,
+                    kai: false,
                     parenthesized: false,
                 },
                 InlineSegment {
                     text: "（".into(),
                     bold: false,
+                    kai: false,
                     parenthesized: true,
                 },
                 InlineSegment {
                     text: "重点".into(),
                     bold: true,
+                    kai: false,
                     parenthesized: true,
                 },
                 InlineSegment {
                     text: "内容）".into(),
                     bold: false,
+                    kai: false,
                     parenthesized: true,
                 },
                 InlineSegment {
                     text: "和".into(),
                     bold: false,
+                    kai: false,
                     parenthesized: false,
                 },
                 InlineSegment {
                     text: "【加粗说明】".into(),
                     bold: true,
+                    kai: false,
                     parenthesized: true,
                 },
                 InlineSegment {
                     text: "。".into(),
                     bold: false,
+                    kai: false,
                     parenthesized: false,
                 },
             ]

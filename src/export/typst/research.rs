@@ -901,4 +901,75 @@ mod tests {
         assert_eq!(family_of("（一）政策脉络"), kai, "二级标题应为楷体");
         assert_eq!(family_of("正文段落"), fangsong, "正文应为仿宋");
     }
+
+    #[test]
+    fn emphasis_uses_kai_in_pdf_for_every_research_template() {
+        if crate::portable_runtime::find_font_dir().is_none() {
+            return;
+        }
+        let kai = typst_engine::bundled_family("GWKai.ttf").unwrap();
+        let terminal_face = typst_engine::bundled_family("FZHei.ttf").unwrap();
+        let markdown = concat!(
+            "<!-- [正文] -->\n\n",
+            "## 强调测试\n\n",
+            "正文*楷体强调*与_下划线强调_。\n\n",
+            "| 项 | 值 |\n| --- | --- |\n| 甲 | *表格强调* |\n\n",
+            "> 引文*引用强调*。\n",
+        );
+        for template in crate::models::ResearchTemplate::ALL {
+            let mut input = DraftInput {
+                kind: crate::models::TemplateKind::ResearchReport,
+                title_hint: "强调字体测试".into(),
+                ..Default::default()
+            };
+            input.research.template = template;
+            let dir = tempfile::tempdir().unwrap();
+            let bundle = ResearchSourceBundle::create(
+                &input,
+                markdown,
+                &NumberingConfig::default(),
+                crate::mermaid::Format::Pdf,
+                dir.path(),
+            )
+            .unwrap();
+            let (data, files, _) = bundle
+                .with_mdx(|| {
+                    document(
+                        &bundle.markdown,
+                        &input,
+                        &NumberingConfig::default(),
+                        markdown,
+                    )
+                })
+                .unwrap();
+            let set = typst_engine::font_set(&crate::models::FontConfig::default()).unwrap();
+            let items = typst_engine::text_fonts_for_test(
+                &TypstJob {
+                    data,
+                    base_dir: bundle.root(),
+                    allow_filesystem: false,
+                    template: Template::Research,
+                    files: bundle.files(files),
+                },
+                &set,
+            )
+            .unwrap();
+            for needle in ["楷体强调", "下划线强调", "表格强调", "引用强调"] {
+                let families: Vec<_> = items
+                    .iter()
+                    .filter(|item| item.text.contains(needle))
+                    .map(|item| item.family.as_str())
+                    .collect();
+                let expected = if template == crate::models::ResearchTemplate::Terminal {
+                    &terminal_face
+                } else {
+                    &kai
+                };
+                assert!(
+                    !families.is_empty() && families.iter().all(|family| *family == expected),
+                    "{template:?} 的“{needle}”应落到 {expected}，实际 {families:?}"
+                );
+            }
+        }
+    }
 }

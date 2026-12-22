@@ -9,7 +9,7 @@
 //! 一次改字或挪光标。缓存里存的是 `LayoutJob` 而不是排好的 `Galley`，理由见
 //! [`Cached`]。
 
-use crate::models::{EditorFontScheme, EditorFontSlot};
+use crate::models::{EditorFontFace, EditorFontScheme, EditorFontSlot};
 use crate::{export, theme};
 use eframe::egui::{
     self, Color32, FontId,
@@ -537,6 +537,7 @@ fn append_inline(
         }
         let (color, background, keep_marks) = match kind {
             Inline::Strong => (theme::md::strong(), theme::md::strong_bg(), false),
+            Inline::Emphasis => (theme::md::strong(), theme::md::strong_bg(), false),
             Inline::Code => (theme::md::code(), theme::md::comment_bg(), false),
             Inline::Todo => (theme::md::todo(), theme::md::todo_bg(), true),
             Inline::Quoted => (theme::md::quoted(), Color32::TRANSPARENT, true),
@@ -548,10 +549,13 @@ fn append_inline(
             Inline::Citation => (theme::md::quoted(), Color32::TRANSPARENT, true),
             Inline::Footnote => (theme::md::code(), Color32::TRANSPARENT, true),
         };
-        // 行内代码是源码里才有的东西，跟着标记走；加粗、待核实、引号内都是
-        // 成稿上的正文，继承所属元素的字面。
+        // 行内代码是源码里才有的东西，跟着标记走；楷体强调的内容换成楷体字面，其余
+        // 成稿上的正文继承所属元素的字面。
         let content_font = match kind {
             Inline::Code => mark_font.clone(),
+            Inline::Emphasis => {
+                FontId::new(font.size, theme::editor_face_family(EditorFontFace::Kaiti))
+            }
             _ => font.clone(),
         };
         let content = filled(content_font, color, background);
@@ -574,6 +578,8 @@ fn append_inline(
 #[derive(Clone, Copy)]
 enum Inline {
     Strong,
+    /// 单个 `*` / `_` 包裹的楷体强调。
+    Emphasis,
     Code,
     Todo,
     Quoted,
@@ -623,6 +629,14 @@ fn inline_span(rest: &str, research: bool) -> Option<Span> {
                 kind,
             });
         }
+    }
+    if let Some((open_len, content_end, span_end)) = export::leading_emphasis_span(rest) {
+        return Some(Span {
+            open_len,
+            content_end,
+            span_end,
+            kind: Inline::Emphasis,
+        });
     }
     if research {
         return research_span(rest);
@@ -1147,6 +1161,95 @@ mod tests {
         let colors = sections.iter().map(|(_, color)| *color).collect::<Vec<_>>();
         assert!(colors.contains(&theme::md::strong()));
         assert_eq!(sections[1], ("**".to_string(), theme::md::marker()));
+    }
+
+    #[test]
+    fn emphasis_marks_are_dimmed_and_content_uses_kai_highlight() {
+        let job = highlight(
+            "正文*重点*与_要点_。",
+            400.0,
+            14.0,
+            None,
+            &[],
+            &EditorFontScheme::default(),
+            false,
+        );
+        let piece = |needle: &str| {
+            job.sections
+                .iter()
+                .find(|section| {
+                    &job.text[section.byte_range.start.0..section.byte_range.end.0] == needle
+                })
+                .unwrap_or_else(|| panic!("缺少分段 {needle:?}"))
+        };
+        for marker in ["*", "_"] {
+            assert_eq!(piece(marker).format.color, theme::md::marker());
+        }
+        for content in ["重点", "要点"] {
+            let section = piece(content);
+            assert_eq!(
+                section.format.font_id.family,
+                theme::editor_face_family(EditorFontFace::Kaiti)
+            );
+            assert_eq!(section.format.font_id.size, 14.0);
+            assert_eq!(section.format.color, theme::md::strong());
+            assert_eq!(section.format.background, theme::md::strong_bg());
+        }
+        // 研究报告文类同样高亮并换楷体。
+        let report = highlight(
+            "报告*强调*与_要点_。",
+            400.0,
+            14.0,
+            None,
+            &[],
+            &EditorFontScheme::default(),
+            true,
+        );
+        for content in ["强调", "要点"] {
+            let section = report
+                .sections
+                .iter()
+                .find(|section| {
+                    &report.text[section.byte_range.start.0..section.byte_range.end.0] == content
+                })
+                .unwrap();
+            assert_eq!(
+                section.format.font_id.family,
+                theme::editor_face_family(EditorFontFace::Kaiti)
+            );
+        }
+    }
+
+    #[test]
+    fn editor_emphasis_rules_match_the_exporter() {
+        let job = highlight(
+            "字段 file_name 与 `*代码*` 以及 *未闭合 2 * 3 * 4。",
+            400.0,
+            14.0,
+            None,
+            &[],
+            &EditorFontScheme::default(),
+            false,
+        );
+        assert!(
+            job.sections.iter().all(|section| {
+                section.format.font_id.family != theme::editor_face_family(EditorFontFace::Kaiti)
+            }),
+            "不该把代码、snake_case 或未闭合标记排成楷体"
+        );
+        // 转义的字面标记同样不触发楷体。
+        let escaped = highlight(
+            r"\*字面\* 与 \_下划线\_",
+            400.0,
+            14.0,
+            None,
+            &[],
+            &EditorFontScheme::default(),
+            false,
+        );
+        assert!(escaped.sections.iter().all(|section| {
+            section.format.font_id.family != theme::editor_face_family(EditorFontFace::Kaiti)
+        }));
     }
 
     #[test]

@@ -255,6 +255,48 @@ pub(crate) fn toggle_bold(text: &str, range: &Range<usize>) -> (String, Range<us
     (out, range.start + 2..range.end + 2)
 }
 
+/// 给选区切换楷体强调（`*文字*` / `_文字_`）。与加粗一样，选中文字连标记一起选
+/// 或只选中间都能取消；不会把 `**` / `__` 加粗标记误认成单个强调标记。
+/// 空选区插入一对 `*`，光标落在中间。
+pub(crate) fn toggle_emphasis(text: &str, range: &Range<usize>) -> (String, Range<usize>) {
+    let selected = &text[range.clone()];
+    let mut out = text.to_string();
+    for marker in [b'*', b'_'] {
+        let bytes = selected.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == marker
+            && bytes[bytes.len() - 1] == marker
+            && !bytes.starts_with(&[marker, marker])
+            && !bytes.ends_with(&[marker, marker])
+        {
+            let inner = selected[1..selected.len() - 1].to_string();
+            if !inner.is_empty() {
+                out.replace_range(range.clone(), &inner);
+                let end = range.start + inner.len();
+                return (out, range.start..end);
+            }
+        }
+    }
+    if !range.is_empty() {
+        let bytes = text.as_bytes();
+        for marker in [b'*', b'_'] {
+            if range.start >= 1
+                && range.end < bytes.len()
+                && bytes[range.start - 1] == marker
+                && bytes[range.end] == marker
+                && !(range.start >= 2 && bytes[range.start - 2] == marker)
+                && !(range.end + 1 < bytes.len() && bytes[range.end + 1] == marker)
+            {
+                out.replace_range(range.end..range.end + 1, "");
+                out.replace_range(range.start - 1..range.start, "");
+                return (out, range.start - 1..range.end - 1);
+            }
+        }
+    }
+    out.replace_range(range.clone(), &format!("*{selected}*"));
+    (out, range.start + 1..range.end + 1)
+}
+
 /// 连续空行压成一行，行尾空格去掉，文末只留一个换行。
 pub(crate) fn tidy_blank_lines(text: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
@@ -971,6 +1013,30 @@ impl DraftPage<'_> {
             "已取消加粗。".into()
         } else {
             "已加粗。".into()
+        };
+    }
+
+    /// 给选中的文字加楷体强调（Markdown 斜体写法 `*…*`）；再次点击取消。
+    /// 排版上排楷体、不排斜体，与主快捷键+I 一致。
+    pub(crate) fn toggle_emphasis(&mut self, ctx: &egui::Context) {
+        if self.doc.read_only() {
+            return;
+        }
+        let text = self.doc.generated_markdown.clone();
+        let Some(range) = editor_selection(ctx, &text) else {
+            *self.status = "先在审校稿里选中要设为楷体强调的文字。".into();
+            return;
+        };
+        let (updated, selection) = toggle_emphasis(&text, &range);
+        let removed = updated.len() < text.len();
+        self.doc.generated_markdown = updated;
+        self.doc.pending_source_selection = Some(selection);
+        *self.status = if range.is_empty() {
+            "已插入一对楷体强调标记。".into()
+        } else if removed {
+            "已取消楷体强调。".into()
+        } else {
+            "已设为楷体强调：导出时排楷体，不排斜体。".into()
         };
     }
 }

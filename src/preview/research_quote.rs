@@ -525,6 +525,7 @@ fn flow_style(
             style.size,
         ),
         paren: None,
+        kai: Some(metrics.font(theme::FONT_KAITI, style.size)),
         math_pt: style.size,
         line: style.line,
         left: style.inset,
@@ -563,6 +564,7 @@ fn append_text(
         },
         style.size,
     );
+    let kai = metrics.font(theme::FONT_KAITI, style.size);
     let mut bold_ranges = Vec::new();
     let mut previous = export::RedlineKind::Same;
     for chunk in export::redline_chunks(text) {
@@ -570,6 +572,8 @@ fn append_text(
         for segment in export::inline_segments(&chunk.text) {
             let font = if segment.bold {
                 bold.clone()
+            } else if segment.kai {
+                kai.clone()
             } else {
                 normal.clone()
             };

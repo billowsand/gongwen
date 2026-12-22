@@ -295,9 +295,12 @@ fn rewrite_list_marker(trimmed: &str) -> Option<(String, &str)> {
     {
         return Some(("- ".to_string(), rest.trim_start()));
     }
-    // `*内容` → `* 内容`；`**加粗**` 不是列表，不动。
+    // `*内容` → `* 内容`；`**加粗**` 与 `*强调*` 不是列表，不动。
     if let Some(rest) = trimmed.strip_prefix('*')
         && !rest.starts_with('*')
+        && !crate::export::inline_segments(trimmed)
+            .iter()
+            .any(|segment| segment.kai)
     {
         return Some(("* ".to_string(), rest.trim_start()));
     }
@@ -583,6 +586,8 @@ mod tests {
     #[test]
     fn 列表改写不动加粗与小数() {
         assert_eq!(normalize_lists("**重点**\n"), "**重点**\n");
+        assert_eq!(normalize_lists("*强调*\n"), "*强调*\n");
+        assert_eq!(normalize_lists("_强调_\n"), "_强调_\n");
         assert_eq!(normalize_lists("1.5万元\n"), "1.5万元\n");
         assert_eq!(
             normalize_lists("正文里有个 | 符号\n"),

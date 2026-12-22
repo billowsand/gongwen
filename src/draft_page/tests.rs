@@ -664,6 +664,38 @@ fn toggle_bold_wraps_and_unwraps() {
     assert_eq!(toggle_bold(&bolded, &whole).0, "这是重点内容");
 }
 
+/// 楷体强调也是开关：支持 `*` 与 `_`，不误伤 `**` 加粗标记。
+#[test]
+fn toggle_emphasis_wraps_and_unwraps() {
+    let text = "这是重点内容";
+    let range = text.find("重点").expect("命中")..text.find("内容").expect("命中");
+    let (wrapped, selection) = toggle_emphasis(text, &range);
+    assert_eq!(wrapped, "这是*重点*内容");
+    assert_eq!(&wrapped[selection.clone()], "重点");
+
+    let (plain, restored) = toggle_emphasis(&wrapped, &selection);
+    assert_eq!(plain, text);
+    assert_eq!(&plain[restored], "重点");
+
+    let whole = wrapped.find('*').expect("命中")..wrapped.rfind('*').expect("命中") + 1;
+    assert_eq!(toggle_emphasis(&wrapped, &whole).0, text);
+
+    // 下划线写法（中文相邻也能用）同样能取消。
+    let underscored = "前_重点_后";
+    let inner = 1 + "前".len()..underscored.len() - 1 - "后".len();
+    assert_eq!(toggle_emphasis(underscored, &inner).0, "前重点后");
+
+    // 已有加粗不能被当成单个星号取消，再点强调应包成三重标记。
+    let bold = "**重点**";
+    let inner = 2.."**重点".len();
+    assert_eq!(toggle_emphasis(bold, &inner).0, "***重点***");
+
+    // 空选区插入一对标记，光标落在中间。
+    let (inserted, caret) = toggle_emphasis("abc", &(1..1));
+    assert_eq!(inserted, "a**bc");
+    assert_eq!(caret, 2..2);
+}
+
 /// 清理空行：连续空行压成一行，行尾空格去掉，文末只留一个换行。
 #[test]
 fn tidy_blank_lines_collapses_runs() {

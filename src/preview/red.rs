@@ -131,6 +131,7 @@ pub(crate) enum RedTextStyle {
 struct RedFlowSegment {
     text: String,
     bold: bool,
+    kai: bool,
     parenthesized: bool,
     style: RedTextStyle,
     /// 花脸稿标记：跨页切开时跟着字走，续页上的删除线与框不会丢。
@@ -150,6 +151,7 @@ fn red_flow_segments(
         .map(|piece| RedFlowSegment {
             text: piece.segment.text,
             bold: piece.segment.bold,
+            kai: piece.segment.kai,
             parenthesized: piece.segment.parenthesized,
             style,
             mark: piece.kind,
@@ -164,6 +166,7 @@ fn red_plain_segments(text: &str, style: RedTextStyle) -> Vec<RedFlowSegment> {
         .map(|chunk| RedFlowSegment {
             text: chunk.text,
             bold: false,
+            kai: false,
             parenthesized: false,
             style,
             mark: chunk.kind,
@@ -279,6 +282,9 @@ fn red_inline_job(
             RedTextStyle::Heading(level) => metrics.font(heading_family(level), BODY_PT),
             RedTextStyle::Body | RedTextStyle::List if segment.parenthesized => {
                 metrics.font(theme::FONT_KAITI, PAREN_PT)
+            }
+            RedTextStyle::Body | RedTextStyle::List if segment.kai && !segment.bold => {
+                metrics.font(theme::FONT_KAITI, BODY_PT)
             }
             RedTextStyle::Body | RedTextStyle::List if segment.bold && metrics.dedicated_bold => {
                 metrics.font(theme::FONT_BOLD, BODY_PT)
@@ -903,6 +909,7 @@ pub(crate) fn red_build_print_layout(
                             RedFlowSegment {
                                 text: indent(INDENT_CHARS),
                                 bold: false,
+                                kai: false,
                                 parenthesized: false,
                                 style: RedTextStyle::Heading(*level),
                                 mark: RedlineKind::Same,
@@ -1007,6 +1014,7 @@ pub(crate) fn red_build_print_layout(
                     vec![RedFlowSegment {
                         text: format!("〔图片：{}〕", export::plain_text(alt)),
                         bold: false,
+                        kai: false,
                         parenthesized: false,
                         style: RedTextStyle::Body,
                         mark: RedlineKind::Same,
@@ -1040,6 +1048,7 @@ pub(crate) fn red_build_print_layout(
                     vec![RedFlowSegment {
                         text: format!("〔图表：{caption}〕"),
                         bold: false,
+                        kai: false,
                         parenthesized: false,
                         style: RedTextStyle::Body,
                         mark: RedlineKind::Same,
@@ -1086,6 +1095,7 @@ pub(crate) fn red_build_print_layout(
                 vec![RedFlowSegment {
                     text: label,
                     bold: false,
+                    kai: false,
                     parenthesized: false,
                     style: RedTextStyle::Body,
                     mark: RedlineKind::Same,

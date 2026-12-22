@@ -188,6 +188,8 @@ pub(crate) fn parenthesized_ranges(text: &str) -> Vec<(usize, usize)> {
 pub(crate) struct InlineSegment {
     pub(crate) text: String,
     pub(crate) bold: bool,
+    /// `*…*` 或 `_…_` 强调：公文排版排楷体，不排斜体，字号随正文。
+    pub(crate) kai: bool,
     pub(crate) parenthesized: bool,
 }
 
@@ -388,6 +390,15 @@ struct InlineAtom {
     source: std::ops::Range<usize>,
     ch: char,
     bold: bool,
+    kai: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InlineMarker {
+    BoldStar,
+    BoldUnderscore,
+    KaiStar,
+    KaiUnderscore,
 }
 
 fn escaped_at(text: &str, index: usize) -> bool {
@@ -400,37 +411,143 @@ fn escaped_at(text: &str, index: usize) -> bool {
         == 1
 }
 
-fn paired_bold_markers(text: &str) -> std::collections::HashMap<usize, &'static str> {
+/// 单字符强调标记的候选位置：避开已配对的 `**` / `__`，只取成组标记里剩下的那一个
+/// （如 `***文字***` 两侧各剩一个）。整段转义或不成组的 `**` 不拆成单个标记。
+fn single_marker_candidates(
+    text: &str,
+    marker: char,
+    consumed: &std::collections::HashSet<usize>,
+) -> Vec<usize> {
+    let mut candidates = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        if ch != marker {
+            continue;
+        }
+        let mut run = vec![start];
+        while let Some(&(next, following)) = chars.peek() {
+            if following != marker {
+                break;
+            }
+            run.push(next);
+            chars.next();
+        }
+        if escaped_at(text, start) {
+            continue;
+        }
+        if run.len() == 1 {
+            candidates.push(start);
+        } else if run.len() % 2 == 1 {
+            let last = *run.last().expect("run is non-empty");
+            let paired_at_run_side = run[..run.len() - 1]
+                .iter()
+                .all(|position| consumed.contains(position));
+            if paired_at_run_side && !consumed.contains(&last) {
+                candidates.push(last);
+            }
+        }
+    }
+    candidates
+}
+
+/// 单个 `*` / `_` 能否作为开标记或闭标记。要求内侧紧邻非空白；`_` 另外不夹在
+/// ASCII 字母数字之间，免得把 `snake_case` 当成强调。
+fn single_marker_flanks(text: &str, index: usize, marker: char) -> (bool, bool) {
+    let previous = text[..index].chars().next_back();
+    let next = text[index + marker.len_utf8()..].chars().next();
+    let whitespace_before = previous.is_none_or(char::is_whitespace);
+    let whitespace_after = next.is_none_or(char::is_whitespace);
+    if marker == '_'
+        && previous.is_some_and(|ch| ch.is_ascii_alphanumeric())
+        && next.is_some_and(|ch| ch.is_ascii_alphanumeric())
+    {
+        return (false, false);
+    }
+    (!whitespace_after, !whitespace_before)
+}
+
+fn marker_protected(protected: &[std::ops::Range<usize>], index: usize) -> bool {
+    protected
+        .iter()
+        .any(|range| range.start <= index && index < range.end)
+}
+
+fn paired_markers(
+    text: &str,
+    protected: &[std::ops::Range<usize>],
+) -> std::collections::HashMap<usize, InlineMarker> {
     let mut paired = std::collections::HashMap::new();
-    for marker in ["**", "__"] {
+    let mut consumed = std::collections::HashSet::new();
+    for (marker, kind) in [
+        ("**", InlineMarker::BoldStar),
+        ("__", InlineMarker::BoldUnderscore),
+    ] {
         let positions = text
             .match_indices(marker)
             .map(|(index, _)| index)
-            .filter(|index| !escaped_at(text, *index))
+            .filter(|index| !escaped_at(text, *index) && !marker_protected(protected, *index))
             .collect::<Vec<_>>();
         for pair in positions.as_chunks::<2>().0 {
-            paired.insert(pair[0], marker);
-            paired.insert(pair[1], marker);
+            for index in pair {
+                paired.insert(*index, kind);
+                for offset in 0..marker.len() {
+                    consumed.insert(index + offset);
+                }
+            }
+        }
+    }
+    for (marker, kind) in [
+        ('*', InlineMarker::KaiStar),
+        ('_', InlineMarker::KaiUnderscore),
+    ] {
+        let mut open = None;
+        for index in single_marker_candidates(text, marker, &consumed) {
+            if marker_protected(protected, index) {
+                continue;
+            }
+            let (can_open, can_close) = single_marker_flanks(text, index, marker);
+            match open {
+                None if can_open => open = Some(index),
+                Some(start) if can_close => {
+                    paired.insert(start, kind);
+                    paired.insert(index, kind);
+                    open = None;
+                }
+                _ => {}
+            }
         }
     }
     paired
 }
 
+fn inline_protected_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = crate::punctuation::protected_ranges(text);
+    ranges.extend(inline_math_spans(text));
+    ranges
+}
+
 /// 把行内 Markdown 转成逐个可见字符；每个字符同时保留输入中的来源字节范围。
 fn inline_atoms(text: &str) -> Vec<InlineAtom> {
-    let paired_markers = paired_bold_markers(text);
+    let protected_ranges = inline_protected_ranges(text);
+    let paired_markers = paired_markers(text, &protected_ranges);
     let mut atoms = Vec::new();
     let mut star_bold = false;
     let mut underscore_bold = false;
+    let mut star_kai = false;
+    let mut underscore_kai = false;
     let mut index = 0usize;
     while index < text.len() {
         if let Some(marker) = paired_markers.get(&index) {
-            if *marker == "**" {
-                star_bold = !star_bold;
-            } else {
-                underscore_bold = !underscore_bold;
+            match marker {
+                InlineMarker::BoldStar => star_bold = !star_bold,
+                InlineMarker::BoldUnderscore => underscore_bold = !underscore_bold,
+                InlineMarker::KaiStar => star_kai = !star_kai,
+                InlineMarker::KaiUnderscore => underscore_kai = !underscore_kai,
             }
-            index += marker.len();
+            index += match marker {
+                InlineMarker::BoldStar | InlineMarker::BoldUnderscore => 2,
+                InlineMarker::KaiStar | InlineMarker::KaiUnderscore => 1,
+            };
             continue;
         }
 
@@ -454,6 +571,7 @@ fn inline_atoms(text: &str) -> Vec<InlineAtom> {
                 source: index..end,
                 ch: next,
                 bold: star_bold || underscore_bold,
+                kai: star_kai || underscore_kai,
             });
             index = end;
             continue;
@@ -464,23 +582,17 @@ fn inline_atoms(text: &str) -> Vec<InlineAtom> {
             source: index..end,
             ch,
             bold: star_bold || underscore_bold,
+            kai: star_kai || underscore_kai,
         });
         index = end;
     }
 
     // 引号与中文语境半角标点都是「一进一出」，处理后仍可沿用每个 atom 的来源
     // 范围。代码、公式、公文引用里的字符保持原样。
-    let protected = {
-        let ranges = crate::punctuation::protected_ranges(text);
-        atoms
-            .iter()
-            .map(|atom| {
-                ranges
-                    .iter()
-                    .any(|range| range.contains(&atom.source.start))
-            })
-            .collect::<Vec<_>>()
-    };
+    let protected = atoms
+        .iter()
+        .map(|atom| marker_protected(&protected_ranges, atom.source.start))
+        .collect::<Vec<_>>();
     let original = atoms.iter().map(|atom| atom.ch).collect::<Vec<_>>();
     let visible = original.iter().collect::<String>();
     let quoted = normalize_chinese_quotes(&visible)
@@ -511,6 +623,7 @@ pub(crate) fn inline_segments(text: &str) -> Vec<InlineSegment> {
             .any(|(start, end)| *start <= visible_byte && visible_byte < *end);
         if let Some(last) = segments.last_mut()
             && last.bold == atom.bold
+            && last.kai == atom.kai
             && last.parenthesized == parenthesized
         {
             last.text.push(atom.ch);
@@ -518,6 +631,7 @@ pub(crate) fn inline_segments(text: &str) -> Vec<InlineSegment> {
             segments.push(InlineSegment {
                 text: atom.ch.to_string(),
                 bold: atom.bold,
+                kai: atom.kai,
                 parenthesized,
             });
         }
@@ -552,6 +666,7 @@ pub(crate) fn numbered_inline_segments(
                 if let Some(last) = out.last_mut()
                     && last.kind == chunk.kind
                     && last.segment.bold == segment.bold
+                    && last.segment.kai == segment.kai
                     && last.segment.parenthesized == (segment.parenthesized && !number)
                 {
                     last.segment.text.push(ch);
@@ -561,6 +676,7 @@ pub(crate) fn numbered_inline_segments(
                     segment: InlineSegment {
                         text: ch.to_string(),
                         bold: segment.bold,
+                        kai: segment.kai,
                         parenthesized: segment.parenthesized && !number,
                     },
                     kind: chunk.kind,
@@ -571,14 +687,44 @@ pub(crate) fn numbered_inline_segments(
     out
 }
 
-/// 行内 Markdown 的逐个可见字符：来源字节范围、显示字符与是否加粗。
+/// 源码高亮用：`rest` 开头是一对合法的单字符强调标记时，返回
+/// `(起始标记长度, 内容结束字节, 整段结束字节)`。判定与导出解析器同一套：
+/// 避开已配对的 `**` / `__`、代码与 URL，遵守转义、空白与 `snake_case` 规则。
+pub(crate) fn leading_emphasis_span(text: &str) -> Option<(usize, usize, usize)> {
+    let marker = text.chars().next()?;
+    if !matches!(marker, '*' | '_') {
+        return None;
+    }
+    let next = text[1..].chars().next();
+    if next == Some(marker) {
+        return None;
+    }
+    let protected = inline_protected_ranges(text);
+    let paired = paired_markers(text, &protected);
+    let kind = match paired.get(&0) {
+        Some(InlineMarker::KaiStar) => InlineMarker::KaiStar,
+        Some(InlineMarker::KaiUnderscore) => InlineMarker::KaiUnderscore,
+        _ => return None,
+    };
+    let close = paired
+        .iter()
+        .filter(|(position, paired_kind)| **position > 0 && **paired_kind == kind)
+        .map(|(position, _)| *position)
+        .min()?;
+    if close <= 1 {
+        return None;
+    }
+    Some((1, close, close + 1))
+}
+
+/// 行内 Markdown 的逐个可见字符：来源字节范围、显示字符、是否加粗与是否强调。
 ///
 /// 与 [`plain_text`] 一一对应（第 i 项就是纯文本的第 i 个字符）。花脸稿把
-/// 纯文本上算出的标注投影回原文时用它取带转义的原文切片与加粗状态。
-pub(crate) fn inline_char_spans(text: &str) -> Vec<(std::ops::Range<usize>, char, bool)> {
+/// 纯文本上算出的标注投影回原文时用它取带转义的原文切片与行内样式状态。
+pub(crate) fn inline_char_spans(text: &str) -> Vec<(std::ops::Range<usize>, char, bool, bool)> {
     inline_atoms(text)
         .into_iter()
-        .map(|atom| (atom.source, atom.ch, atom.bold))
+        .map(|atom| (atom.source, atom.ch, atom.bold, atom.kai))
         .collect()
 }
 
@@ -706,14 +852,96 @@ mod source_mapping_tests {
                 InlineSegment {
                     text: "**不加粗**，".into(),
                     bold: false,
+                    kai: false,
                     parenthesized: false,
                 },
                 InlineSegment {
                     text: "加粗".into(),
                     bold: true,
+                    kai: false,
                     parenthesized: false,
                 },
             ]
+        );
+    }
+
+    fn style_of(text: &str) -> Vec<(String, bool, bool)> {
+        inline_segments(text)
+            .into_iter()
+            .map(|segment| (segment.text, segment.bold, segment.kai))
+            .collect()
+    }
+
+    #[test]
+    fn single_star_and_underscore_are_kai_emphasis() {
+        assert_eq!(
+            style_of("正文*重点*和_要点_。"),
+            [
+                ("正文".to_string(), false, false),
+                ("重点".to_string(), false, true),
+                ("和".to_string(), false, false),
+                ("要点".to_string(), false, true),
+                ("。".to_string(), false, false),
+            ]
+        );
+        assert_eq!(plain_text("这是*重点*内容"), "这是重点内容");
+        assert_eq!(
+            inline_visible_char_index("这是*重点*", "这是*重点*".len()),
+            4
+        );
+    }
+
+    #[test]
+    fn emphasis_supports_escapes_chinese_neighbours_and_rejects_plain_symbols() {
+        // 转义与未成对标记原样印出。
+        assert_eq!(plain_text(r"\*强调\*与\_下划线\_"), "*强调*与_下划线_");
+        assert_eq!(plain_text("*未闭合，2 * 3 * 4"), "*未闭合，2 * 3 * 4");
+        // 中文紧挨着下划线照常识别，夹在 ASCII 字母数字之间的 snake_case 不识别。
+        assert_eq!(
+            style_of("名称_重点_内容")[1],
+            ("重点".to_string(), false, true)
+        );
+        assert_eq!(
+            plain_text("变量 file_name_here 与 snake_case"),
+            "变量 file_name_here 与 snake_case"
+        );
+        // 标记内侧有空白不当强调。
+        assert_eq!(plain_text("甲 * 乙 * 丙"), "甲 * 乙 * 丙");
+    }
+
+    #[test]
+    fn emphasis_nests_with_bold_and_triple_markers() {
+        assert_eq!(
+            style_of("**加粗 *强调* 结束**"),
+            [
+                ("加粗 ".to_string(), true, false),
+                ("强调".to_string(), true, true),
+                (" 结束".to_string(), true, false),
+            ]
+        );
+        assert_eq!(style_of("***双重***"), [("双重".to_string(), true, true)]);
+    }
+
+    #[test]
+    fn code_urls_and_formulas_keep_emphasis_markers_literal() {
+        for text in ["`*代码*`", "https://example.com/_a_", "$*公式*$", "$a_b_c$"] {
+            let segments = inline_segments(text);
+            assert!(
+                segments.iter().all(|segment| !segment.kai),
+                "{text} 不应产生楷体强调：{segments:?}"
+            );
+        }
+        assert_eq!(plain_text("`*代码*`"), "*代码*");
+        assert_eq!(plain_text("$*公式*$"), "$*公式*$");
+        // 代码外仍是正常强调。
+        let segments = inline_segments("`*代码*` 与 *强调*");
+        assert_eq!(
+            segments
+                .iter()
+                .filter(|segment| segment.kai)
+                .map(|segment| segment.text.as_str())
+                .collect::<Vec<_>>(),
+            ["强调"]
         );
     }
 }

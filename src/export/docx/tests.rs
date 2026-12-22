@@ -1940,6 +1940,64 @@ fn parenthesized_body_uses_kaiti_and_smaller_size() {
 }
 
 #[test]
+fn single_markers_use_kaiti_body_size_without_italic() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("emphasis.docx");
+    let mut input = DraftInput::default();
+    input.kind = TemplateKind::OfficialLetter;
+    input.profile.issuing_unit = "某单位".into();
+    input.profile.recipient = "某部门".into();
+    write_docx_ok(&path, &input, "# 测试函\n\n正文*重点*与_要点_。").unwrap();
+    let xml = zip_text(&path, "word/document.xml");
+    let paragraph = paragraph_containing(&xml, "正文");
+    assert!(
+        paragraph.contains("w:eastAsia=\"楷体_GB2312\""),
+        "{paragraph}"
+    );
+    assert!(
+        paragraph.contains(&format!(r#"w:val="{BODY_SIZE}""#)),
+        "{paragraph}"
+    );
+    assert!(
+        !paragraph.contains("<w:i ")
+            && !paragraph.contains("<w:i/>")
+            && !paragraph.contains("<w:i>"),
+        "强调不排斜体：{paragraph}"
+    );
+    assert!(!paragraph.contains('*'), "标记应被剥掉：{paragraph}");
+    assert!(
+        paragraph.contains("重点") && paragraph.contains("要点"),
+        "{paragraph}"
+    );
+}
+
+#[test]
+fn emphasis_in_plain_document_list_and_table_uses_kaiti() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("emphasis-table.docx");
+    let mut input = DraftInput::default();
+    input.kind = TemplateKind::PlainDocument;
+    write_docx_ok(
+        &path,
+        &input,
+        "# 测试函\n\n- 列表*强调*\n\n| 项 | 值 |\n| --- | --- |\n| 甲 | 表格*强调* |",
+    )
+    .unwrap();
+    let xml = zip_text(&path, "word/document.xml");
+    let list = paragraph_containing(&xml, "列表");
+    assert!(list.contains("强调"), "{list}");
+    assert!(list.contains("w:eastAsia=\"楷体_GB2312\""), "{list}");
+    assert!(!list.contains('*'), "列表里的标记应被剥掉：{list}");
+    let cell = table_cell_containing(&xml, "表格");
+    assert!(cell.contains("强调"), "{cell}");
+    assert!(
+        cell.contains("w:eastAsia=\"楷体_GB2312\""),
+        "表格格内也应排楷体：{cell}"
+    );
+    assert!(!cell.contains('*'), "表格里的标记应被剥掉：{cell}");
+}
+
+#[test]
 fn special_handling_marks_after_security_level_in_black_font() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("special.docx");

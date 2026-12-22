@@ -1521,6 +1521,46 @@ fn latin_and_digits_follow_the_font_recipe() {
     );
 }
 
+/// 楷体强调（Markdown 斜体写法）在 PDF 里实际落到合成楷体 GW Kai，而不是只改数据标记。
+#[test]
+fn emphasis_uses_the_kai_font_in_pdf() {
+    if crate::portable_runtime::find_font_dir().is_none() {
+        return;
+    }
+    let input = base_input(TemplateKind::OfficialLetter);
+    let markdown = "# 关于强调测试的函\n\n<!-- [正文] -->\n\n## 一、总体要求\n\n                    正文*强调甲乙*与_要点丙丁_，括号（括号戊己）。\n";
+    let (items, set) = text_fonts(&input, markdown, &NumberingConfig::default());
+    let kai = set.families.heading2.clone();
+    let fangsong = set.families.body.clone();
+    assert_eq!(kai, "GW Kai");
+    for needle in ["强调甲乙", "要点丙丁", "括号戊己"] {
+        let families: Vec<_> = items
+            .iter()
+            .filter(|item| item.text.contains(needle))
+            .map(|item| item.family.as_str())
+            .collect();
+        assert!(
+            !families.is_empty() && families.iter().all(|family| *family == kai),
+            "“{needle}”应落到 {kai}：{families:?}"
+        );
+    }
+    let body: Vec<_> = items
+        .iter()
+        .filter(|item| item.text.contains("正文"))
+        .map(|item| item.family.as_str())
+        .collect();
+    assert!(
+        !body.is_empty() && body.iter().all(|family| *family == fangsong),
+        "正文应仍是仿宋：{body:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .all(|item| !item.text.contains('*') && !item.text.contains('_')),
+        "强调标记不能进入 PDF：{items:?}"
+    );
+}
+
 /// 公函版记贴末页版心底：附件正文或表格恰好排满一页、版记被挤到下一页时，
 /// 也要贴在新页底端，不能落在页顶。逐行加长，跨过换页的临界点。
 #[test]

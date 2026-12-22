@@ -1,6 +1,6 @@
 //! 行内格式拆分：把一行原文切成 Inline 序列（Text / Bold / Italic / Code / Link / Footnote）。
 //!
-//! 识别 markdown 的 `**加粗**`、`*斜体*`、`` `代码` ``、`[文本](链接)`、`![替代文本](图片路径)`
+//! 识别 markdown 的 `**加粗**`、`*强调*`、`_强调_`、`` `代码` ``、`[文本](链接)`、`![替代文本](图片路径)`
 //! 以及行内脚注 `[^id]:(注释内容)`（冒号、括号兼容全角）和行内公式 `$...$`；
 //! 其他符号原样进入 Text。`$$` 开头的独立公式由块级解析处理，行内不匹配。
 //! 扩展标记：图片后紧跟 `{#id}` 作为交叉引用锚点；`{@id}` 为交叉引用（tex → \ref{id}）。
@@ -35,7 +35,7 @@ fn inline_matcher() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"`[^`]+`|!?\[[^\]]*\]\([^)]+\)|\*\*[^*]+\*\*|\*[^*]+\*|\{@[A-Za-z][\w:.-]*\}|\[(?:@[^\s@;,\[\]{}\\]+)(?:\s*;\s*@[^\s@;,\[\]{}\\]+)*\]|\$(?:\\\$|[^$\n])+\$|@[A-Za-z_][A-Za-z0-9_]*(?:[:./-][A-Za-z0-9_]+)*",
+            r"`[^`]+`|!?\[[^\]]*\]\([^)]+\)|\*\*\*[^*]+\*\*\*|___[^_]+___|\*\*(?:[^*]|\*[^*])*\*\*|__(?:[^_]|_[^_])*__|\*(?:\*\*[^*]+\*\*|[^*])+\*|_(?:__[^_]+__|[^_])+_|\{@[A-Za-z][\w:.-]*\}|\[(?:@[^\s@;,\[\]{}\\]+)(?:\s*;\s*@[^\s@;,\[\]{}\\]+)*\]|\$(?:\\\$|[^$\n])+\$|@[A-Za-z_][A-Za-z0-9_]*(?:[:./-][A-Za-z0-9_]+)*",
         )
         .expect("invalid inline regex")
     })
@@ -139,11 +139,20 @@ fn parse_inline(text: &str) -> Vec<Inline> {
             // 行内代码：内容原样。
             b'`' => out.push(Inline::Code(part[1..part.len() - 1].to_string())),
             // 强调：内部递归解析，允许再嵌代码 / 链接 / 交叉引用 / 引用。
-            b'*' => {
-                if part.starts_with("**") {
+            // 三重标记按公文规则以加粗优先（不再叠排楷体强调）。
+            b'*' | b'_' => {
+                let marker = part.as_bytes()[0];
+                let triple = part.as_bytes().get(1) == Some(&marker)
+                    && part.as_bytes().get(2) == Some(&marker);
+                let double = part.as_bytes().get(1) == Some(&marker);
+                if triple && part.len() >= 6 {
+                    out.push(Inline::Bold(parse(&part[3..part.len() - 3])));
+                } else if double && part.len() >= 4 {
                     out.push(Inline::Bold(parse(&part[2..part.len() - 2])));
-                } else {
+                } else if part.len() >= 2 {
                     out.push(Inline::Italic(parse(&part[1..part.len() - 1])));
+                } else {
+                    push_text(&mut out, part);
                 }
             }
             // 交叉引用 `{@id}`：剥掉 `{@` 与 `}`。
@@ -219,9 +228,53 @@ fn delimiters_are_live(text: &str, start: usize, end: usize) -> bool {
     if part.starts_with('@') {
         return text_citation_is_live(text, start);
     }
-    let closer = match part.as_bytes()[0] {
-        b'*' if part.starts_with("**") => 2,
-        b'*' | b'$' => 1,
+    let first = part.as_bytes()[0];
+    if matches!(first, b'*' | b'_') {
+        let marker = first;
+        let triple =
+            part.as_bytes().get(1) == Some(&marker) && part.as_bytes().get(2) == Some(&marker);
+        let double = part.as_bytes().get(1) == Some(&marker);
+        let width = if triple {
+            3
+        } else if double {
+            2
+        } else {
+            1
+        };
+        if part.len() < width * 2 {
+            return false;
+        }
+        if escaped_at(text, end - width) {
+            return false;
+        }
+        // 单个 * / _ 与公文解析器同规则：内容非空，内侧不紧挨空白；_ 不夹在
+        // ASCII 字母数字之间（snake_case 保原样）。
+        if width == 1 {
+            let inner = &part[1..part.len() - 1];
+            if inner.trim().is_empty()
+                || inner.chars().next().is_some_and(char::is_whitespace)
+                || inner.chars().next_back().is_some_and(char::is_whitespace)
+            {
+                return false;
+            }
+            if marker == b'_' {
+                let before = text[..start].chars().next_back();
+                let first_inner = text[start + 1..].chars().next();
+                let last_inner = text[..end - 1].chars().next_back();
+                let after = text[end..].chars().next();
+                let intraword = |left: Option<char>, right: Option<char>| {
+                    left.is_some_and(|ch| ch.is_ascii_alphanumeric())
+                        && right.is_some_and(|ch| ch.is_ascii_alphanumeric())
+                };
+                if intraword(before, first_inner) || intraword(last_inner, after) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    let closer = match first {
+        b'$' => 1,
         _ => return true,
     };
     if escaped_at(text, end - closer) {

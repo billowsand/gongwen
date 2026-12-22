@@ -55,7 +55,7 @@
 
 // ---------------- 行内片段 ----------------
 // 片段：t 文字；b 加粗；k 括号楷体四号；h 段内楷体三号（会议纪要「一是」）；
-// m 花脸稿（del / add）；g 中西文间隙（pt）；
+// e 行内强调楷体（字号随所在语境）；m 花脸稿（del / add）；g 中西文间隙（pt）；
 // w 空占位（em，预览版的文号、日期留空）。
 
 // 加粗：选了专用粗体字体就换字面，否则描边伪粗（xeCJK AutoFakeBold 的对应做法）。
@@ -76,6 +76,8 @@
   if r.at("k", default: false) { c = text(font: kai, size: paren-size, tracking: 0pt, c) }
   // 会议纪要段内「一是……」：楷体，字号随正文。
   if r.at("h", default: false) { c = text(font: kai, c) }
+  // 行内强调（*…* / _…_）：楷体，字号随所在语境（正文三号、表格随表格字号）。
+  if r.at("e", default: false) { c = text(font: kai, c) }
   // 领导阅件整段加粗时行内加粗不再另加（段落外层已统一加粗）。
   if r.at("b", default: false) and not all-bold { c = bold(c) }
   c

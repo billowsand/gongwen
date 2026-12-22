@@ -165,7 +165,7 @@ fn body_runs(text: &str, bold: BoldFont<'_>) -> Vec<Run> {
                     .add_text(text)
                     .fonts(chinese_fonts("楷体_GB2312"))
                     .size(paren_size())
-            } else if kai {
+            } else if kai || (segment.kai && !segment.bold) {
                 Run::new()
                     .add_text(text)
                     .fonts(chinese_fonts("楷体_GB2312"))

@@ -2074,9 +2074,9 @@ fn add_inlines_with(
         // 宿主标出的列表编号（见 `run_with_body_normalizer`）在 Word 里就是普通文字。
         let text = text.replace([LIST_LABEL_OPEN, LIST_LABEL_CLOSE], "");
         let mut run = Run::new().add_text(&text).size(size);
-        // 斜体在中文里用楷体表达（与 LaTeX `ItalicFont={FZKai-Z03}` 一致）
+        // 中文排版不排斜体：强调用楷体字面表达，不写 w:i。
         if italic {
-            run = run.fonts(font_set(kai_font())).italic();
+            run = run.fonts(font_set(kai_font()));
         } else {
             run = run.fonts(font_set(font));
         }
@@ -2248,8 +2248,8 @@ fn add_table(
                     // 序号表的分组行整格楷体（正文与 PDF 同一口径）。
                     run = run.fonts(font_set(kai_font()));
                 } else if italic {
-                    // 斜体在中文里用楷体表达（与正文 add_inlines 一致）
-                    run = run.fonts(font_set(kai_font())).italic();
+                    // 中文排版不排斜体：强调用楷体字面表达（与正文 add_inlines 一致）。
+                    run = run.fonts(font_set(kai_font()));
                 } else {
                     run = run.fonts(font_set(body_font()));
                 }

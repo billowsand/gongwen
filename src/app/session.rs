@@ -783,6 +783,15 @@ impl GongwenApp {
             self.draft_page().toggle_bold(ctx);
         }
 
+        // 主快捷键+I 与功能区「格式 → 楷体」是同一件事：Markdown 斜体写法排楷体。
+        let emphasis = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::I);
+        if ctx.memory(|memory| memory.has_focus(editor_id()))
+            && ctx.input_mut(|input| input.consume_shortcut(&emphasis))
+            && self.showing_doc()
+        {
+            self.draft_page().toggle_emphasis(ctx);
+        }
+
         // 主快捷键+Shift+H：标题聚焦编辑，把光标所在这一级的标题集中起来改。
         // 只在 Markdown 与 Markdown 对照模式下生效，其余模式不消费这组按键。
         let heading_focus = egui::KeyboardShortcut::new(

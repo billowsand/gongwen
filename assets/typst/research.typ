@@ -136,7 +136,7 @@
     // 编号是独立片段，正文里的括注、数字和标题编号不受影响。
     else if r.t == "list-label" { box(generated-list-label(r.v) + h(0.25em)) + "\u{2060}" }
     else if r.t == "b" { fake-bold-cjk(runs(r.c)) }
-    else if r.t == "i" { text(font: if official { o-kai } else { kai }, style: "italic", runs(r.c)) }
+    else if r.t == "i" { text(font: if official { o-kai } else { kai }, runs(r.c)) }
     else if r.t == "code" { code-text(r.v) }
     else if r.t == "link" { link(r.url, text(fill: if terminal { cyan } else { blue }, r.v)) }
     else if r.t == "img" {

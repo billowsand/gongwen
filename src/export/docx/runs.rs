@@ -55,6 +55,11 @@ pub(crate) fn body_runs(text: &str, bold: BoldFont<'_>) -> Vec<Run> {
                     .add_text(segment.text)
                     .fonts(chinese_fonts("楷体_GB2312"))
                     .size(paren_size())
+            } else if segment.kai && !segment.bold {
+                Run::new()
+                    .add_text(segment.text)
+                    .fonts(chinese_fonts("楷体_GB2312"))
+                    .size(body_size())
             } else {
                 body_run(segment.text)
             };
@@ -250,7 +255,11 @@ pub(crate) fn table_runs_sized(
     let mut runs = Vec::new();
     for chunk in redline_chunks(text) {
         for segment in inline_segments(&chunk.text) {
-            let mut run = table_run_sized(&segment.text, false, kai, size);
+            let mut run = if segment.kai && !segment.bold {
+                table_run_sized(&segment.text, false, true, size)
+            } else {
+                table_run_sized(&segment.text, false, kai, size)
+            };
             if segment.bold {
                 run = apply_bold(run, bold);
             }

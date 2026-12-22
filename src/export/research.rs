@@ -955,6 +955,130 @@ mod tests {
         input
     }
 
+    fn run_text(value: &serde_json::Value) -> String {
+        match value {
+            serde_json::Value::Object(map) => match map.get("t").and_then(|t| t.as_str()) {
+                Some("s") => map
+                    .get("v")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                Some("i") | Some("b") => map
+                    .get("c")
+                    .and_then(|c| c.as_array())
+                    .map(|items| items.iter().map(run_text).collect())
+                    .unwrap_or_default(),
+                _ => map.values().map(run_text).collect(),
+            },
+            serde_json::Value::Array(items) => items.iter().map(run_text).collect(),
+            _ => String::new(),
+        }
+    }
+
+    fn collect_italic_runs(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if map.get("t").and_then(|t| t.as_str()) == Some("i") {
+                    out.push(
+                        map.get("c")
+                            .and_then(|c| c.as_array())
+                            .map(|items| items.iter().map(run_text).collect())
+                            .unwrap_or_default(),
+                    );
+                }
+                for child in map.values() {
+                    collect_italic_runs(child, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for child in items {
+                    collect_italic_runs(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn research_emphasis_supports_star_and_underscore_in_pdf_data() {
+        let input = research_input();
+        let markdown = concat!(
+            "<!-- [正文] -->\n\n",
+            "## 强调测试\n\n",
+            "正文*楷体强调*与_下划线强调_，***粗斜***，`*代码*` 与 file_name_here、2 * 3 * 4、\\*字面\\*。\n\n",
+            "| 项 | 值 |\n| --- | --- |\n| 甲 | *表格强调* |\n\n",
+            "> 引文*引用强调*。\n",
+        );
+        let data = typst_data(&input, markdown);
+        let mut italic = Vec::new();
+        collect_italic_runs(&data, &mut italic);
+        assert_eq!(
+            italic,
+            ["楷体强调", "下划线强调", "表格强调", "引用强调"],
+            "研究报告 PDF 数据应识别 * 与 _ 强调：{data}"
+        );
+        // 三个星号按公文口径加粗优先，不再另排斜体；代码里的星号是字面。
+        let json = data.to_string();
+        assert!(!italic.iter().any(|text| text == "粗斜"), "{json}");
+        assert!(!italic.iter().any(|text| text == "代码"), "{json}");
+        assert!(!json.contains("楷体强调*"), "{json}");
+    }
+
+    #[test]
+    fn research_word_emphasis_uses_kai_without_italic_marker() {
+        use std::io::Read as _;
+        let dir = tempfile::tempdir().expect("临时目录");
+        let markdown = concat!(
+            "<!-- [正文] -->\n\n",
+            "## 强调测试\n\n",
+            "正文*楷体强调*与_下划线强调_，***粗斜***，`*代码*` 与 file_name_here、2 * 3 * 4、\\*字面\\*。\n\n",
+            "| 项 | 值 |\n| --- | --- |\n| 甲 | *表格强调* |\n\n",
+            "> 引文*引用强调*。\n",
+        );
+        for template in crate::models::ResearchTemplate::ALL {
+            let mut input = research_input();
+            input.research.template = template;
+            let path = dir.path().join(format!("强调-{template:?}.docx"));
+            write_docx(&path, &input, markdown, &NumberingConfig::default()).unwrap();
+            let mut archive = zip::ZipArchive::new(fs::File::open(&path).unwrap()).unwrap();
+            let mut xml = String::new();
+            archive
+                .by_name("word/document.xml")
+                .unwrap()
+                .read_to_string(&mut xml)
+                .unwrap();
+            for needle in ["楷体强调", "下划线强调", "表格强调", "引用强调"] {
+                let at = xml
+                    .find(needle)
+                    .unwrap_or_else(|| panic!("{template:?} 缺少 {needle}：{xml}"));
+                let run_start = xml[..at]
+                    .rfind("<w:r>")
+                    .or_else(|| xml[..at].rfind("<w:r "))
+                    .unwrap();
+                let run = &xml[run_start..at];
+                let expected_font = match template {
+                    // 研究终端主题按终端风格统一换黑体等宽，不写斜体属性。
+                    crate::models::ResearchTemplate::Terminal => "FZHei-B01",
+                    crate::models::ResearchTemplate::Official => "楷体_GB2312",
+                    crate::models::ResearchTemplate::Classic => "FZKai-Z03",
+                };
+                assert!(
+                    run.contains(expected_font),
+                    "{template:?} 的 {needle} 应排 {expected_font}：{run}"
+                );
+            }
+            assert!(
+                !xml.contains("<w:i ") && !xml.contains("<w:i/>") && !xml.contains("<w:i>"),
+                "{template:?} 不应产生 Word 斜体属性：{xml}"
+            );
+            assert!(!xml.contains("*楷体强调*"), "{template:?} 残留标记：{xml}");
+            assert!(
+                !xml.contains("_下划线强调_"),
+                "{template:?} 残留标记：{xml}"
+            );
+        }
+    }
+
     /// 预览把 `{#id}`、`{@id}`、`[@key]` 和表题换成纸面编号，靠的是"排版数据认这
     /// 几种写法"这个前提（见 `preview::research`）。哪天写法变了，预览会一声不响
     /// 地照旧换、PDF 却把源码符号原样印出来——所以这里真跑一遍转换核对。

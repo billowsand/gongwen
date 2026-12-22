@@ -1638,7 +1638,7 @@ pub(crate) fn append_numbered_inline(
         for (part, kai) in export::minutes::kai_pieces(&segment.text, offset, &spans) {
             let font = if segment.parenthesized {
                 metrics.font(theme::FONT_KAITI, metrics.paren_pt)
-            } else if kai {
+            } else if kai || (segment.kai && !segment.bold) {
                 metrics.font(theme::FONT_KAITI, metrics.body_pt)
             } else if segment.bold && metrics.dedicated_bold {
                 metrics.body_bold_font()
@@ -1909,6 +1909,8 @@ pub(crate) fn measure_table(
                     for segment in export::inline_segments(&chunk.text) {
                         let segment_font = if segment.bold {
                             bold_font.clone()
+                        } else if segment.kai {
+                            group_font.clone()
                         } else {
                             cell_font.clone()
                         };
@@ -2902,6 +2904,73 @@ mod tests {
             squeezed > 0 && wrapped > 0,
             "压缩 {squeezed} 次、换行 {wrapped} 次"
         );
+    }
+
+    #[test]
+    fn emphasis_uses_kai_at_body_size_without_touching_bold() {
+        let metrics = Metrics::new(1000.0, Some(1.0));
+        let mut job = LayoutJob::default();
+        let _ = append_numbered_inline(
+            &mut job,
+            &metrics,
+            "正文*重点*与**加粗**。",
+            &metrics.body_font(),
+            &[],
+        );
+        assert_eq!(job.text, "正文重点与加粗。");
+        let format_of = |needle: &str| {
+            let range = job.text.find(needle).unwrap();
+            let section = job
+                .sections
+                .iter()
+                .find(|section| {
+                    section.byte_range.start.0 <= range && range < section.byte_range.end.0
+                })
+                .unwrap();
+            section.format.clone()
+        };
+        let kai = format_of("重点");
+        assert_eq!(
+            kai.font_id.family,
+            egui::FontFamily::Name(theme::FONT_KAITI.into())
+        );
+        assert_eq!(
+            kai.font_id.size,
+            metrics.font(theme::FONT_KAITI, metrics.body_pt).size
+        );
+        let bold = format_of("加粗");
+        assert_ne!(
+            bold.font_id.family,
+            egui::FontFamily::Name(theme::FONT_KAITI.into())
+        );
+    }
+
+    #[test]
+    fn research_preview_emphasis_uses_kai_for_both_markers() {
+        let metrics = Metrics::research(1000.0, Some(1.0));
+        let mut job = LayoutJob::default();
+        let _ = append_numbered_inline(
+            &mut job,
+            &metrics,
+            "正文*重点*与_要点_。",
+            &metrics.body_font(),
+            &[],
+        );
+        assert_eq!(job.text, "正文重点与要点。");
+        for needle in ["重点", "要点"] {
+            let range = job.text.find(needle).unwrap();
+            let section = job
+                .sections
+                .iter()
+                .find(|section| {
+                    section.byte_range.start.0 <= range && range < section.byte_range.end.0
+                })
+                .unwrap();
+            assert_eq!(
+                section.format.font_id.family,
+                metrics.font(theme::FONT_KAITI, metrics.body_pt).family
+            );
+        }
     }
 
     /// 序号表的分组行在预览里排楷体（表头黑体、数据行表格正文），字号一律照旧。

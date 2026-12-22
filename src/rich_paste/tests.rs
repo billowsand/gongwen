@@ -186,17 +186,17 @@ fn blockquotes_are_kept_for_research_only() {
     assert!(notice.contains("这是引用的一段材料。"), "{notice}");
 }
 
-/// 6. 行内语法：链接留字、斜体去标记、删除线连字丢、图片丢且计数。
+/// 6. 行内语法：链接留字、斜体保留为强调、删除线连字丢、图片丢且计数。
 #[test]
 fn inline_syntax_follows_the_rules() {
     let html = "<html><body><p>详见<a href='http://example.com'>这里的说明</a>，\
-        <i>斜体</i>不该留，<del>删掉的旧内容</del>连字一起丢。\
+        <i>斜体</i>要留，<b><i>粗斜</i></b>也留，<del>删掉的旧内容</del>连字一起丢。\
         <img src='a.png'><img src='b.png' alt='配图'></p></body></html>";
     let outcome = convert_html(html, &notice());
     assert!(
         outcome
             .markdown
-            .contains("详见这里的说明，斜体不该留，连字一起丢。"),
+            .contains("详见这里的说明，*斜体*要留，***粗斜***也留，连字一起丢。"),
         "{}",
         outcome.markdown
     );
@@ -205,7 +205,6 @@ fn inline_syntax_follows_the_rules() {
         "{}",
         outcome.markdown
     );
-    assert!(!outcome.markdown.contains("斜体*"), "{}", outcome.markdown);
     assert!(
         !outcome.markdown.contains("删掉的旧内容"),
         "{}",

@@ -884,13 +884,13 @@ impl DraftPage<'_> {
         }
     }
 
-    /// 格式：改已有文字的 Markdown 标记。这里只放导出器认识的语法——
-    /// 放个斜体按钮插出来的 `*文字*`，预览和 Word 里就是原样带星号。
+    /// 格式：改已有文字的 Markdown 标记。这里只放导出器认识的语法。
     pub(crate) fn ribbon_format(&mut self, ui: &mut egui::Ui) {
         let editable = !self.doc.read_only() && !self.doc.ai_workspace_open();
         let current = self.heading_level_at_cursor(ui.ctx());
         let mut heading: Option<(u8, &'static str)> = None;
         let mut bold = false;
+        let mut emphasis = false;
         let mut bullet = false;
         let mut inline_ordered = false;
         let mut ordered = false;
@@ -970,6 +970,16 @@ impl DraftPage<'_> {
                 bold = true;
             }
             if ui
+                .add(theme::icon_text_button(theme::Icon::Italic, "楷体"))
+                .on_hover_text(format!(
+                    "给选中的文字加 `*`（{}），排楷体、不排斜体；已加楷体强调的再点一次去掉",
+                    theme::primary_shortcut("I")
+                ))
+                .clicked()
+            {
+                emphasis = true;
+            }
+            if ui
                 .add(theme::icon_text_button(theme::Icon::List, "列表项"))
                 .on_hover_text("当前行加上 `- `；已经是列表项的再点一次去掉。公文不分有序无序，成文时按设置里的列表编号样式排")
                 .clicked()
@@ -1023,6 +1033,9 @@ impl DraftPage<'_> {
         }
         if bold {
             self.toggle_bold(ui.ctx());
+        }
+        if emphasis {
+            self.toggle_emphasis(ui.ctx());
         }
         if bullet {
             self.apply_line_edit(ui.ctx(), toggle_bullet, "已切换列表项。");

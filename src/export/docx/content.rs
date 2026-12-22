@@ -129,8 +129,14 @@ pub(crate) fn add_smart_table_with_width(
                             .map(|segment| segment.text.as_str())
                             .collect::<String>();
                         let cell_bold = segments.iter().any(|segment| segment.bold);
+                        let cell_kai = segments.iter().any(|segment| segment.kai);
                         let (name_text, size) = docx_name(&cleaned, TABLE_SIZE);
-                        let mut run = table_run_sized(&name_text, false, kai, size);
+                        let mut run = table_run_sized(
+                            &name_text,
+                            false,
+                            kai || (cell_kai && !cell_bold),
+                            size,
+                        );
                         if cell_bold {
                             run = apply_bold(run, bold);
                         }

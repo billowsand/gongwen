@@ -689,6 +689,43 @@ mod tests {
     }
 
     #[test]
+    fn word_italic_runs_import_as_kai_emphasis() {
+        use docx_rs::{Docx, Paragraph, Run};
+        let document = Docx::new()
+            .add_paragraph(
+                Paragraph::new()
+                    .add_run(Run::new().add_text("正文"))
+                    .add_run(Run::new().add_text("强调").italic())
+                    .add_run(Run::new().add_text("与"))
+                    .add_run(Run::new().add_text("粗斜").bold().italic())
+                    .add_run(Run::new().add_text("。")),
+            )
+            .build();
+        let mut package = std::io::Cursor::new(Vec::new());
+        document.pack(&mut package).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("斜体导入.docx");
+        std::fs::write(&path, package.into_inner()).unwrap();
+        let imported = to_draft_markdown(&path, false).unwrap();
+        assert!(
+            imported.markdown.contains("*强调*"),
+            "斜体 run 应保留为强调：{}",
+            imported.markdown
+        );
+        assert!(
+            imported.markdown.contains("***粗斜***"),
+            "加粗斜体应保留为三重标记：{}",
+            imported.markdown
+        );
+        let emphasis: Vec<_> = crate::export::inline_segments(&imported.markdown)
+            .into_iter()
+            .filter(|segment| segment.kai)
+            .map(|segment| segment.text)
+            .collect();
+        assert_eq!(emphasis, ["强调", "粗斜"]);
+    }
+
+    #[test]
     fn unknown_extension_is_rejected() {
         let error = to_markdown(&PathBuf::from("样例.xyz")).unwrap_err();
         let message = format!("{error:#}");
