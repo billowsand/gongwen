@@ -65,6 +65,17 @@ pub(crate) enum WorkerResult {
         path: PathBuf,
         result: Result<crate::doc_import::DraftImport, String>,
     },
+    /// 起草页「插入文档」后台转换完成：插入到指定起草页当前光标处（不新开标签）。
+    DraftDocumentInsertFinished {
+        key: crate::draft_page::DocKey,
+        path: PathBuf,
+        result: Result<crate::doc_import::DraftImport, String>,
+    },
+    /// 起草页「插入图片」后台按图注/页码入库完成：返回待插入的图片 Markdown 行。
+    DraftImagesInsertFinished {
+        key: crate::draft_page::DocKey,
+        result: Result<Vec<String>, String>,
+    },
     /// 探测一家提供商：连接结果与已加载模型清单。
     /// `probed_kinds` 是服务原生接口自报的模型用途（目前只有 LM Studio 给），
     /// 写回配置前还要过一遍 `classify_model` 补名字启发式。
@@ -688,6 +699,32 @@ impl GongwenApp {
                 WorkerResult::DocumentImported { path, result } => {
                     ctx.request_repaint();
                     self.finish_document_import(&path, result);
+                }
+                WorkerResult::DraftDocumentInsertFinished { key, path, result } => {
+                    if let Some(index) = self.doc_index_of_key(key) {
+                        match result {
+                            Ok(imported) => {
+                                self.draft_page_at(index)
+                                    .finish_background_doc_insert(ctx, &path, imported);
+                            }
+                            Err(error) => {
+                                self.status = format!("导入文档失败：{error}");
+                            }
+                        }
+                    }
+                }
+                WorkerResult::DraftImagesInsertFinished { key, result } => {
+                    if let Some(index) = self.doc_index_of_key(key) {
+                        match result {
+                            Ok(markdowns) => {
+                                self.draft_page_at(index)
+                                    .finish_background_images_insert(ctx, &markdowns);
+                            }
+                            Err(error) => {
+                                self.status = format!("插入图片失败：{error}");
+                            }
+                        }
+                    }
                 }
                 WorkerResult::SmartPasteDone { key } => {
                     let Some(index) = self.doc_index_of_key(key) else {
@@ -2279,6 +2316,7 @@ impl GongwenApp {
                             let hints = crate::print::PrintHints {
                                 duplex_typeset: self.docs[index].draft.profile.duplex_printing,
                                 send_package: false,
+                                numbered_copies_pdf: self.docs[index].draft.profile.number_copies,
                             };
                             self.open_pdf_for_printing(path, hints);
                             self.status.push_str(" 正在打开打印对话框…");
@@ -2326,9 +2364,21 @@ impl GongwenApp {
             }
             DocJob::MemoryPrintPdf(result) => match result {
                 Ok(bytes) => {
-                    self.status = format!("{prefix}打印 PDF 已在内存中排版。");
+                    let numbered = self.docs[index].draft.profile.number_copies;
+                    self.status = if numbered {
+                        format!(
+                            "{prefix}打印 PDF 已在内存中排版（含逐份编号多份：打印份数请保持 1、页码选全部）。"
+                        )
+                    } else {
+                        format!("{prefix}打印 PDF 已在内存中排版。")
+                    };
                     self.open_pdf_memory(-(self.next_pdf_key as i64) - 1, "打印预览".into(), bytes);
                     if let Some(pdf) = self.pdfs.last_mut() {
+                        pdf.set_print_hints(crate::print::PrintHints {
+                            duplex_typeset: self.docs[index].draft.profile.duplex_printing,
+                            send_package: false,
+                            numbered_copies_pdf: numbered,
+                        });
                         pdf.request_print_when_ready_confirmed();
                     }
                 }
@@ -2379,6 +2429,7 @@ impl GongwenApp {
                 let hints = crate::print::PrintHints {
                     duplex_typeset: self.docs[index].draft.profile.duplex_printing,
                     send_package: false,
+                    numbered_copies_pdf: self.docs[index].draft.profile.number_copies,
                 };
                 self.reopen_exported_pdf(path, hints);
                 Ok("已在应用内打开。")

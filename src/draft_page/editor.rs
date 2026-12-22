@@ -819,15 +819,19 @@ impl DraftPage<'_> {
                 // 提示常要贴给别人或贴进聊天里问，逐条右键复制之外再给一个整份复制。
                 let copyable = self.doc.export_error.is_some() || !self.doc.warnings.is_empty();
                 if copyable
-                    && theme::icon_button(ui, theme::Icon::Copy, "复制全部审校提示").clicked()
+                    && theme::icon_button(ui, theme::Icon::Copy, "复制全部审校提示")
+                        .on_hover_text(
+                            "复制到系统剪贴板，方便粘贴到外部聊天或文档（外发前按安全策略确认）",
+                        )
+                        .clicked()
                 {
                     copy_all = true;
                 }
             });
         });
         if copy_all {
-            ui.ctx().copy_text(self.warnings_text());
-            *self.status = "审校提示已复制到应用内剪贴板。".into();
+            crate::app::clipboard::request_system_copy(ui.ctx(), self.warnings_text());
+            *self.status = "已请求复制审校提示到系统剪贴板，请按提示确认外发风险。".into();
         }
         ui.separator();
         egui::ScrollArea::vertical()
@@ -893,7 +897,7 @@ impl DraftPage<'_> {
         // 行数必须在进入 ScrollArea 之前算：滚动方向上的 available_height
         // 是无穷大，拿进去算会得到 usize::MAX 行，整个界面将无法布局。
         let rows = visible_rows(ui);
-        let editable = !self.doc.read_only();
+        let editable = self.doc.can_edit_body();
         // 规范键入的列表编号标点，由 TextEdit 正常写入正文并管理光标与撤销。
         super::list_period::normalize_editor_events(ui, &self.doc.generated_markdown, editable);
         // 空列表项与空标题的层级快捷键在 TextEdit 之前处理；边界提示写入状态栏。
@@ -1139,8 +1143,43 @@ impl DraftPage<'_> {
                         &output,
                         show_line_numbers,
                     );
-                    menu_action =
-                        candidates::editor_context_menu(ui, &output, selection_before, editable);
+                    // 菜单上下文只在右键按下那一帧算一次并缓存，菜单后续帧直接读缓存，
+                    // 避免普通帧每帧查表格解析或图片元数据。
+                    let menu_cache_id = egui::Id::unique(("gw-editor-menu-context", self.doc.key));
+                    if output.response.secondary_clicked()
+                        || menu_ctx_cached(ui.ctx(), menu_cache_id).is_none()
+                    {
+                        let cursor_byte = editor_cursor(ui.ctx(), text);
+                        let img_info =
+                            cursor_byte.and_then(|b| super::image_dialog::image_line_info(text, b));
+                        let in_table = cursor_byte
+                            .and_then(|b| super::table::table_at(text, b))
+                            .is_some();
+                        let numbered_table = cursor_byte
+                            .and_then(|b| super::table::numbered_table_at(text, b))
+                            .unwrap_or(false);
+                        let ctx_snapshot = candidates::EditorMenuContext {
+                            in_table,
+                            numbered_table,
+                            image_line: img_info.is_some(),
+                            image_is_pdf: img_info.is_some_and(|(pdf, _)| pdf),
+                            image_has_caption: img_info.is_some_and(|(_, alt)| alt),
+                            has_local_clipboard: crate::app::clipboard::has_local_clipboard(
+                                ui.ctx(),
+                            ),
+                        };
+                        ui.ctx().data_mut(|data| {
+                            data.insert_temp(menu_cache_id, ctx_snapshot);
+                        });
+                    }
+                    let menu_ctx = menu_ctx_cached(ui.ctx(), menu_cache_id).unwrap_or_default();
+                    menu_action = candidates::editor_context_menu(
+                        ui,
+                        &output,
+                        selection_before,
+                        editable,
+                        menu_ctx,
+                    );
                     drag_move = handle_text_drag(
                         ui,
                         &output,
@@ -1603,13 +1642,16 @@ impl DraftPage<'_> {
     }
 }
 
-/// 给一条提示挂右键菜单「复制」。可点的提示左键已经用来定位正文，复制只能放右键；
-/// 普通提示虽能拖选，但抽屉窄、长提示折好几行，拖选很难一次选全。
+/// 给一条提示挂右键菜单「复制到系统剪贴板」。可点的提示左键用来定位正文，外发复制只能放右键。
 fn copy_menu(response: &egui::Response, text: &str, status: &mut String) {
     response.context_menu(|ui| {
-        if ui.button("复制这条提示").clicked() {
-            ui.ctx().copy_text(text.to_owned());
-            *status = "已复制到应用内剪贴板。".into();
+        if ui
+            .button("复制到系统剪贴板")
+            .on_hover_text("复制后可粘贴到外部程序；外发前按安全策略确认风险")
+            .clicked()
+        {
+            crate::app::clipboard::request_system_copy(ui.ctx(), text.to_owned());
+            *status = "已请求复制到系统剪贴板，请按提示确认外发风险。".into();
             ui.close();
         }
     });
@@ -1637,4 +1679,11 @@ mod source_cursor_tests {
             heading_start..blank.len()
         );
     }
+}
+
+fn menu_ctx_cached(
+    ctx: &egui::Context,
+    id: egui::Id,
+) -> Option<super::candidates::EditorMenuContext> {
+    ctx.data(|data| data.get_temp::<super::candidates::EditorMenuContext>(id))
 }

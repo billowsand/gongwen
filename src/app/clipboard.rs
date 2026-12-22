@@ -117,6 +117,21 @@ fn shortcut(event: &egui::Event) -> Option<Shortcut> {
     None
 }
 
+/// 起草页右键菜单查询应用内剪贴板是否有内容（剪贴板本体只由 GongwenApp 持有）。
+pub(crate) fn has_local_clipboard(ctx: &egui::Context) -> bool {
+    ctx.data(|data| {
+        data.get_temp::<bool>(egui::Id::unique("gongwen_has_local_clipboard"))
+            .unwrap_or(false)
+    })
+}
+
+fn sync_local_clipboard_flag(ctx: &egui::Context, clipboard: &Clipboard) {
+    let has = clipboard.text.as_ref().is_some_and(|text| !text.is_empty());
+    ctx.data_mut(|data| {
+        data.insert_temp(egui::Id::unique("gongwen_has_local_clipboard"), has);
+    });
+}
+
 pub(crate) fn request_local_paste(ctx: &egui::Context, key: crate::draft_page::DocKey) {
     ctx.data_mut(|data| data.insert_temp(egui::Id::unique("gongwen_local_paste"), key));
     ctx.request_repaint();
@@ -221,6 +236,7 @@ impl GongwenApp {
         {
             self.clipboard.pending_paste = None;
         }
+        sync_local_clipboard_flag(ctx, &self.clipboard);
         if paste_external {
             self.start_external_paste(ctx);
         }

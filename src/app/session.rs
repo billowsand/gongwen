@@ -87,6 +87,11 @@ pub(crate) enum DraftAction {
     },
     /// 插入图片：应用层开文件框，选好后把图片插进这篇稿件。
     InsertImages { key: DocKey },
+    /// 用户确认图注与页码后后台入库并插入图片（应用层起后台线程，不占主线程）。
+    ImportImagesWithOptions {
+        key: DocKey,
+        items: Vec<(PathBuf, String, u32)>,
+    },
     /// 重新导出当前成品：应用层开保存框，选好后后台生成。
     SaveExportCopy {
         key: DocKey,

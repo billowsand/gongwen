@@ -613,6 +613,12 @@ fn check(source: &str) -> Result<()> {
     Ok(())
 }
 
+/// 测试与菜单模板校验用：按公文默认主题实际过一遍规则检查与 merman 渲染。
+#[cfg(test)]
+pub(crate) fn layout_svg_for_test(source: &str) -> Result<String> {
+    layout_svg(source, Style::Official, DiagramTheme::default())
+}
+
 /// 图在画布上的摆法，单位 pt：画布宽高，以及排版 px 到 pt 的缩放比例。
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Placement {

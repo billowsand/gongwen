@@ -1039,10 +1039,7 @@ impl DraftPage<'_> {
                 ui.horizontal(|ui| {
                     // 「签字版/盖章版」是整篇稿子的状态而不是纸上的某个部位，
                     // 跟文种并排放在导航区，不占下面三段的行。
-                    let versioned = !matches!(
-                        self.doc.draft.kind,
-                        TemplateKind::PhoneRecord | TemplateKind::PlainDocument | TemplateKind::ResearchReport
-                    );
+                    let versioned = chosen_kind.uses_letter_version();
                     let version_width = if versioned { 92.0 } else { 0.0 };
                     let kind_width = if versioned {
                         (field_width - version_width - 34.0).max(96.0)

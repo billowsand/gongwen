@@ -919,14 +919,17 @@ impl DraftPage<'_> {
         back: usize,
         label: &str,
     ) {
-        if self.doc.read_only() {
+        if !self.doc.can_edit_body() {
             return;
         }
-        let cursor = editor_cursor(ctx, &self.doc.generated_markdown);
-        let text = &mut self.doc.generated_markdown;
-        let pos = cursor.unwrap_or(text.len()).min(text.len());
-        text.insert_str(pos, snippet);
-        self.doc.pending_source_jump = Some(pos + snippet.len() - back);
+        let before = self.doc.generated_markdown.clone();
+        let pos = editor_cursor(ctx, &before)
+            .unwrap_or(before.len())
+            .min(before.len());
+        let mut updated = before;
+        updated.insert_str(pos, snippet);
+        let caret = (pos + snippet.len()).saturating_sub(back);
+        self.write_markdown_with_undo(ctx, updated, caret..caret);
         *self.status = format!("已插入{label}。");
     }
 
@@ -1088,6 +1091,85 @@ impl DraftPage<'_> {
 
     /// 给选中的文字加楷体强调（Markdown 斜体写法 `*…*`）；再次点击取消。
     /// 排版上排楷体、不排斜体，与主快捷键+I 一致。
+    /// 插入一行必须独占一行的文字（表题「表：」、附件说明行「附件：」），光标落在行尾文字后。
+    pub(crate) fn insert_standalone_line(&mut self, ctx: &egui::Context, line: &str, label: &str) {
+        if !self.doc.can_edit_body() {
+            *self.status = "当前稿件只读，不能插入内容。".into();
+            return;
+        }
+        let before = self.doc.generated_markdown.clone();
+        let pos = editor_cursor(ctx, &before).unwrap_or(before.len());
+        let (updated, inserted) = splice_own_line_text(&before, pos, line);
+        self.write_markdown_with_undo(ctx, updated, inserted.end..inserted.end);
+        *self.status = format!("已插入{label}。");
+    }
+
+    /// 研究报告：插入独立公式段（$$…$$ 独占一段，光标落在中间空行内直接写 LaTeX）。
+    pub(crate) fn insert_math_block(&mut self, ctx: &egui::Context) {
+        if !self.doc.can_edit_body() {
+            *self.status = "当前稿件只读，不能插入公式。".into();
+            return;
+        }
+        let snippet = "$$\n\n$$";
+        let (updated, position) = self.block_insertion(ctx, snippet);
+        let caret = (position + 3).min(updated.len());
+        if self.write_markdown_with_undo(ctx, updated, caret..caret) {
+            *self.status = "已插入独立公式：在中间写 LaTeX 公式，前后保持空行、单独成段。".into();
+        }
+    }
+
+    /// 编辑框右键「撤销 / 重做」：直接操作 TextEdit 的撤销器并同步选区与焦点。
+    pub(crate) fn editor_undo_redo(&mut self, ctx: &egui::Context, is_undo: bool) {
+        if !self.doc.can_edit_body() {
+            *self.status = "只读稿件不能撤销或重做正文修改。".into();
+            return;
+        }
+        let before_text = self.doc.generated_markdown.clone();
+        let mut state = egui::TextEdit::load_state(ctx, editor_id()).unwrap_or_default();
+        let cursor_range = state
+            .cursor
+            .char_range()
+            .unwrap_or_else(|| egui::text::CCursorRange::one(egui::text::CCursor::new(0)));
+        let current = (cursor_range, before_text.clone());
+        // state.undoer() 按值取出撤销器，用完必须 set_undoer 放回。
+        let mut undoer = state.undoer();
+        let next = if is_undo {
+            undoer.undo(&current)
+        } else {
+            undoer.redo(&current)
+        }
+        .map(|(cc, text)| (*cc, text.clone()));
+        state.set_undoer(undoer);
+
+        let Some((next_cc, next_text)) = next else {
+            *self.status = if is_undo {
+                "没有可撤销的修改。".into()
+            } else {
+                "没有可重做的修改。".into()
+            };
+            return;
+        };
+        let sorted = next_cc.sorted_cursors();
+        let byte_start = byte_at_char(&next_text, sorted[0].index.0);
+        let byte_end = byte_at_char(&next_text, sorted[1].index.0);
+        self.doc.generated_markdown = next_text;
+        state.cursor.set_char_range(Some(next_cc));
+        state.store(ctx, editor_id());
+        if byte_start == byte_end {
+            self.doc.pending_source_selection = None;
+            self.doc.pending_source_jump = Some(byte_start);
+        } else {
+            self.doc.pending_source_jump = None;
+            self.doc.pending_source_selection = Some(byte_start..byte_end);
+        }
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        *self.status = if is_undo {
+            "已撤销上一处修改。".into()
+        } else {
+            "已重做。".into()
+        };
+    }
+
     pub(crate) fn toggle_emphasis(&mut self, ctx: &egui::Context) {
         if !self.doc.can_edit_body() {
             return;

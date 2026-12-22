@@ -1063,6 +1063,53 @@ impl DraftPage<'_> {
     /// `print_preview` 为 true 时只出 PDF、整份留在内存里（不落盘），
     /// 编完在内置查看器里打开，不在导出目录里留文件
     /// （方案需求结论第 20 条「打印预览」）。
+    /// 从「输出」分区按需导出花脸稿：不依赖版本对照视图的缓存，
+    /// 按指定（或默认最新）提交版本作为基准，现场加载基准快照并生成花脸稿。
+    pub(crate) fn export_redline_for_version(
+        &mut self,
+        base_version: Option<i64>,
+        formats: RedlineFormats,
+        print_preview: bool,
+    ) {
+        if self.doc.busy {
+            *self.status = "当前已有任务正在运行，请稍后再导出花脸稿。".into();
+            return;
+        }
+        let Some(id) = self.doc.manuscript_id else {
+            *self.status =
+                "这篇稿件还没保存到稿件库。先保存并提交一个版本，才能导出花脸稿。".into();
+            return;
+        };
+        let versions = self.draft_version_rows();
+        let Some(latest) = versions.iter().map(|row| row.version_number).max() else {
+            *self.status = "这篇稿件还没有提交过版本，先「提交版本」后再导出花脸稿。".into();
+            return;
+        };
+        let base = base_version
+            .filter(|number| versions.iter().any(|row| row.version_number == *number))
+            .unwrap_or(latest);
+        let snapshot = self
+            .store
+            .as_deref_mut()
+            .and_then(|store| store.get_manuscript_version(id, base).ok())
+            .flatten()
+            .map(diff::ContentSnapshot::from);
+        let Some(snapshot) = snapshot else {
+            *self.status = format!("读取基准版本 v{base} 失败，请确认稿件库可用。");
+            return;
+        };
+        let display = UnitDisplay::new(&self.config.vocabulary);
+        let doc = redline::build_with_inputs(
+            &snapshot.content_markdown,
+            &self.doc.generated_markdown,
+            &snapshot.snapshot,
+            &self.doc.draft,
+            &display,
+        );
+        let input = self.doc.draft.clone();
+        self.export_redline_document(doc, input, formats, print_preview);
+    }
+
     fn export_redline(&mut self, formats: RedlineFormats, print_preview: bool) {
         let state = &self.doc.draft_diff;
         let Some(view) = &state.redline else {

@@ -1044,11 +1044,17 @@ fn check_known_code(value: &str, known: &[String], label: &str, warnings: &mut V
 fn validate_meeting_agenda_format(text: &str, warnings: &mut Vec<String>) {
     // 这些是**当前会议议程模板**的字段与骨架约束（起草提示词和导出器都按它走），
     // 不是所有会议议程的通用要求。提示语写清楚，免得好议程被当成错。
-    let lines = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>();
+    let mut lines = Vec::new();
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        // 附件区段由附件规则单独校验，不属于议程「研讨内容」骨架，只查第一个附件标记之前的正文。
+        if matches!(
+            crate::export::parse_section_marker(line),
+            Some(crate::export::MarkdownSection::Attachment)
+        ) {
+            break;
+        }
+        lines.push(line);
+    }
     if lines.first().is_none_or(|line| !line.starts_with("# ")) {
         warnings.push("会议议程模板要求第一行为“# 会议标题”".into());
     }

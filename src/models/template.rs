@@ -121,6 +121,33 @@ impl TemplateKind {
         matches!(self, Self::PlainDocument)
     }
 
+    /// 是否允许使用内嵌附件区段（`<!-- [附件] -->`）。
+    ///
+    /// 2026-12-22 用户确认口径：八种公文文种全部允许排版附件区段；研究报告使用
+    /// 自己的「附录」（`<!-- [附录] -->`）机制，不叫附件区段。
+    pub(crate) fn supports_attachments(self) -> bool {
+        !self.is_research()
+    }
+
+    /// 是否允许在正文中插入 Markdown 列表（`- ` / `1. `）。
+    ///
+    /// 白头件、红头呈批件与会议纪要按行文规范不使用列表，段内枚举写「一是、二是……」；
+    /// 与技能包自检脚本 `check_gongwen_md.py` 的判据一致。
+    pub(crate) fn supports_lists(self) -> bool {
+        !matches!(
+            self,
+            Self::WhitePaper | Self::RedHeadApproval | Self::MeetingMinutes
+        )
+    }
+
+    /// 是否区分「签字版 / 盖章版」状态（电话记录单、普通公文、研究报告不区分）。
+    pub(crate) fn uses_letter_version(self) -> bool {
+        !matches!(
+            self,
+            Self::PhoneRecord | Self::PlainDocument | Self::ResearchReport
+        )
+    }
+
     /// 承办条目数量上限。红头呈批件的承办区在首页底部、每条占一行，条目过多会
     /// 把批示框和正文区压没，因此限定 4 条；公函版记同样每条占一行，超过上限
     /// 会把版记挤出页面（PDF）或跨页拆开（Word）；其他文种没有版记承办行。

@@ -54,6 +54,10 @@ enum MarkupInsert {
     Quote(Option<&'static str>),
     /// 文献引用：这些键插成一组，光标在已有的一组里就并进去。
     Citation(Vec<String>),
+    /// 文框下拉里输入的自定义名称。
+    CustomBox(String),
+    /// 研报独立公式段（$$…$$）。
+    MathBlock,
     /// 文献引用下拉里点了「导入 .bib…」。
     ImportBibliography,
 }
@@ -366,16 +370,26 @@ impl DraftPage<'_> {
         }
         // 二、稿件本身：复制与清空。查找替换在「审校」、标题聚焦在「格式」，
         // 各留一处就够，这里不再重复。
-        if ui
+        let copy_all_resp = ui
             .add_enabled(
                 has_draft,
                 theme::icon_text_button(theme::Icon::Copy, "复制全文"),
             )
-            .clicked()
-        {
-            ui.ctx().copy_text(self.doc.generated_markdown.clone());
-            *self.status = "审校稿已复制到应用内剪贴板。".into();
+            .on_hover_text("复制全文到系统剪贴板，可粘贴到外部程序（外发前按安全策略确认）；右键可复制到应用内剪贴板");
+        if copy_all_resp.clicked() {
+            crate::app::clipboard::request_system_copy(
+                ui.ctx(),
+                self.doc.generated_markdown.clone(),
+            );
+            *self.status = "已请求复制全文到系统剪贴板，请按提示确认外发风险。".into();
         }
+        copy_all_resp.context_menu(|ui| {
+            if ui.button("复制到应用内剪贴板（仅本程序内粘贴）").clicked() {
+                ui.ctx().copy_text(self.doc.generated_markdown.clone());
+                *self.status = "已复制到应用内剪贴板（仅本程序内可粘贴）。".into();
+                ui.close();
+            }
+        });
         // 清空是不可逆操作：功能区保留明确文字，点击后再由模态框二次确认。
         if ui
             .add_enabled(
@@ -447,6 +461,7 @@ impl DraftPage<'_> {
         let mut size = self.doc.table_size;
         let mut insert_table: Option<(usize, usize)> = None;
         let mut insert_numbered = false;
+        let mut insert_caption = false;
         let mut set_numbered: Option<bool> = None;
         let numbered = self.numbered_table_at_cursor(ui.ctx());
         ui.add_enabled_ui(editable, |ui| {
@@ -483,6 +498,15 @@ impl DraftPage<'_> {
                     insert_numbered = true;
                     ui.close();
                 }
+                ui.separator();
+                if ui
+                    .add(theme::menu_item(theme::Icon::Table, "插入表题（表：）"))
+                    .on_hover_text("在表格上方插一行独占的「表：」，冒号后填题名；公文与研究报告都按全文自动编表号")
+                    .clicked()
+                {
+                    insert_caption = true;
+                    ui.close();
+                }
                 ui.add_enabled_ui(in_table, |ui| {
                     let (icon, label, tip) = if numbered == Some(true) {
                         (
@@ -517,6 +541,9 @@ impl DraftPage<'_> {
         }
         if insert_numbered {
             self.insert_numbered_table(ui.ctx(), size.1);
+        }
+        if insert_caption {
+            self.insert_table_caption(ui.ctx());
         }
         if let Some(numbered) = set_numbered {
             self.set_numbered_table(ui.ctx(), numbered);
@@ -598,13 +625,13 @@ impl DraftPage<'_> {
         }
         toolbar_separator(ui);
 
-        // 三、图片与现成文档
+        // 三、图片、现成文档与流程图
+        let mut diagram_pick: Option<usize> = None;
         ui.add_enabled_ui(editable, |ui| {
             if ui
                 .add(theme::icon_text_button(theme::Icon::Paperclip, "图片"))
                 .on_hover_text(
-                    "选择图片（PNG / JPG / WebP / BMP / GIF）或 PDF 文件，复制入库后\
-                     按 markdown 图片语法插到光标处，预览按页面宽度排版",
+                    "选择图片（PNG / JPG / WebP / BMP / GIF）或 PDF 文件；选好后可逐张填写图注与 PDF 页码，图注留空则不编号",
                 )
                 .clicked()
             {
@@ -614,19 +641,45 @@ impl DraftPage<'_> {
                 .add(theme::icon_text_button(theme::Icon::FileUp, "导入文档"))
                 .on_hover_text(
                     "从已有的 Word / Excel / PPT / ODF / RTF / EPUB / CSV / PDF（电子版）文件提取内容，\
-                     转成 Markdown 插到光标处；PDF 不保留版式，导入后请核对正文结构",
+                     后台转成 Markdown 插到光标处（不卡界面）；PDF 不保留版式，导入后请核对正文结构",
                 )
                 .clicked()
             {
                 self.import_document(ui.ctx());
             }
+            egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
+                theme::Icon::ArrowUpDown,
+                "流程图",
+            ))
+            .ui(ui, |ui| {
+                ui.set_min_width(260.0);
+                for (idx, (label, hint, _source, _caption)) in
+                    super::mermaid_templates::DIAGRAM_TEMPLATES.iter().enumerate()
+                {
+                    if ui
+                        .add(theme::menu_text_item(*label))
+                        .on_hover_text(*hint)
+                        .clicked()
+                    {
+                        diagram_pick = Some(idx);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.weak("Mermaid 图表，公文与研究报告通用；图题行自动编「图 N」。");
+            })
+            .0
+            .on_hover_text("插入 Mermaid 流程图 / 序列图 / 甘特图 / 饼图 / 时间线模板（公文与研究报告都支持）");
         });
-        // 四、公文构件：按正文/附件切区段。研究报告的区段标记另有五种（外加目录标记），连同
-        // 锚点、交叉引用这些 mdx research 语法一起摆在「研报」分区，不占这里。
-        // 这是本分区的最后一组，分隔线画在组前，末尾不拖线。
+        if let Some(idx) = diagram_pick {
+            let (_, _, source, caption) = super::mermaid_templates::DIAGRAM_TEMPLATES[idx];
+            self.insert_diagram_template(ui.ctx(), source, caption);
+        }
+
+        // 四、公文构件（按文种能力显隐附件标记；区分「附件说明行」与「内嵌附件全文」）
         if !self.doc.draft.kind.is_research() {
             toolbar_separator(ui);
-            let mut marker = None;
+            let supports_att = self.doc.draft.kind.supports_attachments();
             ui.add_enabled_ui(editable, |ui| {
                 if ui
                     .add(theme::icon_text_button(
@@ -636,19 +689,45 @@ impl DraftPage<'_> {
                     .on_hover_text("插入“<!-- [正文] -->”，声明正式标题之后的正文区段起点")
                     .clicked()
                 {
-                    marker = Some(("<!-- [正文] -->", "正文标记"));
+                    self.insert_section_marker(ui.ctx(), "<!-- [正文] -->", "正文标记");
+                }
+                if supports_att {
+                    if ui
+                        .add(theme::icon_text_button(
+                            theme::Icon::Paperclip,
+                            "附件标记",
+                        ))
+                        .on_hover_text("插入“<!-- [附件] -->”，其后用 # 附件正式标题，另起页排入完整附件全文（八种公文文种通用）")
+                        .clicked()
+                    {
+                        self.insert_section_marker(ui.ctx(), "<!-- [附件] -->", "附件标记");
+                    }
+                    if ui
+                        .add(theme::icon_text_button(
+                            theme::Icon::FileTypeDoc,
+                            "附件说明行",
+                        ))
+                        .on_hover_text("只插一行文字「附件：」，用于提示随附材料但不内嵌全文；已写内嵌附件区段时不要再加")
+                        .clicked()
+                    {
+                        self.insert_standalone_line(
+                            ui.ctx(),
+                            "附件：",
+                            "附件说明行（在冒号后填附件名，不要手写序号清单）",
+                        );
+                    }
                 }
                 if ui
-                    .add(theme::icon_text_button(theme::Icon::Paperclip, "附件标记"))
-                    .on_hover_text("插入“<!-- [附件] -->”，把其后内容切换为附件区段")
+                    .add(theme::icon_text_button(
+                        theme::Icon::TriangleAlert,
+                        "待核实占位",
+                    ))
+                    .on_hover_text("插入「【待核实：…】」占位；程序在审校中逐条跟踪，送审前提醒必须补齐")
                     .clicked()
                 {
-                    marker = Some(("<!-- [附件] -->", "附件标记"));
+                    self.insert_inline(ui.ctx(), "【待核实：】", "】".len(), "待核实占位");
                 }
             });
-            if let Some((text, label)) = marker {
-                self.insert_section_marker(ui.ctx(), text, label);
-            }
         }
     }
 
@@ -816,6 +895,34 @@ impl DraftPage<'_> {
                     "脚注",
                 ));
             }
+            egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
+                theme::Icon::Type,
+                "公式",
+            ))
+            .ui(ui, |ui| {
+                if ui
+                    .add(theme::menu_text_item("行内公式 $…$"))
+                    .on_hover_text("在光标处插入一对 $…$，光标落在中间；仅研究报告排版支持")
+                    .clicked()
+                {
+                    action = Some(MarkupInsert::Snippet("$$".to_string(), 1, "行内公式"));
+                    ui.close();
+                }
+                if ui
+                    .add(theme::menu_text_item("独立公式 $$…$$"))
+                    .on_hover_text(
+                        "插入单独成段的 $$…$$ 公式，光标落在中间空行；仅研究报告排版支持",
+                    )
+                    .clicked()
+                {
+                    action = Some(MarkupInsert::MathBlock);
+                    ui.close();
+                }
+            })
+            .0
+            .on_hover_text(
+                "插入 LaTeX 数学公式（行内 $…$ 或独立 $$…$$）；公式内引号不受清洗引号转换影响",
+            );
         });
         toolbar_separator(ui);
 
@@ -850,6 +957,10 @@ impl DraftPage<'_> {
                 theme::Icon::Square,
                 "文框",
             ))
+            .config(
+                egui::containers::menu::MenuConfig::default()
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+            )
             .ui(ui, |ui| {
                 for (name, tip) in BOX_NAMES {
                     if ui
@@ -861,6 +972,34 @@ impl DraftPage<'_> {
                         ui.close();
                     }
                 }
+                ui.separator();
+                ui.weak("自定义名称（写什么印什么，各名称独立编号）：");
+                let custom_id = egui::Id::unique("research_custom_box_name");
+                let mut custom_name: String = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<String>(custom_id))
+                    .unwrap_or_default();
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut custom_name)
+                            .hint_text("如：名词解释")
+                            .desired_width(110.0),
+                    );
+                    if ui.button("插入文框").clicked() {
+                        let cleaned: String = custom_name
+                            .trim()
+                            .chars()
+                            .filter(|c| !matches!(c, '[' | ']' | '\n' | '>'))
+                            .take(24)
+                            .collect();
+                        if !cleaned.is_empty() {
+                            action = Some(MarkupInsert::CustomBox(cleaned));
+                            custom_name.clear();
+                            ui.close();
+                        }
+                    }
+                });
+                ui.ctx().data_mut(|d| d.insert_temp(custom_id, custom_name));
             })
             .0
             .on_hover_text(
@@ -875,6 +1014,8 @@ impl DraftPage<'_> {
             Some(MarkupInsert::Label) => self.insert_label(ui.ctx()),
             Some(MarkupInsert::Caption) => self.insert_table_caption(ui.ctx()),
             Some(MarkupInsert::Quote(name)) => self.toggle_quote(ui.ctx(), name),
+            Some(MarkupInsert::CustomBox(name)) => self.toggle_quote(ui.ctx(), Some(&name)),
+            Some(MarkupInsert::MathBlock) => self.insert_math_block(ui.ctx()),
             Some(MarkupInsert::Snippet(text, back, label)) => {
                 self.insert_inline(ui.ctx(), &text, back, label);
             }
@@ -888,6 +1029,7 @@ impl DraftPage<'_> {
     pub(crate) fn ribbon_format(&mut self, ui: &mut egui::Ui) {
         let editable = !self.doc.read_only() && !self.doc.ai_workspace_open();
         let current = self.heading_level_at_cursor(ui.ctx());
+        let lists_ok = self.doc.draft.kind.supports_lists();
         let mut heading: Option<(u8, &'static str)> = None;
         let mut bold = false;
         let mut emphasis = false;
@@ -980,27 +1122,39 @@ impl DraftPage<'_> {
                 emphasis = true;
             }
             if ui
-                .add(theme::icon_text_button(theme::Icon::List, "列表项"))
-                .on_hover_text("当前行加上 `- `；已经是列表项的再点一次去掉。公文不分有序无序，成文时按设置里的列表编号样式排")
+                .add_enabled(
+                    lists_ok,
+                    theme::icon_text_button(theme::Icon::List, "列表项"),
+                )
+                .on_hover_text("当前行加上 - ；已经是列表项的再点一次去掉。成文时按设置里的列表编号样式排")
+                .on_disabled_hover_text("该文种行文规范不使用 Markdown 列表：段内枚举请写「一是……；二是……」（附件区段内不受此限）")
                 .clicked()
             {
                 bullet = true;
             }
             if ui
-                .add(theme::icon_text_button(
-                    theme::Icon::ListOrdered,
-                    "段内编号",
-                ))
+                .add_enabled(
+                    lists_ok,
+                    theme::icon_text_button(
+                        theme::Icon::ListOrdered,
+                        "段内编号",
+                    ),
+                )
+                .on_disabled_hover_text("该文种行文规范不使用 Markdown 列表：段内枚举请写「一是……；二是……」")
                 .on_hover_text("选中列表行并紧接上方正文；排版为①②③圈号")
                 .clicked()
             {
                 inline_ordered = true;
             }
             if ui
-                .add(theme::icon_text_button(
-                    theme::Icon::ListOrdered,
-                    "有序列表",
-                ))
+                .add_enabled(
+                    lists_ok,
+                    theme::icon_text_button(
+                        theme::Icon::ListOrdered,
+                        "有序列表",
+                    ),
+                )
+                .on_disabled_hover_text("该文种行文规范不使用 Markdown 列表：段内枚举请写「一是……；二是……」")
                 .on_hover_text("选中列表行并在前面保留空行；排版为1.2.3.")
                 .clicked()
             {
@@ -1025,6 +1179,62 @@ impl DraftPage<'_> {
                 {
                     align = Some(which);
                 }
+            }
+            if !self.doc.draft.kind.is_research() {
+                toolbar_separator(ui);
+                let kind = self.doc.draft.kind;
+                egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
+                    theme::Icon::Settings,
+                    "本稿版式",
+                ))
+                .config(
+                    egui::containers::menu::MenuConfig::default()
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+                )
+                .ui(ui, |ui| {
+                    ui.set_min_width(250.0);
+                    ui.weak("与左侧「文档要素」表单同步，随稿件保存");
+                    ui.separator();
+                    if kind.uses_letter_layout()
+                        || matches!(
+                            kind,
+                            crate::models::TemplateKind::WhitePaper
+                                | crate::models::TemplateKind::MeetingMinutes
+                        )
+                    {
+                        ui.checkbox(
+                            &mut self.doc.draft.profile.duplex_printing,
+                            "双面打印页码（奇右偶左）",
+                        )
+                        .on_hover_text("页码按装订外侧排布；影响预览与 PDF/Word 页码位置");
+                    }
+                    if kind.supports_landscape() {
+                        ui.checkbox(
+                            &mut self.doc.draft.profile.landscape,
+                            "横页排版（含附件横向 A4）",
+                        );
+                    }
+                    if kind.supports_leader_reading() {
+                        ui.checkbox(
+                            &mut self.doc.draft.profile.leader_reading,
+                            "领导阅件（大字版）",
+                        )
+                        .on_hover_text("正文与层级标题改小二宋体、行距 31.85 磅");
+                        ui.add_enabled_ui(self.doc.draft.profile.leader_reading, |ui| {
+                            ui.checkbox(
+                                &mut self.doc.draft.profile.leader_reading_bold,
+                                "阅件正文加粗",
+                            );
+                        });
+                    }
+                    if kind.has_copy_numbering() {
+                        ui.checkbox(
+                            &mut self.doc.draft.profile.number_copies,
+                            "逐份编制份号",
+                        )
+                        .on_hover_text("PDF 会排出 N 份不同份号；打印时份数设 1、页码选全部，Word 只出 1 份");
+                    }
+                });
             }
         });
 

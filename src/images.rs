@@ -45,8 +45,6 @@ static IMAGE_REF_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
 pub(crate) struct ImportedImage {
     /// 逻辑引用（新数据是 `images/<uuid>`，降级/旧夹具是 `images/<文件名>`）。
     pub rel_path: String,
-    /// 可直接插入文档的 markdown 片段。
-    pub markdown: String,
 }
 
 /// 一张图片的元数据（格式、原文件名）。取自资源库；旧文件按扩展名回退。
@@ -443,6 +441,87 @@ pub(crate) fn pick_files_spec() -> FileDialogSpec {
         .filter("PDF 附件", &["pdf"])
 }
 
+/// 用户输入的图注清洗：去掉换行与控制字符、把方括号换成全角，防止截断 ![…](…) 语法。
+/// 与按文件名自动补 alt 不同，这里**允许返回空串**（空图注 = 只插图、不排图号图题）。
+pub(crate) fn sanitize_caption(text: &str) -> String {
+    let mut out: String = text
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| match c {
+            '[' => '［',
+            ']' => '］',
+            other => other,
+        })
+        .collect();
+    out = out.trim().to_string();
+    out
+}
+
+/// 判断一个图片引用（含 `images/<uuid>` 无扩展名逻辑引用）指向的是不是 PDF。
+pub(crate) fn is_pdf_ref(src: &str) -> bool {
+    let (base, _) = split_page_anchor(src);
+    if let Some(m) = meta(base) {
+        return m.media_type.eq_ignore_ascii_case("application/pdf")
+            || m.original_name.to_ascii_lowercase().ends_with(".pdf");
+    }
+    base.to_ascii_lowercase().ends_with(".pdf")
+}
+
+/// 起草页「插入图片」确认后后台执行：按用户填写的图注与 PDF 页码入库并生成 Markdown。
+///
+/// 返回每个文件一行图片 Markdown（顺序与输入一致，跳过不支持的文件）。
+/// 图注留空时写空 alt（`![](images/…)`），排版器不会生成「图 N」图题；PDF 页码大于 1
+/// 时在引用后挂 `#page=N`（`images/<uuid>` 无扩展名也按此格式写）。
+pub(crate) fn import_with_captions(items: &[(PathBuf, String, u32)]) -> Result<Vec<String>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut created: Vec<String> = Vec::new();
+    let mut markdowns: Vec<String> = Vec::new();
+    let result = (|| -> Result<()> {
+        for (file, caption, page) in items {
+            let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !is_supported(file) {
+                continue;
+            }
+            let bytes = crate::file_limits::read_bytes(
+                file,
+                crate::file_limits::MAX_IMAGE_BYTES,
+                "图片文件",
+            )
+            .with_context(|| format!("无法读取图片文件 {}", file.display()))?;
+            let is_pdf = extension_of_pdf(file);
+            let rel_path = store_import(name, &bytes)?;
+            created.push(rel_path.clone());
+            let alt = sanitize_caption(caption);
+            let anchor = if is_pdf && *page > 1 {
+                format!("#page={page}")
+            } else {
+                String::new()
+            };
+            markdowns.push(format!("![{alt}]({rel_path}{anchor})"));
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => Ok(markdowns),
+        Err(error) => {
+            for logical in created {
+                discard_stored(&logical);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn extension_of_pdf(file: &Path) -> bool {
+    file.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+}
+
 /// 把选中文件复制入库，返回每个文件的逻辑引用与 markdown 片段。
 /// 不支持扩展名的文件被跳过；空输入返回空列表。
 pub(crate) fn import(files: &[PathBuf]) -> Result<Vec<ImportedImage>> {
@@ -464,14 +543,7 @@ pub(crate) fn import(files: &[PathBuf]) -> Result<Vec<ImportedImage>> {
             .with_context(|| format!("无法读取图片文件 {}", file.display()))?;
             let rel_path = store_import(name, &bytes)?;
             created.push(rel_path.clone());
-            let alt = sanitize_alt(
-                Path::new(name)
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-            );
-            let markdown = format!("![{alt}]({rel_path})");
-            out.push(ImportedImage { rel_path, markdown });
+            out.push(ImportedImage { rel_path });
         }
         Ok(())
     })();
@@ -573,15 +645,8 @@ fn import_into(dir: &Path, files: &[PathBuf]) -> Result<Vec<ImportedImage>> {
             )
             .with_context(|| format!("无法读取图片文件 {}", file.display()))?;
             let rel_path = store_into_dir(dir, &stamp, name, &bytes, &mut created)?;
-            let alt = sanitize_alt(
-                Path::new(name)
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-            );
             out.push(ImportedImage {
                 rel_path: rel_path.clone(),
-                markdown: format!("![{alt}]({rel_path})"),
             });
         }
         Ok(out)
@@ -825,24 +890,6 @@ fn sanitize_file_name(name: &str) -> String {
     out
 }
 
-/// 净化 alt 文本：剔除会提前结束 `![alt](...)` 语法的字符。
-fn sanitize_alt(name: String) -> String {
-    let mut out: String = name
-        .chars()
-        .map(|c| {
-            if c == '[' || c == ']' || c == '(' || c == ')' || c == '`' {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    if out.trim().is_empty() {
-        out = "图片".into();
-    }
-    out
-}
-
 /// 是否支持该扩展名（只用于外部导入文件与旧数据）。
 pub(crate) fn is_supported(path: &Path) -> bool {
     path.extension()
@@ -958,8 +1005,7 @@ mod tests {
         // 括号会截断 ![alt](src) 的 src 解析，必须净化掉。
         assert_eq!(sanitize_file_name("图(1).png"), "图_1_.png");
         assert_eq!(sanitize_file_name("附件[扫描].pdf"), "附件_扫描_.pdf");
-        assert_eq!(sanitize_alt("图[1](x)".into()), "图_1__x_");
-        assert_eq!(sanitize_alt("".into()), "图片");
+        assert_eq!(sanitize_caption("图[1](x)"), "图［1］(x)");
     }
 
     #[test]
@@ -986,7 +1032,7 @@ mod tests {
         for img in &imgs {
             assert!(img.rel_path.starts_with("images/"));
             assert!(img.rel_path.ends_with("_扫描_件.png") || img.rel_path.ends_with("_附件.pdf"));
-            assert!(img.markdown.starts_with("!["));
+            assert!(img.rel_path.starts_with("images/"));
         }
     }
 

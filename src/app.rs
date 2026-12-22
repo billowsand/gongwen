@@ -1283,10 +1283,7 @@ fn kind_uses_location(kind: TemplateKind) -> bool {
 }
 
 fn kind_uses_letter_version(kind: TemplateKind) -> bool {
-    !matches!(
-        kind,
-        TemplateKind::PhoneRecord | TemplateKind::PlainDocument | TemplateKind::ResearchReport
-    )
+    kind.uses_letter_version()
 }
 
 fn non_empty(value: &str) -> bool {

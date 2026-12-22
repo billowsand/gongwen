@@ -1763,6 +1763,7 @@ impl GongwenApp {
                                 crate::print::PrintHints {
                                     duplex_typeset: false,
                                     send_package: true,
+                                    numbered_copies_pdf: false,
                                 },
                             );
                         }

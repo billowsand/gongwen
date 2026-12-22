@@ -42,9 +42,11 @@ mod find;
 mod form;
 mod format_clean;
 mod heading_focus;
+mod image_dialog;
 mod list_keys;
 mod list_period;
 mod markdown;
+mod mermaid_templates;
 mod navigator;
 mod page;
 mod paste;
@@ -520,6 +522,10 @@ pub(crate) struct DraftSession {
     pub(crate) kind_switch_undo: Option<KindSwitchUndo>,
     /// 正在等待用户确认处置已填要素的目标文种。
     pub(crate) pending_kind_switch: Option<TemplateKind>,
+    /// 「插入图片」选好文件后待确认图注与页码的状态（仅内存）。
+    pub(crate) image_insert: Option<image_dialog::ImageInsertState>,
+    /// 图片行右键「编辑图注 / PDF 页码」对话框状态（仅内存）。
+    pub(crate) image_line_edit: Option<image_dialog::ImageLineEditState>,
     /// 文号行取号卡的缓存与查询请求。只在内存里，不随稿件存盘。
     pub(crate) issue_hint: IssueHint,
     pub(crate) issue_hint_request: Option<IssueHintRequest>,
@@ -708,6 +714,8 @@ impl DraftSession {
             batch_edit_undo: None,
             kind_switch_undo: None,
             pending_kind_switch: None,
+            image_insert: None,
+            image_line_edit: None,
             issue_hint: IssueHint::default(),
             issue_hint_request: None,
             // 打开稿件第一眼就是满屏审校稿；要改抬头文号再展开要素区。

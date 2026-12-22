@@ -118,6 +118,8 @@ impl DraftPage<'_> {
         self.heading_focus_modal(ui.ctx());
         self.reference_picker_modal(ui.ctx());
         self.kind_switch_modal(ui.ctx());
+        self.image_insert_modal(ui.ctx());
+        self.image_line_edit_modal(ui.ctx());
     }
 
     /// 清空审校稿的确认框使用真正的 Modal：遮罩会阻止点击穿透到编辑器或功能区，

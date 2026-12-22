@@ -150,6 +150,7 @@ fn a_choice_the_user_made_wins_over_remembered_preferences() {
     dialog.request.hints = super::super::PrintHints {
         duplex_typeset: true,
         send_package: false,
+        numbered_copies_pdf: false,
     };
     dialog.facts_loaded(None);
     assert_eq!(dialog.duplex, Some(Duplex::Simplex));
@@ -165,6 +166,7 @@ fn the_document_default_wins_over_remembered_preferences() {
     dialog.request.hints = super::super::PrintHints {
         duplex_typeset: true,
         send_package: false,
+        numbered_copies_pdf: false,
     };
     dialog.printers_loaded(Ok(vec![printer("Office", true)]));
     dialog.caps_loaded("Office", caps(true, true));
@@ -276,6 +278,7 @@ fn document_hints_fill_in_the_duplex_default_until_the_user_touches_it() {
     dialog.request.hints = super::super::PrintHints {
         duplex_typeset: true,
         send_package: false,
+        numbered_copies_pdf: false,
     };
     dialog.printers_loaded(Ok(vec![printer("Office", true)]));
     // 能力回来之前不瞎猜。
@@ -300,6 +303,7 @@ fn a_duplex_choice_the_user_made_wins_over_the_document_default() {
     dialog.request.hints = super::super::PrintHints {
         duplex_typeset: true,
         send_package: false,
+        numbered_copies_pdf: false,
     };
     dialog.printers_loaded(Ok(vec![printer("Office", true)]));
     dialog.duplex = Some(Duplex::Simplex);
@@ -314,6 +318,7 @@ fn no_duplex_default_on_a_printer_without_the_unit() {
     dialog.request.hints = super::super::PrintHints {
         duplex_typeset: false,
         send_package: true,
+        numbered_copies_pdf: false,
     };
     dialog.printers_loaded(Ok(vec![printer("Office", true)]));
     dialog.caps_loaded("Office", caps(false, true));
@@ -699,6 +704,7 @@ fn print_dialog_samples() {
     warned.request.hints = super::super::PrintHints {
         duplex_typeset: true,
         send_package: false,
+        numbered_copies_pdf: false,
     };
     warned.printers_loaded(Ok(vec![printer("Office", true)]));
     warned.caps_loaded("Office", caps(true, true));
@@ -812,6 +818,7 @@ fn print_dialog_samples() {
     warned_dark.request.hints = super::super::PrintHints {
         duplex_typeset: true,
         send_package: true,
+        numbered_copies_pdf: false,
     };
     warned_dark.printers_loaded(Ok(vec![printer("Office", true)]));
     warned_dark.caps_loaded("Office", caps(false, true));

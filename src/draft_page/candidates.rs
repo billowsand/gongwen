@@ -248,14 +248,51 @@ impl DraftPage<'_> {
         let selection = selection
             .map(|range| ccursor_range_bytes(&self.doc.generated_markdown, range))
             .filter(|range| !range.is_empty());
+
+        if let Some(cursor) = cursor_selection
+            && !matches!(
+                action,
+                EditorMenuAction::Undo | EditorMenuAction::Redo | EditorMenuAction::SelectAll
+            )
+        {
+            // 点菜单时编辑框丢了焦点；先把打开菜单时的选区放回 TextEdit 状态，
+            // 表格操作、图片行编辑、外部粘贴才不会落到别处。
+            ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+            let mut state = egui::TextEdit::load_state(ctx, editor_id()).unwrap_or_default();
+            state.cursor.set_char_range(Some(cursor));
+            state.store(ctx, editor_id());
+        }
+
         match action {
+            EditorMenuAction::Undo => {
+                self.editor_undo_redo(ctx, true);
+            }
+            EditorMenuAction::Redo => {
+                self.editor_undo_redo(ctx, false);
+            }
+            EditorMenuAction::SelectAll => {
+                if !self.doc.generated_markdown.is_empty() {
+                    self.doc.pending_source_jump = None;
+                    self.doc.pending_source_selection = Some(0..self.doc.generated_markdown.len());
+                    ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+                }
+            }
+            EditorMenuAction::FindSelection => {
+                if let Some(range) = selection {
+                    self.doc.markdown_find.query = self.doc.generated_markdown[range].to_string();
+                    self.doc.markdown_find.current = 0;
+                    self.doc.markdown_find.open = true;
+                    self.doc.markdown_find.focus_query = true;
+                }
+            }
             EditorMenuAction::Copy => {
                 if let Some(range) = selection {
                     ctx.copy_text(self.doc.generated_markdown[range].to_string());
                 }
             }
             EditorMenuAction::Cut => {
-                if self.doc.read_only() {
+                if !self.doc.can_edit_body() {
+                    *self.status = "只读稿件不能剪切正文。".into();
                     return;
                 }
                 if let Some(range) = selection {
@@ -263,12 +300,7 @@ impl DraftPage<'_> {
                     let start = range.start;
                     let mut replacement = self.doc.generated_markdown.clone();
                     replacement.replace_range(range, "");
-                    super::diff_editor::replace_with_undo(
-                        ctx,
-                        &mut self.doc.generated_markdown,
-                        replacement,
-                        start,
-                    );
+                    self.write_markdown_with_undo(ctx, replacement, start..start);
                     self.doc.pending_source_jump = Some(start);
                 }
             }
@@ -280,27 +312,50 @@ impl DraftPage<'_> {
                     );
                 }
             }
-            EditorMenuAction::Paste | EditorMenuAction::PasteExternal => {
-                if self.doc.read_only() {
+            EditorMenuAction::Paste => {
+                if !self.doc.can_edit_body() {
                     return;
                 }
                 ctx.memory_mut(|memory| memory.request_focus(editor_id()));
-                if let Some(cursor) = cursor_selection {
-                    let mut state =
-                        egui::TextEdit::load_state(ctx, editor_id()).unwrap_or_default();
-                    state.cursor.set_char_range(Some(cursor));
-                    state.store(ctx, editor_id());
-                }
-                if action == EditorMenuAction::PasteExternal {
+                crate::app::clipboard::request_local_paste(ctx, self.doc.key);
+            }
+            EditorMenuAction::PasteExternal => {
+                if self.doc.can_edit_body() {
                     self.start_external_paste(ctx);
-                } else {
-                    crate::app::clipboard::request_local_paste(ctx, self.doc.key);
+                }
+            }
+            EditorMenuAction::PasteExternalPlain => {
+                if self.doc.can_edit_body() {
+                    self.start_external_plain_paste(ctx);
                 }
             }
             EditorMenuAction::MoveToCandidates => match selection {
                 Some(range) => self.move_range_to_candidates(ctx, range),
                 None => *self.status = "先在正文里选中要移入候选区的文字。".into(),
             },
+            EditorMenuAction::TableOp(op) => {
+                self.apply_table_op(ctx, op);
+            }
+            EditorMenuAction::ToggleNumberedTable => {
+                if !self.doc.can_edit_body() {
+                    *self.status = "只读稿件不能修改表格。".into();
+                    return;
+                }
+                let current = self.numbered_table_at_cursor(ctx).unwrap_or(false);
+                self.set_numbered_table(ctx, !current);
+            }
+            EditorMenuAction::InsertTableCaption => {
+                self.insert_table_caption(ctx);
+            }
+            EditorMenuAction::EditImageCaption => {
+                self.open_image_line_edit(ctx, false);
+            }
+            EditorMenuAction::EditImagePdfPage => {
+                self.open_image_line_edit(ctx, true);
+            }
+            EditorMenuAction::ClearImageCaption => {
+                self.clear_image_line_caption(ctx);
+            }
         }
     }
 
@@ -506,14 +561,36 @@ struct UndoSnapshot {
 
 /// 源码编辑框右键菜单里的动作。菜单在编辑框借着正文时弹出，动作要等借用
 /// 结束后再做，所以先记下来。
+/// 右键菜单弹出时一次性算好的上下文（只在右键点击那一帧算，不放进每帧循环）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EditorMenuContext {
+    pub in_table: bool,
+    pub numbered_table: bool,
+    pub image_line: bool,
+    pub image_is_pdf: bool,
+    pub image_has_caption: bool,
+    pub has_local_clipboard: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EditorMenuAction {
+    Undo,
+    Redo,
+    SelectAll,
+    FindSelection,
     Cut,
     Copy,
     CopyToSystem,
     Paste,
     PasteExternal,
+    PasteExternalPlain,
     MoveToCandidates,
+    TableOp(crate::draft_page::TableOp),
+    ToggleNumberedTable,
+    InsertTableCaption,
+    EditImageCaption,
+    ClearImageCaption,
+    EditImagePdfPage,
 }
 
 /// 某个编辑框本帧绘制前的选区。
@@ -558,6 +635,7 @@ pub(crate) fn editor_context_menu(
     output: &egui::text_edit::TextEditOutput,
     before: Option<egui::text::CCursorRange>,
     editable: bool,
+    menu_ctx: EditorMenuContext,
 ) -> Option<(EditorMenuAction, Option<egui::text::CCursorRange>)> {
     keep_selection_on_secondary(ui, output, before, editor_id());
     if output.response.secondary_clicked() {
@@ -570,11 +648,27 @@ pub(crate) fn editor_context_menu(
     let has_selection = selection.is_some();
     let mut action = None;
     output.response.context_menu(|ui| {
-        ui.set_min_width(200.0);
+        ui.set_min_width(220.0);
+        if menu_entry(ui, editable, "撤销", &crate::theme::primary_shortcut("Z")) {
+            action = Some(EditorMenuAction::Undo);
+        }
+        if menu_entry(
+            ui,
+            editable,
+            "重做",
+            &crate::theme::primary_shortcut("Shift+Z"),
+        ) {
+            action = Some(EditorMenuAction::Redo);
+        }
+        if menu_entry(ui, true, "全选", &crate::theme::primary_shortcut("A")) {
+            action = Some(EditorMenuAction::SelectAll);
+        }
+        ui.separator();
+
         if menu_entry(
             ui,
             editable && has_selection,
-            "剪切",
+            "剪切（应用内）",
             &crate::theme::primary_shortcut("X"),
         ) {
             action = Some(EditorMenuAction::Cut);
@@ -582,21 +676,10 @@ pub(crate) fn editor_context_menu(
         if menu_entry(
             ui,
             has_selection,
-            "复制",
+            "复制（应用内）",
             &crate::theme::primary_shortcut("C"),
         ) {
             action = Some(EditorMenuAction::Copy);
-        }
-        if menu_entry(ui, editable, "粘贴", &crate::theme::primary_shortcut("V")) {
-            action = Some(EditorMenuAction::Paste);
-        }
-        if menu_entry(
-            ui,
-            editable,
-            "从外部粘贴",
-            &crate::theme::primary_shortcut("Shift+V"),
-        ) {
-            action = Some(EditorMenuAction::PasteExternal);
         }
         if menu_entry(
             ui,
@@ -606,6 +689,95 @@ pub(crate) fn editor_context_menu(
         ) {
             action = Some(EditorMenuAction::CopyToSystem);
         }
+        if menu_entry(
+            ui,
+            editable && menu_ctx.has_local_clipboard,
+            "粘贴（应用内）",
+            &crate::theme::primary_shortcut("V"),
+        ) {
+            action = Some(EditorMenuAction::Paste);
+        }
+        if menu_entry(
+            ui,
+            editable,
+            "外部智能粘贴（转公文格式）",
+            &crate::theme::primary_shortcut("Shift+V"),
+        ) {
+            action = Some(EditorMenuAction::PasteExternal);
+        }
+        if menu_entry(ui, editable, "外部粘贴为纯文本", "") {
+            action = Some(EditorMenuAction::PasteExternalPlain);
+        }
+        if editable && !menu_ctx.has_local_clipboard {
+            ui.weak("应用内剪贴板为空，可用外部粘贴");
+        }
+
+        if menu_ctx.in_table {
+            ui.separator();
+            if menu_entry(ui, editable, "设为序号表格 / 取消", "") {
+                action = Some(EditorMenuAction::ToggleNumberedTable);
+            }
+            if menu_entry(ui, editable, "插入表题（表：）", "") {
+                action = Some(EditorMenuAction::InsertTableCaption);
+            }
+            ui.menu_button("表格：行列与合并", |ui| {
+                ui.set_min_width(190.0);
+                for (label, op) in [
+                    ("在上方插入行", crate::draft_page::TableOp::InsertRowAbove),
+                    ("在下方插入行", crate::draft_page::TableOp::InsertRowBelow),
+                    ("删除本行", crate::draft_page::TableOp::DeleteRow),
+                    ("在左侧插入列", crate::draft_page::TableOp::InsertColumnLeft),
+                    (
+                        "在右侧插入列",
+                        crate::draft_page::TableOp::InsertColumnRight,
+                    ),
+                    ("删除本列", crate::draft_page::TableOp::DeleteColumn),
+                    ("向右合并一格", crate::draft_page::TableOp::MergeRight),
+                    ("向下合并一格", crate::draft_page::TableOp::MergeDown),
+                    ("拆分当前单元格", crate::draft_page::TableOp::SplitCell),
+                ] {
+                    if menu_entry(ui, true, label, "") {
+                        action = Some(EditorMenuAction::TableOp(op));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.menu_button("列对齐", |ui| {
+                    for align in [
+                        crate::export::ColumnAlign::Auto,
+                        crate::export::ColumnAlign::Left,
+                        crate::export::ColumnAlign::Center,
+                        crate::export::ColumnAlign::Right,
+                    ] {
+                        if menu_entry(ui, true, align.label(), "") {
+                            action = Some(EditorMenuAction::TableOp(
+                                crate::draft_page::TableOp::Align(align),
+                            ));
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        }
+
+        if menu_ctx.image_line {
+            ui.separator();
+            if menu_entry(ui, editable, "编辑图注…", "") {
+                action = Some(EditorMenuAction::EditImageCaption);
+            }
+            if menu_entry(
+                ui,
+                editable && menu_ctx.image_has_caption,
+                "去掉图题（不编号）",
+                "",
+            ) {
+                action = Some(EditorMenuAction::ClearImageCaption);
+            }
+            if menu_ctx.image_is_pdf && menu_entry(ui, editable, "选择 PDF 页码…", "") {
+                action = Some(EditorMenuAction::EditImagePdfPage);
+            }
+        }
+
         ui.separator();
         // 加词与查码都只带选中的文字过去，不改正文；请求经临时存储交给输入法浮窗。
         let ime_requests = [
@@ -633,6 +805,14 @@ pub(crate) fn editor_context_menu(
                 }
                 ui.close();
             }
+        }
+        if menu_entry(
+            ui,
+            has_selection,
+            "查找所选内容",
+            &crate::theme::primary_shortcut("F"),
+        ) {
+            action = Some(EditorMenuAction::FindSelection);
         }
         if menu_entry(
             ui,

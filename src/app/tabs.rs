@@ -625,10 +625,7 @@ impl GongwenApp {
                         let Some(path) = path else {
                             return;
                         };
-                        let Some(index) = app.doc_index_of_key(key) else {
-                            return;
-                        };
-                        app.draft_page_at(index).import_document_from(&ctx, &path);
+                        app.start_draft_document_import(key, path, &ctx);
                     });
                 }
                 #[cfg(feature = "ai-workbench")]
@@ -721,16 +718,17 @@ impl GongwenApp {
                     }
                 }
                 DraftAction::InsertImages { key } => {
-                    let ctx = ctx.clone();
                     self.request_files(crate::images::pick_files_spec(), move |app, files| {
                         let Some(files) = files else {
                             return;
                         };
-                        let Some(index) = app.doc_index_of_key(key) else {
-                            return;
-                        };
-                        app.draft_page_at(index).insert_images_from(&ctx, &files);
+                        if let Some(index) = app.doc_index_of_key(key) {
+                            app.draft_page_at(index).open_image_insert_dialog(&files);
+                        }
                     });
+                }
+                DraftAction::ImportImagesWithOptions { key, items } => {
+                    self.start_draft_image_import(key, items, ctx);
                 }
                 DraftAction::SaveExportCopy { key, kind, name } => {
                     let referenced_vocabulary = self.config.export.referenced_vocabulary;
@@ -837,6 +835,109 @@ fn memory_pdf_marking(app: &GongwenApp, key: Option<PdfKey>) -> Option<String> {
         .iter()
         .any(|attachment| attachment.id == id)
         .then(|| detail.snapshot.security_marking().0.to_owned())
+}
+
+impl GongwenApp {
+    /// 起草页「插入 → 导入文档」：后台线程转换文档（内嵌图片也在后台入库），完成后回主线程插入。
+    pub(crate) fn start_draft_document_import(
+        &mut self,
+        key: crate::draft_page::DocKey,
+        path: PathBuf,
+        ctx: &egui::Context,
+    ) {
+        let Some(index) = self.doc_index_of_key(key) else {
+            return;
+        };
+        if self.docs[index].read_only() || self.docs[index].ai_workspace_open() {
+            self.status = "当前稿件只读，不能导入文档。".into();
+            return;
+        }
+        // 稿子里已经有 # 标题就不再从导入正文认标题，避免正文区出现两个一级标题。
+        let detect_title = !self.docs[index]
+            .generated_markdown
+            .lines()
+            .any(|line| line.trim_start().starts_with("# "));
+        self.status = format!(
+            "正在后台转换 {}，完成后插入光标处…",
+            crate::doc_import::file_label(&path)
+        );
+        ctx.request_repaint();
+
+        let workspace_slot = crate::storage::current_slot();
+        let workspace_unlock = crate::vault::key_handle();
+        let tx = self.sender.clone();
+        let wake = ctx.clone();
+        #[cfg(test)]
+        let worker_config_dir = crate::storage::config_dir().ok();
+        std::thread::spawn(move || {
+            #[cfg(test)]
+            if let Some(dir) = worker_config_dir {
+                crate::storage::set_test_config_dir_in_current_thread(dir);
+            }
+            if let Some(handle) = workspace_unlock.as_ref() {
+                crate::vault::set_key_handle_for_slot(
+                    *handle.dek(),
+                    handle.db_active(),
+                    handle.slot(),
+                );
+            }
+            let result =
+                if crate::vault::workspace_matches(workspace_unlock.as_ref(), workspace_slot) {
+                    crate::doc_import::to_draft_markdown(&path, detect_title)
+                        .map_err(|error| format!("{error:#}"))
+                } else {
+                    Err("工作区已锁定或切换，已取消导入".into())
+                };
+            let _ = tx.send(crate::app::WorkerResult::DraftDocumentInsertFinished {
+                key,
+                path,
+                result,
+            });
+            wake.request_repaint();
+        });
+    }
+
+    /// 起草页「插入图片」确认后：后台线程读图并写入 SQLCipher 资源库，回主线程写 Markdown。
+    pub(crate) fn start_draft_image_import(
+        &mut self,
+        key: crate::draft_page::DocKey,
+        items: Vec<(PathBuf, String, u32)>,
+        ctx: &egui::Context,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        self.status = format!("正在后台导入 {} 个图片/PDF 文件…", items.len());
+        ctx.request_repaint();
+
+        let workspace_slot = crate::storage::current_slot();
+        let workspace_unlock = crate::vault::key_handle();
+        let tx = self.sender.clone();
+        let wake = ctx.clone();
+        #[cfg(test)]
+        let worker_config_dir = crate::storage::config_dir().ok();
+        std::thread::spawn(move || {
+            #[cfg(test)]
+            if let Some(dir) = worker_config_dir {
+                crate::storage::set_test_config_dir_in_current_thread(dir);
+            }
+            if let Some(handle) = workspace_unlock.as_ref() {
+                crate::vault::set_key_handle_for_slot(
+                    *handle.dek(),
+                    handle.db_active(),
+                    handle.slot(),
+                );
+            }
+            let result =
+                if crate::vault::workspace_matches(workspace_unlock.as_ref(), workspace_slot) {
+                    crate::images::import_with_captions(&items).map_err(|e| format!("{e:#}"))
+                } else {
+                    Err("工作区已锁定或切换，已取消图片导入".to_string())
+                };
+            let _ = tx.send(crate::app::WorkerResult::DraftImagesInsertFinished { key, result });
+            wake.request_repaint();
+        });
+    }
 }
 
 #[cfg(test)]

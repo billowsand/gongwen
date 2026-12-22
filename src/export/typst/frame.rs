@@ -490,7 +490,6 @@ pub(crate) fn document(
     } else {
         main_title(&title_text, input.landscape())
     };
-    let agenda = kind == TemplateKind::MeetingAgenda;
     let mut doc = Doc {
         kind: match kind {
             TemplateKind::OfficialLetter => "letter",
@@ -529,17 +528,10 @@ pub(crate) fn document(
         } else {
             parts.body
         },
-        // 会议议程没有附件与附件说明（TeX 路径同样丢弃附件区）。
-        summary: if agenda {
-            Vec::new()
-        } else {
-            attachment_summary(&blocks)
-        },
-        attachments: if agenda {
-            Vec::new()
-        } else {
-            parts.attachments
-        },
+        // 八种公文文种统一允许附件区段：附件说明在落款前按 GB/T 9704 排，
+        // 附件页另起页排在文末（会议议程此前在这里被静默丢弃，现已对齐）。
+        summary: attachment_summary(&blocks),
+        attachments: parts.attachments,
         closing: None,
         record: None,
         copies: Vec::new(),
@@ -582,5 +574,52 @@ mod tests {
         let gaps: Vec<_> = runs.iter().filter_map(|r| r.w).collect();
         assert_eq!(gaps, [1.0, 1.0]);
         assert_eq!(spread_runs("某某市民政局").len(), 1);
+    }
+    #[test]
+    fn all_official_kinds_keep_attachments_in_template_data() {
+        let fonts = crate::typst_engine::FontFamilies {
+            title: "title".into(),
+            heading1: "hei".into(),
+            heading2: "kai".into(),
+            body: "fang".into(),
+            page_number: "num".into(),
+            bold: None,
+            page_number_latin: None,
+            fallback: Vec::new(),
+        };
+        let numbering = NumberingConfig::default();
+        let elements = crate::visual_diff::ElementMarks::default();
+        let display = UnitDisplay::new(&[]);
+        let plain_md = "# 主标题\n\n<!-- [正文] -->\n\n正文。\n\n<!-- [附件] -->\n\n# 附件明细表\n\n| 甲 | 乙 |\n|---|---|\n| 1 | 2 |\n";
+        let agenda_md = "# 会议标题\n\n一、时间地点：2026年8月20日（星期四）14:30，三楼会议室。\n\n二、参加人员：各处室负责人。\n\n三、研讨内容：\n\n1. 汇报进展；\n2. 研究事项。\n\n<!-- [附件] -->\n\n# 附件明细表\n\n附件正文。\n";
+        for kind in TemplateKind::ALL
+            .into_iter()
+            .filter(|k| k.supports_attachments())
+        {
+            let input = DraftInput {
+                kind,
+                profile: crate::models::TemplateProfile::for_kind(kind),
+                ..Default::default()
+            };
+            let markdown = if kind == TemplateKind::MeetingAgenda {
+                agenda_md
+            } else {
+                plain_md
+            };
+            let doc = document(
+                &input,
+                markdown,
+                &display,
+                &numbering,
+                &elements,
+                fonts.clone(),
+            );
+            assert_eq!(
+                doc.attachments.len(),
+                1,
+                "{kind:?} 的 PDF 模板数据应包含附件"
+            );
+            assert!(!doc.summary.is_empty(), "{kind:?} 的 PDF 附件说明不应为空");
+        }
     }
 }

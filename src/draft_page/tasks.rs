@@ -7,7 +7,6 @@ use crate::app::{DocJob, DraftAction, WorkerResult, export_and_compile, reveal_i
 use crate::doc_import;
 use crate::draft_page::{DocKey, DraftPage, ExportKind, FileAction};
 use crate::export;
-use crate::images;
 use crate::models::{DraftInput, ExportSelection, ManuscriptStatus, ReviewNote};
 #[cfg(feature = "ai-workbench")]
 use crate::revise_model;
@@ -705,7 +704,7 @@ impl DraftPage<'_> {
     }
 
     /// 右键“导出到…”：先选位置，再从当前正文和表单重新生成。
-    fn save_export_copy(&mut self, kind: ExportKind) {
+    pub(crate) fn save_export_copy(&mut self, kind: ExportKind) {
         if self.doc.busy || self.doc.generated_markdown.trim().is_empty() {
             return;
         }
@@ -771,29 +770,6 @@ impl DraftPage<'_> {
             .push(DraftAction::ImportDocument { key: self.doc.key });
     }
 
-    /// 把用户选中的文档转成 markdown 插到编辑器光标处。
-    ///
-    /// 沿用主线程同步转换：本机短文档样张提取耗时为毫秒级（PDF 约 4–12ms）。
-    /// 这不是大文件的耗时上限，长 PDF 仍可能让界面短暂等待。
-    pub(crate) fn import_document_from(&mut self, ctx: &egui::Context, path: &Path) {
-        if self.doc.read_only() {
-            return;
-        }
-        // 稿子里已经有 `# 标题` 就不再从导入的正文里认标题，免得正文区出现两个。
-        let detect_title = !self
-            .doc
-            .generated_markdown
-            .lines()
-            .any(|line| line.trim_start().starts_with("# "));
-        match doc_import::to_draft_markdown(path, detect_title) {
-            Ok(imported) => {
-                self.insert_imported_markdown(ctx, &imported.markdown, path);
-                self.status.push_str(&imported.images.notice());
-            }
-            Err(error) => *self.status = format!("导入失败：{error:#}"),
-        }
-    }
-
     /// 功能区“插入图片”：选 png/jpg/pdf 等文件，复制入库后把 markdown 图片引用
     /// 插到编辑器光标处，多文件按行分隔。
     ///
@@ -806,58 +782,61 @@ impl DraftPage<'_> {
             .push(DraftAction::InsertImages { key: self.doc.key });
     }
 
-    /// 把用户选中的图片复制入库，并把 markdown 图片引用插到编辑器光标处。
-    pub(crate) fn insert_images_from(&mut self, ctx: &egui::Context, files: &[PathBuf]) {
-        if self.doc.read_only() || files.is_empty() {
-            return;
-        }
-        match images::import(files) {
-            Ok(imported) if imported.is_empty() => {
-                *self.status =
-                    "没有可插入的图片文件（支持 PNG / JPG / WebP / BMP / GIF / PDF）。".to_string();
-            }
-            Ok(imported) => {
-                let markdown = imported
-                    .iter()
-                    .map(|image| image.markdown.clone())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                self.insert_imported_markdown(ctx, &markdown, &files[0]);
-                let first = imported[0].rel_path.rsplit('/').next().unwrap_or_default();
-                *self.status = if imported.len() == 1 {
-                    format!("已插入图片 {first}。")
-                } else {
-                    format!("已插入 {} 张图片，第一张为 {first}。", imported.len())
-                };
-            }
-            Err(error) => *self.status = format!("插入图片失败：{error:#}"),
-        }
-    }
-
-    /// 把导入的 markdown 插进审校稿，并立即重新校验一遍。
-    pub(crate) fn insert_imported_markdown(
+    /// 后台文档转换完成后在主线程执行：按当前光标块级插入、记一次撤销点并重新校验。
+    pub(crate) fn finish_background_doc_insert(
         &mut self,
         ctx: &egui::Context,
-        markdown: &str,
         path: &Path,
+        imported: crate::doc_import::DraftImport,
     ) {
         if !self.doc.can_edit_body() {
-            *self.status = "当前稿件只读，不能插入导入内容。".into();
+            *self.status = "稿件已变为只读或关闭，已取消导入插入。".into();
             return;
         }
-        let (updated, position) = self.block_insertion(ctx, markdown);
-        let caret = (position + markdown.len()).min(updated.len());
-        self.write_markdown_with_undo(ctx, updated, caret..caret);
+        let (updated, position) = self.block_insertion(ctx, &imported.markdown);
+        let caret = (position + imported.markdown.len()).min(updated.len());
+        if !self.write_markdown_with_undo(ctx, updated, caret..caret) {
+            return;
+        }
         self.revalidate();
         *self.status = format!(
-            "已从 {} 导入 {} 字。",
+            "已从 {} 导入 {} 字（可按 Ctrl+Z 撤销）。",
             doc_import::file_label(path),
-            markdown.chars().count()
+            imported.markdown.chars().count()
         );
+        self.status.push_str(&imported.images.notice());
         self.status.push_str(doc_import::import_notice(path));
         if !self.doc.warnings.is_empty() || !self.doc.revisions.is_empty() {
             self.open_result_drawer();
         }
+    }
+
+    /// 后台图片入库完成后在主线程执行：一次插入全部图片引用（只占一个撤销步骤）。
+    pub(crate) fn finish_background_images_insert(
+        &mut self,
+        ctx: &egui::Context,
+        markdowns: &[String],
+    ) {
+        if markdowns.is_empty() {
+            *self.status =
+                "没有可插入的图片文件（支持 PNG / JPG / WebP / BMP / GIF / PDF）。".into();
+            return;
+        }
+        if !self.doc.can_edit_body() {
+            *self.status = "稿件已变为只读，已取消图片插入。".into();
+            return;
+        }
+        let joined = markdowns.join("\n");
+        let (updated, position) = self.block_insertion(ctx, &joined);
+        let caret = (position + joined.len()).min(updated.len());
+        if !self.write_markdown_with_undo(ctx, updated, caret..caret) {
+            return;
+        }
+        self.revalidate();
+        *self.status = format!(
+            "已插入 {} 张图片（图注按确认内容写入，可按 Ctrl+Z 撤销）。",
+            markdowns.len()
+        );
     }
 }
 
@@ -956,6 +935,61 @@ mod delivery_tests {
             pdf_sel.receipt,
             "公函 PDF 快捷导出继续继承设置里的随行单据勾选"
         );
+    }
+
+    #[test]
+    fn meeting_agenda_with_attachment_compiles_pdf_with_extra_pages() {
+        if crate::portable_runtime::find_font_dir().is_none() {
+            return; // 无随包字体的环境跳过（与相邻 Typst 用例同一约定）
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let virtual_root = dir.path().join("must-not-exist");
+        let tmpl_kind = crate::models::TemplateKind::MeetingAgenda;
+        let input = DraftInput {
+            kind: tmpl_kind,
+            profile: crate::models::TemplateProfile::for_kind(tmpl_kind),
+            title_hint: "附件编译测试".into(),
+            ..Default::default()
+        };
+        let markdown = concat!(
+            "# 附件编译测试会议\n\n",
+            "一、时间地点：2026年8月20日（星期四）14:30，三楼会议室。\n\n",
+            "二、参加人员：各处室负责人。\n\n",
+            "三、研讨内容：\n\n1. 汇报进展；\n2. 研究事项。\n\n",
+            "<!-- [附件] -->\n\n# 附件明细表\n\n这是另起一页的附件正文，不应被丢弃。\n"
+        );
+        let selection = ExportKind::Pdf.selection(true, false);
+        let config = crate::models::AppConfig::default();
+        let (result, files) = mdx::memory_files::capture_outputs(|| {
+            export_and_compile(
+                &virtual_root,
+                &input,
+                markdown,
+                &selection,
+                &config.vocabulary,
+                &config.fonts,
+                &config.numbering,
+                &config.transmit_defaults,
+                None,
+                |_| {},
+            )
+        });
+        let outcome = result.expect("会议议程含附件导出应成功");
+        assert!(
+            outcome.compile_error.is_none(),
+            "编译报错：{:?}",
+            outcome.compile_error
+        );
+        let path = ExportKind::Pdf
+            .find_in(&outcome.files)
+            .expect("应有 PDF 成品路径");
+        let bytes = files.get(path).expect("捕获文件里应有 PDF 字节");
+        let pdf = lopdf::Document::load_mem(bytes).expect("导出的 PDF 可被 lopdf 解析");
+        assert!(
+            pdf.get_pages().len() >= 2,
+            "会议议程附件应另起页，PDF 至少两页"
+        );
+        assert!(!virtual_root.exists(), "内存编译不得落业务目录");
     }
 
     #[test]

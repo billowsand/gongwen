@@ -100,6 +100,8 @@ pub(crate) struct PrintHints {
     pub(crate) duplex_typeset: bool,
     /// 送批材料合并件：每件从奇数页起排。
     pub(crate) send_package: bool,
+    /// 本 PDF 已按「逐份编号」把多份不同份号的正文合订在一起：打印份数应设 1、页码选全部。
+    pub(crate) numbered_copies_pdf: bool,
 }
 
 /// 打开打印对话框所需的信息，由 PDF 查看器给出。
@@ -256,6 +258,12 @@ pub(crate) fn print_warnings(
         && !paper_is_a4(paper, caps)
     {
         warnings.push("所选纸张不是 A4，公文按 A4 排版，建议改为「适合纸张」。".to_string());
+    }
+    if hints.numbered_copies_pdf && (job.copies > 1 || job.pages.is_some()) {
+        warnings.push(
+            "PDF 已按逐份编号排入多份（各份份号不同），打印份数请保持 1、页码范围选「全部」。"
+                .to_string(),
+        );
     }
     warnings
 }
@@ -493,6 +501,7 @@ mod tests {
         let hints = PrintHints {
             duplex_typeset: true,
             send_package: false,
+            numbered_copies_pdf: false,
         };
         assert_eq!(
             default_duplex(hints, None, &caps(true, true)),
@@ -501,6 +510,7 @@ mod tests {
         let hints = PrintHints {
             duplex_typeset: false,
             send_package: true,
+            numbered_copies_pdf: false,
         };
         assert_eq!(
             default_duplex(hints, None, &caps(true, true)),
@@ -528,6 +538,7 @@ mod tests {
         let hints = PrintHints {
             duplex_typeset: true,
             send_package: false,
+            numbered_copies_pdf: false,
         };
         let warnings = print_warnings(hints, None, &caps(true, true), &a4_job());
         assert_eq!(
@@ -537,10 +548,35 @@ mod tests {
     }
 
     #[test]
+    fn numbered_copies_pdf_warns_when_copies_or_page_range_narrows() {
+        let hints = PrintHints {
+            duplex_typeset: false,
+            send_package: false,
+            numbered_copies_pdf: true,
+        };
+        let mut job = a4_job();
+        assert!(print_warnings(hints, None, &caps(true, true), &job).is_empty());
+        job.copies = 2;
+        let warnings = print_warnings(hints, None, &caps(true, true), &job);
+        assert!(
+            warnings.iter().any(|w| w.contains("逐份编号")),
+            "份数改大于 1 时应提醒逐份编号风险：{warnings:?}"
+        );
+        job.copies = 1;
+        job.pages = Some(vec![(1, 2)]);
+        let warnings = print_warnings(hints, None, &caps(true, true), &job);
+        assert!(
+            warnings.iter().any(|w| w.contains("逐份编号")),
+            "只选部分页会漏掉其他份号件：{warnings:?}"
+        );
+    }
+
+    #[test]
     fn send_package_printed_single_sided_warns_about_blank_pages() {
         let hints = PrintHints {
             duplex_typeset: false,
             send_package: true,
+            numbered_copies_pdf: false,
         };
         let warnings = print_warnings(hints, None, &caps(true, true), &a4_job());
         assert_eq!(
@@ -554,6 +590,7 @@ mod tests {
         let hints = PrintHints {
             duplex_typeset: true,
             send_package: true,
+            numbered_copies_pdf: false,
         };
         let expected = ["稿件按双面排，这台打印机没有双面单元，会打成单面；可选「手动双面」。"];
         // 选项留在「打印机默认」或单面：只说这一句，不再叠加两条单面提醒。

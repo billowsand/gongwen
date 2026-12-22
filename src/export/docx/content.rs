@@ -382,12 +382,30 @@ pub(crate) fn write_meeting_agenda_docx(
     agenda_numbering_config.list1 = ListNumbering::DecimalDot;
     agenda_numbering_config.list2 = ListNumbering::DecimalDot;
 
-    let mut counters = [0; 4];
     let blocks = crate::export::parse_markdown_with_numbering(markdown, &agenda_numbering_config);
     let captions = crate::export::caption::official_captions(&blocks);
+    // 附件区段与议程正文分开收集：原先议程把附件正文直接混进主表末尾且丢掉标题，
+    // 现在按通用公文规则在正文后另起页排「附件N」标签、附件标题与附件内容。
+    let mut body_blocks: Vec<(usize, &MarkdownBlock)> = Vec::new();
+    let mut attachment_blocks: Vec<(usize, &MarkdownBlock)> = Vec::new();
+    let mut in_attachment = false;
     for (index, block) in blocks.iter().enumerate() {
         match block {
+            MarkdownBlock::Marker(section) => {
+                in_attachment = matches!(section, crate::export::MarkdownSection::Attachment);
+                if in_attachment {
+                    attachment_blocks.push((index, block));
+                }
+            }
+            _ if in_attachment => attachment_blocks.push((index, block)),
             MarkdownBlock::Title(_) => {}
+            _ => body_blocks.push((index, block)),
+        }
+    }
+
+    let mut counters = [0; 4];
+    for (index, block) in body_blocks {
+        match block {
             // “一、时间地点”等三节在 TeX/预览里都是普通正文段（仿宋三号、首行缩进
             // 两字），不另作黑体标签处理。
             MarkdownBlock::OrderedListItem { text, .. } => {
@@ -413,10 +431,121 @@ pub(crate) fn write_meeting_agenda_docx(
             }
         }
     }
+
+    if !attachment_blocks.is_empty() {
+        let names = crate::export::attachment_names(&blocks);
+        if !names.is_empty() {
+            doc = super::signature::add_attachment_summary(doc, &names, bold);
+        }
+        doc = doc.add_paragraph(Paragraph::new().add_run(Run::new().add_break(BreakType::Page)));
+        let landscape = input.landscape();
+        let mut counters = [0usize; 4];
+        let attachment_count = attachment_blocks
+            .iter()
+            .filter(|(_, block)| {
+                matches!(
+                    block,
+                    MarkdownBlock::Marker(crate::export::MarkdownSection::Attachment)
+                )
+            })
+            .count();
+        let mut attachment_index = 0usize;
+        for (index, block) in attachment_blocks {
+            match block {
+                MarkdownBlock::Marker(crate::export::MarkdownSection::Attachment) => {
+                    if attachment_index > 0 {
+                        doc = doc.add_paragraph(
+                            Paragraph::new().add_run(Run::new().add_break(BreakType::Page)),
+                        );
+                    }
+                    attachment_index += 1;
+                    counters = [0; 4];
+                    let label = if attachment_count == 1 {
+                        "附件".to_string()
+                    } else {
+                        format!("附件{attachment_index}")
+                    };
+                    doc = doc.add_paragraph(super::paragraphs::attachment_label_paragraph(&label));
+                }
+                MarkdownBlock::Title(text) => {
+                    counters = [0; 4];
+                    doc = doc.add_paragraph(
+                        super::paragraphs::attachment_document_title_paragraph(text, landscape),
+                    );
+                }
+                _ => {
+                    doc = add_official_content_block(
+                        doc,
+                        block,
+                        &mut counters,
+                        numbering,
+                        bold,
+                        TABLE_CONTENT_WIDTH_TWIPS,
+                        &captions,
+                        index,
+                    )
+                }
+            }
+        }
+    }
+
     let mut buffer = std::io::Cursor::new(Vec::new());
     doc.build()
         .pack(&mut buffer)
         .context("生成会议议程 DOCX 失败")?;
     mdx::memory_files::write_output(path, &buffer.into_inner())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod agenda_attachment_tests {
+    use super::*;
+
+    #[test]
+    fn meeting_agenda_docx_renders_attachments_on_separate_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("agenda.docx");
+        let input = DraftInput {
+            kind: crate::models::TemplateKind::MeetingAgenda,
+            profile: crate::models::TemplateProfile::for_kind(
+                crate::models::TemplateKind::MeetingAgenda,
+            ),
+            ..Default::default()
+        };
+        let markdown = concat!(
+            "# 会议标题\n\n",
+            "一、时间地点：2026年8月20日（星期四）14:30，三楼会议室。\n\n",
+            "二、参加人员：各处室负责人。\n\n",
+            "三、研讨内容：\n\n1. 汇报进展；\n2. 研究事项。\n\n",
+            "<!-- [附件] -->\n\n# 议程材料附表\n\n议程附件独有正文段落。\n"
+        );
+        write_meeting_agenda_docx(
+            &target,
+            &input,
+            markdown,
+            &FontConfig::default(),
+            &NumberingConfig::default(),
+            &crate::visual_diff::ElementMarks::default(),
+        )
+        .expect("会议议程含附件应能导出 Word");
+
+        use std::io::Read;
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&target).unwrap()).unwrap();
+        let mut xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        assert!(
+            xml.contains("议程附件独有正文段落"),
+            "议程附件正文必须排进 Word"
+        );
+        assert!(xml.contains("议程材料附表"), "议程附件标题必须排进 Word");
+        assert!(
+            xml.find("汇报进展").unwrap() < xml.find("议程附件独有正文段落").unwrap(),
+            "附件正文应排在议程正文之后"
+        );
+        assert!(xml.contains("w:type=\"page\""), "附件前应另起页");
+    }
 }

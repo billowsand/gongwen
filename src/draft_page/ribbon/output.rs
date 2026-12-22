@@ -3,7 +3,7 @@
 //! 这里不设统一导出，也不预选格式：每个格式按钮本身就是那一种成品的动作。
 //! 右键才是另存、复制、定位这些后续操作——先把文件出来，再谈放哪儿。
 
-use crate::draft_page::{DraftAction, DraftPage, ExportKind, FileAction, toolbar_separator};
+use crate::draft_page::{DraftAction, DraftPage, ExportKind, FileAction};
 use crate::export;
 use crate::models::ExportSelection;
 use crate::theme;
@@ -13,16 +13,10 @@ use std::path::Path;
 impl DraftPage<'_> {
     pub(crate) fn ribbon_output(&mut self, ui: &mut egui::Ui) {
         self.ribbon_export_formats(ui);
-        toolbar_separator(ui);
+        self.ribbon_more_menu(ui);
         self.ribbon_print(ui);
         // 看与找贴右缘；窄窗放不下时退回行内顺序，由功能区的横向滚动接住。
         if ui.available_width() >= 300.0 {
-            // 右对齐组贴着滚动区右缘排，但右端要留出取整的余量：egui 的
-            // right_to_left 子布局以 max_rect 的右边界为起点，控件位置会
-            // 四舍五入到物理像素（嵌套的 Frame / scope 各舍入一次），内容宽度
-            // 便可能比滚动视口多出半个像素。功能区明明是排得下的，右侧却会冒出
-            // 一条横向滚动条（2026-11-29 真机，125% 缩放与半像素窗宽尤甚）。
-            // 缩进两个物理像素，把这点误差留在视口之内。
             let mut rect = ui.available_rect_before_wrap();
             rect.max.x -= right_edge_inset(ui.ctx().pixels_per_point());
             ui.scope_builder(
@@ -36,16 +30,14 @@ impl DraftPage<'_> {
             );
             return;
         }
-        toolbar_separator(ui);
         self.ribbon_pdf_preview(ui);
         self.ribbon_recent_output(ui);
     }
 
     /// 六个格式按钮：点谁就出谁。PDF / Word / WPS / OFD 导完打开，
-    /// Typst 包定位，Markdown 只出源码包；右键另存、复制、定位。
+    /// Typst 包定位，Markdown 只出源码包；右键或「更多 → 另存为」做另存、复制、定位。
     fn ribbon_export_formats(&mut self, ui: &mut egui::Ui) {
         let ready = !self.doc.busy && !self.doc.generated_markdown.trim().is_empty();
-        // 右键菜单里的「复制 / 定位」要指向导出目录里属于本篇的最近成品。
         let stem = export::document_stem_prefix(
             &self.doc.draft,
             &export::document_title(&self.doc.draft, &self.doc.generated_markdown),
@@ -57,12 +49,21 @@ impl DraftPage<'_> {
         let mut markdown = false;
         let mut action = None;
         for format in OutputFormat::ALL {
+            let mut hint = format!(
+                "{}\n右键：另存为、复制文件、在文件管理器中定位",
+                format.hint()
+            );
+            if matches!(format, OutputFormat::Artifact(ExportKind::Word))
+                && self.doc.draft.profile.number_copies
+            {
+                hint.push_str("\n注意：已开启逐份编号，Word 无份号位，只会导出 1 份且不编号。");
+            }
             let response = ui
                 .add_enabled(
                     ready,
                     theme::icon_text_button(format.icon(), format.label()),
                 )
-                .on_hover_text(format.hint());
+                .on_hover_text(hint);
             if response.clicked() {
                 match format {
                     OutputFormat::Markdown => markdown = true,
@@ -90,15 +91,157 @@ impl DraftPage<'_> {
         }
     }
 
+    /// 「更多 ▾」：把另存为、花脸稿与导出附加项收进一个紧凑入口，避免输出行长尾溢出。
+    fn ribbon_more_menu(&mut self, ui: &mut egui::Ui) {
+        let is_letter = self.doc.draft.kind == crate::models::TemplateKind::OfficialLetter;
+        let addons_on = self.config.export.referenced_vocabulary
+            || (is_letter && self.config.export.receipt)
+            || self.config.export.print_trace.enabled;
+        let tip = if addons_on {
+            "更多（有导出附加项已开启）：另存为、花脸稿导出与导出附加项"
+        } else {
+            "更多：另存为、花脸稿导出与导出附加项"
+        };
+        egui::containers::menu::MenuButton::from_button(egui::Button::image(
+            theme::Icon::Settings.image(),
+        ))
+        .ui(ui, |ui| {
+            ui.set_min_width(250.0);
+
+            // 一、另存为（不依赖右键）
+            let ready = !self.doc.busy && !self.doc.generated_markdown.trim().is_empty();
+            ui.menu_button("另存为（自选位置）…", |ui| {
+                ui.set_min_width(190.0);
+                for kind in ExportKind::ALL {
+                    if ui
+                        .add_enabled(ready, theme::menu_item(kind.icon(), kind.label()))
+                        .on_hover_text("先选保存位置，再按当前正文和文档要素重新生成")
+                        .clicked()
+                    {
+                        self.save_export_copy(kind);
+                        ui.close();
+                    }
+                }
+            });
+            ui.weak("各格式按钮上右键也可直接另存；源码包用「源码」按钮。");
+
+            ui.separator();
+            // 二、花脸稿
+            ui.menu_button("花脸稿（修订对照）", |ui| {
+                ui.set_min_width(240.0);
+                for (icon, label, formats, preview) in [
+                    (
+                        theme::Icon::FileTypePdf,
+                        "导出花脸稿 PDF",
+                        crate::redline::RedlineFormats {
+                            pdf: true,
+                            docx: false,
+                        },
+                        false,
+                    ),
+                    (
+                        theme::Icon::FileTypeDoc,
+                        "导出花脸稿 Word",
+                        crate::redline::RedlineFormats {
+                            pdf: false,
+                            docx: true,
+                        },
+                        false,
+                    ),
+                    (
+                        theme::Icon::Package,
+                        "导出花脸稿（PDF + Word）",
+                        crate::redline::RedlineFormats {
+                            pdf: true,
+                            docx: true,
+                        },
+                        false,
+                    ),
+                    (
+                        theme::Icon::Print,
+                        "花脸稿打印预览（不落盘）",
+                        crate::redline::RedlineFormats {
+                            pdf: true,
+                            docx: false,
+                        },
+                        true,
+                    ),
+                ] {
+                    if ui
+                        .add_enabled(!self.doc.busy, theme::menu_item(icon, label))
+                        .on_hover_text("以最新提交版本为基准、当前正文为修订生成（未提交版本时给出提示）")
+                        .clicked()
+                    {
+                        self.export_redline_for_version(None, formats, preview);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui
+                    .add(theme::menu_item(
+                        theme::Icon::Columns,
+                        "进入版本对照视图（选基准/逐块还原）",
+                    ))
+                    .clicked()
+                {
+                    self.switch_preview_mode(crate::draft_page::PreviewMode::VersionDiff);
+                    self.doc.draft_diff.timeline.expanded = true;
+                    ui.close();
+                }
+            });
+
+            ui.separator();
+            // 三、导出附加项（原先只在设置页、却悄悄叠加到每次导出）
+            ui.label(egui::RichText::new("导出附加项（立即保存）").small().strong());
+            ui.weak("开关立即生效并保存；源码包不附词库 Excel。");
+            if ui
+                .checkbox(
+                    &mut self.config.export.referenced_vocabulary,
+                    "随文附引用词库（Excel）",
+                )
+                .on_hover_text("附稿件要素引用的单位、人员及必要上级单位（含电话等信息）；打印与 Markdown 源码包不附")
+                .changed()
+            {
+                self.persist_ribbon();
+            }
+            if is_letter
+                && ui
+                    .checkbox(
+                        &mut self.config.export.receipt,
+                        "同时导出签收记录单与传发任务单（公函）",
+                    )
+                    .on_hover_text("公函 PDF / Word 导出时同目录出签收记录单与各接收单位的传发任务单")
+                    .changed()
+            {
+                self.persist_ribbon();
+            }
+            if self.config.export.print_trace.enabled {
+                ui.colored_label(
+                    theme::warn(),
+                    "已开启印制追溯码（在「设置 → 导出」中配置或关闭）",
+                );
+            } else {
+                ui.weak("未开启印制追溯码");
+            }
+        })
+        .0
+        .on_hover_text(tip);
+    }
+
     /// 打印：在内存里排一份 PDF 再交给打印对话框，不落成品文件。
     fn ribbon_print(&mut self, ui: &mut egui::Ui) {
         let has_draft = !self.doc.generated_markdown.trim().is_empty();
         // 打印能力探测一次就够（Unix 要扫 PATH），不能每帧都问。
         let can_print = crate::print::printing_available_cached();
-        let tip = format!(
+        let mut tip = format!(
             "在内存中排版当前稿件，再打开打印对话框（{}）",
             theme::primary_shortcut("P")
         );
+        if self.doc.draft.profile.number_copies {
+            tip.push_str(
+                "\n注意：已开启逐份编号，PDF 内含多份不同份号；打印份数请保持 1、页码选「全部」。",
+            );
+        }
         let print = ui.add_enabled(
             !self.doc.busy && has_draft && can_print,
             theme::icon_text_button(theme::Icon::Print, "打印…"),

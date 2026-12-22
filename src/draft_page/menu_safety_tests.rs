@@ -254,3 +254,82 @@ fn kind_switch_bridges_security_into_research_instead_of_public() {
     );
     assert_eq!(draft.research.security_years, "10年");
 }
+
+#[test]
+fn editor_undo_redo_separates_menu_action_from_previous_typing() {
+    let config = AppConfig::default();
+    let doc = DraftSession::with_markdown(1, &config, "初始。".to_string());
+    let mut h = Harness::new(doc, config);
+    let ctx = h.ctx.clone();
+
+    crate::draft_page::diff_editor::replace_with_undo(
+        &ctx,
+        &mut h.doc.generated_markdown,
+        "初始。打字内容".to_string(),
+        "初始。打字内容".len(),
+    );
+
+    let mut state = egui::TextEdit::load_state(&ctx, editor_id()).unwrap_or_default();
+    let c1 = egui::text::CCursor::new("初始。".chars().count());
+    let c2 = egui::text::CCursor::new("初始。打字内容".chars().count());
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::two(c1, c2)));
+    state.store(&ctx, editor_id());
+
+    h.page().toggle_bold(&ctx);
+    assert_eq!(h.doc.generated_markdown, "初始。**打字内容**");
+
+    h.page().editor_undo_redo(&ctx, true);
+    assert_eq!(
+        h.doc.generated_markdown, "初始。打字内容",
+        "右键撤销菜单加粗时不得把刚打的字一起撤掉"
+    );
+    h.page().editor_undo_redo(&ctx, false);
+    assert_eq!(
+        h.doc.generated_markdown, "初始。**打字内容**",
+        "右键重做应恢复加粗"
+    );
+}
+
+#[test]
+fn background_import_insert_is_undoable_and_guarded() {
+    let config = AppConfig::default();
+    let doc = DraftSession::with_markdown(1, &config, "前文。\n".to_string());
+    let mut h = Harness::new(doc, config);
+    let ctx = h.ctx.clone();
+
+    h.page().finish_background_images_insert(
+        &ctx,
+        &["![](images/a)".to_string(), "![](images/b)".to_string()],
+    );
+    assert!(
+        h.doc
+            .generated_markdown
+            .contains("![](images/a)\n![](images/b)")
+    );
+
+    // 只读稿拒绝后台迟到插入
+    h.doc.manuscript_id = Some(99);
+    h.doc.record_status = ManuscriptStatus::Published;
+    let readonly_before = h.doc.generated_markdown.clone();
+    h.page()
+        .finish_background_images_insert(&ctx, &["![](images/c)".to_string()]);
+    assert_eq!(h.doc.generated_markdown, readonly_before);
+
+    // 普通草稿后台文档转换插入
+    let doc2 = DraftSession::with_markdown(2, &AppConfig::default(), "已有。\n".to_string());
+    let mut h2 = Harness::new(doc2, AppConfig::default());
+    let dir = tempfile::tempdir().unwrap();
+    let txt = dir.path().join("材料.txt");
+    std::fs::write(&txt, "第一段导入文字。\n第二段导入文字。\n").unwrap();
+    let imported = crate::doc_import::to_draft_markdown(&txt, false).unwrap();
+    let ctx2 = h2.ctx.clone();
+    h2.page()
+        .finish_background_doc_insert(&ctx2, &txt, imported);
+    assert!(h2.doc.generated_markdown.contains("已有。"), "原有正文保留");
+    assert!(
+        h2.doc.generated_markdown.contains("第一段导入文字"),
+        "导入正文已插入"
+    );
+}

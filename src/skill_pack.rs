@@ -345,9 +345,7 @@ mod tests {
         // 研究报告的附录标题是 `## 附录标题`（见 research-report.md），不是 `#`；
         // 公文文种的附件才用 `# 附件正式标题`。
         let hash_title_required = !research;
-        // 这几个文种只能有标题和正文，不该出现附件区段（见 prompt::kind_rules）。
-        let attachments_allowed =
-            !matches!(kind_name, "white-paper" | "meeting-agenda" | "phone-record");
+        // 八种公文文种与研究报告（附录）都允许区段标记；公文附件标题用 #，研报附录标题用 ##。
         let mut problems = Vec::new();
         let blocks = parse_markdown(text);
         // 会议纪要的正文标题可选（纪要名称在表单里印成红头）。
@@ -357,7 +355,6 @@ mod tests {
         }
         let mut section = MarkdownSection::Body;
         let mut body_titles = 0usize;
-        let mut attachment_markers = 0usize;
         let mut attachment_needs_title = false;
         for block in &blocks {
             match block {
@@ -370,7 +367,6 @@ mod tests {
                     }
                     section = *next;
                     if *next == MarkdownSection::Attachment {
-                        attachment_markers += 1;
                         attachment_needs_title = true;
                     }
                 }
@@ -409,12 +405,7 @@ mod tests {
         if hash_title_required && attachment_needs_title {
             problems.push("最后一份附件没写 `# 附件标题`".into());
         }
-        if !attachments_allowed && attachment_markers > 0 {
-            problems.push(format!(
-                "{}不该有附件区段，却写了 {attachment_markers} 个附件标记",
-                kind_name
-            ));
-        }
+
         // 研究报告正文的 `#` 是报告题名（「部分」区的 `#` 也归到这里），所以只要求
         // 至少一个；其余文种正文区只能有一个 `#`。
         if research {
@@ -592,14 +583,13 @@ mod tests {
             "没有标题的附件没被挑出来"
         );
 
-        // 白头件只写标题和正文（见 prompt::kind_rules），带附件区段要报出来。
+        // 八种公文文种都允许带附件区段（白头件、会议议程、电话记录单同样允许）。
         let white_with_attachment =
             "# 关于××××的请示\n\n正文。\n\n<!-- [附件] -->\n\n# 附件标题\n\n内容。\n";
         assert!(
+            syntax_problems_in_model_output("white-paper", white_with_attachment).is_empty(),
+            "白头件的合规附件区段不应报错：{:?}",
             syntax_problems_in_model_output("white-paper", white_with_attachment)
-                .iter()
-                .any(|problem| problem.contains("不该有附件区段")),
-            "白头件的附件区段没被挑出来"
         );
 
         // 三份文档里出现两个 `#`：正文区只许一个。

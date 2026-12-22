@@ -263,7 +263,7 @@ def check(text: str, kind: str) -> Report:
         if re.match(r"^附件[：:]\s*(?:1|一)", line):
             has_attachment_summary = number
 
-        if kind in {"white-paper", "red-head-approval"} and LIST_ITEM.match(line):
+        if kind in {"white-paper", "red-head-approval"} and not in_attachment and LIST_ITEM.match(line):
             report.error(number, "呈批件不得使用列表，段内枚举写成“一是……；二是……。”")
         if minutes and not in_attachment:
             if LIST_ITEM.match(line):
@@ -333,8 +333,6 @@ def check(text: str, kind: str) -> Report:
     if kind in {"white-paper", "red-head-approval"} and main_title and main_title.endswith("请示"):
         if not any(re.search(rf"(?:^|[。！？])\s*(?:以上意见|以上请示|以上事项)?(?:{closing})[。！.!]?\s*$", line) for line in own_lines):
             report.warn(0, "请示缺少请求性结语，请核对是否需要“妥否，请批示”等结语；报告不加")
-    if kind == "white-paper" and attachment_count:
-        report.error(0, "白头件只写标题和正文，不带附件区段")
     if kind == "meeting-agenda":
         check_agenda(nonblank, report)
 
@@ -414,7 +412,13 @@ def check_tables(lines: list[str], report: Report) -> None:
 
 
 def check_agenda(nonblank: list[tuple[int, str]], report: Report) -> None:
-    body = [line for _, line in nonblank]
+    # 附件区段另页排版，有自己的 # 附件标题与表格/列表，不计入三节议程骨架检查。
+    main_nonblank: list[tuple[int, str]] = []
+    for item in nonblank:
+        if re.match(r"^<!--\s*[\[【]?(?:附件|附录|attachment|attachments|appendix)[\]】]?\s*-->$", item[1], re.I):
+            break
+        main_nonblank.append(item)
+    body = [line for _, line in main_nonblank]
     expected = ["一、时间地点：", "二、参加人员：", "三、研讨内容："]
     positions = []
     for label in expected:
@@ -424,7 +428,7 @@ def check_agenda(nonblank: list[tuple[int, str]], report: Report) -> None:
         positions.append(found)
     if all(p is not None for p in positions) and positions != sorted(positions):
         report.error(0, "“一、时间地点”“二、参加人员”“三、研讨内容”顺序不能变")
-    for number, line in nonblank[1:]:
+    for number, line in main_nonblank[1:]:
         if line.startswith("#"):
             report.error(number, "会议议程除第一行标题外不用 `#` 标题")
         if line.startswith(("- ", "* ", "|")):
@@ -530,6 +534,21 @@ def selftest() -> int:
             "white-paper",
             "# 关于××××的请示\n\n正文。\n\n- 第一项\n",
             "不得使用列表",
+        ),
+        (
+            "white-paper",
+            "# 关于××××的请示\n\n正文。\n\n<!-- [附件] -->\n\n# 附件表\n\n内容。\n",
+            None,
+        ),
+        (
+            "phone-record",
+            "# 电话记录单\n\n<!-- [正文] -->\n\n来电内容。\n\n<!-- [附件] -->\n\n# 附件表\n\n内容。\n",
+            None,
+        ),
+        (
+            "meeting-agenda",
+            "# 【会议标题】\n\n一、时间地点：【2026年8月20日（星期四）14:30，三楼会议室。】\n\n二、参加人员：【各处室负责人。】\n\n三、研讨内容：\n\n1. 【汇报进展；】\n\n2. 【研究事项。】\n\n<!-- [附件] -->\n\n# 议程材料\n\n内容。\n",
+            None,
         ),
         (
             "meeting-agenda",

@@ -25,12 +25,18 @@ pub(crate) struct PreparedPaste {
 
 impl DraftPage<'_> {
     pub(crate) fn start_external_paste(&mut self, ctx: &egui::Context) {
-        self.start_paste(ctx, rich_paste::clipboard::read_external);
+        self.start_paste(ctx, false, rich_paste::clipboard::read_external);
+    }
+
+    /// 从外部系统剪贴板读纯文本原样粘贴：不剥 Markdown 标记、不转标题与列表、不合并段落。
+    pub(crate) fn start_external_plain_paste(&mut self, ctx: &egui::Context) {
+        self.start_paste(ctx, true, rich_paste::clipboard::read_external);
     }
 
     fn start_paste(
         &mut self,
         ctx: &egui::Context,
+        plain_only: bool,
         read: impl FnOnce() -> Result<Source, String> + Send + 'static,
     ) {
         if self.doc.read_only() || !self.candidates_available() || self.doc.ai_workspace_open() {
@@ -60,7 +66,13 @@ impl DraftPage<'_> {
             if let Some(dir) = worker_config_dir {
                 crate::storage::set_test_config_dir_in_current_thread(dir);
             }
-            let result = read().and_then(|source| prepare_paste(&markdown, range, kind, source));
+            let result = read().and_then(|source| {
+                if plain_only {
+                    prepare_plain_paste(range.clone(), &source)
+                } else {
+                    prepare_paste(&markdown, range, kind, source)
+                }
+            });
             let _ = sender.send(result);
             let _ = tx.send(crate::app::WorkerResult::SmartPasteDone { key });
             wake.request_repaint();
@@ -113,6 +125,25 @@ fn paste_range(ctx: &egui::Context, markdown: &str) -> Range<usize> {
             let cursor = editor_cursor(ctx, markdown).unwrap_or(markdown.len());
             cursor..cursor
         })
+}
+
+/// 外部纯文本粘贴：保留原文换行与 Markdown 字面字符，只统一 CRLF 换行符。
+fn prepare_plain_paste(range: Range<usize>, source: &Source) -> Result<PreparedPaste, String> {
+    let text = source
+        .plain_text()
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    if text.trim().is_empty() {
+        return Err("外部剪贴板里没有可粘贴的文字。".into());
+    }
+    let inserted = text;
+    let cursor = range.start + inserted.len();
+    Ok(PreparedPaste {
+        cursor,
+        range,
+        inserted,
+        notice: "已从外部粘贴纯文本（未转换标题或列表结构）。".into(),
+    })
 }
 
 fn prepare_paste(
@@ -294,7 +325,7 @@ mod ui_tests {
         fn start(&mut self, source: Source) {
             let ctx = self.ctx.clone();
             ctx.memory_mut(|memory| memory.request_focus(editor_id()));
-            self.with_page(|page| page.start_paste(&ctx, move || Ok(source)));
+            self.with_page(|page| page.start_paste(&ctx, false, move || Ok(source)));
         }
 
         fn paste(&mut self, text: &str) {
@@ -615,5 +646,22 @@ mod ui_tests {
                 .any(|warning| warning.message == "粘贴前留下的审校提示")
         );
         assert!(!harness.doc.result_drawer_open, "粘贴不能自动弹出审校抽屉");
+    }
+}
+
+#[cfg(test)]
+mod plain_paste_tests {
+    use super::*;
+
+    #[test]
+    fn external_plain_paste_preserves_markdown_marks_and_lists() {
+        let source = Source::Plain("## 不要当标题\r\n1. 保留序号\n**保留星号**\r\n".into());
+        let prepared = prepare_plain_paste(4..4, &source).unwrap();
+        assert_eq!(
+            prepared.inserted,
+            "## 不要当标题\n1. 保留序号\n**保留星号**\n"
+        );
+        assert_eq!(prepared.cursor, 4 + prepared.inserted.len());
+        assert!(prepared.notice.contains("未转换"));
     }
 }
