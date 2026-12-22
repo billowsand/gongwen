@@ -82,7 +82,7 @@ impl QuickFind {
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
                     ui.label(
-                        egui::RichText::new("试试标题中的几个字、拼音或文号")
+                        egui::RichText::new("试试标题关键词、拼音首字母或命令名（如「导出 PDF」）")
                             .size(12.0)
                             .color(view::secondary_text()),
                     );
@@ -113,7 +113,10 @@ impl QuickFind {
             }
         });
         view::divider(ui);
-        view::footer(ui, self.results.len());
+        let selected_command = self
+            .selected_target()
+            .is_some_and(|t| matches!(t, Target::Command(_)));
+        view::footer(ui, self.results.len(), selected_command);
         (target, close)
     }
 
@@ -134,7 +137,7 @@ impl QuickFind {
             egui::TextEdit::singleline(&mut self.query)
                 .id(search_id())
                 .hint_text(
-                    egui::RichText::new("搜索稿件、单位人员或页面…")
+                    egui::RichText::new("搜索稿件、单位人员、页面或命令…")
                         .size(20.0)
                         .color(view::secondary_text()),
                 )
@@ -150,7 +153,7 @@ impl QuickFind {
             response.request_focus();
             self.focus_search = false;
         }
-        response.on_hover_text("支持中文、拼音、首字母与文号；拼音请用英文输入，可按 Shift 切换。");
+        response.on_hover_text("支持中文、拼音、首字母与文号；也能直接搜并执行命令（如「导出 PDF」「流程图」）。拼音请用英文输入，可按 Shift 切换。");
         let esc_rect = egui::Rect::from_center_size(
             egui::pos2(rect.right() - 30.0, rect.center().y),
             egui::vec2(34.0, 26.0),

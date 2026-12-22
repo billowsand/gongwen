@@ -1,5 +1,7 @@
-//! 全局快捷查找：只打开已有对象或页面，不直接修改正文与行文要素。
+//! 全局快捷查找与命令面板：可打开已有对象/页面，也可执行当前可用的起草页命令。
+//! 命令统一走 DraftPage 与 DraftAction 既有路径，不绕过只读、密级确认或撤销保护。
 
+mod commands;
 mod index;
 mod ui;
 mod view;
@@ -9,6 +11,7 @@ pub(super) use ui::search_id;
 use super::{GongwenApp, ManuscriptFilter, NavPage};
 use crate::draft_page::DocKey;
 use crate::models::ManuscriptStatus;
+use commands::CommandId;
 use eframe::egui;
 use index::Entry;
 use nucleo_matcher::{Config, Matcher};
@@ -25,6 +28,7 @@ enum Target {
     Vocabulary(u64),
     Page(NavPage),
     NewDocument,
+    Command(CommandId),
     #[cfg(feature = "task-assistant")]
     Task(String),
 }
@@ -221,10 +225,10 @@ impl GongwenApp {
                     None
                 }
                 Err(error) => Some(format!(
-                    "稿件列表读取失败：{error:#}。仍可查找已打开稿件、词库和页面。"
+                    "稿件列表读取失败：{error:#}。仍可查找已打开稿件、词库、页面和命令。"
                 )),
             },
-            None => Some("稿件库不可用，仍可查找已打开稿件、词库和页面。".to_string()),
+            None => Some("稿件库不可用，仍可查找已打开稿件、词库、页面和命令。".to_string()),
         };
         #[cfg(feature = "task-assistant")]
         let mut warning = warning;
@@ -307,6 +311,8 @@ impl GongwenApp {
             "新建公文",
             Target::NewDocument,
         ));
+        // 起草页命令表：标题、拼音与首字母都由 Entry 统一索引；禁用的命令带原因展示。
+        entries.extend(commands::command_entries(self));
         self.quick_find = Some(QuickFind::new(entries, warning));
     }
 
@@ -327,6 +333,17 @@ impl GongwenApp {
         let needs_body = query.chars().count() >= 2 && state.content_query != query;
         let clear_body = query.chars().count() < 2 && !state.content_query.is_empty();
 
+        if let Some(Target::Command(id)) = target
+            && let Err(reason) = commands::availability(id, self)
+        {
+            // 禁用的命令不执行也不关闭浮层，直接在浮层顶部给出具体原因。
+            if let Some(state) = self.quick_find.as_mut() {
+                state.warning = Some(reason.to_string());
+            }
+            ctx.request_repaint();
+            return;
+        }
+
         if target.is_some() || close {
             self.quick_find = None;
             ctx.memory_mut(|memory| {
@@ -338,7 +355,7 @@ impl GongwenApp {
                 }
             });
             if let Some(target) = target {
-                self.open_quick_find_target(target);
+                self.open_quick_find_target(target, ctx);
             }
             return;
         }
@@ -367,7 +384,7 @@ impl GongwenApp {
         }
     }
 
-    fn open_quick_find_target(&mut self, target: Target) {
+    fn open_quick_find_target(&mut self, target: Target, ctx: &egui::Context) {
         match target {
             Target::Document(key) => {
                 if let Some(index) = self.docs.iter().position(|doc| doc.key == key) {
@@ -409,6 +426,7 @@ impl GongwenApp {
             }
             Target::Page(page) => self.open_page(page),
             Target::NewDocument => self.new_blank_manuscript(),
+            Target::Command(id) => commands::run(self, id, ctx),
             #[cfg(feature = "task-assistant")]
             Target::Task(id) => {
                 self.open_page(NavPage::TaskAssistant);

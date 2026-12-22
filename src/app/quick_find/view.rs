@@ -130,7 +130,9 @@ pub(super) fn result_row(
         egui::pos2(rect.left() + 28.0, rect.center().y),
         egui::vec2(24.0, 24.0),
     );
-    let icon_color = if selected {
+    let icon_color = if !entry.enabled {
+        theme::text_muted()
+    } else if selected {
         theme::text()
     } else {
         theme::text_soft()
@@ -188,7 +190,7 @@ pub(super) fn result_row(
     }
     let left = rect.left() + 54.0;
     let width = (right - left).max(12.0);
-    let job = title_job(&entry.title, query, width);
+    let job = title_job(&entry.title, query, width, entry.enabled);
     let title = ui.painter().layout_job(job);
     let mut subtitle = egui::text::LayoutJob::simple(
         entry.subtitle.clone(),
@@ -212,7 +214,7 @@ pub(super) fn result_row(
 }
 
 /// 按字符而非字节标记原文命中，中文、组合字符和表情不会形成非法切片。
-fn title_job(title: &str, query: &str, width: f32) -> egui::text::LayoutJob {
+fn title_job(title: &str, query: &str, width: f32, enabled: bool) -> egui::text::LayoutJob {
     let chars: Vec<char> = title.chars().collect();
     let mut marked = vec![false; chars.len()];
     for term in query.split_whitespace() {
@@ -237,10 +239,10 @@ fn title_job(title: &str, query: &str, width: f32) -> egui::text::LayoutJob {
             0.0,
             TextFormat {
                 font_id: FontId::proportional(16.0),
-                color: if marked {
-                    theme::accent()
-                } else {
-                    theme::text()
+                color: match (enabled, marked) {
+                    (true, true) => theme::accent(),
+                    (true, false) => theme::text(),
+                    (false, _) => theme::text_muted(),
                 },
                 ..Default::default()
             },
@@ -252,7 +254,7 @@ fn title_job(title: &str, query: &str, width: f32) -> egui::text::LayoutJob {
     job
 }
 
-pub(super) fn footer(ui: &mut egui::Ui, count: usize) {
+pub(super) fn footer(ui: &mut egui::Ui, count: usize, selected_command: bool) {
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::hover());
     if count > 0 {
@@ -271,7 +273,7 @@ pub(super) fn footer(ui: &mut egui::Ui, count: usize) {
         ui.painter().text(
             rect.left_center() + egui::vec2(111.0, 0.0),
             egui::Align2::LEFT_CENTER,
-            "打开",
+            if selected_command { "执行" } else { "打开" },
             FontId::proportional(11.0),
             secondary_text(),
         );

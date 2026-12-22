@@ -47,6 +47,7 @@ mod list_keys;
 mod list_period;
 mod markdown;
 mod mermaid_templates;
+pub(crate) use mermaid_templates::DIAGRAM_TEMPLATES;
 mod navigator;
 mod page;
 mod paste;

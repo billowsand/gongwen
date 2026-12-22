@@ -476,7 +476,7 @@ impl GongwenApp {
             if ui
                 .add(tool_button(theme::Icon::Search))
                 .on_hover_text(format!(
-                    "快捷查找：稿件、单位人员与页面（{}）",
+                    "快捷查找与命令：稿件、单位人员、页面，或直接执行命令（{}）",
                     theme::primary_shortcut("K")
                 ))
                 .clicked()

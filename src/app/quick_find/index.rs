@@ -13,6 +13,7 @@ pub(super) struct Entry {
     pub(super) target: Target,
     pub(super) icon: crate::theme::Icon,
     pub(super) badge: Option<&'static str>,
+    pub(super) enabled: bool,
     literal: String,
     keys: [Utf32String; 3],
 }
@@ -34,10 +35,12 @@ impl Entry {
                 Target::Vocabulary(_) => crate::theme::Icon::Building,
                 Target::Page(page) => page.icon(),
                 Target::NewDocument => crate::theme::Icon::FilePlus,
+                Target::Command(cmd) => cmd.icon(),
                 #[cfg(feature = "task-assistant")]
                 Target::Task(_) => crate::theme::Icon::List,
             },
             badge: None,
+            enabled: true,
         }
     }
 
@@ -48,6 +51,11 @@ impl Entry {
 
     pub(super) fn with_badge(mut self, badge: &'static str) -> Self {
         self.badge = Some(badge);
+        self
+    }
+
+    pub(super) fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
         self
     }
 }

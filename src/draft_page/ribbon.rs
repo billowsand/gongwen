@@ -1722,6 +1722,11 @@ impl DraftPage<'_> {
     }
 
     /// 执行「清洗」分区的一条命令：只改审校稿，有变化才写回并重新校验。
+    /// 供快捷查找命令面板调用的一键规范（与「清洗 → 一键规范」完全同一条实现与撤销路径）。
+    pub(crate) fn run_clean_all_command(&mut self, ctx: &egui::Context) {
+        self.apply_clean(ctx, CleanAction::CleanAll);
+    }
+
     fn apply_clean(&mut self, ctx: &egui::Context, action: CleanAction) {
         // 按钮在只读与 AI 工作区视图下已经禁用；这里再挡一道，免得以后有人
         // 从别处调用时把不该改的稿子改了。
