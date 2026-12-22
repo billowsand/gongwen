@@ -105,20 +105,33 @@ fn unify_newlines(text: &str) -> String {
 /// 连续空格，删零宽字符与控制字符，去行尾空白，全角数字转半角。西文单词之间的
 /// 空格保留；行首缩进原样保留（嵌套列表与代码块靠它）。
 pub(crate) fn normalize_spaces(text: &str) -> String {
+    let text = unify_newlines(text);
+    // 跨行 `$$…$$` 公式块整行原样保留，避免块内空格、缩进或引号内空白被压掉。
+    let display_math: Vec<_> = math_ranges(&text)
+        .into_iter()
+        .filter(|range| text[range.clone()].contains('\n'))
+        .collect();
     let mut in_fence = false;
     let mut lines = Vec::new();
-    for line in unify_newlines(text).split('\n') {
+    let mut line_start = 0usize;
+    for line in text.split('\n') {
+        let line_end = line_start + line.len();
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             in_fence = !in_fence;
             lines.push(line.to_string());
+            line_start = line_end + 1;
             continue;
         }
-        if in_fence {
+        let in_math = display_math
+            .iter()
+            .any(|range| range.start < line_end && line_start < range.end);
+        if in_fence || in_math {
             lines.push(line.to_string());
         } else {
             lines.push(normalize_spaces_line(line));
         }
+        line_start = line_end + 1;
     }
     lines.join("\n")
 }
@@ -223,22 +236,48 @@ fn space_between(left: char, right: char) -> bool {
 /// `$...$`、反斜杠转义。
 pub(crate) fn normalize_punctuation(text: &str) -> String {
     let text = unify_newlines(text);
+    // 用全篇跨行扫描出的公式区间保护多行 `$…$`；区间外的文本片段仍按原顺序
+    // 调 convert_punctuation，行内代码、注释与 URL 保护规则不变。
+    let math = math_ranges(&text);
     let mut lines: Vec<String> = Vec::new();
     let mut in_fence = false;
     let mut in_comment = false;
+    let mut line_start = 0usize;
     for line in text.split('\n') {
+        let line_end = line_start + line.len();
         let trimmed = line.trim_start();
         if !in_comment && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
             in_fence = !in_fence;
             lines.push(line.to_string());
+            line_start = line_end + 1;
             continue;
         }
         if in_fence {
             lines.push(line.to_string());
+            line_start = line_end + 1;
             continue;
         }
-        let chars: Vec<char> = line.chars().collect();
-        lines.push(convert_punctuation(&chars, &mut in_comment));
+        let mut row = String::with_capacity(line.len());
+        let mut cursor = line_start;
+        for range in math
+            .iter()
+            .filter(|range| range.start < line_end && line_start < range.end)
+        {
+            let seg_start = range.start.max(line_start);
+            let seg_end = range.end.min(line_end);
+            if cursor < seg_start {
+                let piece: Vec<char> = text[cursor..seg_start].chars().collect();
+                row.push_str(&convert_punctuation(&piece, &mut in_comment));
+            }
+            row.push_str(&text[seg_start..seg_end]);
+            cursor = seg_end;
+        }
+        if cursor < line_end {
+            let piece: Vec<char> = text[cursor..line_end].chars().collect();
+            row.push_str(&convert_punctuation(&piece, &mut in_comment));
+        }
+        lines.push(row);
+        line_start = line_end + 1;
     }
     lines.join("\n")
 }
@@ -510,68 +549,158 @@ fn find_sequence(chars: &[char], from: usize, needle: &str) -> Option<usize> {
     (from..=end).find(|&start| chars[start..start + needle.len()] == needle[..])
 }
 
-/// 文本里成对 $…$ / $$…$$ 数学段的字节范围（跳过围栏代码、行内代码与 HTML 注释行）。
+/// 文本里成对 `$…$` / `$$…$$` 数学段的字节范围（跳过围栏代码、行内代码与 HTML 注释）。
 ///
-/// 供引号规范化避开公式内的英文引号与撇号（如 `f'(x)`），公式收尾识别规则与
-/// convert_punctuation 跳过公式时一致。返回原字符串的字节下标。
+/// 供引号规范化避开公式内的英文引号与撇号（如 `f'(x)`、`\text{"速度"}`）。跨行扫描：
+/// 未转义的 `$$` 开启后跨行找下一个未转义的 `$$`；找不到闭标记时**不保护**这段未闭合
+/// `$$`（继续往后扫），避免把后半篇正文全部罩住导致引号不再规范。单行 `$…$` 不跨行。
+/// 返回原字符串的字节下标（按位置排序、合并不重叠区间）。
 pub(crate) fn math_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    /// 首字节对应的 UTF-8 字符字节长度（合法 UTF-8 下只读首字节即可判定）。
+    fn utf8_len(first: u8) -> usize {
+        if first < 0x80 {
+            1
+        } else if first & 0xE0 == 0xC0 {
+            2
+        } else if first & 0xF0 == 0xE0 {
+            3
+        } else {
+            4
+        }
+    }
+
+    let bytes = text.as_bytes();
     let mut ranges = Vec::new();
-    let mut line_start = 0usize;
-    let mut fence: Option<&'static str> = None;
-    for raw_line in text.split_inclusive('\n') {
-        let trimmed = raw_line.trim_start();
-        if let Some(marker) = fence {
-            if trimmed.starts_with(marker) {
-                fence = None;
-            }
-            line_start += raw_line.len();
-            continue;
-        }
-        if let Some(marker) = fence_marker(trimmed) {
-            fence = Some(marker);
-            line_start += raw_line.len();
-            continue;
-        }
-        if !trimmed.starts_with("<!--") {
-            let pairs: Vec<(usize, char)> = raw_line.char_indices().collect();
-            let byte_at: Vec<usize> = pairs.iter().map(|(b, _)| *b).collect();
-            let chars: Vec<char> = pairs.into_iter().map(|(_, ch)| ch).collect();
-            let mut i = 0usize;
-            while i < chars.len() {
-                if chars[i] == '\\' {
-                    i += 2;
-                    continue;
-                }
-                if chars[i] == '`'
-                    && let Some(close) = find_char(&chars, i + 1, '`')
-                {
-                    i = close + 1;
-                    continue;
-                }
-                if chars[i] == '$'
-                    && let Some(end) = dollar_end(&chars, i)
-                {
-                    let start_byte = line_start + byte_at[i];
-                    let end_byte = if end < byte_at.len() {
-                        line_start + byte_at[end]
+    // i 始终保持在字符边界（所有切片只发生在 ASCII 标记处或用字符长度步进）。
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // 围栏代码块：只在行首（允许空白缩进）识别，整段跳到闭围栏之后。
+        if bytes[i] == b'`' || bytes[i] == b'~' {
+            let line_start = text[..i].rfind('\n').map_or(0, |pos| pos + 1);
+            if text[line_start..i]
+                .bytes()
+                .all(|byte| matches!(byte, b' ' | b'\t'))
+            {
+                let line_end = text[i..]
+                    .find('\n')
+                    .map_or(bytes.len(), |offset| i + offset);
+                if let Some(marker) = fence_marker(text[i..line_end].trim_start()) {
+                    let mut cursor = if line_end < bytes.len() {
+                        line_end + 1
                     } else {
-                        let mut line_end = raw_line.len();
-                        while line_end > 0
-                            && matches!(raw_line.as_bytes()[line_end - 1], b'\n' | b'\r')
-                        {
-                            line_end -= 1;
-                        }
-                        line_start + line_end
+                        bytes.len()
                     };
-                    ranges.push(start_byte..end_byte);
-                    i = end;
+                    while cursor < bytes.len() {
+                        let next_end = text[cursor..]
+                            .find('\n')
+                            .map_or(bytes.len(), |offset| cursor + offset);
+                        let closes = text[cursor..next_end].trim_start().starts_with(marker);
+                        cursor = if next_end < bytes.len() {
+                            next_end + 1
+                        } else {
+                            bytes.len()
+                        };
+                        if closes {
+                            break;
+                        }
+                    }
+                    i = cursor;
                     continue;
                 }
+            }
+        }
+
+        // HTML 注释可跨行；未闭合注释一直保护到文末。全程用字节切片判断，不碰字符边界。
+        if bytes[i..].starts_with(b"<!--") {
+            match bytes[i + 4..]
+                .windows(3)
+                .position(|window| window == b"-->")
+            {
+                Some(offset) => i = i + 4 + offset + 3,
+                None => break,
+            }
+            continue;
+        }
+
+        // 反斜杠转义整对跳过（下一字符是汉字等多字节字符时按其完整长度跳）。
+        if bytes[i] == b'\\' {
+            if let Some(&next) = bytes.get(i + 1) {
+                i += 1 + utf8_len(next);
+            } else {
                 i += 1;
             }
+            continue;
         }
-        line_start += raw_line.len();
+
+        // 行内代码不跨行；代码里的 $ 不当公式定界符。
+        if bytes[i] == b'`' {
+            if let Some(offset) = text[i + 1..].find(['`', '\n'])
+                && text.as_bytes()[i + 1 + offset] == b'`'
+                && offset > 0
+            {
+                i += offset + 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        if bytes[i] == b'$' {
+            if bytes.get(i + 1) == Some(&b'$') {
+                let mut j = i + 2;
+                let mut close = None;
+                while j + 1 < bytes.len() {
+                    if bytes[j] == b'\\' {
+                        j += if bytes.get(j + 1).is_some() { 2 } else { 1 };
+                        continue;
+                    }
+                    if bytes[j] == b'$' && bytes[j + 1] == b'$' {
+                        close = Some(j);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(end) = close {
+                    ranges.push(i..end + 2);
+                    i = end + 2;
+                } else {
+                    // 未闭合 $$ 不保护，跨过这两个 $ 继续扫描后面的正文。
+                    i += 2;
+                }
+                continue;
+            }
+
+            // 单行 $…$：不跨行、内容非空、收尾 $ 未被转义。
+            let line_end = text[i..]
+                .find('\n')
+                .map_or(bytes.len(), |offset| i + offset);
+            let mut j = i + 1;
+            let mut found_close = false;
+            while j < line_end {
+                if bytes[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'$' {
+                    if j > i + 1 {
+                        ranges.push(i..j + 1);
+                    }
+                    i = j + 1;
+                    found_close = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !found_close {
+                i += 1;
+            }
+            continue;
+        }
+
+        // 普通字符按完整 UTF-8 长度推进，保证下一步仍落在字符边界。
+        i += utf8_len(bytes[i]);
     }
+
     ranges.sort_by_key(|range| range.start);
     let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
     for range in ranges {
@@ -820,7 +949,7 @@ fn replace_footnote_refs(text: &str, definitions: &HashMap<String, String>) -> S
 
 /// `[文字](url)` → 文字；`[](url)` → url；图片引用原样保留。
 fn strip_link_markup(text: &str) -> String {
-    link_re()
+    let stripped = link_re()
         .replace_all(text, |captures: &regex::Captures<'_>| {
             if captures.name("image").is_some() {
                 return captures[0].to_string();
@@ -835,7 +964,84 @@ fn strip_link_markup(text: &str) -> String {
                 label.to_string()
             }
         })
-        .into_owned()
+        .into_owned();
+    merge_adjacent_emphasis(&stripped)
+}
+
+/// 两段同种强调紧贴时接缝会拼出 `*甲**乙*`（或加粗 `**甲****乙**`）。两段样式相同，
+/// 合成一段 `*甲乙*` / `**甲乙**` 后可见文字完全不变、强调不中断，也不会留下夹在中间的 **。
+/// 只合并同段内非跨行、内部不跨代码/公式的简单片段，且不在更长星号串内部误切。
+pub(crate) fn merge_adjacent_emphasis(text: &str) -> String {
+    let mut current = text.to_string();
+    for _ in 0..16 {
+        let next = merge_bold_seams_once(&current);
+        let next = merge_star_seams_once(&next);
+        if next == current {
+            return current;
+        }
+        current = next;
+    }
+    current
+}
+
+fn merge_bold_seams_once(text: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"\*\*([^*\n]+)\*\*\*\*([^*\n]+)\*\*").expect("加粗接缝正则必须合法")
+    });
+    merge_seams_with_re(text, re, true)
+}
+
+fn merge_star_seams_once(text: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re =
+        RE.get_or_init(|| Regex::new(r"\*([^*\n]+)\*\*([^*\n]+)\*").expect("强调接缝正则必须合法"));
+    merge_seams_with_re(text, re, false)
+}
+
+fn merge_seams_with_re(text: &str, re: &Regex, bold: bool) -> String {
+    let math = crate::export::inline_math_spans(text);
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for caps in re.captures_iter(text) {
+        let whole = caps.get(0).expect("整体捕获必有");
+        let (start, end) = (whole.start(), whole.end());
+        let g1 = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let g2 = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+        let touches_longer_run =
+            (start > 0 && bytes[start - 1] == b'*') || (end < bytes.len() && bytes[end] == b'*');
+        let inner_edges_clean = [g1, g2].iter().all(|piece| {
+            piece.chars().next().is_some_and(|ch| !ch.is_whitespace())
+                && piece
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| !ch.is_whitespace())
+                && !piece.contains('`')
+        });
+        let in_math = math
+            .iter()
+            .any(|range| range.start < end && start < range.end);
+        if touches_longer_run || !inner_edges_clean || in_math {
+            continue;
+        }
+        out.push_str(&text[cursor..start]);
+        if bold {
+            out.push_str("**");
+        } else {
+            out.push('*');
+        }
+        out.push_str(g1);
+        out.push_str(g2);
+        if bold {
+            out.push_str("**");
+        } else {
+            out.push('*');
+        }
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
 }
 
 /// 收集脚注定义（`[^id]: 内容`，缩进续行并入内容），并标出要整行删掉的下标。
@@ -1324,5 +1530,67 @@ mod tests {
         assert!(!cleaned.contains("....1"), "{cleaned}");
         assert!(cleaned.contains("| 甲 | 乙<br>丙 |"), "{cleaned}");
         assert!(cleaned.ends_with('\n'), "{cleaned}");
+    }
+
+    #[test]
+    fn 链接剥除后相邻强调接缝合并且可见文字不变() {
+        let raw = "[*链接一*](u1)[*链接二*](u2)";
+        let cleaned = strip_link_markup(raw);
+        assert_eq!(cleaned, "*链接一链接二*");
+        assert_eq!(crate::export::plain_text(&cleaned), "链接一链接二");
+        assert!(
+            crate::export::inline_segments(&cleaned)
+                .iter()
+                .all(|segment| segment.kai)
+        );
+        // 半颗星粘连的坏写法也不吞可见汉字。
+        let tail = strip_link_markup("[*甲*](u1)*注");
+        assert!(crate::export::plain_text(&tail).contains("甲"));
+        assert!(crate::export::plain_text(&tail).contains("注"));
+    }
+    #[test]
+    fn 多行公式跨行扫描保护引号且未闭合不罩住后文() {
+        let raw = "前导 \"引号\"\n\n$$\nf'(x) = \\text{\"速度\"} + y''\n第二行 \"保留\"\n$$\n\n正文 \"引号\"。\n";
+        let ranges = math_ranges(raw);
+        assert_eq!(ranges.len(), 1, "{ranges:?}");
+        let math_src = &raw[ranges[0].clone()];
+        assert!(
+            math_src.starts_with("$$\n") && math_src.ends_with("\n$$"),
+            "{math_src}"
+        );
+        assert!(math_src.contains("\\text{\"速度\"}") && math_src.contains("f'(x)"));
+
+        // 规范引号（ribbon 悬停承诺）不动公式内引号，正文普通引号仍规范。
+        let quoted = crate::punctuation::normalize_quotes_outside_code(raw);
+        assert!(
+            quoted.contains("f'(x) = \\text{\"速度\"} + y''"),
+            "{quoted}"
+        );
+        assert!(quoted.contains("第二行 \"保留\""), "{quoted}");
+        assert!(quoted.contains("正文 “引号”。"), "{quoted}");
+
+        // CleanAll 同顺序：clean_before_structure 之后再 normalize_quotes_outside_code。
+        let clean_all =
+            crate::punctuation::normalize_quotes_outside_code(&clean_before_structure(raw));
+        assert!(
+            clean_all.contains("f'(x) = \\text{\"速度\"} + y''"),
+            "{clean_all}"
+        );
+        assert!(clean_all.contains("第二行 \"保留\""), "{clean_all}");
+        assert!(clean_all.contains("正文 “引号”。"), "{clean_all}");
+
+        // 围栏代码与未闭合 $$ 不保护：未闭合公式不能把后半篇引号罩住。
+        let unclosed = "公式 $$ 未闭合\n\n正文 \"引号\"\n";
+        assert!(
+            math_ranges(unclosed).is_empty(),
+            "{:?}",
+            math_ranges(unclosed)
+        );
+        assert_eq!(
+            crate::punctuation::normalize_quotes_outside_code(unclosed),
+            "公式 $$ 未闭合\n\n正文 “引号”\n"
+        );
+        let fenced = "```\n$$ 不在代码里配对\n```\n\n$$a=b$$\n正文 \"引号\"";
+        assert_eq!(math_ranges(fenced).len(), 1);
     }
 }

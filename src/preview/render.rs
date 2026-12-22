@@ -999,6 +999,8 @@ fn official_caption_line(
     number: usize,
     text: &str,
 ) {
+    // 题注题名是固定字面：只剥一次行内标记、保留花脸稿哨兵，题名用题注正文字体。
+    let text = export::table::plain_keep_marks(text);
     crate::preview::layout::line_block_runs(
         ui,
         metrics,
@@ -1009,7 +1011,7 @@ fn official_caption_line(
                 size: metrics.table_pt,
             },
             crate::preview::layout::TextRun {
-                text,
+                text: &text,
                 family: metrics.body_family,
                 size: metrics.table_pt,
             },
@@ -1488,5 +1490,62 @@ mod source_segment_tests {
         let segments = paragraph_source_segments(markdown, &located, text);
         assert_eq!(segments[0].chars, 0..15);
         assert_eq!(segments[1].chars, 15..25);
+    }
+}
+
+#[cfg(test)]
+mod official_caption_preview_tests {
+    use super::*;
+
+    fn visit_text_jobs<'a>(
+        shape: &'a egui::epaint::Shape,
+        out: &mut Vec<&'a egui::epaint::TextShape>,
+    ) {
+        match shape {
+            egui::epaint::Shape::Vec(items) => {
+                for item in items {
+                    visit_text_jobs(item, out);
+                }
+            }
+            egui::epaint::Shape::Text(text) => out.push(text),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn official_caption_preview_strips_emphasis_and_uses_caption_font() {
+        let ctx = egui::Context::default();
+        theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+        let metrics = Metrics::new(1000.0, Some(1.0));
+        let output = crate::test_support::run_ui(&ctx, egui::RawInput::default(), |ui| {
+            official_caption_line(ui, &metrics, "表", 1, "年度*重点*指标统计表");
+        });
+        let mut jobs = Vec::new();
+        for clipped in &output.shapes {
+            visit_text_jobs(&clipped.shape, &mut jobs);
+        }
+        let all_text: String = jobs
+            .iter()
+            .map(|t| t.galley.text())
+            .collect::<Vec<_>>()
+            .join("");
+        assert_eq!(all_text.replace(' ', ""), "表1年度重点指标统计表");
+        assert!(!all_text.contains('*'));
+
+        let expected_font = metrics.font(metrics.body_family, metrics.table_pt);
+        for text in &jobs {
+            let job = &text.galley.job;
+            if let Some(at) = job.text.find("重点") {
+                let mut found = false;
+                for section in &job.sections {
+                    if section.byte_range.start.0 <= at && at < section.byte_range.end.0 {
+                        assert_eq!(section.format.font_id.family, expected_font.family);
+                        assert!(!section.format.italics);
+                        found = true;
+                    }
+                }
+                assert!(found, "题注题名应有对应文字 section");
+            }
+        }
     }
 }

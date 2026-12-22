@@ -36,7 +36,9 @@ mod diff_gaps;
 pub(crate) mod diff_hunks;
 #[cfg(feature = "ai-workbench")]
 pub(crate) use editor::paint_editor_line_numbers;
-mod editor;
+#[cfg(test)]
+pub(crate) use markdown::toggle_bullet;
+pub(crate) mod editor;
 mod editor_keys;
 mod find;
 mod form;
@@ -76,7 +78,7 @@ pub(crate) use form::FormSectionState;
 pub(crate) use markdown::{
     continue_ordered_list, display_width, editor_cursor, editor_selection, is_table_separator_line,
     is_table_source_line, line_at_byte, line_ranges, markdown_heading_level, split_row,
-    tidy_blank_lines, toggle_bullet,
+    tidy_blank_lines,
 };
 // test-only names: only compiled in test builds
 #[cfg(test)]
@@ -477,11 +479,20 @@ pub(crate) struct KindSwitchUndo {
     pub(crate) previous_research_security_years: String,
     pub(crate) switched_kind: TemplateKind,
     pub(crate) switched_profile: TemplateProfile,
+    pub(crate) switched_manual_fields: std::collections::BTreeSet<String>,
+    pub(crate) switched_research_security: String,
+    pub(crate) switched_research_security_years: String,
 }
 
 impl KindSwitchUndo {
-    pub(crate) fn valid_for(&self, kind: TemplateKind, profile: &TemplateProfile) -> bool {
-        kind == self.switched_kind && profile == &self.switched_profile
+    /// 文种、版式要素、手工字段标记与研究报告封面密级/保密期限均未再改动时才可一键撤销，
+    /// 与按钮文案「切换后未再改要素时可恢复」严格一致。
+    pub(crate) fn valid_for(&self, doc: &DraftSession) -> bool {
+        doc.draft.kind == self.switched_kind
+            && doc.draft.profile == self.switched_profile
+            && doc.manual_fields == self.switched_manual_fields
+            && doc.draft.research.security == self.switched_research_security
+            && doc.draft.research.security_years == self.switched_research_security_years
     }
 }
 

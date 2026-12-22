@@ -47,7 +47,10 @@ pub(super) struct QuickFind {
     focus_search: bool,
     pub(super) previous_focus: Option<egui::Id>,
     composing: bool,
+    /// 稿件库/任务库/正文检索等加载警告。
     warning: Option<String>,
+    /// 禁用命令执行被拒后的临时提示；改查询或上下键换选中项即清除。
+    command_notice: Option<String>,
 }
 
 impl QuickFind {
@@ -66,6 +69,7 @@ impl QuickFind {
             previous_focus: None,
             composing: false,
             warning,
+            command_notice: None,
         }
     }
 
@@ -73,6 +77,7 @@ impl QuickFind {
         if self.query == self.ranked_query {
             return;
         }
+        self.command_notice = None;
         self.results = if self.query.trim().is_empty() {
             Vec::new()
         } else {
@@ -317,6 +322,11 @@ impl GongwenApp {
     }
 
     pub(crate) fn quick_find_window(&mut self, ctx: &egui::Context) {
+        if let Some(mut state) = self.quick_find.take() {
+            // 浮层开着期间后台任务/入库/只读状态可能变化，每帧同步命令可用性快照。
+            commands::refresh_command_availability(self, &mut state.entries);
+            self.quick_find = Some(state);
+        }
         let Some(state) = self.quick_find.as_mut() else {
             return;
         };
@@ -336,9 +346,9 @@ impl GongwenApp {
         if let Some(Target::Command(id)) = target
             && let Err(reason) = commands::availability(id, self)
         {
-            // 禁用的命令不执行也不关闭浮层，直接在浮层顶部给出具体原因。
+            // 禁用的命令不执行也不关闭浮层，在列表上方单独给出原因，不覆盖加载警告。
             if let Some(state) = self.quick_find.as_mut() {
-                state.warning = Some(reason.to_string());
+                state.command_notice = Some(reason.to_string());
             }
             ctx.request_repaint();
             return;
@@ -483,5 +493,127 @@ mod tests {
         state.clear_content_hits();
         assert_eq!(state.entries.len(), 1);
         assert_eq!(state.content_query, "");
+    }
+
+    #[test]
+    fn command_notice_preserves_load_warning_and_clears_on_query_change() {
+        use crate::models::ManuscriptStatus;
+        let ctx = egui::Context::default();
+        crate::theme::configure_icons(&ctx);
+        crate::theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+        let raw = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+
+        // 同时制造「初始加载警告」（稿件库不可用）与「只读稿禁用命令」。
+        let mut app = crate::app::management_samples::fixture();
+        app.manuscript_store = None;
+        app.docs[0].manuscript_id = Some(9);
+        app.docs[0].record_status = ManuscriptStatus::Published;
+        app.docs[0].generated_markdown = "正文。".into();
+        app.open_quick_find();
+        let initial_warning = app.quick_find.as_ref().unwrap().warning.clone();
+        assert!(initial_warning.is_some(), "无稿件库时应有初始加载警告");
+        assert!(app.quick_find.as_ref().unwrap().command_notice.is_none());
+
+        crate::test_support::run_ui(&ctx, raw(vec![]), |_| app.quick_find_window(&ctx));
+        {
+            let state = app.quick_find.as_mut().unwrap();
+            state.query = "加粗选中文本".to_string();
+            state.ranked_query.clear();
+            state.refresh_results();
+            assert!(
+                state.command_notice.is_none(),
+                "查询变化触发 refresh_results 时清空旧的命令提示"
+            );
+            let pos = state
+                .results
+                .iter()
+                .position(|&i| {
+                    matches!(
+                        state.entries[i].target,
+                        Target::Command(commands::CommandId::Bold)
+                    )
+                })
+                .unwrap();
+            state.selected = pos;
+        }
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        crate::test_support::run_ui(&ctx, raw(vec![enter]), |_| app.quick_find_window(&ctx));
+
+        {
+            let state = app.quick_find.as_ref().unwrap();
+            assert!(
+                state.command_notice.is_some(),
+                "禁用原因写入 command_notice"
+            );
+            assert_eq!(
+                state.warning, initial_warning,
+                "命令不可用原因绝不能覆盖初始加载警告 warning"
+            );
+        }
+
+        // 修改查询后 command_notice 被清掉，warning 依旧保留。
+        {
+            let state = app.quick_find.as_mut().unwrap();
+            state.query = "保存稿件".to_string();
+        }
+        crate::test_support::run_ui(&ctx, raw(vec![]), |_| app.quick_find_window(&ctx));
+        let state = app.quick_find.as_ref().unwrap();
+        assert!(state.command_notice.is_none(), "改查询后命令提示清空");
+        assert_eq!(state.warning, initial_warning, "加载警告继续保留");
+    }
+
+    #[test]
+    fn command_entries_refresh_enabled_and_subtitle_live() {
+        use crate::models::ManuscriptStatus;
+        let ctx = egui::Context::default();
+        let mut app = crate::app::management_samples::fixture();
+        app.docs[0].manuscript_id = None;
+        app.docs[0].record_status = ManuscriptStatus::Draft;
+        app.docs[0].generated_markdown = "正文。".into();
+        app.open_quick_find();
+
+        let bold_state = |app: &GongwenApp| {
+            app.quick_find
+                .as_ref()
+                .unwrap()
+                .entries
+                .iter()
+                .find(|e| matches!(e.target, Target::Command(commands::CommandId::Bold)))
+                .map(|e| (e.enabled, e.subtitle.clone()))
+                .unwrap()
+        };
+        assert!(bold_state(&app).0, "草稿初始加粗可用");
+
+        // 浮层不关，后台把稿件变成已发布只读：下一帧命令面板条目同步变灰并写原因。
+        app.docs[0].record_status = ManuscriptStatus::Published;
+        app.docs[0].manuscript_id = Some(9);
+        crate::test_support::run_ui(&ctx, egui::RawInput::default(), |_| {
+            app.quick_find_window(&ctx)
+        });
+        let (enabled, subtitle) = bold_state(&app);
+        assert!(!enabled, "状态变为只读后加粗命令应立即同步为禁用");
+        assert!(subtitle.contains("不可用"), "副标题同步原因：{subtitle}");
+
+        // 退回草稿后下一帧恢复可用。
+        app.docs[0].record_status = ManuscriptStatus::Draft;
+        crate::test_support::run_ui(&ctx, egui::RawInput::default(), |_| {
+            app.quick_find_window(&ctx)
+        });
+        let (enabled, subtitle) = bold_state(&app);
+        assert!(enabled, "退回草稿后加粗命令恢复可用");
+        assert!(!subtitle.contains("不可用"));
     }
 }

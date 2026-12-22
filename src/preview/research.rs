@@ -1382,3 +1382,247 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod heading_and_container_font_tests {
+    use super::*;
+    use crate::models::{ResearchTemplate, TemplateKind};
+
+    fn collect_text_shapes<'a>(
+        shape: &'a egui::epaint::Shape,
+        out: &mut Vec<&'a egui::epaint::TextShape>,
+    ) {
+        match shape {
+            egui::epaint::Shape::Vec(items) => {
+                for item in items {
+                    collect_text_shapes(item, out);
+                }
+            }
+            egui::epaint::Shape::Text(text) => out.push(text),
+            _ => {}
+        }
+    }
+
+    fn render_input(input: &DraftInput, markdown: &str) -> Vec<egui::epaint::ClippedShape> {
+        let ctx = egui::Context::default();
+        theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 6000.0),
+            )),
+            ..Default::default()
+        };
+        crate::test_support::run_ui(&ctx, raw, |ui| {
+            let _ = research_preview(
+                ui,
+                input,
+                markdown,
+                PreviewScale::zoom(Some(1.0)),
+                None,
+                false,
+                &NumberingConfig::default(),
+                false,
+            );
+        })
+        .shapes
+    }
+
+    fn jobs_of(shapes: &[egui::epaint::ClippedShape]) -> Vec<&egui::epaint::TextShape> {
+        let mut out = Vec::new();
+        for clipped in shapes {
+            collect_text_shapes(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn formats_touching(
+        jobs: &[&egui::epaint::TextShape],
+        needle: &str,
+    ) -> Vec<eframe::egui::text::TextFormat> {
+        let mut out = Vec::new();
+        for text in jobs {
+            let job = &text.galley.job;
+            if let Some(at) = job.text.find(needle) {
+                for section in &job.sections {
+                    if section.byte_range.end.0 > at
+                        && section.byte_range.start.0 < at + needle.len()
+                    {
+                        out.push(section.format.clone());
+                    }
+                }
+            }
+        }
+        assert!(!out.is_empty(), "预览里找不到片段 {needle}");
+        out
+    }
+
+    fn only_family(jobs: &[&egui::epaint::TextShape], needle: &str) -> egui::FontFamily {
+        let mut details = Vec::new();
+        for text in jobs {
+            let job = &text.galley.job;
+            if let Some(at) = job.text.find(needle) {
+                for section in &job.sections {
+                    if section.byte_range.end.0 > at
+                        && section.byte_range.start.0 < at + needle.len()
+                    {
+                        details.push((
+                            section.format.font_id.family.clone(),
+                            job.text[section.byte_range.start.0..section.byte_range.end.0]
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(!details.is_empty(), "预览里找不到片段 {needle}");
+        let family = details[0].0.clone();
+        for (f, slice) in &details {
+            assert_eq!(
+                f, &family,
+                "{needle} 各 section 字体应统一：{details:?} (slice={slice})"
+            );
+        }
+        family
+    }
+
+    #[test]
+    fn research_titles_and_cover_strip_emphasis_to_title_font() {
+        for template in ResearchTemplate::ALL {
+            let mut input = DraftInput {
+                kind: TemplateKind::ResearchReport,
+                title_hint: "封面*重点*题名".into(),
+                ..Default::default()
+            };
+            input.research.template = template;
+            let markdown = concat!(
+                "<!-- [正文] -->\n\n",
+                "## 基本*概念*与趋势\n\n",
+                "### 标题*强调* $x$\n\n",
+            );
+            let shapes = render_input(&input, markdown);
+            let jobs = jobs_of(&shapes);
+            let all_galley: String = jobs
+                .iter()
+                .map(|t| t.galley.text())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !all_galley.contains("*概念*"),
+                "{template:?} 不留强调星号：{all_galley}"
+            );
+            assert!(
+                all_galley.contains("基本概念与趋势"),
+                "{template:?}：{all_galley}"
+            );
+            assert!(
+                all_galley.contains("封面重点题名"),
+                "{template:?} 封面题名去标记：{all_galley}"
+            );
+            assert!(
+                all_galley.contains("标题强调"),
+                "{template:?} 含公式标题也拍平强调"
+            );
+
+            let mut metrics = if template.is_official() {
+                Metrics::research_official(1000.0, Some(1.0))
+            } else {
+                Metrics::research(1000.0, Some(1.0))
+            };
+            metrics.terminal = template == ResearchTemplate::Terminal;
+
+            let concept_family = only_family(&jobs, "概念");
+            let head_family = metrics.font(theme::FONT_HEITI, 10.0).family;
+            assert_eq!(
+                concept_family, head_family,
+                "{template:?} 章题强调按标题黑体族"
+            );
+            assert_eq!(
+                concept_family,
+                only_family(&jobs, "基本"),
+                "{template:?} 强调字与相邻标题普通字同字体"
+            );
+            assert_eq!(
+                only_family(&jobs, "强调"),
+                only_family(&jobs, "标题"),
+                "{template:?} 含公式标题强调与标题普通字同字体"
+            );
+
+            let cover_family = only_family(&jobs, "封面重点题名");
+            assert_eq!(
+                cover_family,
+                metrics.font(theme::FONT_BIAOSONG, 10.0).family,
+                "{template:?} 封面题名用小标宋/主题对应标题字族"
+            );
+
+            for f in formats_touching(&jobs, "概念") {
+                assert!(!f.italics, "{template:?} 标题强调不斜体");
+            }
+        }
+    }
+
+    #[test]
+    fn research_kai_containers_use_hei_emphasis_unless_terminal() {
+        for template in [
+            ResearchTemplate::Classic,
+            ResearchTemplate::Official,
+            ResearchTemplate::Terminal,
+        ] {
+            let mut input = DraftInput {
+                kind: TemplateKind::ResearchReport,
+                title_hint: "容器测试".into(),
+                ..Default::default()
+            };
+            input.research.template = template;
+            let markdown = concat!(
+                "<!-- [正文] -->\n\n## 容器测试\n\n",
+                "普通正文甲*正文强调甲*。\n\n",
+                "> 引文普通甲*引用强调乙*引文普通丙\n",
+                "> 含式普通丁*公式旁强调戊* $z=1$\n\n",
+                "> [!案例] 案例标题\n>\n> 文框普通己*文框强调庚*文框普通辛\n"
+            );
+            let shapes = render_input(&input, markdown);
+            let jobs = jobs_of(&shapes);
+            let mut metrics = if template.is_official() {
+                Metrics::research_official(1000.0, Some(1.0))
+            } else {
+                Metrics::research(1000.0, Some(1.0))
+            };
+            metrics.terminal = template == ResearchTemplate::Terminal;
+            let kai_family = metrics.font(theme::FONT_KAITI, 10.0).family;
+
+            for (em, normal) in [
+                ("引用强调乙", "引文普通甲"),
+                ("公式旁强调戊", "含式普通丁"),
+                ("文框强调庚", "文框普通己"),
+            ] {
+                let em_family = only_family(&jobs, em);
+                let normal_family = only_family(&jobs, normal);
+                for f in formats_touching(&jobs, em) {
+                    assert!(!f.italics, "{template:?} 强调不斜体");
+                }
+                if template == ResearchTemplate::Terminal {
+                    assert_eq!(em_family, kai_family, "Terminal 保持映射后的强调字面口径");
+                    assert_eq!(em_family, normal_family);
+                } else {
+                    let expected_hei = if template == ResearchTemplate::Classic {
+                        egui::FontFamily::Name(theme::FONT_RESEARCH_HEI_PLAIN.into())
+                    } else {
+                        egui::FontFamily::Name(theme::FONT_HEITI.into())
+                    };
+                    assert_eq!(em_family, expected_hei, "{template:?} 容器强调排黑体");
+                    assert_eq!(normal_family, kai_family, "{template:?} 相邻普通字仍为楷体");
+                    assert_ne!(
+                        em_family, normal_family,
+                        "{template:?} 强调与相邻普通字可区分"
+                    );
+                }
+            }
+
+            // 正文强调对照：非终端仍是楷体（容器规则不外溢到正文）。
+            if template != ResearchTemplate::Terminal {
+                assert_eq!(only_family(&jobs, "正文强调甲"), kai_family);
+            }
+        }
+    }
+}

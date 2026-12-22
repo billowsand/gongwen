@@ -223,7 +223,7 @@ pub(super) fn write(
             if let MarkdownBlock::Title(t) = block {
                 doc = doc.add_paragraph(document_title_paragraph(
                     t,
-                    &title::title_plan(t, 14),
+                    &title::title_plan(&crate::export::plain_text(t), 14),
                     false,
                 ));
             } else {

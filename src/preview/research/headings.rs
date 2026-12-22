@@ -92,10 +92,11 @@ pub(crate) fn official_heading_line(ui: &mut egui::Ui, metrics: &Metrics, text: 
     };
     let lead = indent(INDENT_CHARS);
     if level >= 4 && !math_flow::has_math(text) {
+        let plain = crate::export::table::plain_keep_marks(text);
         line_block_bold(
             ui,
             metrics,
-            &format!("{lead}{text}"),
+            &format!("{lead}{plain}"),
             family,
             metrics.body_pt,
             Align::LEFT,
@@ -159,7 +160,9 @@ pub(crate) fn title_line(
         let style = math_flow::FlowStyle::heading(metrics, family, size, metrics.line, align, lead);
         math_flow::flow(ui, metrics, text, &style);
     } else {
-        line_block(ui, metrics, &format!("{lead}{text}"), family, size, align);
+        // 无公式标题也去掉强调定界符，按标题自身字面整行排（哨兵保留）。
+        let plain = crate::export::table::plain_keep_marks(text);
+        line_block(ui, metrics, &format!("{lead}{plain}"), family, size, align);
     }
 }
 

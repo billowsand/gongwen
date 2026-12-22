@@ -2554,3 +2554,43 @@ mod research_marker_tests {
 //
 // 首页三块区域的宽度在预览、Word、PDF 三端必须一致，因此统一以缇（1/20 磅）
 // 定义，另两端再换算成毫米/像素。基准字号为三号（16 pt），1 em = 320 缇。
+
+#[cfg(test)]
+mod heading_predicate_alignment_tests {
+    use super::parse_heading;
+
+    #[test]
+    fn atx_heading_start_rule_matches_mdx_parser() {
+        let cases = [
+            ("# 标题", true, Some(1)),
+            ("## 标题", true, Some(2)),
+            ("##标题", false, None),
+            ("##\u{3000}研究背景", false, None),
+            ("##", false, None),
+            ("####### x", false, None),
+            ("###### x", true, Some(6)),
+            ("#\tx", true, Some(1)),
+        ];
+        for (line, expected_heading, expected_level) in cases {
+            // mdx parser 对行做 trim，所以比较 trim 后的源码行。
+            let trimmed = line.trim();
+            let local = parse_heading(trimmed);
+            let mdx_heading = mdx::typst_research::source_heading_runs(trimmed);
+            assert_eq!(
+                local.is_some(),
+                expected_heading,
+                "parse_heading 判定不符合预期：{line:?} -> {local:?}"
+            );
+            assert_eq!(
+                local.map(|(level, _)| level),
+                expected_level,
+                "标题层级不符合预期：{line:?}"
+            );
+            assert_eq!(
+                local.is_some(),
+                mdx_heading.is_some(),
+                "parse_heading 与 mdx parser 标题块数量不一致：{line:?}"
+            );
+        }
+    }
+}

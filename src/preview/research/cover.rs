@@ -138,7 +138,9 @@ pub(crate) fn cover_sheet(
 
         // 题名、稿次、外文原题顺排。题名按公文标题的断行规矩分行，与导出的
         // PDF、Word 用同一个函数，断在同一处。
-        let title = export::title::cover_title_lines(title).join("\n");
+        // 封面题名也是标题：先去掉行内强调标记再分行，题名本身字体排整行。
+        let clean_title = export::strip_redline(&export::table::plain_keep_marks(title));
+        let title = export::title::cover_title_lines(&clean_title).join("\n");
         let spec =
             CoverText::new(&title, theme::FONT_BIAOSONG, l::TITLE_PT).leading(l::TITLE_LEADING);
         let mut bottom = if math_flow::has_math(&title) {
@@ -147,7 +149,8 @@ pub(crate) fn cover_sheet(
             let font = metrics.font(spec.family, spec.pt);
             let wrap = metrics.mm(spec.wrap);
             let line = font.size * spec.leading;
-            let style = math_flow::FlowStyle::block((font.clone(), font), spec.pt, line, wrap);
+            let style =
+                math_flow::FlowStyle::block((font.clone(), font), spec.pt, line, wrap, None);
             let mut job = egui::text::LayoutJob::default();
             job.wrap.max_width = wrap;
             job.halign = spec.align;

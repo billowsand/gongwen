@@ -1718,6 +1718,18 @@ pub(crate) struct MeasuredTable {
     cells: Vec<TableCellLayout>,
 }
 
+/// 楷体容器（研究引文、文框、序号表分组行）里行内强调的字面：
+/// 非终端用黑体、不加粗不斜体；终端沿用主题映射后的楷体参数（终端下即终端黑体/等宽）。
+pub(crate) fn kai_container_emphasis_font(metrics: &Metrics, size: f32) -> egui::FontId {
+    if metrics.terminal {
+        metrics.font(theme::FONT_KAITI, size)
+    } else if metrics.research_fonts {
+        metrics.font(theme::FONT_RESEARCH_HEI_PLAIN, size)
+    } else {
+        metrics.font(theme::FONT_HEITI, size)
+    }
+}
+
 /// 表格格子的字面：表头黑体、序号表的分组行楷体、其余表格正文（仿宋 / 宋体）。
 /// 字号一律是表格字号，楷体只换字面不换字号，与 Typst 模板、Word 一致。
 fn table_cell_font(metrics: &Metrics, header: bool, group: bool) -> egui::FontId {
@@ -1857,6 +1869,7 @@ pub(crate) fn measure_table(
                 super::fit::Fit {
                     text: mdx::table::cell_lines(text).join("\n"),
                     scale: 1.0,
+                    plain_lines: false,
                 }
             };
             let text = fit.text.as_str();
@@ -1873,18 +1886,41 @@ pub(crate) fn measure_table(
             // 与 PDF 的 longtblr 一样排成公式。
             let mut math = Vec::new();
             let mut synthetic_bold_chars = Vec::new();
-            if has_math {
+            if fit.plain_lines {
+                // 自动均衡折行的行已是纯文本：只按花脸稿哨兵切块，不再切行内 Markdown。
+                let mut previous = export::RedlineKind::Same;
+                for chunk in export::redline_chunks(text) {
+                    let gap = marks::chunk_gap(metrics, previous, chunk.kind);
+                    append_run(
+                        &mut cell_job,
+                        &chunk.text,
+                        gap,
+                        marks::mark_format(text_format(cell_font.clone(), line), chunk.kind),
+                    );
+                    previous = chunk.kind;
+                }
+            } else if has_math {
                 let cell_text = if header {
                     export::plain_text(text)
                 } else {
                     text.to_string()
                 };
                 let bold = if header { &cell_font } else { &bold_font };
+                let kai = if header {
+                    None
+                } else if group {
+                    Some(kai_container_emphasis_font(metrics, metrics.table_pt))
+                } else if !metrics.terminal {
+                    Some(metrics.font(theme::FONT_KAITI, metrics.table_pt))
+                } else {
+                    None
+                };
                 let style = math_flow::FlowStyle::block(
                     (cell_font.clone(), bold.clone()),
                     metrics.table_pt,
                     line,
                     cell_job.wrap.max_width,
+                    kai,
                 );
                 math = math_flow::append_with_math(
                     ui,
@@ -1910,7 +1946,13 @@ pub(crate) fn measure_table(
                         let segment_font = if segment.bold {
                             bold_font.clone()
                         } else if segment.kai {
-                            group_font.clone()
+                            // 研究序号表分组行底色已是楷体，里面的强调改排黑体不加粗
+                            // （metrics.math 为研究预览版式标志；公文分组行不在本次范围）。
+                            if group && metrics.math {
+                                kai_container_emphasis_font(metrics, metrics.table_pt)
+                            } else {
+                                group_font.clone()
+                            }
                         } else {
                             cell_font.clone()
                         };
@@ -3378,6 +3420,190 @@ mod tests {
                     "行宽 {width} 时“{}”被排到了行尾：{lines:?}",
                     glyphs[line.end - 1].0
                 );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod name_and_group_font_tests {
+    use super::*;
+    use crate::export::TableSpan;
+    use eframe::egui::text::LayoutJob;
+
+    fn section_at(job: &LayoutJob, needle: &str) -> eframe::egui::text::TextFormat {
+        let at = job
+            .text
+            .find(needle)
+            .unwrap_or_else(|| panic!("job 文本里找不到 {needle}：{}", job.text));
+        for section in &job.sections {
+            if section.byte_range.start.0 <= at && at < section.byte_range.end.0 {
+                return section.format.clone();
+            }
+        }
+        panic!("找不到覆盖 {needle} 的 section");
+    }
+
+    #[test]
+    fn research_name_cells_and_group_emphasis_follow_segments_and_hei() {
+        for template in [
+            crate::models::ResearchTemplate::Classic,
+            crate::models::ResearchTemplate::Official,
+        ] {
+            let ctx = egui::Context::default();
+            theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+            let metrics = if template.is_official() {
+                Metrics::research_official(1000.0, Some(1.0))
+            } else {
+                Metrics::research(1000.0, Some(1.0))
+            };
+            let rows = vec![
+                vec!["姓名".to_string(), "职务".to_string()],
+                vec!["*张明*".to_string(), "甲".to_string()],
+                vec!["*张*明".to_string(), "乙".to_string()],
+            ];
+            let mut measured = None;
+            crate::test_support::run_ui(&ctx, egui::RawInput::default(), |ui| {
+                measured = measure_table(ui, &metrics, &rows, &[], &[], 1, false, 800.0);
+            });
+            let table = measured.expect("表格可排");
+            let full = table
+                .cells
+                .iter()
+                .find(|c| c.row == 1 && c.column == 0)
+                .unwrap();
+            let normal_font = metrics.font(metrics.table_family, metrics.table_pt).family;
+            let kai_font = metrics.font(theme::FONT_KAITI, metrics.table_pt).family;
+            assert_eq!(
+                section_at(&full.galley.job, "张明").font_id.family,
+                kai_font,
+                "整格 *张明* 只排 张明 楷体"
+            );
+            let mixed = table
+                .cells
+                .iter()
+                .find(|c| c.row == 2 && c.column == 0)
+                .unwrap();
+            assert_eq!(section_at(&mixed.galley.job, "张").font_id.family, kai_font);
+            assert_eq!(
+                section_at(&mixed.galley.job, "明").font_id.family,
+                normal_font
+            );
+        }
+
+        let spans = [TableSpan {
+            row: 1,
+            column: 0,
+            row_span: 1,
+            column_span: 2,
+        }];
+        let rows = vec![
+            vec!["序号".to_string(), "事项".to_string()],
+            vec!["分组普通庚*分组强调辛*".to_string(), String::new()],
+        ];
+        for (terminal, official) in [(false, false), (false, true), (true, false)] {
+            let ctx = egui::Context::default();
+            theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+            let mut metrics = if official {
+                Metrics::research_official(1000.0, Some(1.0))
+            } else {
+                Metrics::research(1000.0, Some(1.0))
+            };
+            metrics.terminal = terminal;
+            let mut measured = None;
+            crate::test_support::run_ui(&ctx, egui::RawInput::default(), |ui| {
+                measured = measure_table(ui, &metrics, &rows, &[], &spans, 1, true, 800.0);
+            });
+            let table = measured.unwrap();
+            let cell = table
+                .cells
+                .iter()
+                .find(|c| c.row == 1 && c.column == 0)
+                .unwrap();
+            let normal = section_at(&cell.galley.job, "分组普通庚");
+            let em = section_at(&cell.galley.job, "分组强调辛");
+            assert_eq!(
+                normal.font_id.family,
+                metrics.font(theme::FONT_KAITI, metrics.table_pt).family
+            );
+            assert_eq!(
+                em.font_id.family,
+                kai_container_emphasis_font(&metrics, metrics.table_pt).family
+            );
+            assert!(!em.italics && em.strikethrough.is_empty());
+            if !terminal {
+                assert_ne!(
+                    em.font_id.family, normal.font_id.family,
+                    "非终端分组强调应与底色楷体可区分"
+                );
+                let expected_hei = if official {
+                    theme::FONT_HEITI
+                } else {
+                    theme::FONT_RESEARCH_HEI_PLAIN
+                };
+                assert_eq!(
+                    em.font_id.family,
+                    egui::FontFamily::Name(expected_hei.into())
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod research_header_preview_tests {
+    use super::*;
+
+    #[test]
+    fn research_header_emphasis_uses_header_font_without_markers() {
+        let ctx = egui::Context::default();
+        theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+        for official in [false, true] {
+            let metrics = if official {
+                Metrics::research_official(1000.0, Some(1.0))
+            } else {
+                Metrics::research(1000.0, Some(1.0))
+            };
+            let rows = vec![
+                vec!["_表头要点_".to_string(), "*表头重乙*".to_string()],
+                vec!["1".to_string(), "2".to_string()],
+            ];
+            let mut measured = None;
+            crate::test_support::run_ui(&ctx, egui::RawInput::default(), |ui| {
+                measured = measure_table(ui, &metrics, &rows, &[], &[], 1, false, 800.0);
+            });
+            let table = measured.unwrap();
+            for (col, needle) in [(0usize, "表头要点"), (1usize, "表头重乙")] {
+                let cell = table
+                    .cells
+                    .iter()
+                    .find(|c| c.row == 0 && c.column == col)
+                    .unwrap();
+                assert_eq!(
+                    cell.galley.text().replace('\n', ""),
+                    needle,
+                    "预览表头不留行内标记：{}",
+                    cell.galley.text()
+                );
+                let job = &cell.galley.job;
+                // 表格列窄时表头可能被均衡折成两行（如「表头\n要点」），
+                // 比对 section 文字时去掉换行符，只看字面与字体。
+                let mut matched = false;
+                for section in &job.sections {
+                    let slice = job.text[section.byte_range.start.0..section.byte_range.end.0]
+                        .replace('\n', "");
+                    if slice.contains(needle) {
+                        matched = true;
+                        assert_eq!(
+                            section.format.font_id.family,
+                            metrics
+                                .font(metrics.table_header_family, metrics.table_pt)
+                                .family
+                        );
+                        assert!(!section.format.italics);
+                    }
+                }
+                assert!(matched, "表头格应有文字 section：{needle}");
             }
         }
     }

@@ -506,9 +506,10 @@ fn is_separator_row(line: &str) -> bool {
         })
 }
 
-/// 行内规则：`**加粗**`、`` `代码` ``、`【待核实：…】`、中文引号；`research` 为真时
-/// 再认研究报告的扩展标记（`{#id}`、`{@id}`、`[@key]`、`[^id]:(内容)`）。
-/// 未命中的部分按 `base` 输出，因此标题、表格单元都能复用这套扫描。
+/// 行内规则：加粗、楷体强调、行内代码、`【待核实：…】`、中文引号；
+/// `research` 为真时再认研究报告扩展标记。加粗与强调直接复用导出器全行配对
+/// （经 `inline_char_spans` 只算一遍）得到的可见字符样式与来源字节区间，不再对
+/// 每个后缀反复跑配对，因此 URL/公式/代码/转义内的标记不会被误上色，长行也不会 O(N²)。
 fn append_inline(
     job: &mut LayoutJob,
     text: &str,
@@ -516,66 +517,167 @@ fn append_inline(
     fonts: &EditorFonts,
     research: bool,
 ) {
-    let font = base.font_id.clone();
-    let mark_font = fonts.mark(font.size);
-    let mut plain_start = 0usize;
+    if text.is_empty() {
+        return;
+    }
+    // 1. 非强调类行内标记（代码、待核实、引号、研报扩展标记）：保持整段原位置优先。
+    let mut special_pieces: Vec<(Range<usize>, ChunkKind)> = Vec::new();
     let mut index = 0usize;
     while index < text.len() {
         let rest = &text[index..];
-        let Some(Span {
-            open_len,
-            content_end,
-            span_end,
-            kind,
-        }) = inline_span(rest, research)
-        else {
+        let Some(span) = inline_span(rest, research) else {
             index += next_char_len(rest);
             continue;
         };
-        if plain_start < index {
-            job.append(&text[plain_start..index], 0.0, base.clone());
-        }
-        let (color, background, keep_marks) = match kind {
-            Inline::Strong => (theme::md::strong(), theme::md::strong_bg(), false),
-            Inline::Emphasis => (theme::md::strong(), theme::md::strong_bg(), false),
-            Inline::Code => (theme::md::code(), theme::md::comment_bg(), false),
-            Inline::Todo => (theme::md::todo(), theme::md::todo_bg(), true),
-            Inline::Quoted => (theme::md::quoted(), Color32::TRANSPARENT, true),
-            // 研究报告的扩展标记整体一个样式：行尾锚点是纯结构符号，压成标记弱色；
-            // 交叉引用印出来是编号、性质接近链接，用强调色；文献引用与行内脚注各
-            // 借一种现有的行内色，与前后正文区分开。
-            Inline::Label => (theme::md::marker(), Color32::TRANSPARENT, true),
-            Inline::Crossref => (theme::accent(), Color32::TRANSPARENT, true),
-            Inline::Citation => (theme::md::quoted(), Color32::TRANSPARENT, true),
-            Inline::Footnote => (theme::md::code(), Color32::TRANSPARENT, true),
-        };
-        // 行内代码是源码里才有的东西，跟着标记走；楷体强调的内容换成楷体字面，其余
-        // 成稿上的正文继承所属元素的字面。
-        let content_font = match kind {
-            Inline::Code => mark_font.clone(),
-            Inline::Emphasis => {
-                FontId::new(font.size, theme::editor_face_family(EditorFontFace::Kaiti))
+        let end = index + span.span_end;
+        match span.kind {
+            Inline::Code => {
+                if span.open_len > 0 {
+                    special_pieces.push((index..index + span.open_len, ChunkKind::Marker));
+                }
+                special_pieces.push((
+                    index + span.open_len..index + span.content_end,
+                    ChunkKind::Code,
+                ));
+                if span.content_end < span.span_end {
+                    special_pieces.push((index + span.content_end..end, ChunkKind::Marker));
+                }
             }
-            _ => font.clone(),
-        };
-        let content = filled(content_font, color, background);
-        if keep_marks {
-            job.append(&rest[..span_end], 0.0, content);
-        } else {
-            let marker = format(mark_font.clone(), theme::md::marker());
-            job.append(&rest[..open_len], 0.0, marker.clone());
-            job.append(&rest[open_len..content_end], 0.0, content);
-            job.append(&rest[content_end..span_end], 0.0, marker);
+            other => special_pieces.push((index..end, ChunkKind::Special(other))),
         }
-        index += span_end;
-        plain_start = index;
+        index = end;
     }
-    if plain_start < text.len() {
-        job.append(&text[plain_start..], 0.0, base.clone());
+
+    // 2. 强调与加粗：导出器逐个可见字符给出 bold/kai 与源码切片范围。相邻且源码连续、
+    //    样式相同的字符合并成一段内容，之间的源码缝隙（被跳过的成对标记、反引号）
+    //    全部作为标记段上色；落单未配对的星号本身是可见字符 atom，自然落回普通正文色。
+    let atoms = export::inline_char_spans(text);
+    let mut em_pieces: Vec<(Range<usize>, ChunkKind)> = Vec::new();
+    let mut cursor = 0usize;
+    let mut atom_index = 0usize;
+    while atom_index < atoms.len() {
+        let (source, _, bold, kai) = &atoms[atom_index];
+        let start = source.start;
+        if cursor < start {
+            em_pieces.push((cursor..start, ChunkKind::Marker));
+        }
+        let mut end = source.end;
+        let kai_only = *kai && !*bold;
+        atom_index += 1;
+        while atom_index < atoms.len() {
+            let (next_source, _, next_bold, next_kai) = &atoms[atom_index];
+            if next_source.start == end
+                && *next_bold == *bold
+                && (*next_kai && !*next_bold) == kai_only
+            {
+                end = next_source.end;
+                atom_index += 1;
+            } else {
+                break;
+            }
+        }
+        let kind = if *bold {
+            ChunkKind::Styled(Inline::Strong)
+        } else if kai_only {
+            ChunkKind::Styled(Inline::Emphasis)
+        } else {
+            ChunkKind::Base
+        };
+        em_pieces.push((start..end, kind));
+        cursor = end;
+    }
+    if cursor < text.len() {
+        em_pieces.push((cursor..text.len(), ChunkKind::Marker));
+    }
+
+    // 3. 按所有边界切成交集小格：special 优先于强调段；相邻同格式小格合并后一次 append，
+    //    保证严格按原顺序无缝覆盖 text，不重复也不漏字。
+    let mut boundaries = vec![0usize, text.len()];
+    for (range, _) in em_pieces.iter().chain(special_pieces.iter()) {
+        boundaries.push(range.start);
+        boundaries.push(range.end);
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    let mut pieces: Vec<(Range<usize>, ChunkKind)> = Vec::new();
+    let (mut em_index, mut special_index) = (0usize, 0usize);
+    for pair in boundaries.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        if start == end {
+            continue;
+        }
+        while em_index < em_pieces.len() && em_pieces[em_index].0.end <= start {
+            em_index += 1;
+        }
+        while special_index < special_pieces.len() && special_pieces[special_index].0.end <= start {
+            special_index += 1;
+        }
+        let from_special = special_pieces
+            .get(special_index)
+            .and_then(|(range, kind)| (range.start <= start && end <= range.end).then_some(*kind));
+        let kind = from_special
+            .or_else(|| {
+                em_pieces.get(em_index).and_then(|(range, kind)| {
+                    (range.start <= start && end <= range.end).then_some(*kind)
+                })
+            })
+            .unwrap_or(ChunkKind::Base);
+        if let Some(last) = pieces.last_mut()
+            && last.0.end == start
+            && last.1 == kind
+        {
+            last.0.end = end;
+        } else {
+            pieces.push((start..end, kind));
+        }
+    }
+
+    for (range, kind) in pieces {
+        job.append(&text[range.clone()], 0.0, chunk_format(kind, base, fonts));
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChunkKind {
+    Base,
+    Marker,
+    Styled(Inline),
+    Code,
+    Special(Inline),
+}
+
+fn chunk_format(kind: ChunkKind, base: &TextFormat, fonts: &EditorFonts) -> TextFormat {
+    let font = base.font_id.clone();
+    let mark_font = fonts.mark(font.size);
+    match kind {
+        ChunkKind::Base => base.clone(),
+        ChunkKind::Marker => format(mark_font, theme::md::marker()),
+        ChunkKind::Code => filled(mark_font, theme::md::code(), theme::md::comment_bg()),
+        ChunkKind::Styled(Inline::Emphasis) => filled(
+            FontId::new(font.size, theme::editor_face_family(EditorFontFace::Kaiti)),
+            theme::md::strong(),
+            theme::md::strong_bg(),
+        ),
+        ChunkKind::Styled(_) => filled(font, theme::md::strong(), theme::md::strong_bg()),
+        ChunkKind::Special(kind) => {
+            let (color, background) = match kind {
+                Inline::Todo => (theme::md::todo(), theme::md::todo_bg()),
+                Inline::Quoted => (theme::md::quoted(), Color32::TRANSPARENT),
+                Inline::Label => (theme::md::marker(), Color32::TRANSPARENT),
+                Inline::Crossref => (theme::accent(), Color32::TRANSPARENT),
+                Inline::Citation => (theme::md::quoted(), Color32::TRANSPARENT),
+                Inline::Footnote => (theme::md::code(), Color32::TRANSPARENT),
+                Inline::Strong => (theme::md::strong(), theme::md::strong_bg()),
+                Inline::Emphasis => (theme::md::strong(), theme::md::strong_bg()),
+                Inline::Code => (theme::md::code(), theme::md::comment_bg()),
+            };
+            filled(font, color, background)
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Inline {
     Strong,
     /// 单个 `*` / `_` 包裹的楷体强调。
@@ -593,7 +695,7 @@ enum Inline {
     Footnote,
 }
 
-/// `rest` 开头那段行内标记在 `rest` 中的位置。
+/// `rest` 开头那段非强调行内标记在 `rest` 中的位置。
 struct Span {
     /// 起始标记的字节长度。
     open_len: usize,
@@ -604,12 +706,11 @@ struct Span {
     kind: Inline,
 }
 
-/// 判断 `rest` 是否以一段成对的行内标记开头；标记必须闭合且内容非空。
-/// `research` 为真时额外认研究报告的 mdx 扩展标记（见 [`research_span`]）。
+/// 判断 `rest` 是否以一段成对的非强调行内标记开头；标记必须闭合且内容非空。
+/// 加粗与强调统一由 `append_inline` 的全行配对结果上色，这里不再单独猜测。
+/// `research` 为真时额外认研究报告的 mdx 扩展标记（见 `research_span`）。
 fn inline_span(rest: &str, research: bool) -> Option<Span> {
-    const PAIRS: [(&str, &str, Inline); 5] = [
-        ("**", "**", Inline::Strong),
-        ("__", "__", Inline::Strong),
+    const PAIRS: [(&str, &str, Inline); 3] = [
         ("`", "`", Inline::Code),
         ("【", "】", Inline::Todo),
         ("“", "”", Inline::Quoted),
@@ -629,14 +730,6 @@ fn inline_span(rest: &str, research: bool) -> Option<Span> {
                 kind,
             });
         }
-    }
-    if let Some((open_len, content_end, span_end)) = export::leading_emphasis_span(rest) {
-        return Some(Span {
-            open_len,
-            content_end,
-            span_end,
-            kind: Inline::Emphasis,
-        });
     }
     if research {
         return research_span(rest);
@@ -1518,5 +1611,119 @@ mod tests {
         let editor = key_with(&EditorFontScheme::default());
         let official = key_with(&crate::models::EditorFontPreset::Official.scheme());
         assert_ne!(editor, official, "换了字面方案就得重新排版");
+    }
+
+    /// 高亮分段必须与导出器全行配对一致，且分段始终无缝覆盖原文。
+    fn styled_sections(text: &str) -> Vec<(String, egui::FontFamily, Color32, Color32)> {
+        let job = highlight(
+            text,
+            400.0,
+            14.0,
+            None,
+            &[],
+            &EditorFontScheme::default(),
+            false,
+        );
+        assert_eq!(job.text, text);
+        let mut cursor = 0usize;
+        for section in &job.sections {
+            assert_eq!(section.byte_range.start.0, cursor, "{text} 分段必须连续");
+            cursor = section.byte_range.end.0;
+            assert!(job.text.is_char_boundary(cursor));
+        }
+        assert_eq!(cursor, text.len());
+        job.sections
+            .iter()
+            .map(|section| {
+                (
+                    job.text[section.byte_range.start.0..section.byte_range.end.0].to_string(),
+                    section.format.font_id.family.clone(),
+                    section.format.color,
+                    section.format.background,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn underscore_next_to_identifier_and_after_it_is_not_paired_across() {
+        let text = "file_name 与 _要点_";
+        let sections = styled_sections(text);
+        assert_eq!(crate::export::plain_text(text), "file_name 与 要点");
+        assert_eq!(sections.len(), 4, "{sections:?}");
+        assert_eq!(sections[0].0, "file_name 与 ");
+        assert_eq!(sections[1].0, "_");
+        assert_eq!(sections[1].2, theme::md::marker());
+        assert_eq!(sections[2].0, "要点");
+        assert_eq!(
+            sections[2].1,
+            theme::editor_face_family(EditorFontFace::Kaiti)
+        );
+        assert_eq!(sections[2].2, theme::md::strong());
+        assert_eq!(sections[3].0, "_");
+    }
+
+    #[test]
+    fn escaped_math_and_url_markers_never_light_up_as_emphasis() {
+        let kaiti = theme::editor_face_family(EditorFontFace::Kaiti);
+        for (text, expected) in [
+            (r"\*重点*", "*重点*"),
+            ("$a*b$", "$a*b$"),
+            ("$x_{i}$", "$x_{i}$"),
+            ("https://example.com/_a_", "https://example.com/_a_"),
+            (
+                "https://example.com/**粗**_尾_",
+                "https://example.com/**粗**_尾_",
+            ),
+        ] {
+            let sections = styled_sections(text);
+            assert!(
+                sections.iter().all(|(_, family, color, bg)| {
+                    *family != kaiti
+                        && *color != theme::md::strong()
+                        && *bg != theme::md::strong_bg()
+                }),
+                "{text} 不应出现强调样式：{sections:?}"
+            );
+            assert_eq!(crate::export::plain_text(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn triple_star_uses_all_delimiters_as_marks_without_exposing_inner_stars() {
+        let text = "***重点***";
+        let sections = styled_sections(text);
+        assert_eq!(crate::export::plain_text(text), "重点");
+        assert_eq!(
+            sections.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(),
+            ["***", "重点", "***"],
+            "{sections:?}"
+        );
+        assert_eq!(sections[0].2, theme::md::marker());
+        assert_eq!(sections[2].2, theme::md::marker());
+        assert_eq!(sections[1].2, theme::md::strong());
+        assert_eq!(sections[1].3, theme::md::strong_bg());
+    }
+
+    #[test]
+    fn adjacent_kai_spans_highlight_both_words_and_dim_seam_markers() {
+        let text = "*第一**第二*";
+        let sections = styled_sections(text);
+        assert_eq!(crate::export::plain_text(text), "第一第二");
+        let kai_texts: Vec<&str> = sections
+            .iter()
+            .filter(|(_, family, _, _)| *family == theme::editor_face_family(EditorFontFace::Kaiti))
+            .map(|s| s.0.as_str())
+            .collect();
+        assert_eq!(kai_texts, ["第一", "第二"], "{sections:?}");
+        for (piece, _, color, _) in &sections {
+            if piece.contains('*') {
+                assert_eq!(
+                    *color,
+                    theme::md::marker(),
+                    "星号只能是弱化标记色：{sections:?}"
+                );
+            }
+        }
     }
 }

@@ -559,6 +559,77 @@ pub(crate) fn editor_id() -> egui::Id {
     egui::Id::unique("gw-markdown-editor")
 }
 
+/// 版本对照里的可编辑 diff 编辑框使用独立 Id：不与源码编辑框共用光标与撤销器，
+/// 避免在版本对照里编辑/撤销污染正文源码编辑器（也避免 Ctrl+I 等全局快捷键误判焦点）。
+pub(crate) fn diff_editor_id() -> egui::Id {
+    egui::Id::unique("gw-diff-editor")
+}
+
+const EDITOR_OWNER_KEY: &str = "gw_editor_owner_doc_key";
+
+fn doc_editor_state_id(key: crate::draft_page::DocKey) -> egui::Id {
+    egui::Id::unique(("gw_doc_editor_state", key))
+}
+
+/// 当前源码编辑框状态绑定的稿件 DocKey（未绑定过则为 None）。
+pub(crate) fn current_editor_owner(ctx: &egui::Context) -> Option<crate::draft_page::DocKey> {
+    ctx.data(|data| data.get_temp::<u64>(egui::Id::unique(EDITOR_OWNER_KEY)))
+}
+
+/// 把共用 widget Id 的源码编辑框状态绑定到指定稿件（全版本通用，不受 ai-workbench 限制）。
+///
+/// 切换前把 `editor_id()` 的当前 TextEditState（含撤销器、光标）按旧稿件 DocKey 存入
+/// egui 临时数据；切到目标稿件时恢复目标稿件存档（首次绑定且无旧主时沿用当前状态）。
+pub(crate) fn bind_editor(ctx: &egui::Context, key: crate::draft_page::DocKey) {
+    let owner_id = egui::Id::unique(EDITOR_OWNER_KEY);
+    let previous = ctx.data(|data| data.get_temp::<u64>(owner_id));
+    if previous == Some(key) {
+        return;
+    }
+    if let Some(prev_key) = previous {
+        if let Some(state) = egui::TextEdit::load_state(ctx, editor_id()) {
+            ctx.data_mut(|data| data.insert_temp(doc_editor_state_id(prev_key), state));
+        }
+        let restored = ctx
+            .data(|data| data.get_temp::<egui::text_edit::TextEditState>(doc_editor_state_id(key)))
+            .unwrap_or_default();
+        restored.store(ctx, editor_id());
+    } else if let Some(saved) =
+        ctx.data(|data| data.get_temp::<egui::text_edit::TextEditState>(doc_editor_state_id(key)))
+    {
+        saved.store(ctx, editor_id());
+    }
+    ctx.data_mut(|data| data.insert_temp(owner_id, key));
+}
+
+/// 在属于 `key` 的 TextEditState 上执行操作。
+///
+/// - `active_now = true`：`key` 是当前前台展示的稿件，先把源码编辑框绑定到 `key`，
+///   修改 `editor_id()` 对应状态并写回；
+/// - `active_now = false`：`key` 是后台标签（如后台导入完成回调），只读写它在内存里
+///   的独立存档，**绝不加载、修改或覆盖前台 `editor_id()` 的状态与撤销器**。
+pub(crate) fn with_doc_editor_state<R>(
+    ctx: &egui::Context,
+    key: crate::draft_page::DocKey,
+    active_now: bool,
+    f: impl FnOnce(&mut egui::text_edit::TextEditState) -> R,
+) -> R {
+    if active_now {
+        bind_editor(ctx, key);
+        let mut state = egui::TextEdit::load_state(ctx, editor_id()).unwrap_or_default();
+        let out = f(&mut state);
+        state.store(ctx, editor_id());
+        out
+    } else {
+        let mut state = ctx
+            .data(|data| data.get_temp::<egui::text_edit::TextEditState>(doc_editor_state_id(key)))
+            .unwrap_or_default();
+        let out = f(&mut state);
+        ctx.data_mut(|data| data.insert_temp(doc_editor_state_id(key), state));
+        out
+    }
+}
+
 pub(crate) fn source_line_at_char(text: &str, char_index: usize) -> usize {
     text.chars()
         .take(char_index.min(text.chars().count()))
@@ -887,8 +958,7 @@ impl DraftPage<'_> {
 
     /// Markdown 源码编辑框，带语法高亮。
     pub(crate) fn markdown_editor(&mut self, ui: &mut egui::Ui) {
-        #[cfg(feature = "ai-workbench")]
-        crate::ai_panel::pi_write::bind_editor(ui.ctx(), self.doc.key);
+        bind_editor(ui.ctx(), self.doc.key);
         let source_mode = self.doc.preview_mode == PreviewMode::Source;
         let source_scroll_request = source_mode
             .then(|| self.doc.source_minimap.requested_offset.take())

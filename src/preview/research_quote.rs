@@ -183,11 +183,12 @@ pub(super) fn boxed(
                 math_flow::flow(ui, metrics, &heading, &style);
                 return;
             }
+            let clean_heading = export::table::plain_keep_marks(&heading);
             line_block_runs_spaced(
                 ui,
                 metrics,
                 &[TextRun {
-                    text: &heading,
+                    text: &clean_heading,
                     family: theme::FONT_HEITI,
                     size: RESEARCH_CAPTION_PT,
                 }],
@@ -311,8 +312,13 @@ fn terminal_card_title(
         format.color = super::research_terminal::accent();
         job.append(&format!(" {number}"), 0.0, format);
     }
-    let style =
-        math_flow::FlowStyle::block((normal.clone(), normal), 12.0, metrics.pt(20.0), width);
+    let style = math_flow::FlowStyle::block(
+        (normal.clone(), normal),
+        12.0,
+        metrics.pt(20.0),
+        width,
+        None,
+    );
     let mut bold = Vec::new();
     let slots = math_flow::append_with_math(
         ui,
@@ -525,7 +531,9 @@ fn flow_style(
             style.size,
         ),
         paren: None,
-        kai: Some(metrics.font(theme::FONT_KAITI, style.size)),
+        kai: Some(super::layout::kai_container_emphasis_font(
+            metrics, style.size,
+        )),
         math_pt: style.size,
         line: style.line,
         left: style.inset,
@@ -564,7 +572,7 @@ fn append_text(
         },
         style.size,
     );
-    let kai = metrics.font(theme::FONT_KAITI, style.size);
+    let kai = super::layout::kai_container_emphasis_font(metrics, style.size);
     let mut bold_ranges = Vec::new();
     let mut previous = export::RedlineKind::Same;
     for chunk in export::redline_chunks(text) {

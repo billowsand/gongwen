@@ -393,10 +393,11 @@ pub(crate) fn outline_for(
                 ResearchTemplate::Terminal => crate::theme::FONT_RESEARCH_TERMINAL,
                 ResearchTemplate::Classic => crate::theme::FONT_RESEARCH_HEI,
             };
+            let clean_text = export::strip_redline(&export::table::plain_keep_marks(&text));
             entries.push(OutlineEntry {
                 level,
                 number,
-                text: crossref::strip_superscript(&text).into_owned(),
+                text: crossref::strip_superscript(&clean_text).into_owned(),
                 line: located.range.clone(),
                 family,
             });

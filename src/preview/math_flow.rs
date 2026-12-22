@@ -162,17 +162,15 @@ impl FlowStyle {
 
     /// 整块排好再贴到纸上的文字（表格单元格、封面题名，配
     /// [`append_with_math`]）：`fonts` 是正常与加粗两种字面，`math_pt` 是公式
-    /// 字号（磅），`width` 是公式最多能占的宽度。
+    /// 字号（磅），`width` 是公式最多能占的宽度。`kai` 显式指定行内强调字面：
+    /// 标题、终端固定文字等传 None（按所在行自身字面排），普通正文表格格按需传楷体。
     pub(crate) fn block(
         (normal, bold): (egui::FontId, egui::FontId),
         math_pt: f32,
         line: f32,
         width: f32,
+        kai: Option<egui::FontId>,
     ) -> Self {
-        let kai = Some(egui::FontId::new(
-            normal.size,
-            egui::FontFamily::Name(theme::FONT_KAITI.into()),
-        ));
         Self {
             normal,
             bold,
@@ -392,7 +390,8 @@ impl FlowStyle {
             normal: font.clone(),
             bold: font.clone(),
             paren: None,
-            kai: Some(metrics.font(theme::FONT_KAITI, size)),
+            // 标题里的强调标记去掉后仍按标题自身字面排，不换楷体。
+            kai: None,
             math_pt: size,
             line,
             left: 0.0,
@@ -474,11 +473,18 @@ fn atoms(
         let mark = chunk.kind;
         for segment in export::inline_segments(&chunk.text) {
             let synthetic_bold = segment.bold && !segment.parenthesized && !metrics.dedicated_bold;
-            let font = match &style.paren {
-                Some(paren) if segment.parenthesized => paren.clone(),
-                _ if segment.bold => style.bold.clone(),
-                Some(kai) if segment.kai => kai.clone(),
-                _ => style.normal.clone(),
+            let font = if segment.parenthesized
+                && let Some(paren) = &style.paren
+            {
+                paren.clone()
+            } else if segment.bold {
+                style.bold.clone()
+            } else if segment.kai {
+                // 强调字面单独取 style.kai；引文/文框里它是容器强调黑体，正文是楷体。
+                // 不能误把 style.paren 当强调字面（paren 为 None 时强调会掉回普通字）。
+                style.kai.clone().unwrap_or_else(|| style.normal.clone())
+            } else {
+                style.normal.clone()
             };
             let mut word = String::new();
             let mut word_width = 0.0f32;
@@ -1091,7 +1097,7 @@ mod tests {
         theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
         let metrics = Metrics::new(1000.0, Some(1.0));
         let font = metrics.font(theme::FONT_HEITI, 16.0);
-        let style = FlowStyle::block((font.clone(), font), 16.0, 28.0, 300.0);
+        let style = FlowStyle::block((font.clone(), font), 16.0, 28.0, 300.0, None);
         let mut slots = Vec::new();
         let _ = crate::test_support::run_ui(&ctx, egui::RawInput::default(), |ui| {
             let mut job = job(f32::INFINITY);

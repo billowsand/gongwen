@@ -269,5 +269,16 @@ pub(super) fn dropdown(ui: &mut egui::Ui, state: &mut State, data: &Snapshot) {
                     ui.selectable_value(&mut state.category, c.clone(), c);
                 }
             });
+        // 窄窗口没有侧栏，分类的新增 / 改名 / 迁移删除收进弹窗，入口常驻在下拉旁。
+        if ui
+            .add(theme::secondary_icon_button(
+                theme::Icon::Settings,
+                "管理分类…",
+            ))
+            .on_hover_text("新增、重命名分类，或删除分类并迁移其中的任务")
+            .clicked()
+        {
+            state.open_category_dialog();
+        }
     });
 }

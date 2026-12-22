@@ -54,6 +54,7 @@ cargo check --all-targets      # 快速基线
 cargo fmt --all -- --check     # CI 零容忍，改完必跑
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
+cargo test --locked --all-targets -- --test-threads=1  # 与 CI 一致串行（并行可能踩存量全局主题/密钥句柄测试串扰）
 cargo build --release --locked # 默认编译非 AI 版
 cargo build --release --locked --features ai   # 单独编译 AI 版
 python3 scripts/build-editions.py  # 同时产出默认非 AI 版与 AI 版二进制

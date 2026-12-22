@@ -9,6 +9,7 @@
 //! - `*...*` 至少 2 字符长才视作斜体（且不会被 `**` 误吞）
 
 use regex::Regex;
+use std::ops::Range;
 use std::sync::OnceLock;
 
 use super::ast::Inline;
@@ -121,12 +122,13 @@ fn parse_inline(text: &str) -> Vec<Inline> {
     }
 
     let re = inline_matcher();
+    let protected = delimiter_protected_ranges(text);
     let mut out = Vec::new();
     let mut pos = 0;
 
     while let Some(m) = re.find_at(text, pos) {
         let part = m.as_str();
-        if !delimiters_are_live(text, m.start(), m.end()) {
+        if !delimiters_are_live(text, m.start(), m.end(), &protected) {
             // 起始定界符是字面字符：连同前面的文字一起收成文本，从下一个字符起重找。
             let next = m.start() + part.chars().next().map_or(1, char::len_utf8);
             push_text(&mut out, &text[pos..next]);
@@ -141,16 +143,16 @@ fn parse_inline(text: &str) -> Vec<Inline> {
             // 强调：内部递归解析，允许再嵌代码 / 链接 / 交叉引用 / 引用。
             // 三重标记按公文规则以加粗优先（不再叠排楷体强调）。
             b'*' | b'_' => {
-                let marker = part.as_bytes()[0];
-                let triple = part.as_bytes().get(1) == Some(&marker)
-                    && part.as_bytes().get(2) == Some(&marker);
-                let double = part.as_bytes().get(1) == Some(&marker);
-                if triple && part.len() >= 6 {
-                    out.push(Inline::Bold(parse(&part[3..part.len() - 3])));
-                } else if double && part.len() >= 4 {
-                    out.push(Inline::Bold(parse(&part[2..part.len() - 2])));
-                } else if part.len() >= 2 {
-                    out.push(Inline::Italic(parse(&part[1..part.len() - 1])));
+                // 与 delimiters_are_live 共用同一份宽度判定，杜绝非对称三重/双重标记
+                // 切进汉字内部或把定界符以外的字吞进强调。
+                if let Some(width) = emphasis_width(text, m.start(), m.end()) {
+                    let inner = &part[width..part.len() - width];
+                    if width == 1 {
+                        out.push(Inline::Italic(parse(inner)));
+                    } else {
+                        // 三重标记按公文规则以加粗优先（不再叠排楷体强调）。
+                        out.push(Inline::Bold(parse(inner)));
+                    }
                 } else {
                     push_text(&mut out, part);
                 }
@@ -220,7 +222,7 @@ fn escaped_at(text: &str, index: usize) -> bool {
 /// - 叙述式引用 `@key` 前一个字符不合要求：不生效（见 [`text_citation_is_live`]）。
 ///
 /// 代码的收尾反引号不查：代码里的反斜杠本来就是字面的。
-fn delimiters_are_live(text: &str, start: usize, end: usize) -> bool {
+fn delimiters_are_live(text: &str, start: usize, end: usize, protected: &[Range<usize>]) -> bool {
     if escaped_at(text, start) {
         return false;
     }
@@ -230,48 +232,20 @@ fn delimiters_are_live(text: &str, start: usize, end: usize) -> bool {
     }
     let first = part.as_bytes()[0];
     if matches!(first, b'*' | b'_') {
-        let marker = first;
-        let triple =
-            part.as_bytes().get(1) == Some(&marker) && part.as_bytes().get(2) == Some(&marker);
-        let double = part.as_bytes().get(1) == Some(&marker);
-        let width = if triple {
-            3
-        } else if double {
-            2
-        } else {
-            1
+        let Some(width) = emphasis_width(text, start, end) else {
+            return false;
         };
-        if part.len() < width * 2 {
+        if emphasis_crosses_protected(protected, start, end, width) {
             return false;
         }
-        if escaped_at(text, end - width) {
-            return false;
-        }
-        // 单个 * / _ 与公文解析器同规则：内容非空，内侧不紧挨空白；_ 不夹在
-        // ASCII 字母数字之间（snake_case 保原样）。
-        if width == 1 {
-            let inner = &part[1..part.len() - 1];
-            if inner.trim().is_empty()
-                || inner.chars().next().is_some_and(char::is_whitespace)
-                || inner.chars().next_back().is_some_and(char::is_whitespace)
-            {
-                return false;
-            }
-            if marker == b'_' {
-                let before = text[..start].chars().next_back();
-                let first_inner = text[start + 1..].chars().next();
-                let last_inner = text[..end - 1].chars().next_back();
-                let after = text[end..].chars().next();
-                let intraword = |left: Option<char>, right: Option<char>| {
-                    left.is_some_and(|ch| ch.is_ascii_alphanumeric())
-                        && right.is_some_and(|ch| ch.is_ascii_alphanumeric())
-                };
-                if intraword(before, first_inner) || intraword(last_inner, after) {
-                    return false;
-                }
-            }
-        }
-        return true;
+        // 逐候选定界位置检查两侧紧邻字符（与公文解析器的 intraword 口径一致）：
+        // 开位置看 start 外侧与内首字符，闭位置看内尾字符与 end 外侧；两侧紧邻都是
+        // ASCII 字母或数字时该位置不作定界（snake_case、10*20*30、a*b*c 原样保留）。
+        let prev_open = text[..start].chars().next_back();
+        let first_inner = text[start + width..].chars().next();
+        let last_inner = text[..end - width].chars().next_back();
+        let after_close = text[end..].chars().next();
+        return !intraword(prev_open, first_inner) && !intraword(last_inner, after_close);
     }
     let closer = match first {
         b'$' => 1,
@@ -284,6 +258,196 @@ fn delimiters_are_live(text: &str, start: usize, end: usize) -> bool {
         && start > 0
         && text.as_bytes()[start - 1] == b'$'
         && !escaped_at(text, start - 1))
+}
+
+/// 两侧紧邻字符是否都是 ASCII 字母或数字。
+fn intraword(left: Option<char>, right: Option<char>) -> bool {
+    left.is_some_and(|ch| ch.is_ascii_alphanumeric())
+        && right.is_some_and(|ch| ch.is_ascii_alphanumeric())
+}
+
+/// 求一次强调命中的真实开闭宽度：开闭两侧源码里的连续同种标记长度必须相等、
+/// 为 1..=3、不在一串更长同种标记的中间切分、内容非空，且切开后内层边界合法。
+/// 只在这里判一次，parse_inline 切片与 delimiters_are_live 共用，保证不会切出界。
+fn emphasis_width(text: &str, start: usize, end: usize) -> Option<usize> {
+    let part = text.get(start..end)?;
+    let bytes = text.as_bytes();
+    let marker = *part.as_bytes().first()?;
+    if !matches!(marker, b'*' | b'_') {
+        return None;
+    }
+    // 开标记前面或闭标记后面紧挨同种标记字节，说明命中只截到了一整段标记的一部分
+    // （如 __重点_ 从第二个 _ 起配、*第一**第二* 从中间 ** 的第二颗起配）。
+    if start > 0 && bytes.get(start - 1) == Some(&marker) {
+        return None;
+    }
+    if bytes.get(end) == Some(&marker) {
+        return None;
+    }
+    let open_run = bytes[start..]
+        .iter()
+        .take_while(|&&byte| byte == marker)
+        .count();
+    let close_run = bytes[..end]
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte == marker)
+        .count();
+    if open_run != close_run || open_run == 0 || open_run > 3 {
+        return None;
+    }
+    let width = open_run;
+    if part.len() < width * 2 || escaped_at(text, end - width) {
+        return None;
+    }
+    let inner = &part[width..part.len() - width];
+    if inner.trim().is_empty() {
+        return None;
+    }
+    if width == 1
+        && (inner.chars().next().is_some_and(char::is_whitespace)
+            || inner.chars().next_back().is_some_and(char::is_whitespace))
+    {
+        return None;
+    }
+    Some(width)
+}
+
+/// 定界符是否落在保护区里，或强调区间只横跨了保护区的一部分（如闭标记落进代码/公式/网址，
+/// 或从保护区外配到保护区内的下划线）。完整包住一段代码/公式/网址是允许的（内部标记仍受保护），
+/// 与公文 plain_text 的保护区语义一致。
+fn emphasis_crosses_protected(
+    protected: &[Range<usize>],
+    start: usize,
+    end: usize,
+    width: usize,
+) -> bool {
+    protected.iter().any(|range| {
+        let overlaps = range.start < end && start < range.end;
+        if !overlaps {
+            return false;
+        }
+        let delimiters_inside = (start..start + width)
+            .chain(end - width..end)
+            .any(|pos| range.start <= pos && pos < range.end);
+        let partially_crossed = !(start <= range.start && range.end <= end);
+        delimiters_inside || partially_crossed
+    })
+}
+
+/// 强调定界符不进入的保护区间：行内代码、行内数学公式、裸网址与邮箱（不含文件名、
+/// 小数点扩展名和磁盘路径，免得 **1.5** 之类被文件名规则吞掉）。
+fn delimiter_protected_ranges(text: &str) -> Vec<Range<usize>> {
+    let code = inline_code_ranges(text);
+    let mut ranges = code.clone();
+    ranges.extend(inline_math_ranges(text, &code));
+    ranges.extend(url_email_ranges(text));
+    merge_byte_ranges(ranges)
+}
+
+fn merge_byte_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(last) = merged.last_mut() {
+            if range.start <= last.end {
+                last.end = last.end.max(range.end);
+                continue;
+            }
+        }
+        merged.push(range);
+    }
+    merged
+}
+
+fn inline_code_ranges(text: &str) -> Vec<Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut ranges = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'`' || escaped_at(text, index) {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        let mut ticks = 0usize;
+        while index < bytes.len() && bytes[index] == b'`' {
+            ticks += 1;
+            index += 1;
+        }
+        if ticks > 3 {
+            continue;
+        }
+        let marker = "`".repeat(ticks);
+        if let Some(offset) = text[index..].find(&marker) {
+            let end = index + offset + ticks;
+            ranges.push(start..end);
+            index = end;
+        }
+    }
+    ranges
+}
+
+/// 与公文助手 inline_math_spans 同一词法的行内公式区间（已排除行内代码）。
+fn inline_math_ranges(text: &str, code: &[Range<usize>]) -> Vec<Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(range) = code.iter().find(|r| r.start <= i && i < r.end) {
+            i = range.end;
+            continue;
+        }
+        if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'$') {
+            i += 2;
+            continue;
+        }
+        if bytes[i] != b'$' {
+            i += 1;
+            continue;
+        }
+        if bytes.get(i + 1) == Some(&b'$') {
+            i += 2;
+            continue;
+        }
+        let mut j = i + 1;
+        let close = loop {
+            match bytes.get(j) {
+                None => break None,
+                Some(b'\\') if bytes.get(j + 1) == Some(&b'$') => j += 2,
+                Some(b'$') => break Some(j),
+                Some(_) => j += 1,
+            }
+        };
+        match close {
+            Some(close) if close > i + 1 && !text[i + 1..close].contains(['$', '\n']) => {
+                spans.push(i..close + 1);
+                i = close + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    spans
+}
+
+fn url_email_ranges(text: &str) -> Vec<Range<usize>> {
+    static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
+    let patterns = PATTERNS.get_or_init(|| {
+        [
+            r"(?i)(?:https?|ftp|file)://[^\s，。；：！？、）】》”’]+",
+            r"(?i)www\.[^\s，。；：！？、）】》”’]+",
+            r"(?i)[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}",
+            r"(?i)(?:[a-z0-9-]+\.)+(?:com|cn|net|org|gov|edu|io|ai|info|top|xyz)\b",
+        ]
+        .into_iter()
+        .map(|pattern| Regex::new(pattern).expect("网址邮箱正则必须合法"))
+        .collect()
+    });
+    let mut ranges = Vec::new();
+    for pattern in patterns {
+        ranges.extend(pattern.find_iter(text).map(|found| found.range()));
+    }
+    merge_byte_ranges(ranges)
 }
 
 /// 叙述式引用 `@key` 的 `@` 前面只能是行首、空白、非 ASCII 字符（汉字、全角标点）
@@ -818,5 +982,154 @@ mod tests {
         assert_eq!(parse(r"$a\$"), text("$a$"));
         // 行内 `$$` 不结对。
         assert_eq!(parse("见 $$x$$ 所示"), text("见 $$x$$ 所示"));
+    }
+
+    fn has_bold_or_italic(inlines: &[Inline]) -> bool {
+        inlines.iter().any(|item| match item {
+            Inline::Bold(_) | Inline::Italic(_) => true,
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn asymmetric_triple_and_double_markers_stay_literal_without_panic() {
+        for source in [
+            "***要点**",
+            "___要点__",
+            "***abc**",
+            "***a**",
+            "**abc***",
+            "**要点***",
+            "前文***要点**后文",
+            "****",
+        ] {
+            let parsed = parse(source);
+            assert!(
+                !has_bold_or_italic(&parsed),
+                "{source} 非对称标记不应排强调：{parsed:?}"
+            );
+            assert_eq!(flatten(&parsed), source, "{source} 必须原样保留可见字符");
+        }
+    }
+
+    #[test]
+    fn symmetric_triple_and_decimal_bold_work_normally() {
+        assert_eq!(
+            parse("***要点***"),
+            vec![Inline::Bold(vec![Inline::Text("要点".into())])]
+        );
+        assert_eq!(
+            flatten(&parse("增长率**3.5%**与**1.5**")),
+            "增长率3.5%与1.5"
+        );
+        assert!(
+            parse("增长率**3.5%**与**1.5**")
+                .iter()
+                .filter(|i| matches!(i, Inline::Bold(_)))
+                .count()
+                == 2
+        );
+    }
+
+    #[test]
+    fn single_marker_boundaries_and_ascii_products_stay_literal() {
+        for source in [
+            "__重点_",
+            "_重点__",
+            "这是_snake_case_变量",
+            "变量 file_name 测试",
+            "10*20*30",
+            "长10*20、宽30*40毫米",
+            "a*b*c",
+        ] {
+            let parsed = parse(source);
+            assert!(
+                !has_bold_or_italic(&parsed),
+                "{source} 不应拆出强调：{parsed:?}"
+            );
+            assert_eq!(flatten(&parsed), source, "{source} 必须保留全部字面符号");
+        }
+        assert_eq!(
+            parse("名称*重点*内容")[1],
+            Inline::Italic(vec![Inline::Text("重点".into())])
+        );
+    }
+
+    #[test]
+    fn protected_code_math_and_url_block_crossing_and_url_underscores() {
+        for (source, visible) in [
+            ("_前文 `_x` 后文", "_前文 _x 后文"),
+            ("_前文 $x_{i}$ 后文", "_前文 $x_{i}$ 后文"),
+            ("https://example.com/_a_", "https://example.com/_a_"),
+            ("https://example.com/**粗**", "https://example.com/**粗**"),
+            ("_跨 $d_e$ 里的下划线", "_跨 $d_e$ 里的下划线"),
+        ] {
+            let parsed = parse(source);
+            assert!(
+                !has_bold_or_italic(&parsed),
+                "{source} 跨保护区强调不应成立：{parsed:?}"
+            );
+            assert_eq!(
+                flatten(&parsed),
+                visible,
+                "{source} 可见字符必须原样保留（代码只去反引号）"
+            );
+        }
+        // 两个公式之间独立成对的强调不跨保护区，照常识别。
+        assert!(parse("$a*b$ 与 _c_ 跨 $d_e$")
+            .iter()
+            .any(|i| matches!(i, Inline::Italic(_))));
+        // 完整包住无内部标记的保护区允许外层强调；保护区内含字面星号时 mdx 正则层
+        // 不跨内层星号，外层星号按字面保留（与公文 text.rs 对齐）。
+        let wrap_math = parse("*公式 $x+y$ 结束*");
+        assert!(
+            matches!(wrap_math.first(), Some(Inline::Italic(_))),
+            "{wrap_math:?}"
+        );
+        assert_eq!(flatten(&wrap_math), "公式 $x+y$ 结束");
+        let inner_star = "*公式 $a*b$ 结束*";
+        let parsed = parse(inner_star);
+        assert!(!has_bold_or_italic(&parsed), "{parsed:?}");
+        assert_eq!(flatten(&parsed), inner_star);
+        let wrap_code = "*`代码`*";
+        let parsed_code = parse(wrap_code);
+        assert!(
+            matches!(parsed_code.first(), Some(Inline::Italic(_))),
+            "{parsed_code:?}"
+        );
+        assert_eq!(flatten(&parsed_code), "代码");
+    }
+
+    #[test]
+    fn adjacent_kai_seam_in_mdx_stays_literal_without_swallowing_words() {
+        let source = "*第一**第二*";
+        let parsed = parse(source);
+        assert_eq!(flatten(&parsed), source);
+    }
+
+    #[test]
+    fn nested_italic_and_bold_keep_inner_bold_and_outer_italic() {
+        assert_eq!(
+            parse("*斜单甲 **粗内乙** 斜尾丙*"),
+            vec![Inline::Italic(vec![
+                Inline::Text("斜单甲 ".into()),
+                Inline::Bold(vec![Inline::Text("粗内乙".into())]),
+                Inline::Text(" 斜尾丙".into()),
+            ])]
+        );
+        assert_eq!(
+            parse("**加粗甲 *强调乙* 结束丙**"),
+            vec![Inline::Bold(vec![
+                Inline::Text("加粗甲 ".into()),
+                Inline::Italic(vec![Inline::Text("强调乙".into())]),
+                Inline::Text(" 结束丙".into()),
+            ])]
+        );
+        let quote = parse("引文*引单甲 **引粗乙** 引尾丙*。");
+        let has_bold_in_italic = quote.iter().any(|item| match item {
+            Inline::Italic(items) => items.iter().any(|c| matches!(c, Inline::Bold(_))),
+            _ => false,
+        });
+        assert!(has_bold_in_italic, "{quote:?}");
     }
 }

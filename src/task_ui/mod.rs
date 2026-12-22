@@ -96,6 +96,14 @@ pub(crate) struct State {
     source_view: Option<(String, String)>,
     category_adding: bool,
     category_rename: Option<(String, String)>,
+    /// 侧栏就地新增 / 重命名输入框只在下一次绘制聚焦一次，不每帧抢焦点。
+    category_focus_pending: bool,
+    /// 窄窗口「管理分类…」弹窗：状态与侧栏就地编辑分开。
+    category_dialog: bool,
+    category_dialog_new: String,
+    category_dialog_rename: Option<(String, String)>,
+    category_dialog_focus: bool,
+    category_dialog_rename_focus: bool,
     pub(super) new_category: String,
     #[cfg(feature = "ai-workbench")]
     pub source_title: String,
@@ -204,22 +212,47 @@ impl State {
         self.notice = None;
         self.error = Some(message.into());
     }
-    /// 打开一张新表单；已有未保存表单时先确认。
-    fn open_draft(&mut self, replace: Replace) {
-        if self.draft.is_some() {
+    /// 打开一张新表单；当前草稿有未保存改动时才先确认，没改动直接切换。
+    fn open_draft(&mut self, replace: Replace, data: &Snapshot) {
+        if self
+            .draft
+            .as_ref()
+            .is_some_and(|d| form::is_dirty(d, self, data))
+        {
             self.replace_draft = Some(replace);
             return;
         }
         self.apply_replace(replace);
     }
+    /// 打开「管理分类」弹窗，同时收起侧栏就地编辑，避免两套分类编辑器同时存在。
+    fn open_category_dialog(&mut self) {
+        self.category_adding = false;
+        self.category_rename = None;
+        self.category_focus_pending = false;
+        self.category_dialog = true;
+        self.category_dialog_new.clear();
+        self.category_dialog_rename = None;
+        self.category_dialog_focus = true;
+        self.category_dialog_rename_focus = false;
+        self.error = None;
+    }
     fn apply_replace(&mut self, replace: Replace) {
         #[cfg(feature = "ai-workbench")]
         self.clear_fill();
+        self.replace_draft = None;
         self.form_error = None;
         self.prerequisite_query.clear();
         self.owner_query.clear();
         self.cancel_reason.clear();
         self.progress_task = None;
+        // 打开任务表单时收起分类的内联编辑与分类弹窗。
+        self.category_adding = false;
+        self.category_rename = None;
+        self.category_focus_pending = false;
+        self.category_dialog = false;
+        self.category_dialog_rename = None;
+        self.category_dialog_focus = false;
+        self.category_dialog_rename_focus = false;
         match replace {
             Replace::Blank => {
                 #[cfg(feature = "ai-workbench")]
@@ -380,6 +413,7 @@ fn page(
         #[cfg(feature = "ai-workbench")]
         store,
         state,
+        data,
     );
     messages(ui, state);
     ui.add_space(6.0);
@@ -582,6 +616,7 @@ fn top_bar(
     ui: &mut egui::Ui,
     #[cfg(feature = "ai-workbench")] store: &mut Store,
     state: &mut State,
+    data: &Snapshot,
 ) {
     ui.horizontal(|ui| {
         ui.heading("任务助手");
@@ -609,7 +644,7 @@ fn top_bar(
             ))
             .ui(ui, |ui| more_menu(ui, store, state));
             if theme::primary_icon_button(ui, theme::Icon::Plus, "新建任务").clicked() {
-                state.open_draft(Replace::Blank);
+                state.open_draft(Replace::Blank, data);
             }
             #[cfg(feature = "ai-workbench")]
             if ui
@@ -894,6 +929,7 @@ fn dialogs(ui: &mut egui::Ui, store: &mut Store, state: &mut State, data: &Snaps
             state.source_view = None;
         }
     }
+    categories::dialog(ui, store, state, data);
     #[cfg(feature = "ai-workbench")]
     materials::delete_dialog(ui, store, state, data);
 }

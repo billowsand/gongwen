@@ -235,6 +235,107 @@ fn editing_task_stays_out_of_history_but_progress_update_is_recorded() {
     assert_eq!(entries[0].detail, "推进了一点");
 }
 #[test]
+fn save_edit_records_progress_status_and_cancel_reason() {
+    let mut store = Store::open(":memory:").unwrap();
+    let mut t = task("任务甲");
+    t.progress = "原进展".into();
+    store.save(&t, "创建", "").unwrap();
+    let before = store.history_entries(&t.id).unwrap().len();
+
+    // 纯改名称与下一步：普通编辑不占时间线。
+    let mut current = latest(&store, &t.id);
+    current.next_step = "改一步安排".into();
+    store.save_edit(&current, "用户保存").unwrap();
+    assert_eq!(store.history_entries(&t.id).unwrap().len(), before);
+
+    // 改进展：写「进展更新」，旧进展留在历史说明里。
+    current = latest(&store, &t.id);
+    current.progress = "已收齐三家反馈".into();
+    store.save_edit(&current, "用户保存").unwrap();
+    let entries = store.history_entries(&t.id).unwrap();
+    assert_eq!(entries.len(), before + 1);
+    assert_eq!(entries[0].action, "进展更新");
+    assert!(
+        entries[0].detail.contains("原进展"),
+        "{}",
+        entries[0].detail
+    );
+    assert!(entries[0].detail.contains("已收齐三家反馈"));
+
+    // 改取消必须给理由；理由写入历史 detail，并能被全文检索命中。
+    current = latest(&store, &t.id);
+    current.status = Status::Cancelled;
+    assert!(store.save_edit(&current, "  ").is_err());
+    assert_eq!(store.history_entries(&t.id).unwrap().len(), before + 1);
+    assert_ne!(latest(&store, &t.id).status, Status::Cancelled);
+    store.save_edit(&current, "上级通知暂缓").unwrap();
+    let entries = store.history_entries(&t.id).unwrap();
+    assert_eq!(entries.len(), before + 2);
+    assert_eq!(entries[0].action, "状态变更");
+    assert!(entries[0].detail.contains("上级通知暂缓"));
+    assert!(store.source_hits("上级通知暂缓").unwrap().contains(&t.id));
+
+    // 状态与进展一起变：动作「状态与进展」。
+    current = latest(&store, &t.id);
+    current.status = Status::InProgress;
+    current.progress = "按新口径重排".into();
+    store.save_edit(&current, "用户保存").unwrap();
+    let entries = store.history_entries(&t.id).unwrap();
+    assert_eq!(entries[0].action, "状态与进展");
+    assert!(entries[0].detail.contains("已取消 → 进行中"));
+
+    // 完成再重开：本任务自己也写状态历史，不只给关联任务写依赖复核。
+    current = latest(&store, &t.id);
+    current.status = Status::Done;
+    store.save_edit(&current, "完成").unwrap();
+    let before_reopen = store.history_entries(&t.id).unwrap().len();
+    current = latest(&store, &t.id);
+    current.status = Status::InProgress;
+    store.save_edit(&current, "重开").unwrap();
+    let after_reopen = store.history_entries(&t.id).unwrap();
+    assert_eq!(after_reopen.len(), before_reopen + 1);
+    assert_eq!(after_reopen[0].action, "状态变更");
+    assert!(after_reopen[0].detail.contains("重开"));
+}
+
+#[test]
+fn history_entries_caps_at_limit_and_history_count_reports_total() {
+    let mut store = Store::open(":memory:").unwrap();
+    let t = task("长历史任务");
+    store.save(&t, "创建", "").unwrap();
+    for i in 0..105 {
+        store
+            .record_progress(&t.id, &format!("第 {i} 次进展"))
+            .unwrap();
+    }
+    let entries = store.history_entries(&t.id).unwrap();
+    assert_eq!(entries.len(), super::HISTORY_LIMIT);
+    assert_eq!(entries[0].detail, "第 104 次进展");
+    assert_eq!(store.history_count(&t.id).unwrap(), 106);
+    assert_eq!(store.history_count("不存在的任务").unwrap(), 0);
+}
+
+#[test]
+fn category_crud_shared_by_sidebar_and_dialog_enforces_rules() {
+    let mut store = Store::open(":memory:").unwrap();
+    assert!(store.add_category("  ").is_err());
+    store.add_category("综合处室").unwrap();
+    assert!(store.add_category("综合处室").is_err());
+    assert!(store.rename_category("未分类", "别的名字").is_err());
+    assert!(store.rename_category("综合处室", "").is_err());
+    let mut t = task("分类任务");
+    t.category = "综合处室".into();
+    store.save(&t, "创建", "").unwrap();
+    store.rename_category("综合处室", "综合科").unwrap();
+    assert_eq!(latest(&store, &t.id).category, "综合科");
+    assert!(!store.categories().unwrap().contains(&"综合处室".to_owned()));
+    assert!(store.move_category("综合科", "综合科").is_err());
+    store.move_category("综合科", "未分类").unwrap();
+    assert_eq!(latest(&store, &t.id).category, "未分类");
+    assert!(!store.categories().unwrap().contains(&"综合科".to_owned()));
+}
+
+#[test]
 fn invalid_real_calendar_date_and_name_only_is_valid() {
     let mut t = task("A");
     t.deadline = Some("2026-02-30".into());
@@ -549,7 +650,7 @@ fn task_assistant_fill_save_source_is_atomic_reused_and_separate_from_batch() {
     let title = "办公室交办事项";
     let source = "办公室要求形成方案报审。";
     store
-        .save_with_source(&t, "创建", "填表", title, source)
+        .save_with_source(&t, "创建", "填表", title, source, true)
         .unwrap();
     let first = store.history_entries(&t.id).unwrap().remove(0);
     assert!(first.source_id.is_some());
@@ -562,13 +663,22 @@ fn task_assistant_fill_save_source_is_atomic_reused_and_separate_from_batch() {
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     assert!(store.source_by_fingerprint(&batch).unwrap().is_none());
+    let before_edit = store.history_entries(&t.id).unwrap().len();
     let mut current = store.list(true).unwrap().remove(0);
     current.next_step = "送审".into();
     store
-        .save_with_source(&current, "编辑", "填表", title, source)
+        .save_with_source(&current, "编辑", "填表", title, source, true)
         .unwrap();
     let after = store.history_entries(&t.id).unwrap();
-    assert_eq!(after[0].source_id, first.source_id);
+    assert_eq!(after.len(), before_edit + 1, "编辑填表必须新增一条历史");
+    assert_eq!(after[0].action, "编辑");
+    assert_eq!(
+        after[0].source_id, first.source_id,
+        "同一原文应复用已有来源快照，且历史挂的是新写入的这条"
+    );
+    assert!(after[0].detail.contains("送审"));
+    let sid = after[0].source_id.as_ref().unwrap();
+    assert_eq!(store.source(sid).unwrap().1, source);
     let count = || {
         store
             .conn
@@ -582,7 +692,7 @@ fn task_assistant_fill_save_source_is_atomic_reused_and_separate_from_batch() {
     invalid.category = "不存在".into();
     assert!(
         store
-            .save_with_source(&invalid, "创建", "", "另份材料", "另一份原文")
+            .save_with_source(&invalid, "创建", "", "另份材料", "另一份原文", true)
             .is_err()
     );
     assert_eq!(
@@ -596,10 +706,100 @@ fn task_assistant_fill_save_source_is_atomic_reused_and_separate_from_batch() {
     invalid.name.clear();
     assert!(
         store
-            .save_with_source(&invalid, "创建", "", "其它", "原文")
+            .save_with_source(&invalid, "创建", "", "其它", "原文", true)
             .is_err()
     );
     assert_eq!(store.list(true).unwrap().len(), 1);
+}
+
+#[test]
+fn save_with_source_without_history_never_writes_orphan_sources() {
+    use sha2::{Digest, Sha256};
+    let mut store = Store::open(":memory:").unwrap();
+    let t = task("普通编辑任务");
+    store.save(&t, "创建", "").unwrap();
+    let history_before = store.history_entries(&t.id).unwrap().len();
+
+    // record_history=false：纯改普通字段不写来源行，也不写来源历史，但任务正常更新。
+    let mut current = latest(&store, &t.id);
+    current.next_step = "手工调整下一步".into();
+    store
+        .save_with_source(
+            &current,
+            "编辑",
+            "填表",
+            "不应落库的标题",
+            "不应落库的原文甲",
+            false,
+        )
+        .unwrap();
+    assert_eq!(latest(&store, &t.id).next_step, "手工调整下一步");
+    assert_eq!(store.history_entries(&t.id).unwrap().len(), history_before);
+    let fill_fp = |title: &str, content: &str| {
+        Sha256::digest(format!("fill\0{title}\0{content}").as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    assert!(
+        store
+            .source_by_fingerprint(&fill_fp("不应落库的标题", "不应落库的原文甲"))
+            .unwrap()
+            .is_none()
+    );
+    fn source_count(s: &Store) -> i64 {
+        s.conn
+            .query_row("SELECT count(*) FROM task_sources", [], |r| r.get(0))
+            .unwrap()
+    }
+    assert_eq!(source_count(&store), 0);
+
+    // record_history=false 时若恰好改了进展，仍按 save_edit 口径保留进展历史，但不挂来源。
+    current = latest(&store, &t.id);
+    current.progress = "手工补充进展".into();
+    store
+        .save_with_source(&current, "编辑", "用户保存", "第二份标题", "原文乙", false)
+        .unwrap();
+    assert_eq!(source_count(&store), 0);
+    assert_eq!(
+        store.history_entries(&t.id).unwrap().len(),
+        history_before + 1
+    );
+    let latest_entry = &store.history_entries(&t.id).unwrap()[0];
+    assert_eq!(latest_entry.action, "进展更新");
+    assert!(latest_entry.source_id.is_none());
+    assert!(
+        store
+            .source_by_fingerprint(&fill_fp("第二份标题", "原文乙"))
+            .unwrap()
+            .is_none()
+    );
+
+    // record_history=true 的编辑保存：任务、来源快照与带 source_id 的历史同事务写入且原文可查。
+    current = latest(&store, &t.id);
+    current.next_step = "依据新材料修订".into();
+    store
+        .save_with_source(
+            &current,
+            "编辑",
+            "填表",
+            "补充材料",
+            "原文丙：要求周三前报送",
+            true,
+        )
+        .unwrap();
+    assert_eq!(source_count(&store), 1);
+    let entries = store.history_entries(&t.id).unwrap();
+    assert_eq!(entries.len(), history_before + 2);
+    assert_eq!(entries[0].action, "编辑");
+    let sid = entries[0].source_id.clone().expect("来源历史挂 source_id");
+    assert_eq!(store.source(&sid).unwrap().1, "原文丙：要求周三前报送");
+    assert!(
+        store.source_hits("要求周三前报送").unwrap().contains(&t.id),
+        "材料原文搜索应能找到这次编辑挂上的来源"
+    );
+    // 填表快照不混入材料库列表。
+    assert!(store.sources().unwrap().is_empty());
 }
 
 fn latest(s: &Store, id: &str) -> Task {
@@ -1022,7 +1222,7 @@ fn deleting_an_unused_material_frees_it_and_fill_snapshots_are_not_listed() {
     // 表单「从文字填写」的快照不进材料库。
     let mut t = task("填表任务");
     t.progress = "已启动".into();
-    s.save_with_source(&t, "创建", "", "填表材料", "已启动")
+    s.save_with_source(&t, "创建", "", "填表材料", "已启动", true)
         .unwrap();
     assert_eq!(s.sources().unwrap().len(), 1);
 }

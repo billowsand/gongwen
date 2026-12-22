@@ -164,6 +164,18 @@ pub(crate) fn jump_to_source(
     text: &str,
     offset: usize,
 ) {
+    jump_to_source_in(ui, output, text, offset, editor_id());
+}
+
+/// 与 [`jump_to_source`] 相同，但把光标写入指定的 TextEdit 状态 Id（版本对照 diff 编辑框用
+/// `diff_editor_id()`，不写进源码编辑框状态）。
+pub(crate) fn jump_to_source_in(
+    ui: &mut egui::Ui,
+    output: &egui::text_edit::TextEditOutput,
+    text: &str,
+    offset: usize,
+    state_id: egui::Id,
+) {
     // egui 的光标按字符计，源码范围按字节计，这里换算一次；
     // 位置退到最近的字符边界，避免正文已改动时从半个汉字中间切开。
     let mut offset = offset.min(text.len());
@@ -176,9 +188,8 @@ pub(crate) fn jump_to_source(
     state
         .cursor
         .set_char_range(Some(egui::text::CCursorRange::one(cursor)));
-    state.store(ui.ctx(), editor_id());
-    ui.ctx()
-        .memory_mut(|memory| memory.request_focus(editor_id()));
+    state.store(ui.ctx(), state_id);
+    ui.ctx().memory_mut(|memory| memory.request_focus(state_id));
     // egui 只在光标“变化”时自动滚动，程序设定的光标不算，只能自己滚。
     let rect = output
         .galley
@@ -489,11 +500,13 @@ impl DraftPage<'_> {
                     .iter()
                     .position(|candidate| candidate.start >= next_offset)
                     .unwrap_or(0);
-                crate::draft_page::diff_editor::replace_with_undo(
+                crate::draft_page::diff_editor::replace_with_undo_for_key(
                     ctx,
+                    self.doc.key,
+                    true,
                     &mut self.doc.generated_markdown,
                     updated,
-                    next_offset,
+                    next_offset..next_offset,
                 );
                 self.select_find_match(refreshed.get(self.doc.markdown_find.current).cloned());
                 *self.status = "已替换当前匹配。".into();
@@ -528,11 +541,13 @@ impl DraftPage<'_> {
                 let caret_before = crate::draft_page::editor_cursor(ctx, &before)
                     .unwrap_or(0)
                     .min(before.len());
-                crate::draft_page::diff_editor::replace_with_undo(
+                crate::draft_page::diff_editor::replace_with_undo_for_key(
                     ctx,
+                    self.doc.key,
+                    true,
                     &mut self.doc.generated_markdown,
                     updated.clone(),
-                    caret_before.min(updated.len()),
+                    caret_before.min(updated.len())..caret_before.min(updated.len()),
                 );
                 self.doc.batch_edit_undo = Some(crate::draft_page::BatchEditUndo {
                     label: "全部替换".to_string(),

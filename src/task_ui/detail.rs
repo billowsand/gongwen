@@ -1,7 +1,7 @@
 //! 右栏任务详情：标题与操作、提醒横条、事实条（负责人 / 期限 / 分类），
 //! 正文三块（当前进展可就地更新、下一步、风险与措施），关系，历史时间线。
 use super::{Replace, Snapshot, State, View, banner, days_from, short_time};
-use crate::task_assistant::{Status, Store, Task};
+use crate::task_assistant::{HISTORY_LIMIT, Status, Store, Task};
 use crate::theme;
 
 /// 这几类历史说明了任务为什么被标成待核对，横条上取最近一条给出原因。
@@ -27,7 +27,7 @@ pub(super) fn show(ui: &mut egui::Ui, store: &mut Store, state: &mut State, data
     if ui.available_width() >= 560.0 {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                header_actions(ui, store, state, &t, readonly);
+                header_actions(ui, store, state, &t, readonly, data);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(egui::Label::new(egui::RichText::new(&t.name).heading()).wrap());
                 });
@@ -36,7 +36,7 @@ pub(super) fn show(ui: &mut egui::Ui, store: &mut Store, state: &mut State, data
     } else {
         ui.add(egui::Label::new(egui::RichText::new(&t.name).heading()).wrap());
         ui.add_space(4.0);
-        header_actions(ui, store, state, &t, readonly);
+        header_actions(ui, store, state, &t, readonly, data);
     }
     status_feedback(ui, store, state, &t);
     if t.needs_review && !readonly {
@@ -44,8 +44,9 @@ pub(super) fn show(ui: &mut egui::Ui, store: &mut Store, state: &mut State, data
             .cache
             .history(store, &t.id)
             .ok()
-            .and_then(|h| {
-                h.iter()
+            .and_then(|(entries, _)| {
+                entries
+                    .iter()
                     .find(|e| REVIEW_REASONS.contains(&e.action.as_str()))
                     .map(|e| e.detail.lines().next().unwrap_or_default().to_owned())
             })
@@ -124,6 +125,7 @@ fn header_actions(
     state: &mut State,
     t: &Task,
     readonly: bool,
+    data: &Snapshot,
 ) {
     let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
     ui.horizontal_wrapped(|ui| {
@@ -144,11 +146,11 @@ fn header_actions(
         }
         if rtl {
             more_menu(ui, store, state, t);
-            edit_button(ui, state, t);
+            edit_button(ui, state, t, data);
             status_control(ui, store, state, t);
         } else {
             status_control(ui, store, state, t);
-            edit_button(ui, state, t);
+            edit_button(ui, state, t, data);
             more_menu(ui, store, state, t);
         }
     });
@@ -201,12 +203,12 @@ fn status_control(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &T
     }
 }
 
-fn edit_button(ui: &mut egui::Ui, state: &mut State, t: &Task) {
+fn edit_button(ui: &mut egui::Ui, state: &mut State, t: &Task, data: &Snapshot) {
     if ui
         .add(theme::secondary_icon_button(theme::Icon::Edit, "编辑"))
         .clicked()
     {
-        state.open_draft(Replace::Edit(Box::new(t.clone())));
+        state.open_draft(Replace::Edit(Box::new(t.clone())), data);
     }
 }
 
@@ -493,7 +495,8 @@ fn progress(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &Task, r
             start_edit = true;
         }
         if !editing && !t.updated_at.is_empty() {
-            theme::caption(ui, &format!("最近更新 {}", short_time(&t.updated_at)));
+            // updated_at 是整项任务最近保存时间（改名称、下一步也会刷新），文案写明避免误读为进展时间。
+            theme::caption(ui, &format!("任务更新于 {}", short_time(&t.updated_at)));
         }
     });
     if start_edit {
@@ -565,22 +568,25 @@ fn progress(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &Task, r
     });
 }
 
-/// 历史按竖向时间线排：默认只显示最近几条，可展开全部；点与线让先后关系更直观。
+/// 历史按竖向时间线排：默认只显示最近几条，可展开；库里最多取最近 `HISTORY_LIMIT` 条，超出时如实标注。
 const HISTORY_PAGE: usize = 5;
 
 fn history(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &Task) {
-    let entries = match state.cache.history(store, &t.id) {
-        Ok(entries) => entries
-            .iter()
-            .map(|e| {
-                (
-                    short_time(&e.at),
-                    e.action.clone(),
-                    e.detail.clone(),
-                    e.source_id.clone(),
-                )
-            })
-            .collect::<Vec<_>>(),
+    let (entries, total) = match state.cache.history(store, &t.id) {
+        Ok((entries, total)) => (
+            entries
+                .iter()
+                .map(|e| {
+                    (
+                        short_time(&e.at),
+                        e.action.clone(),
+                        e.detail.clone(),
+                        e.source_id.clone(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            total,
+        ),
         Err(e) => {
             theme::caption(ui, &e);
             return;
@@ -594,7 +600,9 @@ fn history(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &Task) {
         count.min(HISTORY_PAGE)
     };
     section(ui, "历史", SectionTone::Normal, |ui| {
-        if count > 0 {
+        if total > count {
+            theme::caption(ui, &format!("共 {total} 条，显示最近 {count} 条"));
+        } else if count > 0 {
             theme::caption(ui, &format!("{count} 条，新的在前"));
         }
     });
@@ -671,6 +679,8 @@ fn history(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &Task) {
         ui.add_space(4.0);
         let label = if expanded {
             "收起历史".to_owned()
+        } else if total > count {
+            format!("展开显示（最近 {count} 条，上限 {HISTORY_LIMIT} 条）")
         } else {
             format!("展开全部（{count} 条）")
         };
@@ -682,5 +692,11 @@ fn history(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &Task) {
         {
             state.history_expanded_for = if expanded { None } else { Some(t.id.clone()) };
         }
+    }
+    if total > count {
+        theme::caption(
+            ui,
+            &format!("仅显示最近 {count} 条（上限 {HISTORY_LIMIT} 条），共 {total} 条历史。"),
+        );
     }
 }

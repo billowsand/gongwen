@@ -145,6 +145,13 @@ impl GongwenApp {
 
     /// 打开提交版本对话框：预填默认时间戳版本名（同名自动加序号）、空注释。
     pub(crate) fn open_version_commit(&mut self, scope: VersionScope) {
+        if let VersionScope::Manuscript(id) = &scope
+            && let Some(store) = self.manuscript_store.as_ref()
+            && ensure_version_editable(store, *id).is_err()
+        {
+            self.status = "已发布或归档稿件为只读，请先退回草稿后再提交版本。".into();
+            return;
+        }
         let base = default_version_name();
         let name = match &scope {
             VersionScope::Manuscript(id) => {
@@ -323,17 +330,18 @@ impl GongwenApp {
                     .manuscript_store
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("稿件库不可用"))?;
+                ensure_version_editable(store, id)?;
                 let notes = store.notes_of(id)?.context("稿件不存在，无法提交版本")?;
-                store.update(
+                let row = store.update_and_commit_version(
                     id,
                     &ManuscriptUpdate {
                         snapshot: snapshot.clone(),
                         content_markdown: content.clone(),
                         notes: notes.clone(),
                     },
+                    name,
+                    comment,
                 )?;
-                let row = store
-                    .commit_manuscript_version(id, name, comment, &snapshot, &content, &notes)?;
                 Ok(format!(
                     "已提交版本《{}》（v{}）。",
                     row.name, row.version_number
@@ -982,6 +990,128 @@ pub(crate) fn manuscript_diff_ui_impl(
 #[cfg(test)]
 mod tests {
     //! 稿件管理版本对照窗：内存库 + 真 egui 上下文画一帧的冒烟检查。
+
+    #[test]
+    fn run_version_commit_rejects_published_manuscript_atomically() {
+        let store_path = Path::new(":memory:");
+        let mut store = ManuscriptStore::open(store_path).unwrap();
+        let mut snapshot = DraftInput::default();
+        snapshot.kind = crate::models::TemplateKind::OfficialLetter;
+        snapshot.profile = crate::models::TemplateProfile::for_kind(snapshot.kind);
+        let id = store
+            .create(
+                &NewManuscript {
+                    snapshot: snapshot.clone(),
+                    content_markdown: OLD.into(),
+                    notes: String::new(),
+                    status: ManuscriptStatus::Draft,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        store
+            .commit_manuscript_version(id, "v1", "", &snapshot, OLD, "")
+            .unwrap();
+        store.set_status(id, ManuscriptStatus::Published).unwrap();
+
+        let mut app = crate::app::management_samples::fixture();
+        app.manuscript_store = Some(store);
+        app.docs[0].manuscript_id = Some(id);
+        app.docs[0].draft = snapshot.clone();
+        app.docs[0].generated_markdown = NEW.to_string();
+        app.docs[0].record_status = ManuscriptStatus::Published;
+
+        let draft = VersionCommitDraft {
+            scope: VersionScope::Manuscript(id),
+            name: "绕过只读".into(),
+            comment: String::new(),
+            error: None,
+        };
+        let result = app.run_version_commit(&draft);
+        assert!(
+            result.is_err(),
+            "已发布稿件提交版本必须被拒绝：{:?}",
+            result
+        );
+
+        let store = app.manuscript_store.as_mut().unwrap();
+        let record = store.get_for_editor(id).unwrap().unwrap();
+        assert_eq!(record.content_markdown, OLD, "已发布稿件库内正文不得被改写");
+        assert_eq!(record.status, ManuscriptStatus::Published);
+        let versions = store.list_manuscript_versions(id).unwrap();
+        assert_eq!(versions.len(), 1, "拒绝后不得新增版本");
+
+        // 存储层直接调用同样拒写已发布稿（另开内存库验证 store 方法本身）。
+        assert!(
+            store
+                .update_and_commit_version(
+                    id,
+                    &ManuscriptUpdate {
+                        snapshot: snapshot.clone(),
+                        content_markdown: NEW.into(),
+                        notes: String::new(),
+                    },
+                    "绕过",
+                    "",
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn update_and_commit_version_is_atomic_for_draft_and_rejects_published() {
+        let mut store = ManuscriptStore::open(Path::new(":memory:")).unwrap();
+        let mut snapshot = DraftInput::default();
+        snapshot.kind = crate::models::TemplateKind::OfficialLetter;
+        snapshot.profile = crate::models::TemplateProfile::for_kind(snapshot.kind);
+        let id = store
+            .create(
+                &NewManuscript {
+                    snapshot: snapshot.clone(),
+                    content_markdown: OLD.into(),
+                    notes: String::new(),
+                    status: ManuscriptStatus::Draft,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        store
+            .commit_manuscript_version(id, "v1", "", &snapshot, OLD, "")
+            .unwrap();
+
+        // 草稿正常路径：活稿更新与新版本一次落库。
+        let mut upd_snap = snapshot.clone();
+        upd_snap.title_hint = "新标题".into();
+        let upd = ManuscriptUpdate {
+            snapshot: upd_snap,
+            content_markdown: NEW.into(),
+            notes: "备注".into(),
+        };
+        store
+            .update_and_commit_version(id, &upd, "v2", "原子提交")
+            .unwrap();
+        let rec = store.get_for_editor(id).unwrap().unwrap();
+        assert_eq!(rec.content_markdown, NEW);
+        assert_eq!(store.list_manuscript_versions(id).unwrap().len(), 2);
+
+        // 已发布直接存储层调用：拒写且活稿与版本数均不变。
+        store.set_status(id, ManuscriptStatus::Published).unwrap();
+        let upd2 = ManuscriptUpdate {
+            snapshot: snapshot.clone(),
+            content_markdown: "企图篡改".into(),
+            notes: String::new(),
+        };
+        assert!(
+            store
+                .update_and_commit_version(id, &upd2, "v3", "")
+                .is_err()
+        );
+        let rec_after = store.get_for_editor(id).unwrap().unwrap();
+        assert_eq!(rec_after.content_markdown, NEW);
+        assert_eq!(store.list_manuscript_versions(id).unwrap().len(), 2);
+    }
 
     use super::*;
     use crate::manuscript::NewManuscript;

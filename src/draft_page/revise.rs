@@ -106,11 +106,13 @@ impl DraftPage<'_> {
                 let cursor = crate::draft_page::editor_cursor(ctx, &self.doc.generated_markdown)
                     .unwrap_or(0)
                     .min(markdown.len());
-                crate::draft_page::diff_editor::replace_with_undo(
+                crate::draft_page::diff_editor::replace_with_undo_for_key(
                     ctx,
+                    self.doc.key,
+                    true,
                     &mut self.doc.generated_markdown,
                     markdown,
-                    cursor,
+                    cursor..cursor,
                 );
                 self.metrics.record_accept(&source);
                 *self.status = format!("已采纳：{label}。");
@@ -207,11 +209,13 @@ impl DraftPage<'_> {
                 let cursor = crate::draft_page::editor_cursor(ctx, &self.doc.generated_markdown)
                     .unwrap_or(0)
                     .min(markdown.len());
-                crate::draft_page::diff_editor::replace_with_undo(
+                crate::draft_page::diff_editor::replace_with_undo_for_key(
                     ctx,
+                    self.doc.key,
+                    true,
                     &mut self.doc.generated_markdown,
                     markdown,
-                    cursor,
+                    cursor..cursor,
                 );
                 self.metrics.record_undo(&source);
                 *self.status = format!("已撤销：{label}。");

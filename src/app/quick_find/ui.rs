@@ -51,11 +51,15 @@ impl QuickFind {
             return (None, close);
         }
         if !self.results.is_empty() {
+            let before_selected = self.selected;
             if down {
                 self.selected = (self.selected + 1).min(self.results.len() - 1);
             }
             if up {
                 self.selected = self.selected.saturating_sub(1);
+            }
+            if self.selected != before_selected {
+                self.command_notice = None;
             }
         }
         view::divider(ui);
@@ -64,6 +68,13 @@ impl QuickFind {
             if let Some(warning) = &self.warning {
                 ui.add(
                     egui::Label::new(egui::RichText::new(warning).size(12.0).color(theme::warn()))
+                        .wrap(),
+                );
+                ui.add_space(8.0);
+            }
+            if let Some(notice) = &self.command_notice {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(notice).size(12.0).color(theme::warn()))
                         .wrap(),
                 );
                 ui.add_space(8.0);
@@ -103,7 +114,7 @@ impl QuickFind {
                             if (up || down) && self.selected == position {
                                 response.scroll_to_me(Some(egui::Align::Center));
                             }
-                            if response.clicked() {
+                            if response.clicked() && crate::modal::takes_keys(ui) {
                                 self.selected = position;
                                 target = Some(entry.target.clone());
                             }
@@ -181,6 +192,11 @@ impl QuickFind {
                 }
             }
         });
+        // 有更高层模态（密码框、风险确认等）盖在上面时，本浮层不消费任何按键，
+        // 把回车、方向键乃至组句期的 Esc 全部留给上层模态。
+        if !crate::modal::takes_keys(ui) {
+            return (false, false, false);
+        }
         ui.input_mut(|input| {
             let up = input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
             let down = input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);

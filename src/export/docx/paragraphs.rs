@@ -3,13 +3,15 @@
 //! 由 src/export/docx.rs 拆分而来：本文件是模块 `export::docx::paragraphs`，与其它子模块共享
 //! `export::docx` 根模块的私有可见性（结构体与根模块类型/常量仍在根文件中）。
 
+use super::runs::{plain_marked_runs, title_plain_run};
 use crate::export::docx::{
     BoldFont, RED_APPROVAL_TITLE_SIZE, TITLE_SIZE, body_font, body_run, body_runs, body_size,
-    chinese_fonts, closing_gap_twips, marked_runs, security_runs, title_run,
+    chinese_fonts, closing_gap_twips, marked_runs, security_runs,
 };
+use crate::export::table::plain_keep_marks;
 use crate::export::title;
 use crate::export::title::TitlePlan;
-use crate::export::{LineAlign, RedlineKind, redline_slice_lines};
+use crate::export::{LineAlign, RedlineKind, plain_text, redline_slice_lines};
 use crate::images;
 use crate::models::{DraftInput, ListNumbering, TemplateKind};
 use crate::visual_diff::elements::FieldMark;
@@ -374,11 +376,13 @@ pub(crate) fn document_title_paragraph(
     landscape: bool,
 ) -> Paragraph {
     let mut paragraph = Paragraph::new().align(AlignmentType::Center);
-    // 花脸稿：排布方案在纯文本上算好，带哨兵的标题按行切开逐行注格式，
-    // 换行 break 不会落进标记内部。
+    // 排布方案在剥掉行内标记的纯文本上算：标题先统一转成「可见字 + 哨兵」，
+    // 折行只切这个字符串，逐行只上花脸稿样式、不再二次解析星号。
+    let marked_plain = plain_keep_marks(title);
+    let plain = plain_text(title);
     let add_marked = |paragraph: Paragraph, text: &str, stretch: Option<i32>| -> Paragraph {
-        let runs: Vec<Run> = marked_runs(text, |piece| {
-            let run = title_run(piece, TITLE_SIZE);
+        let runs: Vec<Run> = plain_marked_runs(text, |piece| {
+            let run = title_plain_run(piece, TITLE_SIZE);
             match stretch {
                 Some(scale) => run.stretch(scale),
                 None => run,
@@ -388,15 +392,15 @@ pub(crate) fn document_title_paragraph(
     };
     match plan {
         TitlePlan::SingleLine => {
-            paragraph = add_marked(paragraph, title, None);
+            paragraph = add_marked(paragraph, &marked_plain, None);
         }
         TitlePlan::Compressed => {
             // 只横向缩放（w:w 字符缩放），字号保持二号、字高不变。
-            let scale = title::document_compressed_scale_percent(title, landscape) as i32;
-            paragraph = add_marked(paragraph, title, Some(scale));
+            let scale = title::document_compressed_scale_percent(&plain, landscape) as i32;
+            paragraph = add_marked(paragraph, &marked_plain, Some(scale));
         }
         TitlePlan::Wrapped(lines) => {
-            for (index, line) in redline_slice_lines(title, lines).iter().enumerate() {
+            for (index, line) in redline_slice_lines(&marked_plain, lines).iter().enumerate() {
                 paragraph = add_marked(paragraph, line, None);
                 if index + 1 < lines.len() {
                     paragraph = paragraph.add_run(Run::new().add_break(BreakType::TextWrapping));
@@ -409,9 +413,11 @@ pub(crate) fn document_title_paragraph(
 
 pub(crate) fn red_approval_title_paragraph(title: &str, plan: &TitlePlan) -> Paragraph {
     let mut paragraph = Paragraph::new().align(AlignmentType::Center);
+    let marked_plain = plain_keep_marks(title);
+    let plain = plain_text(title);
     let add_marked = |paragraph: Paragraph, text: &str, stretch: Option<i32>| -> Paragraph {
-        let runs: Vec<Run> = marked_runs(text, |piece| {
-            let run = title_run(piece, RED_APPROVAL_TITLE_SIZE);
+        let runs: Vec<Run> = plain_marked_runs(text, |piece| {
+            let run = title_plain_run(piece, RED_APPROVAL_TITLE_SIZE);
             match stretch {
                 Some(scale) => run.stretch(scale),
                 None => run,
@@ -420,17 +426,17 @@ pub(crate) fn red_approval_title_paragraph(title: &str, plan: &TitlePlan) -> Par
         add_runs(paragraph, runs)
     };
     match plan {
-        TitlePlan::SingleLine => paragraph = add_marked(paragraph, title, None),
+        TitlePlan::SingleLine => paragraph = add_marked(paragraph, &marked_plain, None),
         TitlePlan::Compressed => {
             let scale = title::compressed_scale_percent_for(
-                title,
+                &plain,
                 title::RED_APPROVAL_TITLE_WIDTH_PT,
                 title::RED_APPROVAL_TITLE_SIZE_PT,
             ) as i32;
-            paragraph = add_marked(paragraph, title, Some(scale));
+            paragraph = add_marked(paragraph, &marked_plain, Some(scale));
         }
         TitlePlan::Wrapped(lines) => {
-            for (index, line) in redline_slice_lines(title, lines).iter().enumerate() {
+            for (index, line) in redline_slice_lines(&marked_plain, lines).iter().enumerate() {
                 paragraph = add_marked(paragraph, line, None);
                 if index + 1 < lines.len() {
                     paragraph = paragraph.add_run(Run::new().add_break(BreakType::TextWrapping));

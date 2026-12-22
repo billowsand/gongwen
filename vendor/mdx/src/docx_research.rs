@@ -552,7 +552,8 @@ fn add_cover(mut docx: Docx, title: Option<&str>, metadata: &Metadata) -> Docx {
     let mut title_paragraph = Paragraph::new()
         .align(AlignmentType::Center)
         .line_spacing(exact_line(l::TITLE_PT * l::TITLE_LEADING));
-    for (index, line) in cover::title_lines(title_text, metadata.title_lines.as_deref())
+    let clean_title = heading_plain_text(title_text);
+    for (index, line) in cover::title_lines(&clean_title, metadata.title_lines.as_deref())
         .iter()
         .enumerate()
     {
@@ -1107,11 +1108,14 @@ impl MainEmitter {
             }
             Block::Heading { level, text } => {
                 self.list.reset();
+                // 先看 as_ref()：只有紧随区段标记的手写重复标题（去行内标记后文字相同，
+                // 不限于 level 1）才消费标记并跳过，不把后面的正常标题误吞。
                 if self
                     .suppress_next_heading
-                    .take()
-                    .is_some_and(|expected| *level == 1 && text.trim() == expected)
+                    .as_ref()
+                    .is_some_and(|expected| heading_plain_text(text).trim() == *expected)
                 {
+                    self.suppress_next_heading = None;
                     return docx;
                 }
                 self.emit_heading(docx, *level, text)
@@ -1201,12 +1205,11 @@ impl MainEmitter {
         match kind {
             MarkerKind::Abstract => self.mode = Mode::Abstract,
             MarkerKind::Appendix => {
+                // 每份附录前都写一个 [附录] 标记：不能每次重置 appendix_idx，否则第二份
+                // 又变成附录 A。字母章号按出现顺序连续递增；表/图按 PDF 规则全篇连续编号，
+                // 不在附录标记处清零（appendix_saw_h1 每份新附录重置，与 PDF/预览一致）。
                 self.mode = Mode::Appendix;
-                self.appendix_idx = 0;
                 self.appendix_saw_h1 = false;
-                self.table_counter = 0;
-                self.box_counters.clear();
-                self.figure_counter = 0;
             }
             MarkerKind::Body => {
                 self.mode = Mode::Body;
@@ -1249,6 +1252,10 @@ impl MainEmitter {
     }
 
     fn emit_heading(&mut self, mut docx: Docx, level: u8, text: &str) -> Docx {
+        // 标题里的 *强调* / _强调_ / **加粗** 标记统一剥掉，按标题本身字体排；
+        // 行内公式源码保留为 $...$（Word 现有公式降级口径），其余文字不另换强调字体。
+        let clean_text = heading_plain_text(text);
+        let text = clean_text.as_str();
         let unnumbered = std::mem::take(&mut self.pending_unnumbered)
             && matches!(self.mode, Mode::Body | Mode::Appendix);
         if official() {
@@ -1823,6 +1830,7 @@ fn official_heading_paragraph(level: u8, prefix: Option<&str>, text: &str) -> Pa
 
 /// 公文格式的正文主标题：方正小标宋二号居中，之后空一行。
 fn official_body_title_paragraph(text: &str) -> Paragraph {
+    let text = heading_plain_text(text);
     Paragraph::new()
         .align(AlignmentType::Center)
         .line_spacing(
@@ -2009,10 +2017,15 @@ fn add_list_paragraph(
     docx.add_paragraph(p)
 }
 
+/// 标题纯文本：拍平行内强调/加粗/代码/链接标记，保留行内公式 $...$ 源码供公式分支处理。
+fn heading_plain_text(text: &str) -> String {
+    crate::common::inline::flatten(&crate::common::inline::parse(text))
+}
+
 fn inline_run_style(ip: &Inline) -> (String, bool, bool) {
     match ip {
         Inline::Text(t) => (t.clone(), false, false),
-        // docx 简化处理：粗体 / 斜体的子节点降级为纯文本（嵌套格式丢失）
+        // 递归展开由 push_styled 负责；单独调用时仍给出该节点的代表样式。
         Inline::Bold(children) => (crate::common::inline::flatten(children), true, false),
         Inline::Italic(children) => (crate::common::inline::flatten(children), false, true),
         Inline::Code(t) => (t.clone(), false, false),
@@ -2042,17 +2055,55 @@ fn inline_run_style(ip: &Inline) -> (String, bool, bool) {
     }
 }
 
+/// 递归展开 Bold / Italic 子树并向下累计 (bold, kai) 状态：
+/// 遇到 Bold 加 bold，遇到 Italic 加 kai；相邻同样式片段合并，避免嵌套时丢内层加粗。
+fn push_styled(ip: &Inline, bold: bool, kai: bool, out: &mut Vec<(String, bool, bool)>) {
+    match ip {
+        Inline::Bold(children) => {
+            for child in children {
+                push_styled(child, true, kai, out);
+            }
+        }
+        Inline::Italic(children) => {
+            for child in children {
+                push_styled(child, bold, true, out);
+            }
+        }
+        other => {
+            let (text, leaf_bold, leaf_kai) = inline_run_style(other);
+            if text.is_empty() {
+                return;
+            }
+            let bold = bold || leaf_bold;
+            let kai = kai || leaf_kai;
+            let merge = out
+                .last()
+                .is_some_and(|last| last.1 == bold && last.2 == kai);
+            if merge {
+                if let Some(last) = out.last_mut() {
+                    last.0.push_str(&text);
+                }
+            } else {
+                out.push((text, bold, kai));
+            }
+        }
+    }
+}
+
 fn add_inlines(p: Paragraph, inlines: &[Inline], image_base_dir: &Path) -> Paragraph {
-    add_inlines_with(p, inlines, image_base_dir, body_font(), body_size())
+    add_inlines_with(p, inlines, image_base_dir, body_font(), body_size(), false)
 }
 
 /// 同 [`add_inlines`]，另给正文字体与字号：引文、文框用楷体，文框内文小四。
+/// kai_container 为 true 表示整段底色已是楷体：其中的纯强调改排黑体（head_font），
+/// 不加粗不斜体（终端模板随后由主题映射到终端黑体/等宽字面，口径不变）。
 fn add_inlines_with(
     mut p: Paragraph,
     inlines: &[Inline],
     image_base_dir: &Path,
     font: &str,
     size: usize,
+    kai_container: bool,
 ) -> Paragraph {
     for ip in inlines {
         if let Inline::Image { alt, url, .. } = ip {
@@ -2070,20 +2121,28 @@ fn add_inlines_with(
             }
             continue;
         }
-        let (text, bold, italic) = inline_run_style(ip);
-        // 宿主标出的列表编号（见 `run_with_body_normalizer`）在 Word 里就是普通文字。
-        let text = text.replace([LIST_LABEL_OPEN, LIST_LABEL_CLOSE], "");
-        let mut run = Run::new().add_text(&text).size(size);
-        // 中文排版不排斜体：强调用楷体字面表达，不写 w:i。
-        if italic {
-            run = run.fonts(font_set(kai_font()));
-        } else {
-            run = run.fonts(font_set(font));
+        let mut pieces = Vec::new();
+        push_styled(ip, false, false, &mut pieces);
+        for (text, bold, kai_style) in pieces {
+            // 宿主标出的列表编号在 Word 里就是普通文字。
+            let text = text.replace([LIST_LABEL_OPEN, LIST_LABEL_CLOSE], "");
+            let mut run = Run::new().add_text(&text).size(size);
+            // 中文排版不排斜体、不写 w:i：bold 优先排加粗；纯强调在楷体容器里用黑体、
+            // 普通正文里用楷体。
+            if bold {
+                run = run.fonts(font_set(font)).bold();
+            } else if kai_style {
+                let emphasis_font = if kai_container {
+                    head_font()
+                } else {
+                    kai_font()
+                };
+                run = run.fonts(font_set(emphasis_font));
+            } else {
+                run = run.fonts(font_set(font));
+            }
+            p = p.add_run(run);
         }
-        if bold {
-            run = run.bold();
-        }
-        p = p.add_run(run);
     }
     p
 }
@@ -2240,23 +2299,33 @@ fn add_table(
                     p = p.add_run(Run::new().add_break(BreakType::TextWrapping));
                     continue;
                 };
-                let (text, bold, italic) = inline_run_style(&ip);
-                let mut run = Run::new().add_text(&text).size(SIZE_BODY);
-                if is_header {
-                    run = run.fonts(font_set(head_font())).bold();
-                } else if group_row {
-                    // 序号表的分组行整格楷体（正文与 PDF 同一口径）。
-                    run = run.fonts(font_set(kai_font()));
-                } else if italic {
-                    // 中文排版不排斜体：强调用楷体字面表达（与正文 add_inlines 一致）。
-                    run = run.fonts(font_set(kai_font()));
-                } else {
-                    run = run.fonts(font_set(body_font()));
+                let mut pieces = Vec::new();
+                push_styled(&ip, false, false, &mut pieces);
+                for (text, bold, kai_style) in pieces {
+                    let mut run = Run::new().add_text(&text).size(SIZE_BODY);
+                    if is_header {
+                        // 表头：行内标记已拍平，统一表头黑体加粗，不受局部强调影响。
+                        run = run.fonts(font_set(head_font())).bold();
+                    } else if group_row {
+                        // 序号表的分组行整格楷体；组内的纯强调改排黑体不加粗。
+                        if kai_style && !bold {
+                            run = run.fonts(font_set(head_font()));
+                        } else {
+                            run = run.fonts(font_set(kai_font()));
+                            if bold {
+                                run = run.bold();
+                            }
+                        }
+                    } else if bold {
+                        run = run.fonts(font_set(body_font())).bold();
+                    } else if kai_style {
+                        // 中文排版不排斜体：强调用楷体字面表达（与正文 add_inlines 一致）。
+                        run = run.fonts(font_set(kai_font()));
+                    } else {
+                        run = run.fonts(font_set(body_font()));
+                    }
+                    p = p.add_run(run);
                 }
-                if bold && !is_header {
-                    run = run.bold();
-                }
-                p = p.add_run(run);
             }
             // 竖向居中与 TeX 一致；纵向合并格尤其看得出来。
             let mut cell = TableCell::new()
@@ -2372,6 +2441,7 @@ fn add_citation(mut docx: Docx, items: &[QuoteItem], image_base_dir: &Path) -> D
             image_base_dir,
             kai_font(),
             body_size(),
+            true,
         ));
     }
     docx
@@ -2408,6 +2478,7 @@ fn add_box(
         image_base_dir,
         head_font(),
         SIZE_BOX,
+        true,
     );
     let mut cell = TableCell::new()
         .width(TABLE_CONTENT_WIDTH_TWIPS, WidthType::Dxa)
@@ -2437,6 +2508,7 @@ fn add_box(
             image_base_dir,
             kai_font(),
             SIZE_BOX,
+            true,
         ));
     }
     let border = |position| TableBorder::new(position).size(5);
@@ -3014,5 +3086,166 @@ mod tests {
 
         let blocks = parser::parse("<!-- [摘要] -->\n\n# 摘要\n\n<!-- [正文] -->\n\n# 某报告\n");
         assert_eq!(split_blocks(&blocks).title.as_deref(), Some("某报告"));
+    }
+}
+
+#[cfg(test)]
+mod research_docx_consistency_tests {
+    use super::*;
+
+    fn document_xml_of(docx: Docx) -> String {
+        String::from_utf8(docx.build().document).unwrap()
+    }
+
+    fn texts_of(docx: &Docx) -> Vec<String> {
+        docx.document
+            .children
+            .iter()
+            .filter_map(|child| match child {
+                DocumentChild::Paragraph(paragraph) => Some(paragraph.raw_text()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn run_for<'a>(xml: &'a str, needle: &str) -> &'a str {
+        let at = xml.find(needle).unwrap_or_else(|| panic!("缺 {needle}"));
+        let start = xml[..at]
+            .rfind("<w:r>")
+            .into_iter()
+            .chain(xml[..at].rfind("<w:r "))
+            .max()
+            .unwrap();
+        let end = xml[at..].find("</w:r>").unwrap() + at + "</w:r>".len();
+        &xml[start..end]
+    }
+
+    #[test]
+    fn table_header_and_nested_and_container_emphasis_fonts_in_xml() {
+        let blocks = parser::parse(
+            "<!-- [正文] -->\n## 测试\n\n| _要点_ |\n| --- |\n| *格强* |\n\n*单 **粗** 尾*\n\n> 引*引强*。\n",
+        );
+        let mut e = MainEmitter::new();
+        let docx = e.emit_all(Docx::new(), &blocks);
+        let xml = document_xml_of(docx);
+        let head = run_for(&xml, "要点");
+        assert!(
+            head.contains(FONT_HEAD) && head.contains("<w:b") && !head.contains("<w:i"),
+            "表头黑体：{head}"
+        );
+        let cell_em = run_for(&xml, "格强");
+        assert!(
+            cell_em.contains(FONT_KAI) && !cell_em.contains("<w:i"),
+            "普通表格格强调楷体：{cell_em}"
+        );
+
+        let dan = run_for(&xml, "单");
+        assert!(
+            dan.contains(FONT_KAI) && !dan.contains("<w:b"),
+            "外层强调楷体不加粗：{dan}"
+        );
+        let cu = run_for(&xml, "粗");
+        assert!(
+            cu.contains("<w:b") && !cu.contains(FONT_KAI),
+            "嵌套内层加粗不丢：{cu}"
+        );
+        let quote_em = run_for(&xml, "引强");
+        assert!(
+            quote_em.contains(FONT_HEAD)
+                && !quote_em.contains("<w:b")
+                && !quote_em.contains("<w:i"),
+            "引文内强调黑体不加粗：{quote_em}"
+        );
+    }
+
+    #[test]
+    fn consecutive_appendix_markers_match_pdf_for_letters_tables_and_figures() {
+        let dir = tempfile::tempdir().unwrap();
+        image::DynamicImage::new_rgb8(60, 30)
+            .save(dir.path().join("fig.png"))
+            .unwrap();
+        let md = concat!(
+            "<!-- [附录] -->\n# 第一份\n表：甲表\n\n| a |\n| --- |\n| 1 |\n\n![图甲](fig.png)\n\n",
+            "<!-- [附录] -->\n# 第二份\n表：乙表\n\n| a |\n| --- |\n| 2 |\n\n![图乙](fig.png)\n"
+        );
+        let md_path = dir.path().join("r.md");
+        std::fs::write(&md_path, md).unwrap();
+        let blocks = parser::parse(md);
+        for official in [false, true] {
+            let _scope = OfficialScope::enter(official);
+            let mut e = MainEmitter::with_image_base(dir.path().to_path_buf());
+            let docx = e.emit_all(Docx::new(), &blocks);
+            let texts = texts_of(&docx);
+            if official {
+                assert!(texts.iter().any(|t| t == "附录A 第一份"), "{texts:?}");
+                assert!(
+                    texts.iter().any(|t| t == "附录B 第二份"),
+                    "第二份是 B：{texts:?}"
+                );
+            } else {
+                assert!(texts.iter().any(|t| t == "附录 A 第一份"), "{texts:?}");
+                assert!(
+                    texts.iter().any(|t| t == "附录 B 第二份"),
+                    "第二份是 B：{texts:?}"
+                );
+            }
+            for t in ["表 1 甲表", "表 2 乙表", "图 1 图甲", "图 2 图乙"] {
+                assert!(
+                    texts.iter().any(|x| x == t),
+                    "图表号连续不重编 {t}：{texts:?}"
+                );
+            }
+        }
+
+        let pdf = crate::typst_research::build(&md_path).unwrap();
+        let mut appendix_prefixes = Vec::new();
+        let mut table_nums = Vec::new();
+        let mut fig_nums = Vec::new();
+        for item in &pdf.blocks {
+            match item {
+                crate::typst_research::Item::Chapter {
+                    prefix: Some(p), ..
+                } if p.starts_with("附录") => {
+                    appendix_prefixes.push(p.as_str());
+                }
+                crate::typst_research::Item::Table(t) => {
+                    if let Some(n) = &t.number {
+                        table_nums.push(n.as_str());
+                    }
+                }
+                crate::typst_research::Item::Figure(f) => {
+                    if !f.number.is_empty() {
+                        fig_nums.push(f.number.as_str());
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(appendix_prefixes, ["附录A", "附录B"]);
+        assert_eq!(table_nums, ["1", "2"]);
+        assert_eq!(fig_nums, ["1", "2"]);
+    }
+
+    #[test]
+    fn heading_and_cover_emphasis_clean_in_docx_xml() {
+        let metadata = Metadata {
+            title: Some("封面*题名*报告".into()),
+            ..Metadata::default()
+        };
+        let mut docx = add_cover(Docx::new(), metadata.title.as_deref(), &metadata);
+        let blocks = parser::parse("<!-- [正文] -->\n## 基本*概念*与趋势\n### 标题*强调* $x$\n");
+        let mut e = MainEmitter::new();
+        docx = e.emit_all(docx, &blocks);
+        let xml = document_xml_of(docx);
+        assert!(
+            !xml.contains("*题名*") && !xml.contains("*概念*") && !xml.contains("*强调*"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("封面题名报告")
+                && xml.contains("基本概念与趋势")
+                && xml.contains("标题强调"),
+            "{xml}"
+        );
     }
 }

@@ -673,6 +673,7 @@ impl DraftPage<'_> {
     /// 让源码保持能读——手工维护的表格几行之后就会歪得没法看。
     pub(crate) fn apply_table_op(&mut self, ctx: &egui::Context, op: TableOp) {
         if !self.doc.can_edit_body() {
+            *self.status = "当前稿件只读或正在查看 AI 工作区，不能修改表格。".into();
             return;
         }
         let Some(mut table) = self.table_at_cursor(ctx) else {

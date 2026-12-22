@@ -137,6 +137,8 @@
     else if r.t == "list-label" { box(generated-list-label(r.v) + h(0.25em)) + "\u{2060}" }
     else if r.t == "b" { fake-bold-cjk(runs(r.c)) }
     else if r.t == "i" { text(font: if official { o-kai } else { kai }, runs(r.c)) }
+    // 楷体容器里的行内强调：黑体、不加粗不斜体（终端沿用等宽黑体字面 kai）。
+    else if r.t == "hk" { text(font: if terminal { kai } else { o-hei }, runs(r.c)) }
     else if r.t == "code" { code-text(r.v) }
     else if r.t == "link" { link(r.url, text(fill: if terminal { cyan } else { blue }, r.v)) }
     else if r.t == "img" {
@@ -575,7 +577,8 @@
     if c.rowspan > 1 { args.rowspan = c.rowspan }
     // 单元格里写了 `<br>`：逐行排，行间强制换行（与公文模板 cell-content 同一写法）。
     let body = if "lines" in c { c.lines.map(runs).join(linebreak()) } else { runs(c.c) }
-    // 表头：黑体字形；公文格式用公文黑体/楷体，研究报告用研究报告字体。
+    // 表头：黑体字形；公文格式用公文黑体，研究报告用研究报告黑体。表头 runs 在数据层
+    // 已拍平强调标记（只剩 s / math），这里外层字体统一生效，不会再被内层 kai 覆盖。
     if header { body = text(font: if official { o-hei } else { hei }, fill: if terminal { cyan } else { ink }, body) }
     // 序号表的分组行（kai）：只换楷体，字号仍是表格的小四。
     else if c.at("kai", default: false) { body = text(font: if official { o-kai } else { kai }, body) }

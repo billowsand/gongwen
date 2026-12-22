@@ -2266,3 +2266,200 @@ fn meeting_minutes_docx_has_header_roster_and_record() {
     let issue = paragraph_containing(&document, "某某市民政局办公室");
     assert!(runs_text(issue).ends_with("2026年9月30日印发"), "{issue}");
 }
+
+#[cfg(test)]
+mod emphasis_wrap_name_tests {
+    use super::*;
+    use crate::export::plain_text;
+
+    fn run_xml_containing<'a>(scope: &'a str, needle: &str) -> &'a str {
+        let re = regex::RegexBuilder::new(r#"<w:r(?:\s[^>]*)?>.*?</w:r>"#)
+            .dot_matches_new_line(true)
+            .build()
+            .unwrap();
+        re.find_iter(scope)
+            .map(|m| m.as_str())
+            .find(|r| runs_text(r).contains(needle))
+            .unwrap_or_else(|| panic!("XML 中找不到含 {needle} 的 run"))
+    }
+
+    fn para_containing<'a>(xml: &'a str, needle: &str) -> &'a str {
+        let at = xml.find(needle).expect("段落含关键字");
+        let start = xml[..at]
+            .rfind("<w:p>")
+            .into_iter()
+            .chain(xml[..at].rfind("<w:p "))
+            .max()
+            .unwrap();
+        let end = xml[at..].find("</w:p>").unwrap() + at + "</w:p>".len();
+        &xml[start..end]
+    }
+
+    fn para_text_lines(paragraph_xml: &str) -> Vec<String> {
+        paragraph_xml
+            .split("<w:br")
+            .map(runs_text)
+            .filter(|line| !line.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn literal_stars_survive_once_and_inline_styles_keep_fonts() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("stars.docx");
+        let mut input = DraftInput::default();
+        input.kind = TemplateKind::OfficialLetter;
+        input.profile.issuing_unit = "某单位".into();
+        input.profile.recipient = "某部门".into();
+        write_docx_ok(
+            &path,
+            &input,
+            concat!(
+                "# 关于\\*重点\\*工作的通知\n\n<!-- [正文] -->\n\n",
+                "| 项目 | 内容 |\n| --- | --- |\n",
+                "| 甲 | \\*强调\\* 与 \\_要点\\_ |\n",
+                "| 乙 | *楷体词* 与 **加粗词** |\n"
+            ),
+        )
+        .unwrap();
+        let xml = zip_text(&path, "word/document.xml");
+        let title_p = para_containing(&xml, "关于*重点*");
+        assert_eq!(runs_text(title_p), "关于*重点*工作的通知");
+        assert!(run_xml_containing(title_p, "*重点*").contains("方正小标宋简体"));
+
+        let literal_cell = table_cell_containing(&xml, "*强调*");
+        assert_eq!(runs_text(literal_cell), "*强调* 与 _要点_");
+        let literal_run = run_xml_containing(literal_cell, "*强调*");
+        assert!(
+            !literal_run.contains("楷体_GB2312"),
+            "转义星号不是楷体强调：{literal_run}"
+        );
+
+        let styled_cell = table_cell_containing(&xml, "楷体词");
+        assert_eq!(runs_text(styled_cell), "楷体词 与 加粗词");
+        assert!(run_xml_containing(styled_cell, "楷体词").contains("w:eastAsia=\"楷体_GB2312\""));
+        let bold = run_xml_containing(styled_cell, "加粗词");
+        assert!(bold.contains("<w:b"), "加粗词应有 w:b：{bold}");
+    }
+
+    #[test]
+    fn wrapped_title_and_centered_cell_match_typst_lines_without_half_stars() {
+        let title_raw = "关于*深入贯彻落实数字政府建设与治理能力现代化*的若干工作指导意见";
+        let title_plain = plain_text(title_raw);
+        let plan = crate::export::title::title_plan(&title_plain, 8);
+        assert!(matches!(plan, crate::export::title::TitlePlan::Wrapped(_)));
+        let paragraph = crate::export::docx::document_title_paragraph(title_raw, &plan, false);
+        let mut doc = Docx::new().add_paragraph(paragraph);
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("title-wrap.docx");
+        doc = doc.add_paragraph(Paragraph::new().add_run(Run::new().add_text("尾段标记文字")));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        doc.build().pack(&mut buf).unwrap();
+        let zip_path = path.clone();
+        std::fs::write(&zip_path, buf.into_inner()).unwrap();
+        let xml = zip_text(&zip_path, "word/document.xml");
+        let title_p = para_containing(&xml, "深入贯彻");
+        let word_lines = para_text_lines(title_p);
+        let word_joined: String = word_lines.concat();
+        assert_eq!(
+            word_joined, title_plain,
+            "Word 标题折行拼接等于纯文本：{word_lines:?}"
+        );
+        for line in &word_lines {
+            assert!(!line.contains('*'), "每行都不应残留半对星号：{line}");
+        }
+        // 与 title_plan 在纯文本上算出的行逐行一致（PDF title_data 同源）。
+        let crate::export::title::TitlePlan::Wrapped(expected_lines) = plan else {
+            unreachable!()
+        };
+        assert_eq!(word_lines, expected_lines, "Word/PDF 断行位置一致");
+
+        // 居中纯文本格含转义字面星号折行：Word 单元格文字拼接与原纯文本一致。
+        let cell = r"第一段说明文字\*甲\*后继续写更多内容\*乙\*再补充一些字，并且继续加长到足够换行的字数再来一遍第一段说明文字\*甲\*";
+        let table_input = input_for_table_test();
+        let md = format!("# 测试\n\n| 说明 | 值 |\n| :---: | --- |\n| {cell} | 1 |\n");
+        let path2 = temp.path().join("cell-wrap.docx");
+        write_docx_ok(&path2, &table_input, &md).unwrap();
+        let table_xml = zip_text(&path2, "word/document.xml");
+        let tc = table_cell_containing(&table_xml, "第一段");
+        assert_eq!(runs_text(tc), plain_text(cell));
+        assert!(tc.contains("<w:br"), "窄居中格折行应有软换行：{tc}");
+    }
+
+    fn input_for_table_test() -> DraftInput {
+        let mut input = DraftInput::default();
+        input.kind = TemplateKind::PlainDocument;
+        input
+    }
+
+    #[test]
+    fn name_cells_style_only_emphasized_segments_in_word() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("names.docx");
+        let input = input_for_table_test();
+        write_docx_ok(
+            &path,
+            &input,
+            "| 姓名 | 职务 |\n| --- | --- |\n| *张明* | 科长 |\n| *张*明 | 科员 |\n| 李雷 | 主任 |\n",
+        )
+        .unwrap();
+        let xml = zip_text(&path, "word/document.xml");
+
+        let full_kai = table_cell_containing(&xml, "张明");
+        assert_eq!(runs_text(full_kai), "张明");
+        assert!(run_xml_containing(full_kai, "张明").contains("w:eastAsia=\"楷体_GB2312\""));
+
+        // 「*张*明」所在行（职务「科员」）：张楷体、明仿宋。
+        let staff_at = xml.find("科员").unwrap();
+        let tr_start = xml[..staff_at].rfind("<w:tr").unwrap();
+        let tr_end = xml[staff_at..].find("</w:tr>").unwrap() + staff_at + "</w:tr>".len();
+        let row_xml = &xml[tr_start..tr_end];
+        assert_eq!(runs_text(row_xml), "张明科员");
+        assert!(run_xml_containing(row_xml, "张").contains("w:eastAsia=\"楷体_GB2312\""));
+        assert!(run_xml_containing(row_xml, "明").contains("w:eastAsia=\"仿宋_GB2312\""));
+
+        // 纯文本 2 字姓名仍走原有空一字捷径、用仿宋不整格楷体。
+        let director_at = xml.find("主任").unwrap();
+        let row2_start = xml[..director_at].rfind("<w:tr").unwrap();
+        let row2_end = xml[director_at..].find("</w:tr>").unwrap() + director_at + "</w:tr>".len();
+        let row2_xml = &xml[row2_start..row2_end];
+        assert_eq!(runs_text(row2_xml), "李\u{2003}雷主任");
+        assert!(run_xml_containing(row2_xml, "雷").contains("w:eastAsia=\"仿宋_GB2312\""));
+    }
+
+    #[test]
+    fn official_caption_paragraph_strips_emphasis_without_kai() {
+        let p = crate::export::docx::caption_paragraph("表", 1, "年度*重点*指标统计表", true);
+        assert_eq!(p.raw_text(), "表 1 年度重点指标统计表");
+        let doc = Docx::new().add_paragraph(p);
+        let mut buf = std::io::Cursor::new(Vec::new());
+        doc.build().pack(&mut buf).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("caption.docx");
+        std::fs::write(&path, buf.into_inner()).unwrap();
+        let xml = zip_text(&path, "word/document.xml");
+        assert!(!xml.contains("*重点*"));
+        assert!(run_xml_containing(&xml, "重点").contains("w:eastAsia=\"仿宋_GB2312\""));
+        assert!(run_xml_containing(&xml, "重点").contains("w:eastAsia=\"仿宋_GB2312\""));
+        assert!(!xml.contains("楷体"));
+    }
+}
+
+#[cfg(test)]
+mod official_title_emphasis_regression {
+    use super::*;
+
+    #[test]
+    fn official_title_hash_emphasis_is_removed_to_title_font() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("title-em.docx");
+        let mut input = DraftInput::default();
+        input.kind = TemplateKind::PlainDocument;
+        write_docx_ok(&path, &input, "# 关于*重点*的函\n\n正文。\n").unwrap();
+        let xml = zip_text(&path, "word/document.xml");
+        assert!(
+            xml.contains("关于重点的函") && !xml.contains("*重点*"),
+            "公文标题去标记：{xml}"
+        );
+    }
+}

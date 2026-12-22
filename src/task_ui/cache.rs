@@ -19,7 +19,7 @@ pub(super) struct Cache {
     #[cfg(feature = "ai-workbench")]
     pub auto: bool,
     hits: Option<(String, HashSet<String>)>,
-    history: Option<(String, Vec<HistoryEntry>)>,
+    history: Option<(String, Vec<HistoryEntry>, usize)>,
 }
 
 impl Cache {
@@ -74,13 +74,22 @@ impl Cache {
         Ok(&self.hits.as_ref().expect("刚写入").1)
     }
 
-    pub fn history(&mut self, store: &Store, task_id: &str) -> Result<&[HistoryEntry], String> {
-        if self.history.as_ref().is_none_or(|(id, _)| id != task_id) {
+    /// 返回（最近若干条历史, 历史总条数），与任务列表一样按数据代号失效。
+    pub fn history(
+        &mut self,
+        store: &Store,
+        task_id: &str,
+    ) -> Result<(&[HistoryEntry], usize), String> {
+        if self.history.as_ref().is_none_or(|(id, _, _)| id != task_id) {
             let entries = store
                 .history_entries(task_id)
                 .map_err(|e| format!("读取历史失败：{e:#}"))?;
-            self.history = Some((task_id.to_owned(), entries));
+            let total = store
+                .history_count(task_id)
+                .map_err(|e| format!("读取历史条数失败：{e:#}"))?;
+            self.history = Some((task_id.to_owned(), entries, total));
         }
-        Ok(&self.history.as_ref().expect("刚写入").1)
+        let (_, entries, total) = self.history.as_ref().expect("刚写入");
+        Ok((entries, *total))
     }
 }

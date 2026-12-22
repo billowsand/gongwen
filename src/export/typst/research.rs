@@ -914,7 +914,7 @@ mod tests {
             "## 强调测试\n\n",
             "正文*楷体强调*与_下划线强调_。\n\n",
             "| 项 | 值 |\n| --- | --- |\n| 甲 | *表格强调* |\n\n",
-            "> 引文*引用强调*。\n",
+            "> 引文普通底*引用强调*。\n",
         );
         for template in crate::models::ResearchTemplate::ALL {
             let mut input = DraftInput {
@@ -960,7 +960,10 @@ mod tests {
                     .filter(|item| item.text.contains(needle))
                     .map(|item| item.family.as_str())
                     .collect();
-                let expected = if template == crate::models::ResearchTemplate::Terminal {
+                let expected = if needle == "引用强调"
+                    || template == crate::models::ResearchTemplate::Terminal
+                {
+                    // 楷体容器（引文）里的强调排黑体不加粗；Terminal 强调本来就是黑体等宽。
                     &terminal_face
                 } else {
                     &kai
@@ -968,6 +971,115 @@ mod tests {
                 assert!(
                     !families.is_empty() && families.iter().all(|family| *family == expected),
                     "{template:?} 的“{needle}”应落到 {expected}，实际 {families:?}"
+                );
+            }
+            let quote_normal: Vec<_> = items
+                .iter()
+                .filter(|item| item.text.contains("引文普通底"))
+                .map(|item| item.family.as_str())
+                .collect();
+            let expected_normal = if template == crate::models::ResearchTemplate::Terminal {
+                &terminal_face
+            } else {
+                &kai
+            };
+            assert!(
+                !quote_normal.is_empty() && quote_normal.iter().all(|f| *f == expected_normal),
+                "{template:?} 引文普通底色字应排楷体：{quote_normal:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod header_and_group_pdf_font_tests {
+    use super::*;
+
+    #[test]
+    fn research_header_and_group_emphasis_land_on_hei_in_real_pdf() {
+        if crate::portable_runtime::find_font_dir().is_none() {
+            return;
+        }
+        let kai = typst_engine::bundled_family("GWKai.ttf").unwrap();
+        let hei = typst_engine::bundled_family("FZHei.ttf").unwrap();
+        let markdown = concat!(
+            "<!-- [正文] -->\n\n## 表头分组测试\n\n表：指标表\n\n",
+            "| _表头要点_ | *表头重乙* |\n| --- | --- |\n| 甲 | 乙 |\n\n",
+            "<!-- [序号表] -->\n| 序号 | 事项 | 单位 |\n| --- | --- | --- |\n",
+            "| 组底普通甲*组内强调乙* |  |  |\n| 1 | 编制 | 办公 |\n"
+        );
+        for template in crate::models::ResearchTemplate::ALL {
+            let mut input = DraftInput {
+                kind: crate::models::TemplateKind::ResearchReport,
+                title_hint: "表头与分组字体".into(),
+                ..Default::default()
+            };
+            input.research.template = template;
+            let dir = tempfile::tempdir().unwrap();
+            let bundle = ResearchSourceBundle::create(
+                &input,
+                markdown,
+                &NumberingConfig::default(),
+                crate::mermaid::Format::Pdf,
+                dir.path(),
+            )
+            .unwrap();
+            let (data, files, _) = bundle
+                .with_mdx(|| {
+                    document(
+                        &bundle.markdown,
+                        &input,
+                        &NumberingConfig::default(),
+                        markdown,
+                    )
+                })
+                .unwrap();
+            let set = typst_engine::font_set(&crate::models::FontConfig::default()).unwrap();
+            let items = typst_engine::text_fonts_for_test(
+                &TypstJob {
+                    data,
+                    base_dir: bundle.root(),
+                    allow_filesystem: false,
+                    template: Template::Research,
+                    files: bundle.files(files),
+                },
+                &set,
+            )
+            .unwrap();
+            let family_of = |needle: &str| -> Vec<&str> {
+                items
+                    .iter()
+                    .filter(|item| item.text.contains(needle))
+                    .map(|item| item.family.as_str())
+                    .collect()
+            };
+            for needle in ["表头要点", "表头重乙"] {
+                let fams = family_of(needle);
+                assert!(
+                    !fams.is_empty() && fams.iter().all(|f| *f == hei),
+                    "{template:?} 表头 {needle} 排表头黑体 {hei}：{fams:?}"
+                );
+            }
+            let em_fams = family_of("组内强调乙");
+            assert!(
+                !em_fams.is_empty() && em_fams.iter().all(|f| *f == hei),
+                "{template:?} 分组行强调排黑体：{em_fams:?}"
+            );
+            let normal_fams = family_of("组底普通甲");
+            let expected_normal = if template == crate::models::ResearchTemplate::Terminal {
+                &hei
+            } else {
+                &kai
+            };
+            assert!(
+                !normal_fams.is_empty() && normal_fams.iter().all(|f| *f == expected_normal),
+                "{template:?} 分组普通字楷体：{normal_fams:?}"
+            );
+            for item in &items {
+                assert!(
+                    !item.text.contains("表头要点_") && !item.text.contains("_表头要点"),
+                    "表头不留标记：{}",
+                    item.text
                 );
             }
         }

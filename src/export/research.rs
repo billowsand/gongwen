@@ -56,7 +56,9 @@ pub(crate) fn markdown_with_frontmatter(
     // 封面题名的分行由这里按公文标题的断行规矩算好（jieba 分词 + 本单位词表），
     // PDF、Word、预览三处断在同一个地方。一行放得下就不写。
     if let Some(title) = cover_title(input, markdown) {
-        let title_lines = super::title::cover_title_lines(&title);
+        // 题名分行按去掉行内强调标记后的纯文本算，封面三端都不印星号。
+        let clean_title = crate::export::strip_redline(&super::table::plain_keep_marks(&title));
+        let title_lines = super::title::cover_title_lines(&clean_title);
         if title_lines.len() > 1 {
             lines.push(format!("题名分行: {}", title_lines.join("｜")));
         }
@@ -1007,15 +1009,46 @@ mod tests {
             "## 强调测试\n\n",
             "正文*楷体强调*与_下划线强调_，***粗斜***，`*代码*` 与 file_name_here、2 * 3 * 4、\\*字面\\*。\n\n",
             "| 项 | 值 |\n| --- | --- |\n| 甲 | *表格强调* |\n\n",
-            "> 引文*引用强调*。\n",
+            "> 引文普通底*引用强调*。\n",
         );
         let data = typst_data(&input, markdown);
         let mut italic = Vec::new();
         collect_italic_runs(&data, &mut italic);
         assert_eq!(
             italic,
-            ["楷体强调", "下划线强调", "表格强调", "引用强调"],
-            "研究报告 PDF 数据应识别 * 与 _ 强调：{data}"
+            ["楷体强调", "下划线强调", "表格强调"],
+            "正文与普通表格格里的强调仍排楷体（t=i），引文容器强调走 hk：{data}"
+        );
+        // 引文容器里的 *强调* 映射为黑体不加粗的 hk 片段，不再是楷体 i。
+        let mut hk_texts = Vec::new();
+        fn collect_hk(value: &serde_json::Value, out: &mut Vec<String>) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    if map.get("t").and_then(|t| t.as_str()) == Some("hk") {
+                        out.push(
+                            map.get("c")
+                                .and_then(|c| c.as_array())
+                                .map(|items| items.iter().map(run_text).collect())
+                                .unwrap_or_default(),
+                        );
+                    }
+                    for child in map.values() {
+                        collect_hk(child, out);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for child in items {
+                        collect_hk(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        collect_hk(&data, &mut hk_texts);
+        assert_eq!(
+            hk_texts,
+            ["引用强调"],
+            "引文内强调映射为 hk 黑体片段：{data}"
         );
         // 三个星号按公文口径加粗优先，不再另排斜体；代码里的星号是字面。
         let json = data.to_string();
@@ -1033,7 +1066,7 @@ mod tests {
             "## 强调测试\n\n",
             "正文*楷体强调*与_下划线强调_，***粗斜***，`*代码*` 与 file_name_here、2 * 3 * 4、\\*字面\\*。\n\n",
             "| 项 | 值 |\n| --- | --- |\n| 甲 | *表格强调* |\n\n",
-            "> 引文*引用强调*。\n",
+            "> 引文普通底*引用强调*。\n",
         );
         for template in crate::models::ResearchTemplate::ALL {
             let mut input = research_input();
@@ -1047,7 +1080,13 @@ mod tests {
                 .unwrap()
                 .read_to_string(&mut xml)
                 .unwrap();
-            for needle in ["楷体强调", "下划线强调", "表格强调", "引用强调"] {
+            for needle in [
+                "楷体强调",
+                "下划线强调",
+                "表格强调",
+                "引用强调",
+                "引文普通底",
+            ] {
                 let at = xml
                     .find(needle)
                     .unwrap_or_else(|| panic!("{template:?} 缺少 {needle}：{xml}"));
@@ -1055,17 +1094,30 @@ mod tests {
                     .rfind("<w:r>")
                     .or_else(|| xml[..at].rfind("<w:r "))
                     .unwrap();
-                let run = &xml[run_start..at];
-                let expected_font = match template {
+                let end = xml[at..].find("</w:r>").unwrap() + at + "</w:r>".len();
+                let run = &xml[run_start..end];
+                let expected_font = match (template, needle) {
+                    // 楷体容器（引文）里的纯强调改排黑体不加粗；Terminal 保持主题映射后的黑体。
+                    (_, "引用强调") => match template {
+                        crate::models::ResearchTemplate::Official => "黑体",
+                        _ => "FZHei-B01",
+                    },
                     // 研究终端主题按终端风格统一换黑体等宽，不写斜体属性。
-                    crate::models::ResearchTemplate::Terminal => "FZHei-B01",
-                    crate::models::ResearchTemplate::Official => "楷体_GB2312",
-                    crate::models::ResearchTemplate::Classic => "FZKai-Z03",
+                    (crate::models::ResearchTemplate::Terminal, _) => "FZHei-B01",
+                    (crate::models::ResearchTemplate::Official, _) => "楷体_GB2312",
+                    (crate::models::ResearchTemplate::Classic, _) => "FZKai-Z03",
                 };
                 assert!(
                     run.contains(expected_font),
                     "{template:?} 的 {needle} 应排 {expected_font}：{run}"
                 );
+                if needle == "引用强调" {
+                    assert!(!run.contains("<w:b"), "容器内强调不加粗：{run}");
+                    assert!(!run.contains("<w:i"), "容器内强调不斜体：{run}");
+                    if template != crate::models::ResearchTemplate::Terminal {
+                        assert!(!run.contains("楷体") && !run.contains("FZKai"), "{run}");
+                    }
+                }
             }
             assert!(
                 !xml.contains("<w:i ") && !xml.contains("<w:i/>") && !xml.contains("<w:i>"),
@@ -1391,5 +1443,417 @@ mod tests {
             "目录标题自身不应再被收进目录：{}",
             paragraph("目  录")
         );
+    }
+}
+
+#[cfg(test)]
+mod export_consistency_tests {
+    use super::*;
+    use crate::models::{ResearchTemplate, TemplateKind};
+    use std::io::Read as _;
+
+    fn base_input(template: ResearchTemplate) -> DraftInput {
+        let mut input = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            title_hint: "测试报告".into(),
+            ..Default::default()
+        };
+        input.research.institution = "测试单位".into();
+        input.research.template = template;
+        input
+    }
+
+    fn docx_xml(path: &Path) -> String {
+        let mut archive = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
+        let mut xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        xml
+    }
+
+    fn pdf_json(input: &DraftInput, markdown: &str) -> serde_json::Value {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let source = ResearchSourceBundle::create(
+            input,
+            markdown,
+            &NumberingConfig::default(),
+            crate::mermaid::Format::Pdf,
+            dir.path(),
+        )
+        .expect("源码目录");
+        let doc = source
+            .with_mdx(|| mdx::typst_research::build(&source.markdown))
+            .expect("研究报告应转换成功");
+        serde_json::to_value(&doc).unwrap()
+    }
+
+    fn run_xml<'a>(xml: &'a str, needle: &str) -> &'a str {
+        let re = regex::RegexBuilder::new(r#"<w:r(?:\s[^>]*)?>.*?</w:r>"#)
+            .dot_matches_new_line(true)
+            .build()
+            .unwrap();
+        re.find_iter(xml)
+            .map(|m| m.as_str())
+            .find(|r| tag_texts(r).concat().contains(needle))
+            .unwrap_or_else(|| panic!("XML 找不到含 {needle} 的 run"))
+    }
+
+    fn para_xml<'a>(xml: &'a str, needle: &str) -> &'a str {
+        let at = xml
+            .find(needle)
+            .unwrap_or_else(|| panic!("XML 找不到段落 {needle}"));
+        let start = xml[..at]
+            .rfind("<w:p>")
+            .into_iter()
+            .chain(xml[..at].rfind("<w:p "))
+            .max()
+            .unwrap();
+        let end = xml[at..].find("</w:p>").unwrap() + at + "</w:p>".len();
+        &xml[start..end]
+    }
+
+    fn tag_texts(xml: &str) -> Vec<String> {
+        let re = regex::Regex::new(r#"<w:t[^>]*>([^<]*)</w:t>"#).unwrap();
+        re.captures_iter(xml).map(|c| c[1].to_string()).collect()
+    }
+
+    fn para_texts(xml: &str) -> Vec<String> {
+        let re = regex::Regex::new(r#"<w:p(?:\s[^>]*)?>.*?</w:p>"#).unwrap();
+        re.find_iter(xml)
+            .map(|m| tag_texts(m.as_str()).concat())
+            .collect()
+    }
+
+    fn rfonts_of(run_xml: &str) -> &str {
+        let start = run_xml.find("<w:rFonts").expect("run 有 rFonts");
+        let end = run_xml[start..].find("/>").expect("rFonts 闭合") + start + 2;
+        &run_xml[start..end]
+    }
+
+    #[test]
+    fn research_header_emphasis_uses_plain_header_font_across_ends() {
+        let markdown = concat!(
+            "<!-- [正文] -->\n\n## 表头测试\n\n表：指标表\n\n",
+            "| _表头要点_ | *表头重乙* |\n| --- | --- |\n| 甲 | 乙 |\n"
+        );
+        for template in ResearchTemplate::ALL {
+            let input = base_input(template);
+            let data = pdf_json(&input, markdown);
+            let table = data["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["k"] == "table")
+                .expect("有表格");
+            let cells = table["rows"][0].as_array().unwrap();
+            for (col, expected) in [(0usize, "表头要点"), (1usize, "表头重乙")] {
+                let runs = cells[col]["c"].as_array().unwrap();
+                assert!(
+                    runs.iter().all(|r| r["t"] == "s"),
+                    "表头 runs 只有普通 s 片段：{runs:?}"
+                );
+                let text: String = runs.iter().filter_map(|r| r["v"].as_str()).collect();
+                assert_eq!(text, expected);
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("header.docx");
+            write_docx(&path, &input, markdown, &NumberingConfig::default()).unwrap();
+            let xml = docx_xml(&path);
+            let expected_east_asia = match template {
+                ResearchTemplate::Official => "黑体",
+                _ => "FZHei-B01",
+            };
+            for needle in ["表头要点", "表头重乙"] {
+                let run = run_xml(&xml, needle);
+                assert!(
+                    run.contains(&format!("w:eastAsia=\"{expected_east_asia}\"")),
+                    "{template:?} 表头 run 应用表头字体 {expected_east_asia}：{run}"
+                );
+                assert!(
+                    !run.contains("楷") && !run.contains("FZKai"),
+                    "表头不排楷体：{run}"
+                );
+                assert!(!run.contains("<w:i"), "表头不排斜体：{run}");
+            }
+        }
+    }
+
+    #[test]
+    fn research_headings_and_cover_drop_emphasis_and_keep_math_and_title_font() {
+        let markdown = concat!(
+            "<!-- [正文] -->\n\n",
+            "## 基本*概念*与趋势\n\n",
+            "### 标题*强调* $x$\n"
+        );
+        // mdx 公开入口直接验证标题 runs（含公式标题）无 i、公式仍为 math。
+        let direct = mdx::typst_research::source_heading_runs("## 标题*强调* $x$").unwrap();
+        let direct_json = serde_json::to_value(&direct).unwrap();
+        assert!(
+            !direct_json.to_string().contains(r#""t":"i""#),
+            "{direct_json}"
+        );
+        assert!(
+            direct_json.to_string().contains(r#""t":"math""#),
+            "{direct_json}"
+        );
+
+        for template in ResearchTemplate::ALL {
+            let mut input = base_input(template);
+            input.title_hint = "封面*题名*报告".into();
+            let data = pdf_json(&input, markdown);
+            let cover_text: String = data["cover"]["title"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|line| line.as_array().unwrap().iter())
+                .filter_map(|r| r["v"].as_str())
+                .collect();
+            assert_eq!(cover_text, "封面题名报告", "{template:?} 封面题名干净");
+            for line in data["cover"]["title"].as_array().unwrap() {
+                for run in line.as_array().unwrap() {
+                    assert_eq!(run["t"], "s");
+                }
+            }
+
+            let chapter = data["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["k"] == "chapter" && b["text"].to_string().contains("基本"))
+                .expect("找到章标题");
+            let ch_runs = chapter["text"].as_array().unwrap();
+            assert!(
+                ch_runs.iter().all(|r| r["t"] == "s"),
+                "章标题 runs 全为普通 s：{ch_runs:?}"
+            );
+            assert_eq!(
+                ch_runs
+                    .iter()
+                    .filter_map(|r| r["v"].as_str())
+                    .collect::<String>(),
+                "基本概念与趋势"
+            );
+
+            let section = data["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["k"] == "section" && b["text"].to_string().contains("标题"))
+                .expect("找到节标题");
+            let sec_runs = section["text"].as_array().unwrap();
+            assert!(
+                sec_runs.iter().all(|r| r["t"] != "i" && r["t"] != "b"),
+                "{sec_runs:?}"
+            );
+            assert!(
+                sec_runs.iter().any(|r| r["t"] == "math" && r["v"] == "x"),
+                "公式保留为 math run"
+            );
+            let sec_plain: String = sec_runs
+                .iter()
+                .filter(|r| r["t"] == "s")
+                .filter_map(|r| r["v"].as_str())
+                .collect();
+            assert_eq!(sec_plain, "标题强调 ");
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("heading.docx");
+            write_docx(&path, &input, markdown, &NumberingConfig::default()).unwrap();
+            let xml = docx_xml(&path);
+            let ch_p = para_xml(&xml, "基本概念与趋势");
+            assert!(
+                !tag_texts(ch_p).concat().contains('*'),
+                "Word 章标题不留星号：{ch_p}"
+            );
+            let sec_p = para_xml(&xml, "标题强调");
+            assert!(
+                !tag_texts(sec_p).concat().contains('*'),
+                "Word 节标题文字不留星号：{sec_p}"
+            );
+            let rfonts_plain = rfonts_of(run_xml(sec_p, "标题"));
+            let rfonts_em = rfonts_of(run_xml(sec_p, "强调"));
+            assert_eq!(
+                rfonts_em, rfonts_plain,
+                "{template:?} 节标题强调与普通字同一标题字体"
+            );
+            assert!(!run_xml(sec_p, "强调").contains("<w:i"));
+            assert_eq!(
+                rfonts_of(run_xml(ch_p, "概念")),
+                rfonts_of(run_xml(ch_p, "与趋势")),
+                "{template:?} 章标题强调与普通字同一标题字体"
+            );
+        }
+    }
+
+    #[test]
+    fn research_word_nested_emphasis_keeps_inner_bold() {
+        let markdown = concat!(
+            "<!-- [正文] -->\n\n## 嵌套测试\n\n",
+            "*斜单甲 **粗内乙** 斜尾丙*\n\n",
+            "**加粗甲 *强调乙* 结束丙**\n\n",
+            "> 引文*引单甲 **引粗乙** 引尾丙*。\n"
+        );
+        for (template, kai, hei) in [
+            (ResearchTemplate::Classic, "FZKai-Z03", "FZHei-B01"),
+            (ResearchTemplate::Official, "楷体_GB2312", "黑体"),
+        ] {
+            let input = base_input(template);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("nested.docx");
+            write_docx(&path, &input, markdown, &NumberingConfig::default()).unwrap();
+            let xml = docx_xml(&path);
+
+            let r_dan = run_xml(&xml, "斜单甲");
+            assert!(
+                r_dan.contains(kai) && !r_dan.contains("<w:b"),
+                "外层斜体不加粗：{r_dan}"
+            );
+            let r_cu = run_xml(&xml, "粗内乙");
+            assert!(
+                r_cu.contains("<w:b") && !r_cu.contains(kai),
+                "内层加粗不能丢：{r_cu}"
+            );
+            let r_wei = run_xml(&xml, "斜尾丙");
+            assert!(r_wei.contains(kai) && !r_wei.contains("<w:b"), "{r_wei}");
+
+            for needle in ["加粗甲", "强调乙", "结束丙"] {
+                let r = run_xml(&xml, needle);
+                assert!(r.contains("<w:b"), "外层加粗内的片段都加粗 {needle}：{r}");
+            }
+
+            let q_dan = run_xml(&xml, "引单甲");
+            assert!(
+                q_dan.contains(hei) && !q_dan.contains("<w:b") && !q_dan.contains("<w:i"),
+                "引文容器强调排黑体：{q_dan}"
+            );
+            let q_cu = run_xml(&xml, "引粗乙");
+            assert!(
+                q_cu.contains("<w:b") && !q_cu.contains(hei),
+                "引文内嵌加粗保留且不换黑体强调：{q_cu}"
+            );
+        }
+    }
+
+    #[test]
+    fn research_word_section_markers_suppress_only_matching_duplicate_heading() {
+        for template in [ResearchTemplate::Classic, ResearchTemplate::Official] {
+            for hashes in ["#", "##"] {
+                for (marker, title) in [
+                    ("<!-- [参考文献] -->", "参考文献"),
+                    ("<!-- [摘要] -->", "摘要"),
+                ] {
+                    let input = base_input(template);
+                    let markdown = format!(
+                        "{marker}\n\n{hashes} {title}\n\n正文内容一段。\n\n## 正文正常标题\n\n正文。\n"
+                    );
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("section.docx");
+                    write_docx(&path, &input, &markdown, &NumberingConfig::default()).unwrap();
+                    let xml = docx_xml(&path);
+                    let texts = para_texts(&xml);
+                    assert_eq!(
+                        texts.iter().filter(|t| t.as_str() == title).count(),
+                        1,
+                        "{template:?} {marker} + {hashes} 只出一个标题：{texts:?}"
+                    );
+                    assert!(
+                        texts.iter().any(|t| t.ends_with("正文正常标题")),
+                        "正常标题不被误吞"
+                    );
+                    if template == ResearchTemplate::Classic {
+                        let toc_style_paras = para_containing_all(&xml)
+                            .into_iter()
+                            .filter(|p| tag_texts(p).concat() == title && p.contains("Heading1"))
+                            .count();
+                        assert_eq!(toc_style_paras, 1, "Heading1/目录条目也只占一个：{title}");
+                    }
+                }
+            }
+
+            // 带强调标记的手写重复标题也去标记比对。
+            let input = base_input(template);
+            let markdown = "<!-- [参考文献] -->\n\n## *参考文献*\n\n正文。\n";
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("em-section.docx");
+            write_docx(&path, &input, markdown, &NumberingConfig::default()).unwrap();
+            let texts = para_texts(&docx_xml(&path));
+            assert_eq!(texts.iter().filter(|t| t.as_str() == "参考文献").count(), 1);
+        }
+    }
+
+    fn para_containing_all(xml: &str) -> Vec<&str> {
+        let re = regex::Regex::new(r#"<w:p(?:\s[^>]*)?>.*?</w:p>"#).unwrap();
+        re.find_iter(xml).map(|m| m.as_str()).collect()
+    }
+
+    #[test]
+    fn consecutive_appendix_markers_match_pdf_letters_and_running_tables() {
+        for template in [ResearchTemplate::Classic, ResearchTemplate::Official] {
+            let input = base_input(template);
+            let markdown = concat!(
+                "<!-- [正文] -->\n\n## 正文章\n\n表：正表\n\n| a |\n| --- |\n| 0 |\n\n",
+                "<!-- [附录] -->\n\n# 附一标题\n\n表：附表一\n\n| a |\n| --- |\n| 1 |\n\n",
+                "<!-- [附录] -->\n\n# 附二标题\n\n表：附表二\n\n| a |\n| --- |\n| 2 |\n"
+            );
+            let pdf = pdf_json(&input, markdown);
+            let blocks = pdf["blocks"].as_array().unwrap();
+            let pdf_appendix: Vec<String> = blocks
+                .iter()
+                .filter(|b| {
+                    b["k"] == "chapter" && b["prefix"].as_str().unwrap_or("").starts_with("附录")
+                })
+                .map(|b| b["prefix"].as_str().unwrap().to_string())
+                .collect();
+            let pdf_tables: Vec<String> = blocks
+                .iter()
+                .filter(|b| b["k"] == "table")
+                .filter_map(|b| b["number"].as_str().map(str::to_string))
+                .collect();
+            assert_eq!(
+                pdf_appendix,
+                ["附录A", "附录B"],
+                "PDF 附录字母 A、B：{pdf_appendix:?}"
+            );
+            assert_eq!(
+                pdf_tables,
+                ["1", "2", "3"],
+                "PDF 表号全篇连续：{pdf_tables:?}"
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("appendix.docx");
+            write_docx(&path, &input, markdown, &NumberingConfig::default()).unwrap();
+            let texts = para_texts(&docx_xml(&path));
+            if template == ResearchTemplate::Classic {
+                assert!(texts.iter().any(|t| t == "附录 A 附一标题"), "{texts:?}");
+                assert!(
+                    texts.iter().any(|t| t == "附录 B 附二标题"),
+                    "第二份附录是 B 不是 A：{texts:?}"
+                );
+            } else {
+                assert!(texts.iter().any(|t| t == "附录A 附一标题"), "{texts:?}");
+                assert!(
+                    texts.iter().any(|t| t == "附录B 附二标题"),
+                    "公文附录第二份是 B：{texts:?}"
+                );
+            }
+            assert_eq!(
+                texts
+                    .iter()
+                    .filter(|t| t.starts_with("附录 A ") || t.starts_with("附录A "))
+                    .count(),
+                1
+            );
+            for expected in ["表 1 正表", "表 2 附表一", "表 3 附表二"] {
+                assert!(
+                    texts.iter().any(|t| t == expected),
+                    "缺连续表号 {expected}：{texts:?}"
+                );
+            }
+        }
     }
 }

@@ -156,10 +156,11 @@ impl DraftPage<'_> {
             });
 
         if confirm {
-            self.clear_review_output(ctx);
+            if self.clear_review_output(ctx) {
+                *self.status =
+                    "已清空审校稿（可按 Ctrl+Z 撤销正文）；稿件库中的已保存版本未受影响。".into();
+            }
             self.doc.clear_review_confirm = false;
-            *self.status =
-                "已清空审校稿（可按 Ctrl+Z 撤销正文）；稿件库中的已保存版本未受影响。".into();
         } else if response.should_close() {
             self.doc.clear_review_confirm = false;
         }
@@ -167,16 +168,18 @@ impl DraftPage<'_> {
 
     /// 清空与审校稿内容绑定的全部瞬时状态，避免正文没了但旧提示、旧导出链接或
     /// “来自版本 vN”的横幅仍留在界面上。
-    pub(crate) fn clear_review_output(&mut self, ctx: &egui::Context) {
+    pub(crate) fn clear_review_output(&mut self, ctx: &egui::Context) -> bool {
         if !self.doc.can_edit_body() {
             *self.status = "当前稿件只读，不能清空正文。".into();
-            return;
+            return false;
         }
-        crate::draft_page::diff_editor::replace_with_undo(
+        crate::draft_page::diff_editor::replace_with_undo_for_key(
             ctx,
+            self.doc.key,
+            true,
             &mut self.doc.generated_markdown,
             String::new(),
-            0,
+            0..0,
         );
         self.doc.batch_edit_undo = None;
         self.doc.warnings.clear();
@@ -197,6 +200,7 @@ impl DraftPage<'_> {
         self.doc.pending_source_reveal = false;
         self.doc.markdown_find = MarkdownFindState::default();
         self.doc.heading_focus = None;
+        true
     }
 
     /// 只读稿件的顶部横幅。发布件可以就地退回草稿继续改，归档件只作说明。

@@ -68,7 +68,8 @@ fn task_assistant_editor_cancel_closes_without_writing() {
 #[test]
 fn manual_task_edition_hides_ai_actions_and_keeps_the_editor() {
     let mut h = bench(State::default(), Store::open(":memory:").unwrap());
-    h.get_by_label("新建任务").click();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "新建任务")
+        .click();
     h.run();
     assert!(h.query_by_label("保存").is_some());
     for action in ["粘贴材料", "去粘贴材料", "待整理建议", "从文字填写"] {
@@ -1048,4 +1049,427 @@ fn permanent_owner_identity_wins_over_a_reused_local_id_and_same_name() {
     let (shown, valid) = owner::label_bound(&entries, Some(12), "张宁", &original);
     assert!(!valid);
     assert!(shown.contains("身份已失效"));
+}
+
+#[test]
+fn task_assistant_form_edit_records_progress_and_cancel_history() {
+    let mut store = Store::open(":memory:").unwrap();
+    let task = saved(&mut store, "表单历史任务", |t| {
+        t.progress = "旧进展".into();
+    });
+    let state = State {
+        selected: Some(task.id.clone()),
+        draft: Some(task.clone()),
+        ..Default::default()
+    };
+    let mut h = bench(state, store);
+
+    // 表单里改「当前进展」保存：记「进展更新」历史并保留旧进展。
+    h.state_mut().state.draft.as_mut().unwrap().progress = "表单新进展".into();
+    h.run();
+    h.get_by_label("保存").scroll_to_me();
+    h.run();
+    h.get_by_label("保存").click();
+    h.run();
+    assert!(
+        h.state().state.draft.is_none(),
+        "{:?}",
+        h.state().state.form_error
+    );
+    assert_eq!(
+        h.state().store.list(true).unwrap()[0].progress,
+        "表单新进展"
+    );
+    let entries = h.state().store.history_entries(&task.id).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].action, "进展更新");
+    assert!(entries[0].detail.contains("旧进展"));
+    assert!(entries[0].detail.contains("表单新进展"));
+
+    // 编辑改成已取消但不填理由：拦截且不写历史；填理由后取消理由进历史 detail。
+    h.get_by_label("编辑").click();
+    h.run();
+    h.state_mut().state.draft.as_mut().unwrap().status = crate::task_assistant::Status::Cancelled;
+    h.run();
+    h.get_by_label("保存").scroll_to_me();
+    h.run();
+    h.get_by_label("保存").click();
+    h.run();
+    assert!(h.state().state.draft.is_some());
+    assert!(h.state().state.form_error.is_some());
+    assert_eq!(h.state().store.history_entries(&task.id).unwrap().len(), 2);
+
+    h.state_mut().state.cancel_reason = "上级通知暂缓".into();
+    h.run();
+    h.get_by_label("保存").scroll_to_me();
+    h.run();
+    h.get_by_label("保存").click();
+    h.run();
+    assert!(
+        h.state().state.draft.is_none(),
+        "{:?}",
+        h.state().state.form_error
+    );
+    assert_eq!(
+        h.state().store.list(true).unwrap()[0].status,
+        crate::task_assistant::Status::Cancelled
+    );
+    let entries = h.state().store.history_entries(&task.id).unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].action, "状态变更");
+    assert!(entries[0].detail.contains("上级通知暂缓"));
+    assert!(
+        h.state()
+            .store
+            .source_hits("上级通知暂缓")
+            .unwrap()
+            .contains(&task.id)
+    );
+    assert!(h.query_by_label_contains("任务更新于").is_some());
+}
+
+#[test]
+#[cfg(feature = "ai-workbench")]
+fn task_assistant_edit_fill_save_keeps_source_snapshot_and_history() {
+    let mut store = Store::open(":memory:").unwrap();
+    let task = saved(&mut store, "原文补充任务", |t| {
+        t.next_step.clear();
+        t.progress = "原进展".into();
+    });
+    let mut draft = task.clone();
+    let mut state = State {
+        fill_text: "办公室通知周五前报送补充方案".into(),
+        ..Default::default()
+    };
+    apply_fill(
+        &mut state,
+        &mut draft,
+        crate::task_assistant::extract::Fill {
+            next_step: Some(crate::task_assistant::extract::FilledValue {
+                value: "周五前报送补充方案".into(),
+                evidence: "周五前报送补充方案".into(),
+            }),
+            ..Default::default()
+        },
+        &[],
+    );
+    assert!(!state.fill_marks.is_empty());
+    state.draft = Some(draft);
+    let mut h = bench(state, store);
+    h.get_by_label("保存").scroll_to_me();
+    h.run();
+    h.get_by_label("保存").click();
+    h.run();
+    assert!(
+        h.state().state.draft.is_none(),
+        "{:?}",
+        h.state().state.form_error
+    );
+    assert_eq!(
+        h.state().store.list(true).unwrap()[0].next_step,
+        "周五前报送补充方案"
+    );
+    let history = h.state().store.history_entries(&task.id).unwrap();
+    assert_eq!(history.len(), 2, "编辑填表保存应新增一条历史");
+    assert_eq!(history[0].action, "编辑");
+    let sid = history[0].source_id.as_ref().expect("编辑历史挂 source_id");
+    assert!(
+        h.state()
+            .store
+            .source(sid)
+            .unwrap()
+            .1
+            .contains("办公室通知周五前报送补充方案")
+    );
+    assert!(
+        h.state()
+            .store
+            .source_hits("报送补充方案")
+            .unwrap()
+            .contains(&task.id)
+    );
+}
+
+#[test]
+fn task_assistant_open_draft_only_confirms_on_unsaved_changes() {
+    let mut store = Store::open(":memory:").unwrap();
+    let task = saved(&mut store, "原任务", |t| {
+        t.next_step = "原有下一步".into()
+    });
+    let state = State {
+        selected: Some(task.id.clone()),
+        ..Default::default()
+    };
+    let mut h = bench(state, store);
+
+    // 打开已有任务表单后一个字没改，直接点「新建任务」：不弹放弃确认，直接切换。
+    h.get_by_label("编辑").click();
+    h.run();
+    assert!(h.state().state.draft.is_some());
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "新建任务")
+        .click();
+    h.run();
+    assert!(h.state().state.replace_draft.is_none());
+    let draft = h.state().state.draft.as_ref().unwrap();
+    assert_eq!(draft.revision, 0);
+    assert_ne!(draft.id, task.id);
+    assert!(
+        h.query_by_label("放弃正在编辑的内容，打开新的表单？")
+            .is_none()
+    );
+
+    // 改过内容后再点「新建任务」：弹确认，确认前保留当前草稿。
+    h.state_mut().state.draft.as_mut().unwrap().name = "未保存的新名字".into();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "新建任务")
+        .click();
+    h.run();
+    assert!(h.state().state.replace_draft.is_some());
+    assert_eq!(
+        h.state().state.draft.as_ref().unwrap().name,
+        "未保存的新名字"
+    );
+    assert!(
+        h.query_by_label("放弃正在编辑的内容，打开新的表单？")
+            .is_some()
+    );
+    h.get_by_label("继续编辑").click();
+    h.run();
+    assert!(h.state().state.replace_draft.is_none());
+
+    // 纯状态口径：fill_text 非空算未保存改动；open_draft 收起内联分类编辑。
+    let vocab = Vec::new();
+    let data = Snapshot {
+        tasks: h.state().store.list(true).unwrap(),
+        categories: h.state().store.categories().unwrap(),
+        #[cfg(feature = "ai-workbench")]
+        candidates: h.state().store.candidates().unwrap(),
+        #[cfg(feature = "ai-workbench")]
+        sources: h.state().store.sources().unwrap(),
+        today: "2026-12-22".into(),
+        vocabulary: &vocab,
+    };
+    let mut st = State::default();
+    let blank = Task::blank();
+    assert!(!form::is_dirty(&blank, &st, &data));
+    #[cfg(feature = "ai-workbench")]
+    {
+        st.fill_text = "刚粘贴还没识别的通知".into();
+        assert!(form::is_dirty(&blank, &st, &data));
+        st.fill_text.clear();
+    }
+    st.category_adding = true;
+    st.category_focus_pending = true;
+    st.category_rename = Some(("甲".into(), "乙".into()));
+    st.open_draft(Replace::Blank, &data);
+    assert!(st.replace_draft.is_none());
+    assert!(!st.category_adding);
+    assert!(st.category_rename.is_none());
+    assert!(!st.category_focus_pending);
+}
+
+#[test]
+fn task_assistant_inline_category_focus_once_and_esc_scoped_to_field() {
+    let store = Store::open(":memory:").unwrap();
+    store.add_category("已有分类").unwrap();
+    let mut h = bench(State::default(), store);
+
+    // 点「＋」新增：一次性聚焦输入框。
+    h.get_by_label("新增分类").click();
+    h.run();
+    assert!(h.state().state.category_adding);
+    assert!(h.ctx.text_edit_focused(), "新增输入框首次应获得焦点");
+
+    // 用户随后点了别的按钮（切视图）：编辑框仍开着，但焦点不能被下一帧抢回去。
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "已完成")
+        .click();
+    h.run();
+    h.run();
+    assert!(h.state().state.category_adding);
+    assert!(
+        !h.ctx.text_edit_focused(),
+        "编辑器不应每帧 request_focus 抢回焦点"
+    );
+
+    // 输入框没有焦点时按 Esc 不关闭分类编辑器。
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(h.state().state.category_adding);
+
+    // 输入框有焦点时按 Esc 才关闭。
+    h.get_by_label("新分类名称").click();
+    h.run();
+    assert!(h.ctx.text_edit_focused());
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(!h.state().state.category_adding);
+
+    // 空名点添加给明确错误提示，不静默返回；输入名称后回车可添加。
+    h.get_by_label("新增分类").click();
+    h.run();
+    h.get_by_label("添加").click();
+    h.run();
+    assert!(
+        h.state()
+            .state
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("分类名称不能为空"))
+    );
+    assert!(h.state().state.category_adding);
+    h.get_by_label("新分类名称").click();
+    h.run();
+    h.event(egui::Event::Text("周会材料".into()));
+    h.run();
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert!(
+        h.state()
+            .store
+            .categories()
+            .unwrap()
+            .contains(&"周会材料".to_owned())
+    );
+    assert!(h.state().state.new_category.is_empty());
+    assert!(h.state().state.error.is_none());
+}
+
+#[test]
+fn task_assistant_narrow_dropdown_opens_category_dialog_and_crud_works() {
+    let mut store = Store::open(":memory:").unwrap();
+    store.add_category("旧分类").unwrap();
+    let mut t = Task::blank();
+    t.name = "分类内任务".into();
+    t.category = "旧分类".into();
+    store.save(&t, "创建", "").unwrap();
+    let state = State {
+        category_adding: true,
+        category_focus_pending: true,
+        ..Default::default()
+    };
+    let mut h = bench(state, store);
+    h.set_size(egui::vec2(760.0, 900.0));
+    h.run();
+
+    // 窄屏下拉旁有「管理分类…」，点开弹窗并收起内联编辑状态。
+    h.get_by_label("管理分类…").click();
+    h.run();
+    assert!(h.state().state.category_dialog);
+    assert!(!h.state().state.category_adding);
+    assert!(h.query_by_label_contains("新增、重命名分类").is_some());
+
+    // 弹窗内空名添加有提示。
+    h.get_all_by_role_and_label(egui::accesskit::Role::Button, "添加")
+        .next()
+        .unwrap()
+        .click();
+    h.run();
+    assert!(
+        h.state()
+            .state
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("分类名称不能为空"))
+    );
+
+    // 弹窗内新增分类（回车提交）。
+    h.get_by_label("新分类名称").click();
+    h.run();
+    h.event(egui::Event::Text("窄屏新类".into()));
+    h.run();
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert!(
+        h.state()
+            .store
+            .categories()
+            .unwrap()
+            .contains(&"窄屏新类".to_owned())
+    );
+    assert!(h.state().state.error.is_none());
+
+    // 弹窗内重命名。
+    let cats = h.state().store.categories().unwrap();
+    let idx = cats.iter().position(|c| c == "窄屏新类").unwrap();
+    h.get_all_by_role_and_label(egui::accesskit::Role::Button, "重命名")
+        .nth(idx)
+        .unwrap()
+        .click();
+    h.run();
+    h.state_mut()
+        .state
+        .category_dialog_rename
+        .as_mut()
+        .unwrap()
+        .1 = "窄屏改名后".into();
+    h.run();
+    h.get_all_by_role_and_label(egui::accesskit::Role::Button, "保存")
+        .next()
+        .unwrap()
+        .click();
+    h.run();
+    let cats = h.state().store.categories().unwrap();
+    assert!(cats.contains(&"窄屏改名后".to_owned()));
+    assert!(!cats.contains(&"窄屏新类".to_owned()));
+
+    // 弹窗内删除并迁移到「未分类」：任务一并迁入。
+    let idx = cats.iter().position(|c| c == "旧分类").unwrap();
+    h.get_all_by_role_and_label(egui::accesskit::Role::Button, "删除并迁移到")
+        .nth(idx)
+        .unwrap()
+        .click();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "未分类")
+        .click();
+    h.run();
+    assert!(
+        !h.state()
+            .store
+            .categories()
+            .unwrap()
+            .contains(&"旧分类".to_owned())
+    );
+    assert_eq!(h.state().store.list(true).unwrap()[0].category, "未分类");
+
+    // 关闭弹窗；更窄的单栏模式（<650）下入口也仍在。
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "关闭")
+        .click();
+    h.run();
+    assert!(!h.state().state.category_dialog);
+    h.set_size(egui::vec2(600.0, 900.0));
+    h.run();
+    assert!(h.query_by_label("管理分类…").is_some());
+}
+
+#[test]
+fn task_assistant_history_over_limit_does_not_promise_all() {
+    let mut store = Store::open(":memory:").unwrap();
+    let task = saved(&mut store, "历史很多", |_| {});
+    for i in 0..105 {
+        store
+            .record_progress(&task.id, &format!("第 {i} 次"))
+            .unwrap();
+    }
+    let total = store.history_count(&task.id).unwrap();
+    assert!(total > 100);
+    let state = State {
+        selected: Some(task.id.clone()),
+        ..Default::default()
+    };
+    let mut h = bench(state, store);
+    let expand_label = "展开显示（最近 100 条，上限 100 条）".to_owned();
+    assert!(
+        h.query_by_label(&format!("共 {total} 条，显示最近 100 条"))
+            .is_some()
+    );
+    assert!(h.query_by_label("展开全部（100 条）").is_none());
+    assert!(h.query_by_label(&expand_label).is_some());
+    h.get_by_label(&expand_label).scroll_to_me();
+    h.run();
+    h.get_by_label(&expand_label).click();
+    h.run();
+    assert!(
+        h.query_by_label_contains("仅显示最近 100 条").is_some(),
+        "展开后也应说明只列最近 100 条"
+    );
 }

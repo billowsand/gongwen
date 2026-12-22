@@ -570,7 +570,11 @@ impl DraftPage<'_> {
     }
 
     /// 写回对话框里改过的标题。
-    fn apply_heading_focus(&mut self, focus: &HeadingFocus) -> bool {
+    fn apply_heading_focus(&mut self, ctx: &egui::Context, focus: &HeadingFocus) -> bool {
+        if !self.doc.can_edit_body() {
+            *self.status = "当前稿件只读或正在查看 AI 工作区，未写回标题修改。".into();
+            return true;
+        }
         if self.doc.generated_markdown != focus.snapshot {
             *self.status = "正文在编辑期间有变动，没有写回；请重新打开标题聚焦编辑。".into();
             return true;
@@ -580,10 +584,8 @@ impl DraftPage<'_> {
         }
         let (updated, cursor) =
             apply_edits(&self.doc.generated_markdown, &focus.edits(), focus.cursor);
-        self.doc.generated_markdown = updated;
-        self.doc.pending_source_selection = None;
-        self.doc.pending_source_jump = Some(cursor);
-        *self.status = format!("已{}。", change_summary(focus));
+        self.write_markdown_with_undo(ctx, updated, cursor..cursor);
+        *self.status = format!("已{}（可按 Ctrl+Z 撤销）。", change_summary(focus));
         true
     }
 
@@ -636,7 +638,7 @@ impl DraftPage<'_> {
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let backdrop = response.backdrop_response.clicked() && !focus.has_changes();
         if apply && !focus.has_empty() {
-            self.apply_heading_focus(&focus);
+            self.apply_heading_focus(ctx, &focus);
             return;
         }
         if cancel || escape || backdrop {
@@ -1458,7 +1460,7 @@ mod tests {
         assert!(harness.doc.generated_markdown.contains(
             "## 主要任务\n\n### 完善制度机制\n\n健全制度。\n\n### 强化组织领导\n\n各地要高度重视。\n\n## 保障措施"
         ));
-        assert_eq!(harness.status, "已调整 1 处顺序。");
+        assert_eq!(harness.status, "已调整 1 处顺序（可按 Ctrl+Z 撤销）。");
     }
 
     /// 大字模式给投屏用：标题放大，字数、正文开头与说明一概不画；常规模式照常都有。

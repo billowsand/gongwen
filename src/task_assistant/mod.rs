@@ -8,7 +8,7 @@ pub use model::{Status, Task, valid_date};
 pub use store::Rerun;
 #[cfg(feature = "ai-workbench")]
 pub use store::{CandidateRow, SourceRow};
-pub use store::{HistoryEntry, Store};
+pub use store::{HISTORY_LIMIT, HistoryEntry, Store};
 
 #[cfg(test)]
 mod tests;

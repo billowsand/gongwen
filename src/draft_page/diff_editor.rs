@@ -11,7 +11,7 @@
 use super::caret::show_with_glyph_caret;
 use super::diff_gaps::{Gap, gap_spans, line_first_rows, open_gaps};
 use super::diff_hunks::{DeletedRow, Hunk};
-use super::editor::editor_id;
+use super::editor::{diff_editor_id, editor_id};
 use crate::diff::{InlineSpan, SpanKind};
 use crate::highlight::{self, MarkdownHighlighter};
 use crate::models::EditorFontScheme;
@@ -123,7 +123,7 @@ pub(crate) fn diff_editor(
             ui.add_space(GUTTER);
             show_with_glyph_caret(ui, editable, |ui| {
                 egui::TextEdit::multiline(text)
-                    .id(editor_id())
+                    .id(diff_editor_id())
                     .interactive(editable)
                     .frame(egui::Frame::NONE)
                     .margin(egui::Margin::ZERO)
@@ -476,14 +476,79 @@ pub(crate) fn replace_with_undo(
 
 /// 与 [`replace_with_undo`] 相同，但写回后落在指定的字节选区（空选区即光标）。
 ///
-/// 菜单、右键、清洗、查找替换、修订采纳等程序性改写统一走这里：显式插入前态与
-/// 后态撤销点，避免 egui 按 1 秒时间窗把这次命令和用户刚打的字合并成一步撤销。
+/// 兼容包装：作用于源码编辑框 [`editor_id`] 当前状态；跨标签或后台稿件请改用
+/// [`replace_with_undo_for_key`]，明确按 DocKey 隔离撤销器。
 pub(crate) fn replace_with_undo_range(
     ctx: &egui::Context,
     text: &mut String,
     replacement: String,
     selection_after: std::ops::Range<usize>,
 ) {
+    replace_with_undo_in_editor(ctx, editor_id(), text, replacement, selection_after);
+}
+
+/// 在指定 egui 状态的 TextEdit 上执行一次独立可撤销写回。
+///
+/// 只压入「修改前状态」作为锚点，不预压修改后状态：egui 的 `Undoer::add_undo` 不会清空
+/// `redos`，若预压后态，下一帧 `feed_state` 会认为没有新编辑而保留旧重做栈，导致撤销后
+/// 再执行新命令时按重做弹出旧分支覆盖新文本。只压前态后，下一帧 `feed_state` 会正常
+/// 走「状态已变化」分支清空 `redos` 并跟踪后态，保证一次 Ctrl+Z 整次退回、重做精确还原。
+pub(crate) fn replace_with_undo_in_editor(
+    ctx: &egui::Context,
+    state_id: egui::Id,
+    text: &mut String,
+    replacement: String,
+    selection_after: std::ops::Range<usize>,
+) {
+    let cursor = canonical_cursor(&replacement, selection_after);
+    let mut state = egui::TextEdit::load_state(ctx, state_id).unwrap_or_default();
+    apply_replace_with_undo(&mut state, text, replacement, cursor);
+    state.store(ctx, state_id);
+}
+
+/// 按稿件 DocKey 隔离的程序性写回。
+/// - `active_now = true`（当前前台稿件）：先绑定到 `key`，直接在源码编辑框状态上写入并落盘，
+///   前台光标与撤销器同步更新；
+/// - `active_now = false`（后台标签回调等）：只读写 `key` 自己保存在 egui 内存里的
+///   TextEditState，**完全不碰前台 `editor_id()` 的光标与撤销器**，也不会把当前光标抢过去。
+pub(crate) fn replace_with_undo_for_key(
+    ctx: &egui::Context,
+    key: crate::draft_page::DocKey,
+    active_now: bool,
+    text: &mut String,
+    replacement: String,
+    selection_after: std::ops::Range<usize>,
+) {
+    let cursor = canonical_cursor(&replacement, selection_after);
+    super::editor::with_doc_editor_state(ctx, key, active_now, |state| {
+        apply_replace_with_undo(state, text, replacement, cursor);
+    });
+}
+
+fn apply_replace_with_undo(
+    state: &mut egui::text_edit::TextEditState,
+    text: &mut String,
+    replacement: String,
+    cursor: egui::text::CCursorRange,
+) {
+    use egui::text::{CCursor, CCursorRange};
+    if *text != replacement {
+        let before = state
+            .cursor
+            .char_range()
+            .unwrap_or(CCursorRange::one(CCursor::new(0)));
+        let mut undoer = state.undoer();
+        undoer.add_undo(&(before, text.clone()));
+        *text = replacement;
+        state.set_undoer(undoer);
+    }
+    state.cursor.set_char_range(Some(cursor));
+}
+
+fn canonical_cursor(
+    text: &str,
+    selection_after: std::ops::Range<usize>,
+) -> egui::text::CCursorRange {
     use egui::text::{CCursor, CCursorRange};
 
     fn floor_boundary(text: &str, byte: usize) -> usize {
@@ -494,30 +559,15 @@ pub(crate) fn replace_with_undo_range(
         byte
     }
 
-    let start = floor_boundary(&replacement, selection_after.start);
-    let end = floor_boundary(&replacement, selection_after.end.max(start)).max(start);
-    let start_cursor = CCursor::new(replacement[..start].chars().count());
-    let end_cursor = CCursor::new(replacement[..end].chars().count());
-    let cursor = if start == end {
+    let start = floor_boundary(text, selection_after.start);
+    let end = floor_boundary(text, selection_after.end.max(start)).max(start);
+    let start_cursor = CCursor::new(text[..start].chars().count());
+    let end_cursor = CCursor::new(text[..end].chars().count());
+    if start == end {
         CCursorRange::one(start_cursor)
     } else {
         CCursorRange::two(start_cursor, end_cursor)
-    };
-
-    let mut state = egui::TextEdit::load_state(ctx, editor_id()).unwrap_or_default();
-    let before = state
-        .cursor
-        .char_range()
-        .unwrap_or(CCursorRange::one(CCursor::new(0)));
-    if *text != replacement {
-        let mut undoer = state.undoer();
-        undoer.add_undo(&(before, text.clone()));
-        *text = replacement;
-        undoer.add_undo(&(cursor, text.clone()));
-        state.set_undoer(undoer);
     }
-    state.cursor.set_char_range(Some(cursor));
-    state.store(ctx, editor_id());
 }
 
 #[cfg(test)]

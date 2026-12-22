@@ -63,6 +63,24 @@ pub(crate) fn marked_runs(text: &str) -> Runs {
     with_punct_kerning(with_cjk_latin_gaps(out))
 }
 
+/// 已是剥掉行内标记的纯文本（只带花脸稿哨兵）：只切块套标注，不再过 plain_text，
+/// 转义得来的字面星号因此原样保留。各行的纯文本拼接与整段纯文本一致。
+pub(crate) fn plain_marked_runs(text: &str) -> Runs {
+    let mut out = Vec::new();
+    for chunk in redline_chunks(text) {
+        if chunk.text.is_empty() {
+            continue;
+        }
+        let m = mark_of(chunk.kind);
+        out.push(Run {
+            t: Some(chunk.text),
+            m,
+            ..Run::default()
+        });
+    }
+    with_punct_kerning(with_cjk_latin_gaps(out))
+}
+
 /// 表格数据格：花脸稿 + 加粗，不切括号楷体（与 `data_cell_tex` 一致）。
 pub(crate) fn cell_runs(text: &str) -> Runs {
     let mut out = Vec::new();

@@ -10,7 +10,7 @@ use crate::doc_import::clean;
 use crate::draft_page::editor_selection;
 use crate::draft_page::{
     DraftPage, ExportKind, PreviewMode, TOOLBAR_CONTROL_HEIGHT, TableOp, format_clean,
-    table_grid_picker, tidy_blank_lines, toggle_bullet, toolbar_separator,
+    table_grid_picker, tidy_blank_lines, toolbar_separator,
 };
 use crate::export;
 use crate::models::RibbonTab;
@@ -1291,7 +1291,7 @@ impl DraftPage<'_> {
     pub(crate) fn ribbon_format(&mut self, ui: &mut egui::Ui) {
         let editable = !self.doc.read_only() && !self.doc.ai_workspace_open();
         let current = self.heading_level_at_cursor(ui.ctx());
-        let lists_ok = self.doc.draft.kind.supports_lists();
+        let lists_ok = self.can_use_list_tool(ui.ctx());
         let mut heading: Option<(u8, &'static str)> = None;
         let mut bold = false;
         let mut emphasis = false;
@@ -1402,8 +1402,8 @@ impl DraftPage<'_> {
                         "段内编号",
                     ),
                 )
-                .on_disabled_hover_text("该文种行文规范不使用 Markdown 列表：段内枚举请写「一是……；二是……」")
-                .on_hover_text("选中列表行并紧接上方正文；排版为①②③圈号")
+                .on_disabled_hover_text("该文种正文行文规范不使用 Markdown 列表：段内枚举请写「一是……；二是……」（附件区段内不受此限）")
+                .on_hover_text("选中列表行并紧接上方正文；排版为①②③圈号（附件区段内可用）")
                 .clicked()
             {
                 inline_ordered = true;
@@ -1416,8 +1416,8 @@ impl DraftPage<'_> {
                         "有序列表",
                     ),
                 )
-                .on_disabled_hover_text("该文种行文规范不使用 Markdown 列表：段内枚举请写「一是……；二是……」")
-                .on_hover_text("选中列表行并在前面保留空行；排版为1.2.3.")
+                .on_disabled_hover_text("该文种正文行文规范不使用 Markdown 列表：段内枚举请写「一是……；二是……」（附件区段内不受此限）")
+                .on_hover_text("选中列表行并在前面保留空行；排版为1.2.3.（附件区段内可用）")
                 .clicked()
             {
                 ordered = true;
@@ -1450,10 +1450,6 @@ impl DraftPage<'_> {
                 theme::Icon::Rows,
                 "表格工具",
             ))
-            .config(
-                egui::containers::menu::MenuConfig::default()
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
-            )
             .ui(ui, |ui| {
                 ui.set_min_width(210.0);
                 if !in_table_now {
@@ -1597,7 +1593,7 @@ impl DraftPage<'_> {
             self.toggle_emphasis(ui.ctx());
         }
         if bullet {
-            self.apply_line_edit(ui.ctx(), toggle_bullet, "已切换列表项。");
+            self.apply_bullet_list(ui.ctx());
         }
         if inline_ordered {
             self.apply_ordered_list(ui.ctx(), true);

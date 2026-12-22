@@ -685,10 +685,22 @@ fn toggle_emphasis_wraps_and_unwraps() {
     let inner = 1 + "前".len()..underscored.len() - 1 - "后".len();
     assert_eq!(toggle_emphasis(underscored, &inner).0, "前重点后");
 
-    // 已有加粗不能被当成单个星号取消，再点强调应包成三重标记。
+    // 已有加粗不盲目叠成三重标记或 ****（加粗优先不排楷体），保持原文不变。
     let bold = "**重点**";
-    let inner = 2.."**重点".len();
-    assert_eq!(toggle_emphasis(bold, &inner).0, "***重点***");
+    let inner = bold.find("重点").unwrap()..bold.rfind("点").unwrap() + "点".len();
+    assert_eq!(toggle_emphasis(bold, &inner).0, "**重点**");
+
+    // 公式、网址与两段相邻强调的全选不拆坏字面星号。
+    let formula = "公式 $a*b*c$ 完";
+    let fb = formula.find('b').unwrap()..formula.find('b').unwrap() + 1;
+    assert_eq!(toggle_emphasis(formula, &fb).0, formula);
+
+    let url = "https://example.com/*a*";
+    let ub = url.find('a').unwrap()..url.find('a').unwrap() + 1;
+    assert_eq!(toggle_emphasis(url, &ub).0, url);
+
+    let two = "*甲* 和 *乙*";
+    assert_eq!(toggle_emphasis(two, &(0..two.len())).0, two);
 
     // 空选区插入一对标记，光标落在中间。
     let (inserted, caret) = toggle_emphasis("abc", &(1..1));

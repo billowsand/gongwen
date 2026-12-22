@@ -12,13 +12,20 @@ use std::path::Path;
 
 impl DraftPage<'_> {
     pub(crate) fn ribbon_output(&mut self, ui: &mut egui::Ui) {
+        // 输出分区按钮最多，760pt 最小窗宽下 4pt 间隙会让行宽超出托盘 3pt 而冒出横向
+        // 滚动条；本分区统一收紧到 3pt（约 12 个间隙省下 12pt），其余分区不动。
+        ui.spacing_mut().item_spacing.x = 3.0;
         self.ribbon_export_formats(ui);
         self.ribbon_more_menu(ui);
         self.ribbon_print(ui);
         // 看与找贴右缘；窄窗放不下时退回行内顺序，由功能区的横向滚动接住。
         if ui.available_width() >= 300.0 {
             let mut rect = ui.available_rect_before_wrap();
-            rect.max.x -= right_edge_inset(ui.ctx().pixels_per_point());
+            // 父级 ui.horizontal 在 scope_builder 返回后还会把尾部游标/范围推进一个
+            // item_spacing.x，再叠加 round_ui 取整；只缩 2pt 会被这约 4pt 尾部间距顶出
+            // 滚动视口 2~3pt。预留「尾部 item_spacing + 取整余量」，保证稳态无横向溢出。
+            rect.max.x -=
+                ui.spacing().item_spacing.x + right_edge_inset(ui.ctx().pixels_per_point());
             ui.scope_builder(
                 egui::UiBuilder::new()
                     .max_rect(rect)

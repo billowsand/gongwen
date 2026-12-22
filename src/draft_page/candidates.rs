@@ -244,6 +244,7 @@ impl DraftPage<'_> {
         action: EditorMenuAction,
         selection: Option<egui::text::CCursorRange>,
     ) {
+        crate::draft_page::editor::bind_editor(ctx, self.doc.key);
         let cursor_selection = selection;
         let selection = selection
             .map(|range| ccursor_range_bytes(&self.doc.generated_markdown, range))
@@ -386,7 +387,7 @@ impl DraftPage<'_> {
 
     /// 把正文里选中的文字移入候选区（键盘快捷键：选区还在编辑框里）。
     pub(crate) fn move_selection_to_candidates(&mut self, ctx: &egui::Context) {
-        if self.doc.read_only() || !self.candidates_available() {
+        if !self.doc.can_edit_body() || !self.candidates_available() {
             return;
         }
         let Some(range) =
@@ -400,7 +401,7 @@ impl DraftPage<'_> {
 
     /// 把一个已知的正文范围移入候选区（右键菜单用菜单打开时的选区）。
     fn move_range_to_candidates(&mut self, ctx: &egui::Context, range: Range<usize>) {
-        if self.doc.read_only() || !self.candidates_available() {
+        if !self.doc.can_edit_body() || !self.candidates_available() {
             return;
         }
         let text = clean_candidate_text(&self.doc.generated_markdown[range.clone()]);
@@ -448,7 +449,7 @@ impl DraftPage<'_> {
         key: u64,
         part: Option<Range<usize>>,
     ) {
-        if self.doc.read_only() {
+        if !self.doc.can_edit_body() {
             return;
         }
         let Some(index) = self.doc.candidates.position(key) else {
@@ -518,6 +519,10 @@ impl DraftPage<'_> {
 
     /// 撤销最近一次候选区操作：正文与候选一起退回去。
     pub(crate) fn undo_candidates(&mut self) {
+        if !self.doc.can_edit_body() {
+            *self.status = "当前稿件只读或正在查看 AI 工作区，不能撤销改正文。".into();
+            return;
+        }
         let Some(undo) = self.doc.candidates.undo.take() else {
             return;
         };
@@ -736,7 +741,7 @@ pub(crate) fn editor_context_menu(
                     ("向下合并一格", crate::draft_page::TableOp::MergeDown),
                     ("拆分当前单元格", crate::draft_page::TableOp::SplitCell),
                 ] {
-                    if menu_entry(ui, true, label, "") {
+                    if menu_entry(ui, editable, label, "") {
                         action = Some(EditorMenuAction::TableOp(op));
                         ui.close();
                     }
@@ -749,7 +754,7 @@ pub(crate) fn editor_context_menu(
                         crate::export::ColumnAlign::Center,
                         crate::export::ColumnAlign::Right,
                     ] {
-                        if menu_entry(ui, true, align.label(), "") {
+                        if menu_entry(ui, editable, align.label(), "") {
                             action = Some(EditorMenuAction::TableOp(
                                 crate::draft_page::TableOp::Align(align),
                             ));

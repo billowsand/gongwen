@@ -420,7 +420,13 @@ impl DraftPage<'_> {
                         );
                         // 光标跳转必须在滚动区里做：它要把目标行滚进这块滚动区。
                         if let (Some(offset), Some(output)) = (jump, &editor.output) {
-                            crate::draft_page::jump_to_source(ui, output, text, offset);
+                            super::find::jump_to_source_in(
+                                ui,
+                                output,
+                                text,
+                                offset,
+                                super::editor::diff_editor_id(),
+                            );
                         }
                         left_hover = editor.hovered;
                     });
@@ -1041,6 +1047,9 @@ impl DraftPage<'_> {
     /// 逐块还原：把第 `index` 个变更块换回基准版的内容。前后各记一个撤销点，
     /// Ctrl+Z 一次就回到还原前；光标落在被还原块的起点。
     fn revert_hunk(&mut self, ctx: &egui::Context, index: usize) {
+        if !self.doc.can_edit_body() {
+            return;
+        }
         let state = &self.doc.draft_diff;
         let (Some(baseline), Some(hunk)) = (&state.baseline, state.hunks.get(index)) else {
             return;
@@ -1050,7 +1059,15 @@ impl DraftPage<'_> {
             &baseline.snapshot.content_markdown,
             &self.doc.generated_markdown,
         );
-        diff_editor::replace_with_undo(ctx, &mut self.doc.generated_markdown, reverted, cursor);
+        // 逐块还原发生在 diff 编辑框（使用独立的 diff_editor_id），撤销点写入 diff
+        // 编辑框自己的撤销器，Ctrl+Z 在 diff 编辑框里一次撤回，不污染源码编辑框栈。
+        diff_editor::replace_with_undo_in_editor(
+            ctx,
+            crate::draft_page::editor::diff_editor_id(),
+            &mut self.doc.generated_markdown,
+            reverted,
+            cursor..cursor,
+        );
         self.doc.draft_diff.editor_jump = Some(cursor);
         self.doc.draft_diff.preview_scroll = true;
         *self.status = "已还原这一块（Ctrl+Z 可撤回）。".into();
@@ -1540,7 +1557,7 @@ mod tests {
 
         /// 编辑框当前的光标（字符下标）。
         fn cursor(&self) -> Option<usize> {
-            egui::TextEdit::load_state(&self.ctx, super::super::editor::editor_id())
+            egui::TextEdit::load_state(&self.ctx, super::super::editor::diff_editor_id())
                 .and_then(|state| state.cursor.char_range())
                 .map(|range| range.primary.index.0)
         }
@@ -1861,7 +1878,7 @@ mod tests {
         // 编辑框要有焦点才收快捷键。
         harness
             .ctx
-            .memory_mut(|memory| memory.request_focus(super::super::editor::editor_id()));
+            .memory_mut(|memory| memory.request_focus(super::super::editor::diff_editor_id()));
         harness.frame(Vec::new());
         harness.key(egui::Key::Z, egui::Modifiers::COMMAND);
         harness.frame(Vec::new());

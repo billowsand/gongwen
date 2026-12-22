@@ -464,21 +464,28 @@ impl CommandId {
     }
 }
 
-/// 可用性复查（打开浮层生成索引时用一次，点击/回车执行前再复查一次）。
+/// 目标稿件在 docs 中的下标：与 ensure_draft_active 切回的标签严格一致，
+/// 保证 availability 检查的那篇稿件就是 run 实际作用的那篇。
+fn target_doc_index(app: &GongwenApp) -> Option<usize> {
+    if app.docs.is_empty() {
+        None
+    } else if app.active_doc < app.docs.len() {
+        Some(app.active_doc)
+    } else {
+        // 下标越界的兜底：退回第一篇，与 active_doc_ref().or_else(|| docs.first()) 一致。
+        Some(0)
+    }
+}
+
+/// 可用性复查（打开浮层生成索引时用一次，浮层绘制时每帧同步，点击/回车执行前再复查一次）。
 /// 返回静态原因字符串：不分配内存，方便在每次打开索引时安全调用。
 pub(super) fn availability(id: CommandId, app: &GongwenApp) -> Result<(), &'static str> {
     let spec = id.spec();
     if spec.needs_draft && app.docs.is_empty() {
         return Err("当前没有打开的稿件，请先新建或打开一篇稿件。");
     }
-    let target_doc = if app.docs.is_empty() {
-        None
-    } else if app.showing_doc() && app.active_doc < app.docs.len() {
-        app.docs.get(app.active_doc)
-    } else {
-        // 当前停在设置/词库等非稿件页时，命令执行会切回最近编辑的稿件标签。
-        app.active_doc_ref().or_else(|| app.docs.first())
-    };
+    // 当前停在设置/词库等非稿件页时，命令执行会切回最近编辑的稿件标签（active_doc）。
+    let target_doc = target_doc_index(app).map(|idx| &app.docs[idx]);
     if spec.edit_body {
         let Some(doc) = target_doc else {
             return Err("当前没有可编辑的稿件。");
@@ -487,6 +494,13 @@ pub(super) fn availability(id: CommandId, app: &GongwenApp) -> Result<(), &'stat
             return Err("目标稿件已发布/归档只读，或正在查看 AI 工作区，不能修改正文。");
         }
     }
+    // 保存与顶栏/文件菜单 can_save 口径一致（!read_only()）；AI 工作区视图仍允许入库。
+    if id == CommandId::Save
+        && let Some(doc) = target_doc
+        && doc.read_only()
+    {
+        return Err("已发布或归档稿件只读，不能保存修改；请先退回草稿。");
+    }
     if matches!(
         id,
         CommandId::CommitVersion | CommandId::ExportRedlinePdf | CommandId::ExportRedlineWord
@@ -494,20 +508,71 @@ pub(super) fn availability(id: CommandId, app: &GongwenApp) -> Result<(), &'stat
     {
         return Err("请先保存稿件到稿件库（Ctrl+S），再执行此操作。");
     }
+    // 提交版本另与文件菜单 can_commit 一致：已发布/归档稿先退回草稿才能提交新版本。
+    if id == CommandId::CommitVersion
+        && let Some(doc) = target_doc
+        && doc.read_only()
+    {
+        return Err("已发布或归档稿件为只读，请先退回草稿后再提交版本");
+    }
+    // 导出 / PDF 分页预览 / 打印与功能区 ready_export（正文非空且未在忙）对齐。
+    if matches!(
+        id,
+        CommandId::ExportPdf
+            | CommandId::ExportWord
+            | CommandId::ExportMarkdown
+            | CommandId::PreviewPdf
+            | CommandId::Print
+    ) && let Some(doc) = target_doc
+    {
+        if doc.busy {
+            return Err("当前稿件有任务正在运行，请稍后再试。");
+        }
+        if doc.generated_markdown.trim().is_empty() {
+            return Err("正文为空，请先生成草稿或输入正文后再导出或预览。");
+        }
+    }
     if id == CommandId::Print && !crate::print::printing_available_cached() {
         return Err("未检测到打印服务（CUPS），请导出 PDF 后打印。");
     }
+    if id == CommandId::HeadingFocus
+        && let Some(doc) = target_doc
+        && !matches!(doc.preview_mode, PreviewMode::Source | PreviewMode::Split)
+    {
+        return Err("标题聚焦编辑只在 Markdown 源码或对照视图下可用");
+    }
     if id == CommandId::SendPackage
         && let Some(doc) = target_doc
-        && !crate::manuscript::send_package::is_owner_kind(doc.draft.kind)
     {
-        return Err("送批材料只对可挂随行件的呈批文种开放。");
+        if !crate::manuscript::send_package::is_owner_kind(doc.draft.kind) {
+            return Err("送批材料只对可挂随行件的呈批文种开放。");
+        }
+        if doc.manuscript_id.is_none() {
+            return Err("请先保存到稿件库后再打开送批材料");
+        }
     }
     #[cfg(feature = "ai-workbench")]
-    if id == CommandId::AiReview && !app.config.revise_model.enabled {
-        return Err("文字复核小模型未启用：请到「AI 管理 → 文字复核」开启并配置模型。");
+    if id == CommandId::AiReview {
+        if !app.config.revise_model.enabled {
+            return Err("文字复核小模型未启用：请到「AI 管理 → 文字复核」开启并配置模型。");
+        }
+        if let Some(doc) = target_doc {
+            if doc.busy {
+                return Err("当前稿件有任务正在运行，请稍后再试。");
+            }
+            if doc.generated_markdown.trim().is_empty() {
+                return Err("正文为空，没有可复核的内容。");
+            }
+        }
     }
     Ok(())
+}
+
+fn command_enabled_and_subtitle(id: CommandId, app: &GongwenApp) -> (bool, String) {
+    match availability(id, app) {
+        Ok(()) => (true, format!("命令 · {}", id.spec().group)),
+        Err(reason) => (false, format!("命令 · 不可用：{reason}")),
+    }
 }
 
 /// 生成塞进快捷查找索引的命令条目（badge 固定为「命令」，禁用的在副标题写明原因）。
@@ -515,10 +580,7 @@ pub(super) fn command_entries(app: &GongwenApp) -> Vec<Entry> {
     COMMANDS
         .iter()
         .map(|spec| {
-            let (enabled, subtitle) = match availability(spec.id, app) {
-                Ok(()) => (true, format!("命令 · {}", spec.group)),
-                Err(reason) => (false, format!("命令 · 不可用：{reason}")),
-            };
+            let (enabled, subtitle) = command_enabled_and_subtitle(spec.id, app);
             Entry::new(
                 spec.title.to_string(),
                 subtitle,
@@ -529,6 +591,18 @@ pub(super) fn command_entries(app: &GongwenApp) -> Vec<Entry> {
             .with_enabled(enabled)
         })
         .collect()
+}
+
+/// 浮层开着期间每帧按当前应用状态刷新命令条目的 enabled 与副标题，避免初始快照过期。
+pub(super) fn refresh_command_availability(app: &GongwenApp, entries: &mut [Entry]) {
+    for entry in entries {
+        let Target::Command(id) = entry.target else {
+            continue;
+        };
+        let (enabled, subtitle) = command_enabled_and_subtitle(id, app);
+        entry.enabled = enabled;
+        entry.subtitle = subtitle;
+    }
 }
 
 /// 执行命令：先过可用性复查，再确保目标稿件标签在前台，最后走功能区同一条代码路径。
@@ -631,6 +705,8 @@ pub(super) fn run(app: &mut GongwenApp, id: CommandId, ctx: &egui::Context) {
             if let Some(id) = mid {
                 app.draft_actions
                     .push(DraftAction::OpenVersionCommit(VersionScope::Manuscript(id)));
+            } else {
+                app.status = "请先保存稿件到稿件库（Ctrl+S），再执行此操作。".into();
             }
         }
         CommandId::ExportRedlinePdf => app.draft_page().export_redline_for_version(
@@ -650,9 +726,15 @@ pub(super) fn run(app: &mut GongwenApp, id: CommandId, ctx: &egui::Context) {
             false,
         ),
         CommandId::SendPackage => {
-            let mid = app.draft_page().doc.manuscript_id;
-            if let Some(id) = mid {
+            let doc = &app.docs[app.active_doc];
+            let mid = doc.manuscript_id;
+            let owner_kind = crate::manuscript::send_package::is_owner_kind(doc.draft.kind);
+            if let Some(id) = mid.filter(|_| owner_kind) {
                 app.draft_actions.push(DraftAction::OpenSendPackage(id));
+            } else if mid.is_none() {
+                app.status = "请先保存到稿件库后再打开送批材料。".into();
+            } else {
+                app.status = "送批材料只对可挂随行件的呈批文种开放。".into();
             }
         }
         CommandId::OpenIssueLedger => {
@@ -670,15 +752,16 @@ fn insert_diagram_by_index(app: &mut GongwenApp, ctx: &egui::Context, index: usi
     }
 }
 
-/// 如果用户停在设置/词库等非稿件页，切回最近编辑的稿件标签（与草稿列表一致）。
+/// 确保 availability 检查的目标稿件处于前台活动标签，返回是否已就位。
+/// 即使当前标签显示的是别的稿件，或停在设置页，也切到 target_doc_index 那一篇，
+/// 保证随后的 draft_page()/doc() 操作的正是 availability 检查过的文档。
 fn ensure_draft_active(app: &mut GongwenApp) -> bool {
-    if app.showing_doc() {
+    let Some(idx) = target_doc_index(app) else {
+        return false;
+    };
+    if app.showing_doc() && app.active_doc == idx {
         return true;
     }
-    if app.docs.is_empty() {
-        return false;
-    }
-    let idx = app.active_doc.min(app.docs.len() - 1);
     let key = app.docs[idx].key;
     if let Some(tab_pos) = app
         .tabs
@@ -686,11 +769,10 @@ fn ensure_draft_active(app: &mut GongwenApp) -> bool {
         .position(|tab| matches!(tab, crate::app::TabRef::Doc(k) if *k == key))
     {
         app.activate_tab(tab_pos);
-        true
     } else {
         app.activate_doc(idx);
-        app.showing_doc()
     }
+    app.showing_doc() && app.active_doc == idx
 }
 
 #[cfg(test)]
@@ -743,8 +825,11 @@ mod tests {
         let mut app = crate::app::management_samples::fixture();
         app.docs[0].manuscript_id = Some(9);
         app.docs[0].record_status = crate::models::ManuscriptStatus::Published;
+        app.docs[0].generated_markdown = "正文内容。".to_string();
         assert!(availability(CommandId::Bold, &app).is_err());
         assert!(availability(CommandId::CleanAll, &app).is_err());
+        assert!(availability(CommandId::Save, &app).is_err());
+        assert!(availability(CommandId::CommitVersion, &app).is_err());
         assert!(availability(CommandId::Revalidate, &app).is_ok());
         assert!(availability(CommandId::ExportPdf, &app).is_ok());
         assert!(availability(CommandId::InsertReference, &app).is_ok());
@@ -894,15 +979,308 @@ mod tests {
             app.quick_find.is_some(),
             "对禁用命令按回车不应关闭浮层（这样用户能看到不可用原因）"
         );
-        let warning = app
-            .quick_find
-            .as_ref()
-            .and_then(|s| s.warning.as_deref())
-            .unwrap_or("");
+        let state = app.quick_find.as_ref().unwrap();
+        let notice = state.command_notice.as_deref().unwrap_or("");
         assert!(
-            warning.contains("不能修改正文") || warning.contains("只读"),
-            "浮层内应显示禁用原因：{warning}"
+            notice.contains("不能修改正文") || notice.contains("只读"),
+            "浮层内应显示禁用原因：{notice}"
+        );
+        assert!(
+            state.warning.is_none(),
+            "命令不可用原因不能写进初始加载警告 warning：{:?}",
+            state.warning
         );
         assert_eq!(app.docs[0].generated_markdown, before, "正文未被改动");
+    }
+
+    #[test]
+    fn commit_version_blocked_for_published_and_archived_read_only_docs() {
+        use crate::models::ManuscriptStatus;
+        let ctx = eframe::egui::Context::default();
+        crate::theme::configure_icons(&ctx);
+        crate::theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+        let base_input = |events: Vec<eframe::egui::Event>| eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::Pos2::ZERO,
+                eframe::egui::vec2(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+
+        for status in [ManuscriptStatus::Published, ManuscriptStatus::Archived] {
+            let mut app = crate::app::management_samples::fixture();
+            app.docs[0].manuscript_id = Some(9);
+            app.docs[0].record_status = status;
+            app.docs[0].generated_markdown = "已发布正文".to_string();
+
+            let reason = availability(CommandId::CommitVersion, &app)
+                .expect_err("已发布/归档稿不可用提交版本");
+            assert!(
+                reason.contains("只读") && reason.contains("退回草稿"),
+                "{reason}"
+            );
+            let entries = command_entries(&app);
+            let entry = entries
+                .iter()
+                .find(|e| matches!(e.target, Target::Command(CommandId::CommitVersion)))
+                .unwrap();
+            assert!(!entry.enabled);
+            assert!(entry.subtitle.contains("不可用") && entry.subtitle.contains("只读"));
+
+            // 直接 run：不推 OpenVersionCommit 动作、不弹提交版本窗口。
+            run(&mut app, CommandId::CommitVersion, &ctx);
+            assert!(
+                !app.draft_actions
+                    .iter()
+                    .any(|a| matches!(a, DraftAction::OpenVersionCommit(_))),
+                "只读稿不得推 OpenVersionCommit"
+            );
+            assert!(app.version_commit.is_none(), "只读稿不得弹出提交版本窗口");
+            assert!(app.status.contains("只读") || app.status.contains("退回草稿"));
+
+            // 命令面板按回车：浮层不关、给原因，也不推动作、不弹窗。
+            app.open_quick_find();
+            crate::test_support::run_ui(&ctx, base_input(vec![]), |_| app.quick_find_window(&ctx));
+            ctx.memory_mut(|m| m.request_focus(super::super::ui::search_id()));
+            crate::test_support::run_ui(&ctx, base_input(vec![]), |_| app.quick_find_window(&ctx));
+            {
+                let state = app.quick_find.as_mut().unwrap();
+                state.query = "提交版本".to_string();
+                state.content_query = "提交版本".to_string();
+                state.ranked_query.clear();
+                state.refresh_results();
+                let pos = state
+                    .results
+                    .iter()
+                    .position(|&idx| {
+                        matches!(
+                            state.entries[idx].target,
+                            Target::Command(CommandId::CommitVersion)
+                        )
+                    })
+                    .expect("只读时提交版本仍作为置灰命令出现在结果里");
+                state.selected = pos;
+            }
+            let enter = eframe::egui::Event::Key {
+                key: eframe::egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: eframe::egui::Modifiers::NONE,
+            };
+            crate::test_support::run_ui(&ctx, base_input(vec![enter]), |_| {
+                app.quick_find_window(&ctx)
+            });
+            assert!(app.quick_find.is_some(), "只读提交版本回车后浮层保持打开");
+            assert!(
+                app.quick_find
+                    .as_ref()
+                    .and_then(|s| s.command_notice.as_deref())
+                    .is_some_and(|n| n.contains("只读") || n.contains("退回草稿"))
+            );
+            assert!(
+                !app.draft_actions
+                    .iter()
+                    .any(|a| matches!(a, DraftAction::OpenVersionCommit(_)))
+            );
+            assert!(app.version_commit.is_none());
+        }
+
+        // 正向对照：草稿且已入库时可以提交版本。
+        let mut app = crate::app::management_samples::fixture();
+        app.docs[0].manuscript_id = Some(9);
+        app.docs[0].record_status = ManuscriptStatus::Draft;
+        assert!(availability(CommandId::CommitVersion, &app).is_ok());
+        run(&mut app, CommandId::CommitVersion, &ctx);
+        assert!(app.draft_actions.iter().any(|a| matches!(
+            a,
+            DraftAction::OpenVersionCommit(VersionScope::Manuscript(9))
+        )));
+    }
+
+    #[test]
+    fn save_command_availability_and_target_doc_consistency() {
+        use crate::models::ManuscriptStatus;
+        let ctx = eframe::egui::Context::default();
+        for status in [ManuscriptStatus::Published, ManuscriptStatus::Archived] {
+            let mut app = crate::app::management_samples::fixture();
+            app.docs[0].manuscript_id = Some(9);
+            app.docs[0].record_status = status;
+            let reason = availability(CommandId::Save, &app).expect_err("只读稿不能保存修改");
+            assert!(reason.contains("只读") && reason.contains("退回草稿"));
+            run(&mut app, CommandId::Save, &ctx);
+            assert!(app.status.contains("只读"));
+        }
+
+        // 目标一致性：两篇稿件，当前停在设置页，active_doc 指向第二篇，保存必须只作用第二篇。
+        let mut app = crate::app::management_samples::fixture();
+        app.docs[0].generated_markdown = "# 第一篇\n\n第一篇正文。".into();
+        app.docs[0].manuscript_id = None;
+        let second = crate::draft_page::DraftSession::with_markdown(
+            1,
+            &app.config,
+            "# 第二篇\n\n第二篇正文。".into(),
+        );
+        app.docs.push(second);
+        let second_key = app.docs[1].key;
+        app.tabs.push(crate::app::TabRef::Doc(second_key));
+        app.next_doc_key = 2;
+        app.active_doc = 1;
+        app.open_page(NavPage::Settings);
+        assert!(!app.showing_doc());
+        assert!(availability(CommandId::Save, &app).is_ok());
+        run(&mut app, CommandId::Save, &ctx);
+        assert!(app.showing_doc(), "保存后应切回稿件标签");
+        assert_eq!(
+            app.active_doc, 1,
+            "保存作用的必须是 availability 检查的第二篇"
+        );
+        assert!(app.docs[1].manuscript_id.is_some(), "第二篇已保存入库");
+        assert!(app.docs[0].manuscript_id.is_none(), "第一篇未被误存");
+    }
+
+    #[test]
+    fn send_package_availability_and_run_fallback_status() {
+        let ctx = eframe::egui::Context::default();
+        let mut app = crate::app::management_samples::fixture();
+        app.docs[0].draft.kind = TemplateKind::WhitePaper;
+        app.docs[0].manuscript_id = None;
+        let reason = availability(CommandId::SendPackage, &app).expect_err("未入库不能送批");
+        assert!(
+            reason.contains("请先保存到稿件库后再打开送批材料"),
+            "{reason}"
+        );
+        run(&mut app, CommandId::SendPackage, &ctx);
+        assert!(
+            app.status.contains("请先保存"),
+            "兜底状态提示：{}",
+            app.status
+        );
+        assert!(
+            !app.draft_actions
+                .iter()
+                .any(|a| matches!(a, DraftAction::OpenSendPackage(_)))
+        );
+
+        app.docs[0].manuscript_id = Some(5);
+        assert!(availability(CommandId::SendPackage, &app).is_ok());
+        run(&mut app, CommandId::SendPackage, &ctx);
+        assert!(
+            app.draft_actions
+                .iter()
+                .any(|a| matches!(a, DraftAction::OpenSendPackage(5)))
+        );
+
+        app.draft_actions.clear();
+        app.docs[0].draft.kind = TemplateKind::OfficialLetter;
+        assert!(availability(CommandId::SendPackage, &app).is_err());
+        app.status.clear();
+        run(&mut app, CommandId::SendPackage, &ctx);
+        assert!(!app.status.is_empty(), "非送批文种 run 兜底不静默");
+        assert!(
+            !app.draft_actions
+                .iter()
+                .any(|a| matches!(a, DraftAction::OpenSendPackage(_)))
+        );
+    }
+
+    #[test]
+    fn preview_export_print_and_heading_focus_availability_match_ribbon() {
+        let mut app = crate::app::management_samples::fixture();
+        app.docs[0].generated_markdown = "正文内容。".into();
+        for id in [
+            CommandId::PreviewPdf,
+            CommandId::ExportPdf,
+            CommandId::ExportWord,
+            CommandId::ExportMarkdown,
+        ] {
+            assert!(availability(id, &app).is_ok(), "{id:?} 正常稿可用");
+        }
+
+        app.docs[0].busy = true;
+        for id in [
+            CommandId::PreviewPdf,
+            CommandId::ExportPdf,
+            CommandId::ExportWord,
+            CommandId::ExportMarkdown,
+            CommandId::Print,
+        ] {
+            let reason = availability(id, &app).expect_err("忙碌时不可用");
+            assert!(reason.contains("正在运行"), "{id:?}: {reason}");
+        }
+
+        app.docs[0].busy = false;
+        app.docs[0].generated_markdown = "   \n  ".into();
+        for id in [
+            CommandId::PreviewPdf,
+            CommandId::ExportPdf,
+            CommandId::ExportWord,
+            CommandId::ExportMarkdown,
+            CommandId::Print,
+        ] {
+            let reason = availability(id, &app).expect_err("空正文不可用");
+            assert!(reason.contains("正文为空"), "{id:?}: {reason}");
+        }
+
+        app.docs[0].generated_markdown = "# 标题\n\n正文。".into();
+        for mode in [
+            PreviewMode::Source,
+            PreviewMode::Split,
+            PreviewMode::Rendered,
+            PreviewMode::VersionDiff,
+        ] {
+            app.docs[0].preview_mode = mode;
+            let page_available = app.draft_page().heading_focus_available();
+            let result = availability(CommandId::HeadingFocus, &app);
+            assert_eq!(
+                result.is_ok(),
+                page_available,
+                "标题聚焦命令可用性必须与 heading_focus_available 一致（{mode:?}）"
+            );
+            if !page_available {
+                assert!(result.unwrap_err().contains("Markdown 源码或对照视图"));
+            }
+        }
+
+        // run 从设置页执行时先激活目标稿件，再判断/打开标题聚焦。
+        app.docs[0].preview_mode = PreviewMode::Source;
+        app.open_page(NavPage::Settings);
+        let ctx = eframe::egui::Context::default();
+        run(&mut app, CommandId::HeadingFocus, &ctx);
+        assert!(app.showing_doc(), "执行标题聚焦后目标稿件标签在前台");
+        assert_eq!(app.active_doc, 0);
+    }
+
+    #[cfg(feature = "ai-workbench")]
+    #[test]
+    fn ai_review_availability_includes_busy_and_non_empty_body() {
+        let mut app = crate::app::management_samples::fixture();
+        app.config.revise_model.enabled = true;
+        app.docs[0].generated_markdown = "这是一句正文。".into();
+        assert!(availability(CommandId::AiReview, &app).is_ok());
+
+        app.docs[0].busy = true;
+        assert!(
+            availability(CommandId::AiReview, &app)
+                .unwrap_err()
+                .contains("正在运行")
+        );
+
+        app.docs[0].busy = false;
+        app.docs[0].generated_markdown = "".into();
+        assert!(
+            availability(CommandId::AiReview, &app)
+                .unwrap_err()
+                .contains("正文为空")
+        );
+
+        app.docs[0].generated_markdown = "这是一句正文。".into();
+        app.config.revise_model.enabled = false;
+        assert!(
+            availability(CommandId::AiReview, &app)
+                .unwrap_err()
+                .contains("未启用")
+        );
     }
 }

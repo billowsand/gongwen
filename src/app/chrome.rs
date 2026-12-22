@@ -304,6 +304,15 @@ fn muted_shortcut(text: &str) -> egui::RichText {
     egui::RichText::new(text).color(theme::text_muted()).small()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabMenuAction {
+    CloseOthersSaved,
+    Save,
+    Commit,
+    ExportPdfOpen,
+    LocateInLibrary,
+}
+
 impl GongwenApp {
     /// 无边框窗口的顶栏：菜单、保存/提交、标签条、检索/换肤与窗口按钮共用一条 40 px 横带。
     ///
@@ -780,12 +789,19 @@ impl GongwenApp {
             self.draft_actions.push(DraftAction::SaveToLibrary);
             ui.close();
         }
+        let commit_tip: &'static str = if !showing_doc {
+            "先切换到稿件页，并保存到稿件库后提交版本"
+        } else if state.is_some_and(|(ro, ..)| ro) {
+            "已发布或归档稿件只读，请先退回草稿再提交版本"
+        } else {
+            "先保存到稿件库后，才能提交版本"
+        };
         if ui
             .add_enabled(
                 can_commit.is_some(),
                 theme::menu_item(theme::Icon::GitCommit, "提交版本…"),
             )
-            .on_disabled_hover_text("先保存到稿件库后，才能提交版本")
+            .on_disabled_hover_text(commit_tip)
             .clicked()
         {
             if let Some(id) = can_commit {
@@ -830,11 +846,18 @@ impl GongwenApp {
             ui.close();
             self.start_import_manuscript();
         }
+        let close_key = if self.showing_doc()
+            || matches!(self.tabs.get(self.active_tab), Some(TabRef::DraftPdf(_)))
+        {
+            theme::primary_shortcut("W")
+        } else {
+            String::new()
+        };
         if ui
             .add_enabled(
                 !self.tabs.is_empty(),
                 theme::menu_item(theme::Icon::X, "关闭当前标签")
-                    .right_text(muted_shortcut(&theme::primary_shortcut("W"))),
+                    .right_text(muted_shortcut(&close_key)),
             )
             .clicked()
         {
@@ -1148,10 +1171,14 @@ impl GongwenApp {
 
         let mut select: Option<usize> = None;
         let mut close: Option<usize> = None;
+        let mut menu_action: Option<(TabMenuAction, usize)> = None;
         ui.spacing_mut().item_spacing.x = 4.0;
         for (position, &tab) in shown.iter().enumerate() {
             let width = (desired[tab] * scale).max(DOC_TAB_MIN_WIDTH);
-            let (clicked, closed, rect) = self.tab_button(ui, tab, width);
+            let (clicked, closed, rect, action) = self.tab_button(ui, tab, width);
+            if let Some(action) = action {
+                menu_action = Some((action, tab));
+            }
             // 短分隔线只出现在相邻的未选中标签之间，纸页两肩保持干净。
             if theme::smartisan::active()
                 && tab != self.active_tab
@@ -1224,6 +1251,76 @@ impl GongwenApp {
         if let Some(tab) = close {
             self.request_close_tab(tab);
         }
+        // 右键菜单动作一律在遍历结束后执行：像「关闭其他已保存的标签」会删除标签，
+        // 若在 tab_button 里同步执行，后续循环仍按旧 shown 下标取 tabs[tab] 必越界 panic。
+        if let Some((action, tab)) = menu_action {
+            self.run_tab_menu_action(action, tab);
+        }
+    }
+
+    fn run_tab_menu_action(&mut self, action: TabMenuAction, tab: usize) {
+        if tab >= self.tabs.len() {
+            return;
+        }
+        match action {
+            TabMenuAction::CloseOthersSaved => {
+                // 只关闭「已保存且无任务在跑」的其它稿件标签；用 TabRef 比较识别保留项，
+                // 倒序删除时下标移动也不会关错标签。
+                let keep_ref = self.tabs.get(tab).cloned();
+                let mut indices: Vec<usize> = (0..self.tabs.len()).collect();
+                indices.sort_unstable_by(|a, b| b.cmp(a));
+                for idx in indices {
+                    let is_other_doc = match (self.tabs.get(idx), &keep_ref) {
+                        (Some(TabRef::Doc(k)), Some(keep)) if self.tabs.get(idx) != Some(keep) => {
+                            self.doc_index_of_key(*k).is_some_and(|i| {
+                                !self.docs[i].is_dirty()
+                                    && !self.docs[i].busy
+                                    && !self.docs[i].ai_running()
+                            })
+                        }
+                        _ => false,
+                    };
+                    if is_other_doc {
+                        self.request_close_tab(idx);
+                    }
+                }
+            }
+            TabMenuAction::Save => {
+                self.activate_tab(tab);
+                self.draft_actions.push(DraftAction::SaveToLibrary);
+            }
+            TabMenuAction::Commit => {
+                self.activate_tab(tab);
+                let mid = match self.tabs.get(tab) {
+                    Some(TabRef::Doc(k)) => self
+                        .doc_index_of_key(*k)
+                        .filter(|&i| !self.docs[i].read_only())
+                        .and_then(|i| self.docs[i].manuscript_id),
+                    _ => None,
+                };
+                if let Some(id) = mid {
+                    self.draft_actions
+                        .push(DraftAction::OpenVersionCommit(VersionScope::Manuscript(id)));
+                }
+            }
+            TabMenuAction::ExportPdfOpen => {
+                self.activate_tab(tab);
+                self.draft_page()
+                    .start_export_and_open(crate::draft_page::ExportKind::Pdf);
+            }
+            TabMenuAction::LocateInLibrary => {
+                let mid = match self.tabs.get(tab) {
+                    Some(TabRef::Doc(k)) => self
+                        .doc_index_of_key(*k)
+                        .and_then(|i| self.docs[i].manuscript_id),
+                    _ => None,
+                };
+                if let Some(id) = mid {
+                    self.open_page(NavPage::Manuscript);
+                    self.refresh_detail(id);
+                }
+            }
+        }
     }
 
     /// 标签上显示的（状态标记, 标题）。
@@ -1293,7 +1390,7 @@ impl GongwenApp {
         ui: &mut egui::Ui,
         tab: usize,
         width: f32,
-    ) -> (bool, bool, egui::Rect) {
+    ) -> (bool, bool, egui::Rect, Option<TabMenuAction>) {
         let selected = tab == self.active_tab;
         let (mark, title) = self.tab_label(tab);
         let (icon, hover, busy) = match self.tabs[tab] {
@@ -1677,68 +1774,16 @@ impl GongwenApp {
             });
         }
 
-        match choice {
-            Some(1) => closed = true,
-            Some(2) => {
-                // 只关闭「已保存且无任务在跑」的其它稿件标签；用 TabRef 比较识别保留项，
-                // 倒序删除时下标移动也不会关错标签。
-                let keep_ref = self.tabs.get(tab).cloned();
-                let mut indices: Vec<usize> = (0..self.tabs.len()).collect();
-                indices.sort_unstable_by(|a, b| b.cmp(a));
-                for idx in indices {
-                    let is_other_doc = match (self.tabs.get(idx), &keep_ref) {
-                        (Some(TabRef::Doc(k)), Some(keep)) if self.tabs.get(idx) != Some(keep) => {
-                            self.doc_index_of_key(*k).is_some_and(|i| {
-                                !self.docs[i].is_dirty()
-                                    && !self.docs[i].busy
-                                    && !self.docs[i].ai_running()
-                            })
-                        }
-                        _ => false,
-                    };
-                    if is_other_doc {
-                        self.request_close_tab(idx);
-                    }
-                }
-            }
-            Some(3) => {
-                self.activate_tab(tab);
-                self.draft_actions.push(DraftAction::SaveToLibrary);
-            }
-            Some(4) => {
-                self.activate_tab(tab);
-                let mid = match self.tabs.get(tab) {
-                    Some(TabRef::Doc(k)) => self
-                        .doc_index_of_key(*k)
-                        .and_then(|i| self.docs[i].manuscript_id),
-                    _ => None,
-                };
-                if let Some(id) = mid {
-                    self.draft_actions
-                        .push(DraftAction::OpenVersionCommit(VersionScope::Manuscript(id)));
-                }
-            }
-            Some(5) => {
-                self.activate_tab(tab);
-                self.draft_page()
-                    .start_export_and_open(crate::draft_page::ExportKind::Pdf);
-            }
-            Some(6) => {
-                let mid = match self.tabs.get(tab) {
-                    Some(TabRef::Doc(k)) => self
-                        .doc_index_of_key(*k)
-                        .and_then(|i| self.docs[i].manuscript_id),
-                    _ => None,
-                };
-                if let Some(id) = mid {
-                    self.open_page(NavPage::Manuscript);
-                    self.refresh_detail(id);
-                }
-            }
-            _ => {}
-        }
+        let deferred = match choice {
+            Some(2) => Some(TabMenuAction::CloseOthersSaved),
+            Some(3) => Some(TabMenuAction::Save),
+            Some(4) => Some(TabMenuAction::Commit),
+            Some(5) => Some(TabMenuAction::ExportPdfOpen),
+            Some(6) => Some(TabMenuAction::LocateInLibrary),
+            _ => None,
+        };
 
-        (clicked, closed, rect)
+        (clicked, closed, rect, deferred)
     }
 
     /// 底部状态栏。整条只有一行：左边状态文案，中间模型名，右边仿 Zed 的抽屉入口。

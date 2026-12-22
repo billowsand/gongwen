@@ -3,20 +3,20 @@
 //! 由 src/export/docx.rs 拆分而来：本文件是模块 `export::docx::content`，与其它子模块共享
 //! `export::docx` 根模块的私有可见性（结构体与根模块类型/常量仍在根文件中）。
 
+use super::runs::{plain_marked_runs, table_plain_run};
 use crate::export::docx::{
     AGENDA_NUMBERING_ID, BoldFont, TABLE_CONTENT_WIDTH_TWIPS, TABLE_SIZE, agenda_blank_line,
-    agenda_body_paragraph, aligned_paragraph, apply_bold, body_paragraph, body_runs, body_size,
+    agenda_body_paragraph, aligned_paragraph, body_paragraph, body_runs, body_size,
     caption_paragraph, chinese_fonts, document_title_paragraph, docx_name,
     heading_paragraph_with_number, image_paragraph, ordered_list_paragraph, security_runs,
-    table_run_sized, table_runs_sized,
+    table_runs_sized,
 };
 use crate::export::table::{
-    CellPlan, ColumnAlignment, cell_plan, resolve_cell_alignment, to_docx_grid,
+    CellPlan, ColumnAlignment, cell_plan, is_plain_name_cell, resolve_cell_alignment, to_docx_grid,
 };
 use crate::export::title;
 use crate::export::{
-    ColumnAlign, MarkdownBlock, TableSpan, inline_segments, official_heading_prefix, plain_text,
-    table_span_at,
+    ColumnAlign, MarkdownBlock, TableSpan, official_heading_prefix, plain_text, table_span_at,
 };
 use crate::models::{DraftInput, FontConfig, ListNumbering, NumberingConfig};
 use anyhow::{Context, Result};
@@ -122,24 +122,24 @@ pub(crate) fn add_smart_table_with_width(
                             }
                         }
                     }
-                    _ if is_name => {
-                        let segments = inline_segments(text);
-                        let cleaned = segments
-                            .iter()
-                            .map(|segment| segment.text.as_str())
-                            .collect::<String>();
-                        let cell_bold = segments.iter().any(|segment| segment.bold);
-                        let cell_kai = segments.iter().any(|segment| segment.kai);
-                        let (name_text, size) = docx_name(&cleaned, TABLE_SIZE);
-                        let mut run = table_run_sized(
-                            &name_text,
-                            false,
-                            kai || (cell_kai && !cell_bold),
-                            size,
-                        );
-                        if cell_bold {
-                            run = apply_bold(run, bold);
+                    CellPlan::PlainLines(pieces) => {
+                        // 自动均衡折行切出的已是纯文本（只带哨兵），不再按行内 Markdown 解析。
+                        for (index, piece) in pieces.iter().enumerate() {
+                            for run in plain_marked_runs(piece, |plain| {
+                                table_plain_run(plain, header, kai, TABLE_SIZE)
+                            }) {
+                                paragraph = paragraph.add_run(run);
+                            }
+                            if index + 1 < pieces.len() {
+                                paragraph = paragraph
+                                    .add_run(Run::new().add_break(BreakType::TextWrapping));
+                            }
                         }
+                    }
+                    _ if is_name && is_plain_name_cell(text) => {
+                        let cleaned = plain_text(text);
+                        let (name_text, size) = docx_name(&cleaned, TABLE_SIZE);
+                        let run = table_plain_run(&name_text, false, kai, size);
                         paragraph = paragraph.add_run(run);
                     }
                     CellPlan::Compressed(scale) => {

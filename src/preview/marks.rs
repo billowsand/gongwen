@@ -110,17 +110,7 @@ pub(crate) fn append_marked_text(
 /// 带哨兵的行内 Markdown → 带哨兵的纯文本：逐块过 `plain_text`，哨兵原样保留。
 /// 标题这类「先取纯文本、再整行排」的路径用它，排版时交给 [`append_marked_text`]。
 pub(crate) fn plain_keep_marks(text: &str) -> String {
-    export::redline_chunks(text)
-        .into_iter()
-        .map(|chunk| {
-            let plain = export::plain_text(&chunk.text);
-            match chunk.kind {
-                RedlineKind::Same => plain,
-                RedlineKind::Deleted => export::mark_deleted(&plain),
-                RedlineKind::Added => export::mark_added(&plain),
-            }
-        })
-        .collect()
+    crate::export::table::plain_keep_marks(text)
 }
 
 /// 两块相接处要不要空出框的竖边位置：进出新增块时各留一道缝。

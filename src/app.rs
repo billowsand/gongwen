@@ -1210,21 +1210,41 @@ pub(crate) fn switch_template_profile(
     config.upsert_profile(previous_profile);
     let mut next_profile = config.profile(draft.kind);
     if preserve_filled {
-        merge_reusable_profile(&draft.profile, &mut next_profile, draft.kind);
+        merge_reusable_profile(
+            &draft.profile,
+            &mut next_profile,
+            draft.kind,
+            &config.vocabulary,
+        );
         // 公文与研究报告的密级存在不同字段里：跨体系切换时把已标密级带过去，
         // 不能从涉密公文切到研究报告却默认回落成「公开」。
         if draft.kind.is_research() {
-            if !old_kind.is_research()
-                && !draft.profile.security_level.trim().is_empty()
-                && draft.profile.security_level.trim() != "公开"
-            {
-                draft.research.security = draft.profile.security_level.clone();
-                draft.research.security_years = draft.profile.security_period.clone();
+            if !old_kind.is_research() {
+                // 从公文切入研究报告：按当前公文密级同步（公开/内部清空保密期限，不残留
+                // 更早某次研究报告留下的旧「秘密」密级）；公文未标密则取研究报告默认密级。
+                let level = draft.profile.security_level.trim();
+                if !level.is_empty() {
+                    draft.research.security = level.to_string();
+                    draft.research.security_years = if level == "公开" || level == "内部" {
+                        String::new()
+                    } else {
+                        draft.profile.security_period.clone()
+                    };
+                } else {
+                    let default_research = crate::models::DraftInput::default().research;
+                    draft.research.security = default_research.security;
+                    draft.research.security_years = default_research.security_years;
+                }
             }
         } else if old_kind.is_research() && !draft.research.security.trim().is_empty() {
             next_profile.security_level = draft.research.security.clone();
             next_profile.security_period = draft.research.security_years.clone();
         }
+    } else if draft.kind.is_research() {
+        // 用户明确选择「套用目标文种默认配置」：研究报告封面密级也回落默认值。
+        let default_research = crate::models::DraftInput::default().research;
+        draft.research.security = default_research.security;
+        draft.research.security_years = default_research.security_years;
     }
     draft.profile = next_profile;
     validator::validate(draft, markdown, &config.vocabulary, &config.security_rules)
@@ -1271,7 +1291,7 @@ fn kind_uses_signing(kind: TemplateKind) -> bool {
 fn kind_uses_responsible(kind: TemplateKind) -> bool {
     matches!(
         kind,
-        TemplateKind::OfficialLetter | TemplateKind::RedHeadApproval
+        TemplateKind::OfficialLetter | TemplateKind::RedHeadApproval | TemplateKind::PhoneRecord
     )
 }
 
@@ -1296,6 +1316,7 @@ fn merge_reusable_profile(
     current: &crate::models::TemplateProfile,
     next: &mut crate::models::TemplateProfile,
     new_kind: TemplateKind,
+    vocabulary: &[crate::models::VocabularyEntry],
 ) {
     if kind_uses_issuing(new_kind) && non_empty(&current.issuing_unit) {
         next.issuing_unit = current.issuing_unit.clone();
@@ -1316,20 +1337,24 @@ fn merge_reusable_profile(
         if non_empty(&current.responsible_unit) {
             next.responsible_unit = current.responsible_unit.clone();
         }
-        if non_empty(&current.joint_responsible_units) {
-            next.joint_responsible_units = current.joint_responsible_units.clone();
-        }
         if non_empty(&current.contact_person) {
             next.contact_person = current.contact_person.clone();
         }
         if non_empty(&current.contact_phone) {
             next.contact_phone = current.contact_phone.clone();
         }
-        if !current.joint_contacts.is_empty() {
-            next.joint_contacts = current.joint_contacts.clone();
-        }
-        if !current.additional_responsible_contacts.is_empty() {
-            next.additional_responsible_contacts = current.additional_responsible_contacts.clone();
+        // 联合承办条目只有公函与红头呈批件使用；电话记录单只填单一承办单位。
+        if new_kind != TemplateKind::PhoneRecord {
+            if non_empty(&current.joint_responsible_units) {
+                next.joint_responsible_units = current.joint_responsible_units.clone();
+            }
+            if !current.joint_contacts.is_empty() {
+                next.joint_contacts = current.joint_contacts.clone();
+            }
+            if !current.additional_responsible_contacts.is_empty() {
+                next.additional_responsible_contacts =
+                    current.additional_responsible_contacts.clone();
+            }
         }
     }
     if kind_uses_location(new_kind) && non_empty(&current.meeting_location) {
@@ -1341,8 +1366,26 @@ fn merge_reusable_profile(
             next.security_period = current.security_period.clone();
         }
     }
-    if new_kind.has_document_number() && non_empty(&current.department_code) {
-        next.department_code = current.department_code.clone();
+    if new_kind.has_document_number() {
+        // 代字分命名空间维护：公函用发函代字（Letter），红头呈批件用呈批代字（Approval）。
+        // 不能把公函的「X政函」原样搬进呈批件；按目标文种规则从带入后的发文单位重算代字，
+        // 算不出时保留目标文种套版里原有的默认值，不跨命名空间串填。
+        let issuing = if non_empty(&next.issuing_unit) {
+            next.issuing_unit.trim()
+        } else {
+            current.issuing_unit.trim()
+        };
+        if !issuing.is_empty() {
+            let display = crate::units::UnitDisplay::new(vocabulary);
+            let derived = match new_kind {
+                TemplateKind::OfficialLetter => display.department_code_of(issuing),
+                TemplateKind::RedHeadApproval => display.approval_department_code_of(issuing),
+                _ => String::new(),
+            };
+            if non_empty(&derived) {
+                next.department_code = derived;
+            }
+        }
     }
     if (new_kind.has_document_number() || new_kind.has_minutes_number())
         && non_empty(&current.document_year)
@@ -2120,6 +2163,105 @@ mod tests {
                 assert_ne!(color, other);
             }
         }
+    }
+
+    #[test]
+    fn research_security_switch_does_not_keep_stale_secret_from_earlier_report() {
+        let mut config = AppConfig::default();
+        let mut draft = crate::models::DraftInput {
+            kind: TemplateKind::ResearchReport,
+            profile: config.profile(TemplateKind::ResearchReport),
+            ..Default::default()
+        };
+        draft.research.security = "秘密".into();
+        draft.research.security_years = "10年".into();
+        // 先切到公文（按桥接规则公文密级会继承旧报告密级），随后用户在公文表单把密级改为「公开」
+        draft.kind = TemplateKind::OfficialLetter;
+        switch_template_profile(
+            &mut config,
+            &mut draft,
+            "# 标题\n",
+            TemplateKind::ResearchReport,
+            true,
+        );
+        draft.profile.security_level = "公开".into();
+        draft.profile.security_period.clear();
+        // 再切回研究报告：应跟随当前公文「公开」，不带回旧报告的「秘密」
+        draft.kind = TemplateKind::ResearchReport;
+        switch_template_profile(
+            &mut config,
+            &mut draft,
+            "# 标题\n",
+            TemplateKind::OfficialLetter,
+            true,
+        );
+        assert_eq!(draft.research.security, "公开");
+        assert!(draft.research.security_years.is_empty());
+    }
+
+    #[test]
+    fn merge_profile_keeps_phone_record_responsible_fields() {
+        let mut config = AppConfig::default();
+        let mut draft = crate::models::DraftInput {
+            kind: TemplateKind::OfficialLetter,
+            profile: config.profile(TemplateKind::OfficialLetter),
+            ..Default::default()
+        };
+        draft.profile.responsible_unit = "办公室".into();
+        draft.profile.contact_person = "张三".into();
+        draft.profile.contact_phone = "010-12345678".into();
+        let uncarried = kind_switch_uncarried_fields(
+            &draft.profile,
+            TemplateKind::OfficialLetter,
+            TemplateKind::PhoneRecord,
+        );
+        assert!(
+            !uncarried.contains(&"承办单位与联系信息"),
+            "电话记录单本身使用承办与联系字段，不应误报不带入：{uncarried:?}"
+        );
+        draft.kind = TemplateKind::PhoneRecord;
+        switch_template_profile(
+            &mut config,
+            &mut draft,
+            "# 电话记录单\n\n正文\n",
+            TemplateKind::OfficialLetter,
+            true,
+        );
+        assert_eq!(draft.profile.responsible_unit, "办公室");
+        assert_eq!(draft.profile.contact_person, "张三");
+        assert_eq!(draft.profile.contact_phone, "010-12345678");
+    }
+
+    #[test]
+    fn merge_profile_recomputes_approval_code_instead_of_letter_code() {
+        let mut config = AppConfig::default();
+        let entry = crate::models::VocabularyEntry {
+            canonical: "某政办".into(),
+            category: crate::models::VocabularyCategory::Unit,
+            department_code: "X政函".into(),
+            approval_department_code: "X政呈".into(),
+            ..Default::default()
+        };
+        config.vocabulary.push(entry);
+        let mut draft = crate::models::DraftInput {
+            kind: TemplateKind::OfficialLetter,
+            profile: config.profile(TemplateKind::OfficialLetter),
+            ..Default::default()
+        };
+        draft.profile.issuing_unit = "某政办".into();
+        draft.profile.department_code = "X政函".into();
+        draft.kind = TemplateKind::RedHeadApproval;
+        switch_template_profile(
+            &mut config,
+            &mut draft,
+            "# 关于请示的标题\n",
+            TemplateKind::OfficialLetter,
+            true,
+        );
+        assert_eq!(
+            draft.profile.department_code, "X政呈",
+            "公函发函代字不能串入红头呈批件呈批代字，应按呈批代字规则重算"
+        );
     }
 
     #[test]

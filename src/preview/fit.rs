@@ -25,6 +25,8 @@ pub(crate) struct Fit {
     pub(crate) text: String,
     /// 横向缩放，1.0 为原宽。
     pub(crate) scale: f32,
+    /// true 表示 text 已是自动均衡折行剥好的纯文本（只带哨兵），渲染时不再解析行内标记。
+    pub(crate) plain_lines: bool,
 }
 
 impl Fit {
@@ -34,10 +36,12 @@ impl Fit {
             title::TitlePlan::Compressed => Self {
                 text: marked.to_string(),
                 scale: scale_percent as f32 / 100.0,
+                plain_lines: false,
             },
             title::TitlePlan::Wrapped(lines) => Self {
                 text: export::redline_slice_lines(marked, lines).join("\n"),
                 scale: 1.0,
+                plain_lines: false,
             },
         }
     }
@@ -46,6 +50,7 @@ impl Fit {
         Self {
             text: text.to_string(),
             scale: 1.0,
+            plain_lines: false,
         }
     }
 
@@ -104,8 +109,14 @@ pub(crate) fn table_cell(
             export::table::CellPlan::Compressed(percent) => Fit {
                 text: cell.to_string(),
                 scale: percent as f32 / 100.0,
+                plain_lines: false,
             },
             export::table::CellPlan::Lines(lines) => Fit::plain(&lines.join("\n")),
+            export::table::CellPlan::PlainLines(lines) => Fit {
+                text: lines.join("\n"),
+                scale: 1.0,
+                plain_lines: true,
+            },
         },
     )
 }
@@ -338,5 +349,45 @@ mod tests {
         assert!((right(after) - 0.8 * right(before)).abs() < 0.01);
         // 不压缩时原样返回同一份。
         assert!(Arc::ptr_eq(&squeeze(galley.clone(), 1.0), &galley));
+    }
+}
+
+#[cfg(test)]
+mod emphasis_title_fit_tests {
+    use super::*;
+    use crate::export::plain_text;
+
+    #[test]
+    fn emphasis_and_literal_star_titles_wrap_on_visible_chars() {
+        let ctx = egui::Context::default();
+        let raw = "关于*深入贯彻落实数字政府建设与治理能力现代化*的若干工作指导意见";
+        let marked = export::table::plain_keep_marks(raw);
+        let fit = document_title(&ctx, &marked, false);
+        assert!(fit.text.contains('\n'), "长标题应折行：{:?}", fit.text);
+        assert_eq!(
+            export::strip_redline(&fit.text).replace('\n', ""),
+            plain_text(raw),
+            "预览标题各行拼回去与导出纯文本一致"
+        );
+
+        // 跨断行点的花脸稿标记 + 行内强调混排：哨兵每行成对，无单边星号。
+        let raw2 =
+            "关于*深入\u{E002}贯彻数字政府建设*\u{E003}和治理能力现代化改革的若干意见".to_string();
+        let marked2 = export::table::plain_keep_marks(&raw2);
+        let fit2 = document_title(&ctx, &marked2, false);
+        assert_eq!(
+            export::strip_redline(&fit2.text).replace('\n', ""),
+            plain_text(&raw2)
+        );
+        for line in fit2.text.split('\n') {
+            let opens = line.matches('\u{E002}').count();
+            let closes = line.matches('\u{E003}').count();
+            assert_eq!(opens, closes, "每行花脸哨兵成对：{line:?}");
+        }
+
+        // 转义字面星号保留，不在预览里二次解析。
+        let literal = export::table::plain_keep_marks(r"\*重点\*的工作与\*基层\*落实");
+        let fit3 = document_title(&ctx, &literal, false);
+        assert_eq!(fit3.text, "*重点*的工作与*基层*落实");
     }
 }

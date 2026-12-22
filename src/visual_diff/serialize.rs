@@ -17,8 +17,8 @@ use super::overlay::{BlockOverlay, Fragment, OverlayItem, RedlineOverlay, TableO
 use crate::export::{
     ColumnAlign, LineAlign, MarkdownBlock, MarkdownSection, QuoteLineKind, REDLINE_ADD_CLOSE,
     REDLINE_ADD_OPEN, REDLINE_DEL_CLOSE, REDLINE_DEL_OPEN, RedlineKind, TableSpan,
-    inline_char_spans, mark_added, mark_deleted, parse_align_marker, parse_numbered_table_marker,
-    table_span_at,
+    inline_char_spans, inline_math_spans, inline_segments, mark_added, mark_deleted,
+    parse_align_marker, parse_numbered_table_marker, redline_chunks, table_span_at,
 };
 use std::ops::Range;
 
@@ -557,49 +557,175 @@ fn project(fragments: &[Fragment], raw: &str, splits: &[usize]) -> Vec<String> {
     if splits.is_empty() && fragments.iter().all(Fragment::is_same) {
         return vec![raw.to_string()];
     }
+    let (parts, expected) = project_inner(fragments, raw, splits, true);
+    if parts.len() == expected.len()
+        && parts
+            .iter()
+            .zip(expected.iter())
+            .all(|(part, expected)| roundtrip_matches(part, expected))
+    {
+        return parts;
+    }
+    // 互斥投影遇到嵌套样式、紧贴标记边界等难以原样往返的情况，整组退回
+    // 「纯文字转义 + 哨兵」：宁可不还原局部加粗/楷体，也绝不输出吞字或印多余星号的坏标记。
+    let (fallback, fallback_expected) = project_inner(fragments, raw, splits, false);
+    if fallback.len() == fallback_expected.len()
+        && fallback
+            .iter()
+            .zip(fallback_expected.iter())
+            .all(|(part, expected)| roundtrip_matches(part, expected))
+    {
+        return fallback;
+    }
+    parts
+}
+
+/// 投影的实现：`styled = false` 时不写任何加粗/强调定界符，只输出转义后的纯文字与哨兵。
+/// 返回每段文字及「非删除可见字符 + 期望样式」序列，供往返自检逐字核对。
+type ProjectExpectation = Vec<Vec<(char, bool, bool)>>;
+
+fn project_inner(
+    fragments: &[Fragment],
+    raw: &str,
+    splits: &[usize],
+    styled: bool,
+) -> (Vec<String>, ProjectExpectation) {
     let spans = inline_char_spans(raw);
-    // 纯文本的可见字数（切点与片段都按可见字计，`raw` 里还夹着 `**` 等标记）。
+    let math_ranges = inline_math_spans(raw);
     let visible_len = spans.len();
     let mut writer = MarkWriter::default();
     let mut parts: Vec<String> = Vec::new();
+    let mut expected: Vec<Vec<(char, bool, bool)>> = vec![Vec::new()];
+    let mut plain_buf = String::new();
+    let mut plain_kind = RedlineKind::Same;
     let mut split_index = 0usize;
     let mut pos = 0usize;
+
+    // 纯文字兜底模式先把连续同 kind 文字攒起来整段转义（保留完整 `$…$` 公式源码），
+    // 在切换 kind、切分段落或结束时再统一写出。
+    macro_rules! flush_plain {
+        () => {
+            if !plain_buf.is_empty() {
+                writer.set_kind(plain_kind);
+                writer.push_plain(&plain_buf);
+                plain_buf.clear();
+            }
+        };
+    }
+    macro_rules! split_part {
+        () => {
+            flush_plain!();
+            parts.push(writer.finish());
+            expected.push(Vec::new());
+        };
+    }
+
     for fragment in fragments {
         if fragment.kind == RedlineKind::Deleted {
-            // 删除片段正好落在切点上时：整项被删的折进前一项（不占编号），
-            // 项内改动的（改字、改词）留在本项里——切点提前，删除跟着本项走。
             if splits.get(split_index) == Some(&pos) {
                 let item_end = splits.get(split_index + 1).copied().unwrap_or(visible_len);
                 let deleted_len = fragment.text.chars().count();
                 if deleted_len < item_end.saturating_sub(pos) {
-                    parts.push(writer.finish());
+                    split_part!();
                     split_index += 1;
                 }
             }
-            writer.set_kind(RedlineKind::Deleted);
-            writer.push_plain(&fragment.text);
+            if styled {
+                writer.set_kind(RedlineKind::Deleted);
+                writer.push_plain(&fragment.text);
+            } else {
+                if plain_kind != RedlineKind::Deleted && !plain_buf.is_empty() {
+                    flush_plain!();
+                }
+                plain_kind = RedlineKind::Deleted;
+                plain_buf.push_str(&fragment.text);
+            }
             continue;
         }
         for ch in fragment.text.chars() {
             while splits.get(split_index).is_some_and(|split| *split <= pos) {
-                parts.push(writer.finish());
+                split_part!();
                 split_index += 1;
             }
+            if !styled {
+                if plain_kind != fragment.kind && !plain_buf.is_empty() {
+                    flush_plain!();
+                }
+                plain_kind = fragment.kind;
+                plain_buf.push(ch);
+                pos += 1;
+                continue;
+            }
+
             writer.set_kind(fragment.kind);
             match spans.get(pos) {
-                Some((source, visible, bold, kai)) if *visible == ch => {
-                    // 加粗优先于强调：两样同时存在时只保留加粗，避免导出侧按加粗排版。
-                    writer.set_style(*bold, *kai && !*bold);
-                    writer.out.push_str(&raw[source.clone()]);
+                Some((source, visible, bold, kai)) if *visible == ch && source.end <= raw.len() => {
+                    let in_formula = math_ranges
+                        .iter()
+                        .any(|range| range.start <= source.start && source.end <= range.end);
+                    if in_formula {
+                        // 公式源码原样写在样式外，不能把 ** 或反斜杠插进 LaTeX 命令里。
+                        writer.set_style(false, false);
+                        writer.out.push_str(&raw[source.clone()]);
+                        expected
+                            .last_mut()
+                            .expect("expected 至少有一段")
+                            .push((ch, false, false));
+                    } else if ch.is_whitespace() {
+                        // 空白一律放在定界符外侧，避免写出「* *」这类内层只有空白的假强调。
+                        writer.push_plain(&ch.to_string());
+                        expected
+                            .last_mut()
+                            .expect("expected 至少有一段")
+                            .push((ch, false, false));
+                    } else {
+                        // 加粗优先于强调：两样同时存在时只保留加粗，避免导出侧按加粗排版。
+                        let eff_bold = *bold;
+                        let eff_kai = *kai && !*bold;
+                        writer.set_style(eff_bold, eff_kai);
+                        let slice = &raw[source.clone()];
+                        if matches!(slice.as_bytes(), [b'*'] | [b'_'] | [96]) {
+                            // 原文里落单未转义的字面标记 atom：写进样式区前补转义。
+                            writer.out.push('\\');
+                        }
+                        writer.out.push_str(slice);
+                        expected
+                            .last_mut()
+                            .expect("expected 至少有一段")
+                            .push((ch, eff_bold, eff_kai));
+                    }
                 }
-                // 对不上号（不该发生）：退回纯文本，宁可丢样式也不丢字。
-                _ => writer.push_plain(&ch.to_string()),
+                _ => {
+                    writer.push_plain(&ch.to_string());
+                    expected
+                        .last_mut()
+                        .expect("expected 至少有一段")
+                        .push((ch, false, false));
+                }
             }
             pos += 1;
         }
     }
+    flush_plain!();
     parts.push(writer.finish());
-    parts
+    (parts, expected)
+}
+
+/// 用导出链自己的 `redline_chunks` + `inline_segments` 重解析红线片段，
+/// 核对「去掉删除字后的可见字符与样式」是否与设计完全一致。
+fn roundtrip_matches(part: &str, expected: &[(char, bool, bool)]) -> bool {
+    let mut got: Vec<(char, bool, bool)> = Vec::new();
+    for chunk in redline_chunks(part) {
+        if chunk.kind == RedlineKind::Deleted {
+            continue;
+        }
+        for segment in inline_segments(&chunk.text) {
+            for ch in segment.text.chars() {
+                got.push((ch, segment.bold, segment.kai));
+            }
+        }
+    }
+    got == expected
 }
 
 /// 逐字写出带哨兵、带加粗与强调的 Markdown；维护当前哨兵类型与行内样式开合。
@@ -1082,5 +1208,58 @@ mod tests {
                 .any(|chunk| chunk.kind == RedlineKind::Added && chunk.text.contains("开展检查")),
             "标题里的新增块在：{chunks:?}"
         );
+    }
+
+    /// 去掉花脸稿里所有删除片段与哨兵后，剩下的可见文字必须等于新版正文纯文本。
+    fn non_deleted_plain(marked: &str) -> String {
+        let blocks = crate::export::parse_markdown(marked);
+        let mut out = String::new();
+        for block in blocks {
+            if let MarkdownBlock::Paragraph(text) = block {
+                for chunk in redline_chunks(&text) {
+                    if chunk.kind != RedlineKind::Deleted {
+                        out.push_str(&crate::export::plain_text(&chunk.text));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn nested_kai_and_bold_with_whitespace_boundaries_round_trips_cleanly() {
+        let old = "*甲 **粗** 丙*";
+        let new = "*甲 **粗** 乙*";
+        let marked = marked(old, new);
+        assert_eq!(
+            non_deleted_plain(&marked),
+            crate::export::plain_text("甲 粗 乙"),
+            "去掉删除字后必须还原新版可见文字且无游离星号：{marked}"
+        );
+    }
+
+    #[test]
+    fn literal_markers_and_formula_edges_do_not_leak_stray_stars() {
+        for (old, new) in [
+            ("*甲 10*20 丙*", "*甲 10*30 乙*"),
+            ("前文 **粗体** 后文。", "前文 **更粗** 后文。"),
+            ("*外 *内* 尾*", "*外 *新* 尾*"),
+            ("公式 $x_{i}$ 与 *强调*", "公式 $x_{j}$ 与 *新强调*"),
+        ] {
+            let marked = marked(old, new);
+            let blocks = crate::export::parse_markdown(new);
+            let expected: String = blocks
+                .into_iter()
+                .filter_map(|block| match block {
+                    MarkdownBlock::Paragraph(text) => Some(crate::export::plain_text(&text)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                non_deleted_plain(&marked),
+                expected,
+                "{old:?} -> {new:?} 往返必须无多余标记：{marked}"
+            );
+        }
     }
 }

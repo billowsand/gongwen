@@ -220,9 +220,14 @@ fn research_entries(
 pub(crate) fn heading_top(ctx: &egui::Context, line: &Range<usize>) -> Option<f32> {
     // 普通块：preview::layout::clickable。
     let block = egui::Id::unique(("gw-preview-block", line.start, line.end));
+    // 研究报告标题走 preview::layout::clickable_rows，按行注册可点区；第 0 行
+    // 就是标题行，取它的顶边作为标题位置。clickable_rows_scoped 目前无人传非空
+    // scope（clickable_rows 统一传 ""），因此空 scope 的 id 覆盖全部研究标题。
+    let first_row = egui::Id::unique(("gw-preview-row", line.start, line.end, 0usize));
     // 节内紧缩：标题与随后的正文合成一段，标题占第 0 行的可点区。
     let compact = egui::Id::unique(("gw-preview-source-line", line.start, line.end, 0usize));
     ctx.read_response(block)
+        .or_else(|| ctx.read_response(first_row))
         .or_else(|| ctx.read_response(compact))
         .map(|response| response.rect.top())
 }
@@ -1374,5 +1379,69 @@ mod tests {
     #[test]
     fn a_document_without_headings_yields_nothing_to_navigate() {
         assert!(entries("只有正文，没有任何标题。\n").is_empty());
+    }
+
+    #[test]
+    fn heading_top_finds_research_preview_row_and_keeps_block_priority() {
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let draw = |ui: &mut egui::Ui| {
+            // 研究标题的第 0 行与第 1 行可点区；另有另一个标题走普通块 id。
+            ui.interact(
+                egui::Rect::from_min_size(egui::pos2(40.0, 345.0), egui::vec2(200.0, 26.0)),
+                egui::Id::unique(("gw-preview-row", 10usize, 30usize, 0usize)),
+                egui::Sense::click(),
+            );
+            ui.interact(
+                egui::Rect::from_min_size(egui::pos2(40.0, 380.0), egui::vec2(200.0, 20.0)),
+                egui::Id::unique(("gw-preview-row", 10usize, 30usize, 1usize)),
+                egui::Sense::click(),
+            );
+            ui.interact(
+                egui::Rect::from_min_size(egui::pos2(40.0, 180.0), egui::vec2(200.0, 28.0)),
+                egui::Id::unique(("gw-preview-block", 50usize, 70usize)),
+                egui::Sense::hover(),
+            );
+        };
+        // 跑两帧，保证本帧与上一帧响应缓存里都可用。
+        crate::test_support::run_ui(&ctx, input(), draw);
+        crate::test_support::run_ui(&ctx, input(), draw);
+
+        assert_eq!(
+            heading_top(&ctx, &(10..30)),
+            Some(345.0),
+            "研究标题应取 gw-preview-row 第 0 行顶边，而不是第 1 行"
+        );
+        assert_eq!(
+            heading_top(&ctx, &(50..70)),
+            Some(180.0),
+            "普通 gw-preview-block 仍正常命中"
+        );
+        assert_eq!(
+            heading_top(&ctx, &(10..31)),
+            None,
+            "源码范围不同的标题不能误命中其它行"
+        );
+
+        // 块级 id 与行 id 同时存在时（如被 cull 近似占位后又画出真行），优先块级 id。
+        crate::test_support::run_ui(&ctx, input(), |ui| {
+            ui.interact(
+                egui::Rect::from_min_size(egui::pos2(40.0, 100.0), egui::vec2(200.0, 40.0)),
+                egui::Id::unique(("gw-preview-block", 10usize, 30usize)),
+                egui::Sense::hover(),
+            );
+            ui.interact(
+                egui::Rect::from_min_size(egui::pos2(40.0, 345.0), egui::vec2(200.0, 26.0)),
+                egui::Id::unique(("gw-preview-row", 10usize, 30usize, 0usize)),
+                egui::Sense::click(),
+            );
+        });
+        assert_eq!(heading_top(&ctx, &(10..30)), Some(100.0));
     }
 }

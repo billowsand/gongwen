@@ -73,6 +73,34 @@ fn display_width(value: &str) -> f64 {
         .fold(0.0, f64::max)
 }
 
+/// 剥掉行内 Markdown 标记、保留花脸稿哨兵的纯文本。
+/// 与 plain_text 的可见字符严格一一对应（哨兵不占字符数），但哨兵位置按原文保留，
+/// 因此按行切分后交给只处理哨兵的渲染器也不会把转义字面星号当成强调标记二次剥掉。
+pub(crate) fn plain_keep_marks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let push_gap = |gap: &str, out: &mut String| {
+        out.extend(
+            gap.chars()
+                .filter(|ch| crate::export::is_redline_sentinel(*ch)),
+        );
+    };
+    for (source, ch, _, _) in crate::export::inline_char_spans(text) {
+        push_gap(&text[cursor..source.start], &mut out);
+        out.push(ch);
+        cursor = source.end;
+    }
+    push_gap(&text[cursor.min(text.len())..], &mut out);
+    out
+}
+
+/// 姓名格能否走「纯文本姓名」捷径（2 字空一字、4 字缩宽）：所有片段都是普通样式
+/// （不含 kai / bold）。格内只要带局部强调或加粗就交给逐片段渲染，不能整格换字体。
+pub(crate) fn is_plain_name_cell(cell: &str) -> bool {
+    let segments = inline_segments(cell);
+    !segments.is_empty() && segments.iter().all(|segment| !segment.bold && !segment.kai)
+}
+
 fn plain_cell_text(value: &str) -> String {
     // 滤掉花脸稿哨兵：它们不占版面，但字符数会被算进列宽，让一张表凭空变宽
     // 甚至被误判成需要横排。手动换行换成 `\n`，`<br>` 几个字符不算宽度。
@@ -777,6 +805,14 @@ pub(super) fn to_typst_table(
             // 写了 `<br>` 的姓名格按手写的行排，不再按单个姓名撑宽。
             let header = row_index < header_rows;
             let is_name = name_column == Some(column_index) && !header && !has_cell_break(cell);
+            let group = is_group_cell(
+                numbered,
+                spans,
+                header_rows,
+                column_alignments.len(),
+                row_index,
+                column_index,
+            );
             let runs = if header {
                 plain_runs(&cleaned)
             } else {
@@ -816,6 +852,14 @@ pub(super) fn to_typst_table(
                             .collect(),
                     );
                 }
+                CellPlan::PlainLines(pieces) => {
+                    lines = Some(
+                        pieces
+                            .iter()
+                            .map(|piece| crate::export::typst::runs::plain_marked_runs(piece))
+                            .collect(),
+                    );
+                }
             }
             cells.push(TableCell {
                 runs,
@@ -824,15 +868,8 @@ pub(super) fn to_typst_table(
                 rowspan: span.map_or(1, |span| span.row_span),
                 lines,
                 scale,
-                name: is_name.then_some(cleaned),
-                kai: is_group_cell(
-                    numbered,
-                    spans,
-                    header_rows,
-                    column_alignments.len(),
-                    row_index,
-                    column_index,
-                ),
+                name: (is_name && is_plain_name_cell(cell)).then_some(cleaned),
+                kai: group,
             });
         }
         out_rows.push(cells);
@@ -864,8 +901,11 @@ pub(crate) enum CellPlan {
     Plain,
     /// 横向压缩到百分之几，保持一行。
     Compressed(usize),
-    /// 分成这几行；各行仍带行内标记与花脸稿哨兵，各自成对。
+    /// 按手写 `<br>` 分成这几行；各行仍带行内标记与花脸稿哨兵，各自成对。
     Lines(Vec<String>),
+    /// 居中格自动均衡换行切出的行：已是剥掉行内标记的纯文本（只带花脸稿哨兵），
+    /// 字面星号不再按 Markdown 解析。各行拼接（不计哨兵）等于整格纯文本。
+    PlainLines(Vec<String>),
 }
 
 /// 单元格排布：写了 `<br>` 的格按手写的行分，任何对齐都一样，不再压缩或自动断行；
@@ -887,7 +927,12 @@ pub(crate) fn cell_plan(
         None | Some((super::title::TitlePlan::SingleLine, _)) => CellPlan::Plain,
         Some((super::title::TitlePlan::Compressed, percent)) => CellPlan::Compressed(percent),
         Some((super::title::TitlePlan::Wrapped(parts), _)) => {
-            CellPlan::Lines(crate::export::redline_slice_lines(cell, &parts))
+            // parts 在剥掉标记的纯文本上算得，这里也用「可见字 + 哨兵」切，
+            // 免得把星号、反斜杠算进字符数导致错位与半对强调标记。
+            CellPlan::PlainLines(crate::export::redline_slice_lines(
+                &plain_keep_marks(cell),
+                &parts,
+            ))
         }
     }
 }
@@ -903,7 +948,8 @@ fn split_cell_lines(cell: &str) -> Vec<String> {
 }
 
 /// 居中格的排布，与主标题同一套：多出 1–2 字横向压缩，再多按分词均衡换行。
-/// 姓名格、带加粗标记的格、空格不处理（`None`）。`width_twips` 是这一格
+/// 姓名格、含行内加粗/强调样式的格（含双下划线、单星号/下划线强调）、字面双星号格、空格不处理
+/// （`None`），保持与公文「含行内加粗不自动均衡折行」一致。`width_twips` 是这一格
 /// （含横向合并的各列）在智能列宽里的宽度。PDF 与预览共用这条判定。
 pub(crate) fn centered_cell_plan(
     cell: &str,
@@ -911,7 +957,10 @@ pub(crate) fn centered_cell_plan(
     width_twips: usize,
 ) -> Option<(super::title::TitlePlan, usize)> {
     let plain = plain_cell_text(cell);
-    if is_name || cell.contains("**") || plain.is_empty() {
+    let has_styled_segment = inline_segments(cell)
+        .iter()
+        .any(|segment| segment.bold || segment.kai);
+    if is_name || has_styled_segment || cell.contains("**") || plain.is_empty() {
         return None;
     }
     Some(super::title::cell_plan(
@@ -1609,5 +1658,161 @@ mod tests {
         assert!(lines.len() > 1, "{lines:?}");
         assert!(!lines[0].ends_with("委员"), "词不能被拆开：{lines:?}");
         assert_eq!(lines.concat(), text);
+    }
+}
+
+#[cfg(test)]
+mod emphasis_wrap_tests {
+    use super::*;
+    use crate::export::{plain_text, strip_redline};
+
+    #[test]
+    fn plain_keep_marks_is_one_to_one_with_plain_text() {
+        let cases: [&str; 4] = [
+            r"\*重点\*与*楷体*和**加粗**",
+            "*跨\u{E002}哨兵\u{E003}边界*与\\*字面\\*",
+            "\u{E002}*关于\u{E002}数字*政府\u{E003}建设\u{E003}的通知",
+            r"公式 $x*y$ 与 \_下划线\_ 和 snake_case",
+        ];
+        for text in cases {
+            let kept = plain_keep_marks(text);
+            assert_eq!(
+                strip_redline(&kept),
+                plain_text(text),
+                "可见字符必须与 plain_text 完全一致：{text:?} -> {kept:?}"
+            );
+            assert_eq!(
+                kept.chars()
+                    .filter(|ch| !crate::export::is_redline_sentinel(*ch))
+                    .count(),
+                plain_text(text).chars().count()
+            );
+        }
+    }
+
+    #[test]
+    fn centered_cell_plan_avoids_all_inline_styles_but_wraps_plain_text() {
+        for cell in [
+            "*强调甲乙丙丁*的长内容".to_string(),
+            "_下划线强调甲乙丙丁_的长内容".to_string(),
+            "__双下划线加粗__的长内容".to_string(),
+            "**双星号加粗**的长内容".to_string(),
+        ] {
+            assert!(
+                centered_cell_plan(&cell, false, 1_600).is_none(),
+                "含行内样式的居中格不参与自动均衡折行：{cell}"
+            );
+        }
+        let plain_long = "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑寅卯";
+        assert!(centered_cell_plan(plain_long, false, 1_600).is_some());
+        // 纯数字格（非样式片段）照旧可压缩或均衡排布。
+        assert!(centered_cell_plan("12345678901234567890", false, 2_000).is_some());
+    }
+
+    #[test]
+    fn name_column_uses_shortcut_only_when_uniform_plain() {
+        let rows = vec![
+            vec!["姓名".to_string(), "职务".to_string()],
+            vec!["李雷".to_string(), "处长".to_string()],
+            vec!["*张明*".to_string(), "科长".to_string()],
+            vec!["*张*明".to_string(), "科员".to_string()],
+        ];
+        let table = to_typst_table(&rows, &[], &[], 1, false, "n".into()).unwrap();
+        let json = serde_json::to_value(&table.rows).unwrap();
+        assert!(json[1][0]["name"].is_string(), "纯文本姓名格保留 name 捷径");
+        assert!(json[2][0].get("name").is_none(), "*张明* 不能走纯文本捷径");
+        assert!(json[3][0].get("name").is_none(), "*张*明 不能走纯文本捷径");
+
+        let runs_of = |row: usize| -> Vec<(String, bool)> {
+            json[row][0]["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|r| {
+                    r.get("t").and_then(|t| t.as_str()).map(|t| {
+                        (
+                            t.to_string(),
+                            r.get("e").and_then(|e| e.as_bool()).unwrap_or(false),
+                        )
+                    })
+                })
+                .collect()
+        };
+        assert_eq!(runs_of(2), vec![("张明".to_string(), true)]);
+        assert_eq!(
+            runs_of(3),
+            vec![("张".to_string(), true), ("明".to_string(), false)]
+        );
+    }
+
+    #[test]
+    fn auto_wrapped_centered_lines_do_not_reparse_literal_stars() {
+        let cell = r"第一段说明文字\*甲\*后继续写更多内容\*乙\*再补充一些字";
+        let cell_long = format!("{cell}{cell}");
+        let CellPlan::PlainLines(lines) =
+            cell_plan(&cell_long, ColumnAlignment::Center, false, 1_500)
+        else {
+            panic!("窄居中纯文本格应自动均衡折成 PlainLines");
+        };
+        assert!(lines.len() >= 2, "应有多行：{lines:?}");
+        assert_eq!(strip_redline(&lines.concat()), plain_text(&cell_long));
+        for line in &lines {
+            assert!(!line.contains('\u{E000}') || line.contains('\u{E001}'));
+        }
+
+        // Typst 模板数据里的 lines 同样不二次解析字面星号（多列窄格强制走折行分支）。
+        let long_cell = format!("{cell}{cell}{cell}");
+        let rows = vec![
+            vec![
+                "说明".to_string(),
+                "乙".to_string(),
+                "丙".to_string(),
+                "丁".to_string(),
+            ],
+            vec![long_cell.clone(), "1".into(), "2".into(), "3".into()],
+        ];
+        let aligns = [
+            ColumnAlign::Center,
+            ColumnAlign::Center,
+            ColumnAlign::Center,
+            ColumnAlign::Center,
+        ];
+        let table = to_typst_table(&rows, &aligns, &[], 1, false, "t".into()).unwrap();
+        let cell_data = table.rows[1][0]
+            .lines
+            .as_ref()
+            .unwrap_or_else(|| panic!("窄多列表长说明格应有折行 lines：{table:?}"));
+        let joined: String = cell_data
+            .iter()
+            .flat_map(|runs| runs.iter().filter_map(|r| r.t.as_deref()))
+            .collect();
+        assert_eq!(
+            joined,
+            plain_text(&long_cell),
+            "Typst lines 可见文字不得丢字面星号"
+        );
+    }
+}
+
+#[cfg(test)]
+mod escaped_star_cell_runs_tests {
+    #[test]
+    fn escaped_stars_cell_runs_keep_literal_and_emphasis() {
+        let runs = crate::export::typst::runs::cell_runs(r"\*强调\*与*楷体*");
+        let text: String = runs.iter().filter_map(|r| r.t.as_deref()).collect();
+        assert_eq!(text, "*强调*与楷体");
+        // "*" 与汉字之间可能有 CJK 间距 run，按含「强调」的片段检查不排楷体。
+        let em_runs: Vec<_> = runs
+            .iter()
+            .filter(|r| r.t.as_deref().is_some_and(|t| t.contains("强调")))
+            .collect();
+        assert!(
+            !em_runs.is_empty() && em_runs.iter().all(|r| !r.e && !r.b),
+            "{runs:?}"
+        );
+        assert!(
+            runs.iter()
+                .any(|r| r.t.as_deref() == Some("楷体") && r.e && !r.b)
+        );
     }
 }

@@ -848,9 +848,17 @@ impl GongwenApp {
         let Some(index) = self.doc_index_of_key(key) else {
             return;
         };
-        if self.docs[index].read_only() || self.docs[index].ai_workspace_open() {
-            self.status = "当前稿件只读，不能导入文档。".into();
+        if !self.docs[index].can_edit_body() {
+            self.status = "当前稿件只读或正在查看 AI 工作区，不能导入文档。".into();
             return;
+        }
+        let mut anchor = (crate::draft_page::editor::current_editor_owner(ctx) == Some(key))
+            .then(|| crate::draft_page::editor_cursor(ctx, &self.docs[index].generated_markdown))
+            .flatten()
+            .unwrap_or(self.docs[index].generated_markdown.len())
+            .min(self.docs[index].generated_markdown.len());
+        while anchor > 0 && !self.docs[index].generated_markdown.is_char_boundary(anchor) {
+            anchor -= 1;
         }
         // 稿子里已经有 # 标题就不再从导入正文认标题，避免正文区出现两个一级标题。
         let detect_title = !self.docs[index]
@@ -891,6 +899,7 @@ impl GongwenApp {
             let _ = tx.send(crate::app::WorkerResult::DraftDocumentInsertFinished {
                 key,
                 path,
+                anchor,
                 result,
             });
             wake.request_repaint();
@@ -906,6 +915,22 @@ impl GongwenApp {
     ) {
         if items.is_empty() {
             return;
+        }
+        let Some(index) = self.doc_index_of_key(key) else {
+            self.status = "目标稿件标签已关闭，未插入图片。".into();
+            return;
+        };
+        if !self.docs[index].can_edit_body() {
+            self.status = "当前稿件只读或正在查看 AI 工作区，未导入图片。".into();
+            return;
+        }
+        let mut anchor = (crate::draft_page::editor::current_editor_owner(ctx) == Some(key))
+            .then(|| crate::draft_page::editor_cursor(ctx, &self.docs[index].generated_markdown))
+            .flatten()
+            .unwrap_or(self.docs[index].generated_markdown.len())
+            .min(self.docs[index].generated_markdown.len());
+        while anchor > 0 && !self.docs[index].generated_markdown.is_char_boundary(anchor) {
+            anchor -= 1;
         }
         self.status = format!("正在后台导入 {} 个图片/PDF 文件…", items.len());
         ctx.request_repaint();
@@ -934,7 +959,11 @@ impl GongwenApp {
                 } else {
                     Err("工作区已锁定或切换，已取消图片导入".to_string())
                 };
-            let _ = tx.send(crate::app::WorkerResult::DraftImagesInsertFinished { key, result });
+            let _ = tx.send(crate::app::WorkerResult::DraftImagesInsertFinished {
+                key,
+                anchor,
+                result,
+            });
             wake.request_repaint();
         });
     }

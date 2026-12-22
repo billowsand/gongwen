@@ -2,6 +2,9 @@ use super::model::{Task, valid_task};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
+
+/// 单任务历史一次最多取出的条数（按时间倒序取最近的几条）。
+pub const HISTORY_LIMIT: usize = 100;
 const DDL: &str = "CREATE TABLE IF NOT EXISTS task_categories(name TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,name TEXT NOT NULL,category TEXT NOT NULL,role TEXT NOT NULL DEFAULT '',collaborators TEXT NOT NULL DEFAULT '',goal TEXT NOT NULL DEFAULT '',next_step TEXT NOT NULL,next_deadline TEXT,deadline TEXT,status TEXT NOT NULL,parent_id TEXT,needs_review INTEGER NOT NULL DEFAULT 0,archived INTEGER NOT NULL DEFAULT 0,deleted INTEGER NOT NULL DEFAULT 0,revision INTEGER NOT NULL DEFAULT 1,updated_at TEXT NOT NULL,owner_id INTEGER,owner_name TEXT NOT NULL DEFAULT '',progress TEXT NOT NULL DEFAULT '',risks TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS task_prerequisites(task_id TEXT NOT NULL, prerequisite_id TEXT NOT NULL, PRIMARY KEY(task_id,prerequisite_id)); CREATE TABLE IF NOT EXISTS task_history(id INTEGER PRIMARY KEY, task_id TEXT NOT NULL, happened_at TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL, source_id TEXT); CREATE TABLE IF NOT EXISTS task_sources(id TEXT PRIMARY KEY,title TEXT NOT NULL,content TEXT NOT NULL,fingerprint TEXT NOT NULL UNIQUE,source_ref TEXT NOT NULL,created_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS task_candidates(id TEXT PRIMARY KEY,source_id TEXT NOT NULL,task_id TEXT,task_revision INTEGER,kind TEXT NOT NULL,payload TEXT NOT NULL,evidence TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',created_at TEXT NOT NULL,FOREIGN KEY(source_id) REFERENCES task_sources(id)); CREATE TABLE IF NOT EXISTS task_preferences(key TEXT PRIMARY KEY,value TEXT NOT NULL); INSERT OR IGNORE INTO task_categories(name) VALUES('未分类');";
 /// 候选一行：id、类型、内容 JSON、摘录、状态、所属材料 id。
 #[cfg(any(test, feature = "ai-workbench"))]
@@ -135,18 +138,34 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    /// 保存已有任务的编辑：只更新任务本身，不追加历史记录。
-    /// 历史只记「更新进展」等专门动作，普通编辑不占时间线。
+    /// 保存已有任务的编辑：名称、下一步等普通字段修改不占时间线；
+    /// 当前进展或状态变化时在同一事务写一条「进展更新」「状态变更」或「状态与进展」历史，
+    /// 取消理由经 `detail` 拼入历史说明，不丢弃。
     pub fn save_edit(&mut self, t: &Task, detail: &str) -> Result<()> {
         valid_task(t).map_err(anyhow::Error::msg)?;
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        save_task(&tx, t, "编辑", detail, None, false)?;
+        let current = load_tasks(&tx, true)?;
+        let (status_changed, progress_changed) = current
+            .iter()
+            .find(|old| old.id == t.id)
+            .map_or((false, false), |old| {
+                (old.status != t.status, old.progress != t.progress)
+            });
+        let (action, record_history) = match (status_changed, progress_changed) {
+            (true, true) => ("状态与进展", true),
+            (true, false) => ("状态变更", true),
+            (false, true) => ("进展更新", true),
+            (false, false) => ("编辑", false),
+        };
+        save_task(&tx, t, action, detail, None, record_history)?;
         tx.commit()?;
         Ok(())
     }
     /// 填表来源与任务原子保存，指纹空间与批量整理分离。
+    /// `record_history` 为 true 时写入（或按指纹复用）来源快照并记一条带 `source_id` 的历史；
+    /// 为 false 时不写任何来源快照，按普通编辑保存，绝不产生无历史引用的孤儿来源。
     #[cfg(any(test, feature = "ai-workbench"))]
     pub fn save_with_source(
         &mut self,
@@ -155,7 +174,11 @@ impl Store {
         detail: &str,
         title: &str,
         content: &str,
+        record_history: bool,
     ) -> Result<()> {
+        if !record_history {
+            return self.save_edit(t, detail);
+        }
         valid_task(t).map_err(anyhow::Error::msg)?;
         if title.trim().is_empty()
             || title.chars().count() > 200
@@ -179,7 +202,7 @@ impl Store {
             [fingerprint],
             |r| r.get(0),
         )?;
-        save_task(&tx, t, action, detail, Some(&source_id), t.revision == 0)?;
+        save_task(&tx, t, action, detail, Some(&source_id), record_history)?;
         tx.commit()?;
         Ok(())
     }
@@ -455,17 +478,28 @@ impl Store {
         )?;
         Ok(())
     }
+    /// 最近最多 `HISTORY_LIMIT` 条历史，新的在前；总条数用 `history_count` 查。
     pub fn history_entries(&self, task_id: &str) -> Result<Vec<HistoryEntry>> {
-        let mut q = self.conn.prepare("SELECT happened_at,action,detail,source_id FROM task_history WHERE task_id=?1 ORDER BY id DESC LIMIT 100")?;
-        Ok(q.query_map([task_id], |r| {
-            Ok(HistoryEntry {
-                at: r.get(0)?,
-                action: r.get(1)?,
-                detail: r.get(2)?,
-                source_id: r.get(3)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
+        let mut q = self.conn.prepare("SELECT happened_at,action,detail,source_id FROM task_history WHERE task_id=?1 ORDER BY id DESC LIMIT ?2")?;
+        Ok(
+            q.query_map(rusqlite::params![task_id, HISTORY_LIMIT as i64], |r| {
+                Ok(HistoryEntry {
+                    at: r.get(0)?,
+                    action: r.get(1)?,
+                    detail: r.get(2)?,
+                    source_id: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+        )
+    }
+    /// 任务历史总条数，供界面判断是否被 `HISTORY_LIMIT` 截断。
+    pub fn history_count(&self, task_id: &str) -> Result<usize> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM task_history WHERE task_id=?1",
+            [task_id],
+            |r| r.get::<_, i64>(0),
+        )? as usize)
     }
     pub fn source(&self, source_id: &str) -> Result<(String, String)> {
         Ok(self.conn.query_row(
@@ -824,7 +858,10 @@ impl Store {
 }
 
 fn change_detail(old: Option<&Task>, t: &Task, note: &str) -> String {
-    let mut changes = vec![note.to_owned()];
+    let mut changes = Vec::new();
+    if !note.trim().is_empty() {
+        changes.push(note.to_owned());
+    }
     if let Some(old) = old {
         for (label, a, b) in [
             ("名称", old.name.clone(), t.name.clone()),

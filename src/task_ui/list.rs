@@ -193,7 +193,7 @@ fn empty(ui: &mut egui::Ui, state: &mut State, data: &Snapshot, searching: bool)
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if theme::primary_icon_button(ui, theme::Icon::Plus, "新建一个任务").clicked() {
-                state.open_draft(Replace::Blank);
+                state.open_draft(Replace::Blank, data);
             }
             #[cfg(feature = "ai-workbench")]
             if ui

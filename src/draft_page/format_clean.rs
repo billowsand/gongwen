@@ -296,11 +296,11 @@ fn rewrite_list_marker(trimmed: &str) -> Option<(String, &str)> {
         return Some(("- ".to_string(), rest.trim_start()));
     }
     // `*内容` → `* 内容`；`**加粗**` 与 `*强调*` 不是列表，不动。
+    // 只看行首这颗 * 自己是不是合法开强调（如 *重点* 不改列表；*项目 _重点_ 内容
+    // 行首星号没配对，即使后面另有 _重点_ 楷体段也要还原成列表）。
     if let Some(rest) = trimmed.strip_prefix('*')
         && !rest.starts_with('*')
-        && !crate::export::inline_segments(trimmed)
-            .iter()
-            .any(|segment| segment.kai)
+        && crate::export::leading_emphasis_span(trimmed).is_none()
     {
         return Some(("* ".to_string(), rest.trim_start()));
     }
@@ -592,6 +592,34 @@ mod tests {
         assert_eq!(
             normalize_lists("正文里有个 | 符号\n"),
             "正文里有个 | 符号\n"
+        );
+    }
+
+    #[test]
+    fn 行首单星只看自己成对不被后文下划线强调带偏() {
+        assert_eq!(
+            normalize_lists(
+                "*项目 _重点_ 内容
+"
+            ),
+            "* 项目 _重点_ 内容
+"
+        );
+        assert_eq!(
+            normalize_lists(
+                "*重点*
+"
+            ),
+            "*重点*
+"
+        );
+        assert_eq!(
+            normalize_lists(
+                "*1.5*
+"
+            ),
+            "*1.5*
+"
         );
     }
 

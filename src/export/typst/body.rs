@@ -3,8 +3,8 @@
 //! 紧缩合并、附件分区与横页判定，只是产出模板数据。
 
 use super::data::{Attachment, Block, Caption, Runs, Title};
-use super::runs::{body_runs, heading_runs, marked_runs, numbered_body_runs};
-use crate::export::table::requires_landscape;
+use super::runs::{body_runs, heading_runs, marked_runs, numbered_body_runs, plain_marked_runs};
+use crate::export::table::{plain_keep_marks, requires_landscape};
 use crate::export::title::{self, TitlePlan};
 use crate::export::{
     LineAlign, MarkdownBlock, MarkdownSection, attachment_names, official_heading_prefix,
@@ -25,19 +25,22 @@ pub(crate) fn title_data(
     scale_for: impl Fn(&str) -> usize,
 ) -> Title {
     let plain = plain_text(text);
+    // 折行在纯文本上算，切片也只切「可见字 + 哨兵」：切出的每行不再带 Markdown
+    // 定界符，交给只处理花脸稿标注的 plain_marked_runs 就不会出现单边星号。
+    let marked_plain = plain_keep_marks(text);
     match title::title_plan(&plain, chars_per_line) {
         TitlePlan::SingleLine => Title {
-            lines: vec![marked_runs(text)],
+            lines: vec![plain_marked_runs(&marked_plain)],
             scale: 1.0,
         },
         TitlePlan::Compressed => Title {
-            lines: vec![marked_runs(text)],
+            lines: vec![plain_marked_runs(&marked_plain)],
             scale: scale_for(&plain) as f64 / 100.0,
         },
         TitlePlan::Wrapped(lines) => Title {
-            lines: redline_slice_lines(text, &lines)
+            lines: redline_slice_lines(&marked_plain, &lines)
                 .iter()
-                .map(|line| marked_runs(line))
+                .map(|line| plain_marked_runs(line))
                 .collect(),
             scale: 1.0,
         },
@@ -106,7 +109,8 @@ pub(crate) fn sections(
     let caption_data = |entry: Option<&(usize, String)>| {
         entry.map(|(number, text)| Caption {
             number: *number,
-            runs: body_runs(text),
+            // 题注是固定字面：剥强调标记、不另排楷体（花脸稿标注保留）。
+            runs: marked_runs(text),
         })
     };
 
@@ -355,5 +359,120 @@ mod tests {
         let json = serde_json::to_string(&parts.body).unwrap();
         assert!(!json.contains("表："), "表题段落不应再按正文排：{json}");
         assert!(json.contains("甲表") && json.contains("乙表") && json.contains("甲图"));
+    }
+}
+
+#[cfg(test)]
+mod caption_title_wrap_tests {
+    use super::*;
+    use crate::export::parse_markdown_with_lines_and_prefixes;
+    use crate::export::plain_text;
+
+    #[test]
+    fn official_caption_strips_emphasis_without_kai_and_keeps_redline() {
+        let markdown = concat!(
+            "# 测试函\n\n表：年度*重点*指标统计表\n\n",
+            "| 项目 | 数值 |\n| --- | --- |\n| 甲 | 1 |\n\n",
+            "表：季度*增速*表\n\n| 项目 | 数值 |\n| --- | --- |\n| 乙 | 2 |\n"
+        );
+        let numbering = NumberingConfig::default();
+        let (blocks, lines, prefixes) =
+            parse_markdown_with_lines_and_prefixes(markdown, &numbering);
+        let parts = sections(
+            &blocks,
+            &lines,
+            &prefixes,
+            StyleMode::default(),
+            false,
+            &numbering,
+            false,
+        );
+        let captions: Vec<_> = parts
+            .body
+            .iter()
+            .filter_map(|block| match block {
+                Block::Table(table) => table.caption.as_ref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(captions.len(), 2);
+        for (caption, expected) in captions.iter().zip(["年度重点指标统计表", "季度增速表"])
+        {
+            let text: String = caption.runs.iter().filter_map(|r| r.t.as_deref()).collect();
+            assert_eq!(text, expected);
+            assert!(
+                caption.runs.iter().all(|r| !r.e && !r.b),
+                "题注不排楷体强调：{:?}",
+                caption.runs
+            );
+        }
+
+        // 带花脸稿标注的题注：哨兵不进 runs 文本，m 标注保留。
+        let marked = "年度\u{E002}重点\u{E003}指标统计表".to_string();
+        let caption = Caption {
+            number: 1,
+            runs: marked_runs(&marked),
+        };
+        let text: String = caption.runs.iter().filter_map(|r| r.t.as_deref()).collect();
+        assert_eq!(text, "年度重点指标统计表");
+        assert!(caption.runs.iter().any(|r| r.m == Some("add")));
+    }
+
+    #[test]
+    fn wrapped_emphasis_title_lines_have_no_half_markers_and_match_plain() {
+        let raw = "关于*深入贯彻落实数字政府建设与治理能力现代化*的若干工作指导意见";
+        let title = title_data(raw, 6, |_| 100);
+        assert!(title.lines.len() > 1, "小行宽应折行：{:?}", title.lines);
+        let joined: String = title
+            .lines
+            .iter()
+            .flat_map(|runs| runs.iter().filter_map(|r| r.t.as_deref()))
+            .collect();
+        assert_eq!(joined, plain_text(raw), "各行拼接后等于原标题纯文本");
+        let crate::export::title::TitlePlan::Wrapped(expected_lines) =
+            title::title_plan(&plain_text(raw), 6)
+        else {
+            unreachable!()
+        };
+        let got_lines: Vec<String> = title
+            .lines
+            .iter()
+            .map(|runs| runs.iter().filter_map(|r| r.t.as_deref()).collect())
+            .collect();
+        assert_eq!(
+            got_lines, expected_lines,
+            "PDF 各行文本与纯文本排布方案逐行一致"
+        );
+        for line in &title.lines {
+            for run in line {
+                assert!(!run.e && !run.b, "标题 runs 不带行内强调/加粗标记：{run:?}");
+                let text = run.t.as_deref().unwrap_or_default();
+                assert!(!text.contains('*'), "普通强调星号不得印出：{text}");
+            }
+        }
+
+        // 转义字面星号在单行与折行里都只解析一次，保留字面 *。
+        let literal = title_data(r"\*重点\*工作与\*基层\*落实", 4, |_| 100);
+        let joined_literal: String = literal
+            .lines
+            .iter()
+            .flat_map(|runs| runs.iter().filter_map(|r| r.t.as_deref()))
+            .collect();
+        assert_eq!(joined_literal, "*重点*工作与*基层*落实");
+    }
+}
+
+#[cfg(test)]
+mod official_title_emphasis_pdf_tests {
+    use super::*;
+
+    #[test]
+    fn official_title_hash_emphasis_removed_in_title_data() {
+        let t = main_title("关于*重点*的函", false);
+        assert_eq!(t.lines.len(), 1);
+        let runs = &t.lines[0];
+        let text: String = runs.iter().filter_map(|r| r.t.as_deref()).collect();
+        assert_eq!(text, "关于重点的函");
+        assert!(runs.iter().all(|r| !r.e && !r.b));
     }
 }

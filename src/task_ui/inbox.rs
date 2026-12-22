@@ -646,7 +646,7 @@ fn candidate(
     }
     ui.add_space(4.0);
     if kind == "new_task" {
-        actions_new(ui, store, state, id, candidate_state, &proposal);
+        actions_new(ui, store, state, data, id, candidate_state, &proposal);
     } else {
         actions_existing(ui, store, state, data, id, candidate_state, &proposal);
     }
@@ -680,6 +680,7 @@ fn actions_new(
     ui: &mut egui::Ui,
     store: &mut Store,
     state: &mut State,
+    data: &Snapshot,
     id: &str,
     candidate_state: &str,
     p: &Proposal,
@@ -688,7 +689,7 @@ fn actions_new(
         if theme::primary_icon_button(ui, theme::Icon::Edit, "编辑为新任务").clicked() {
             let mut draft = crate::task_assistant::extract::proposal_task(p);
             draft.needs_review = false;
-            state.open_draft(Replace::Candidate(id.to_owned(), Box::new(draft)));
+            state.open_draft(Replace::Candidate(id.to_owned(), Box::new(draft)), data);
         }
         secondary_actions(ui, store, state, id, candidate_state, p);
     });
@@ -779,7 +780,7 @@ fn actions_existing(
         {
             let mut draft = crate::task_assistant::extract::proposal_task(p);
             draft.needs_review = false;
-            state.open_draft(Replace::Candidate(id.to_owned(), Box::new(draft)));
+            state.open_draft(Replace::Candidate(id.to_owned(), Box::new(draft)), data);
         }
         secondary_actions(ui, store, state, id, candidate_state, p);
     });

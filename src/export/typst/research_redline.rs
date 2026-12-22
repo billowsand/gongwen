@@ -123,7 +123,7 @@ fn mark_runs(runs: Vec<Value>, mark: &mut Mark) -> Vec<Value> {
                 }
                 emit(&mut piece, *mark, &mut out);
             }
-            Some("b" | "i") => {
+            Some("b" | "i" | "hk") => {
                 if let Some(Value::Array(children)) = map.get_mut("c") {
                     *children = mark_runs(std::mem::take(children), mark);
                 }

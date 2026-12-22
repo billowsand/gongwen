@@ -780,19 +780,32 @@ impl GongwenApp {
 
         // 主快捷键+B 与功能区「格式 → 加粗」是同一件事。这里必须确认焦点
         // 确实在审校稿编辑框上，避免焦点在要素表单或查找框时改到正文。
+        // egui 的 matches_logically 会忽略多余的 Shift/Alt，先精确核对修饰键再消费按键，
+        // 避免 Ctrl+Shift+B / Ctrl+Alt+B 被当成加粗吞掉；只在没有更严白名单冲突的前台源码视图处理。
+        let plain_command_i_or_b =
+            ctx.input(|i| i.modifiers.command && !i.modifiers.alt && !i.modifiers.shift);
         let bold = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::B);
-        if ctx.memory(|memory| memory.has_focus(editor_id()))
-            && ctx.input_mut(|input| input.consume_shortcut(&bold))
+        if plain_command_i_or_b
             && self.showing_doc()
+            && ctx.memory(|memory| memory.has_focus(editor_id()))
+            && ctx.input_mut(|input| input.consume_shortcut(&bold))
         {
             self.draft_page().toggle_bold(ctx);
         }
 
         // 主快捷键+I 与功能区「格式 → 楷体」是同一件事：Markdown 斜体写法排楷体。
+        // 只在消费 pending_source_* 的源码/对照视图处理，避免版本对照 diff 编辑框遗留过期选区。
         let emphasis = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::I);
-        if ctx.memory(|memory| memory.has_focus(editor_id()))
-            && ctx.input_mut(|input| input.consume_shortcut(&emphasis))
+        if plain_command_i_or_b
             && self.showing_doc()
+            && matches!(
+                self.active_doc_ref().map(|doc| doc.preview_mode),
+                Some(
+                    crate::draft_page::PreviewMode::Source | crate::draft_page::PreviewMode::Split
+                )
+            )
+            && ctx.memory(|memory| memory.has_focus(editor_id()))
+            && ctx.input_mut(|input| input.consume_shortcut(&emphasis))
         {
             self.draft_page().toggle_emphasis(ctx);
         }

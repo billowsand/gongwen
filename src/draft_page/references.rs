@@ -334,6 +334,10 @@ impl DraftPage<'_> {
         text: &str,
     ) -> anyhow::Result<()> {
         ensure!(
+            self.doc.can_edit_body(),
+            "当前稿件只读或正在查看 AI 工作区，不能修改正文"
+        );
+        ensure!(
             self.doc.generated_markdown == picker.baseline,
             "正文已变化，请关闭后重新选择插入位置。"
         );
@@ -353,6 +357,10 @@ impl DraftPage<'_> {
         picker: &mut ReferencePicker,
         mut edits: Vec<(Range<usize>, String)>,
     ) -> anyhow::Result<usize> {
+        ensure!(
+            self.doc.can_edit_body(),
+            "当前稿件只读或正在查看 AI 工作区，不能修改正文"
+        );
         ensure!(
             self.doc.generated_markdown == picker.baseline,
             "正文已变化，请关闭后重新打开公文引用。"
@@ -408,7 +416,10 @@ impl DraftPage<'_> {
                 Ok(false)
             }
             View::Browse => {
-                ensure!(editable, "只读稿件不能插入引用");
+                ensure!(
+                    editable && self.doc.can_edit_body(),
+                    "当前稿件只读或正在查看 AI 工作区，不能插入引用"
+                );
                 let index = picker
                     .chosen
                     .ok_or_else(|| anyhow!("请先在列表里选一份文件"))?;
@@ -417,7 +428,10 @@ impl DraftPage<'_> {
                 Ok(true)
             }
             View::Manual => {
-                ensure!(editable, "只读稿件不能插入引用");
+                ensure!(
+                    editable && self.doc.can_edit_body(),
+                    "当前稿件只读或正在查看 AI 工作区，不能插入引用"
+                );
                 ensure!(
                     self.doc.generated_markdown == picker.baseline,
                     "正文已变化，请关闭后重新选择插入位置。"
@@ -440,7 +454,9 @@ impl DraftPage<'_> {
         let Some(mut picker) = self.doc.reference_picker.take() else {
             return;
         };
-        let editable = !self.doc.read_only();
+        // 插入与改写正文一律要求 can_edit_body()（排除 AI 工作区暂存视图）；
+        // 只读稿仍允许查看、定位与维护公文登记簿（登记分支走 registry 旁路）。
+        let editable = self.doc.can_edit_body();
         let mut actions = Vec::new();
         let response = egui::Modal::new(egui::Id::unique((
             "document_reference_picker",
@@ -1285,6 +1301,7 @@ mod tests {
     use super::*;
     use crate::manuscript::{ManuscriptStore, ManuscriptUpdate, NewManuscript};
     use crate::models::{DraftInput, TemplateKind, TemplateProfile};
+    use egui_kittest::kittest::Queryable;
 
     fn source(key: SourceKey, title: &str, number: &str, aliases: &[(&str, &str)]) -> Source {
         Source {
@@ -1429,5 +1446,258 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(no_number.text(), "《关于报请审定的请示》");
+    }
+
+    struct PickerHarness {
+        ctx: egui::Context,
+        doc: crate::draft_page::DraftSession,
+        config: crate::models::AppConfig,
+        store: ManuscriptStore,
+        sender: std::sync::mpsc::Sender<crate::app::WorkerResult>,
+        _rx: std::sync::mpsc::Receiver<crate::app::WorkerResult>,
+        status: String,
+        version_switch: Option<crate::app::VersionSwitchPrompt>,
+        revert_confirm: Option<(i64, i64)>,
+        metrics: crate::metrics::Metrics,
+        actions: Vec<crate::app::DraftAction>,
+        export_links: crate::draft_page::ExportLinks,
+    }
+
+    impl PickerHarness {
+        fn new(markdown: &str) -> Self {
+            let config = crate::models::AppConfig::default();
+            let doc =
+                crate::draft_page::DraftSession::with_markdown(1, &config, markdown.to_string());
+            let store = ManuscriptStore::open(std::path::Path::new(":memory:")).unwrap();
+            let (sender, _rx) = std::sync::mpsc::channel();
+            Self {
+                ctx: egui::Context::default(),
+                doc,
+                config,
+                store,
+                sender,
+                _rx,
+                status: String::new(),
+                version_switch: None,
+                revert_confirm: None,
+                metrics: crate::metrics::Metrics::default(),
+                actions: Vec::new(),
+                export_links: crate::draft_page::ExportLinks::default(),
+            }
+        }
+
+        fn page(&mut self) -> DraftPage<'_> {
+            DraftPage {
+                doc: &mut self.doc,
+                config: &mut self.config,
+                store: Some(&mut self.store),
+                sender: &self.sender,
+                status: &mut self.status,
+                version_switch: &mut self.version_switch,
+                revert_confirm: &mut self.revert_confirm,
+                metrics: &mut self.metrics,
+                actions: &mut self.actions,
+                export_links: &mut self.export_links,
+            }
+        }
+
+        /// 打开引用面板并把弹窗切到「本篇引用」，返回冻结的弹窗状态。
+        fn open_current_picker(&mut self) -> ReferencePicker {
+            let ctx = self.ctx.clone();
+            {
+                let mut page = self.page();
+                page.open_reference_picker(&ctx);
+            }
+            let mut picker = self.doc.reference_picker.take().expect("弹窗已打开");
+            picker.view = View::Current;
+            picker
+        }
+    }
+
+    const NONSTANDARD_MARKDOWN: &str = "根据《建设实施方案》(项办函[2026]56号) 执行。";
+
+    fn assert_insert_and_rewrite_rejected(h: &mut PickerHarness) {
+        let ctx = h.ctx.clone();
+        let mut picker = h.open_current_picker();
+        let body_before = h.doc.generated_markdown.clone();
+        let baseline_before = picker.baseline.clone();
+
+        let insert_err = h
+            .page()
+            .insert_reference(&ctx, &picker, "插入内容")
+            .expect_err("只读或 AI 工作区视图必须拒绝插入引用");
+        assert!(
+            insert_err.to_string().contains("不能修改正文"),
+            "错误原因要说明不能修改正文：{insert_err:#}"
+        );
+
+        let start = body_before.find("项办函[2026]56号").unwrap();
+        let end = start + "项办函[2026]56号".len();
+        let rewrite_err = h
+            .page()
+            .rewrite_references(&ctx, &mut picker, vec![(start..end, "新文号".into())])
+            .expect_err("只读或 AI 工作区视图必须拒绝改写引用");
+        assert!(
+            rewrite_err.to_string().contains("不能修改正文"),
+            "错误原因要说明不能修改正文：{rewrite_err:#}"
+        );
+
+        assert_eq!(h.doc.generated_markdown, body_before, "正文一个字都不能变");
+        assert_eq!(picker.baseline, baseline_before, "冻结基线不能被改写");
+        assert!(h.doc.pending_source_jump.is_none(), "不能产生光标跳转");
+        assert!(h.actions.is_empty(), "不能向后端推送正文修改动作");
+    }
+
+    #[test]
+    fn published_and_archived_reference_body_writes_rejected_everywhere() {
+        use crate::test_support::harness_ui_state;
+
+        for status in [ManuscriptStatus::Published, ManuscriptStatus::Archived] {
+            let mut h = PickerHarness::new(NONSTANDARD_MARKDOWN);
+            h.doc.manuscript_id = Some(9);
+            h.doc.record_status = status;
+            assert!(h.doc.read_only() && !h.doc.can_edit_body());
+            assert_insert_and_rewrite_rejected(&mut h);
+
+            // 主按钮路径同样被拒：Browse / Manual 走 commit_reference。
+            {
+                let ctx = h.ctx.clone();
+                let mut browse = h.open_current_picker();
+                browse.view = View::Browse;
+                browse.chosen = Some(0);
+                browse.index.sources.push(source(
+                    SourceKey::Registry(1),
+                    "建设实施方案",
+                    "项办函〔2026〕56号",
+                    &[],
+                ));
+                let can_edit = h.doc.can_edit_body();
+                let err = h
+                    .page()
+                    .commit_reference(&ctx, &mut browse, can_edit)
+                    .expect_err("只读稿 Browse 主按钮不能插入");
+                assert!(err.to_string().contains("不能插入引用"));
+
+                browse.view = View::Manual;
+                browse.title = "建设实施方案".into();
+                browse.number = "项办函〔2026〕56号".into();
+                let before_count = h.store.list_registry().unwrap().len();
+                let can_edit = h.doc.can_edit_body();
+                let err = h
+                    .page()
+                    .commit_reference(&ctx, &mut browse, can_edit)
+                    .expect_err("只读稿 Manual 主按钮不能插入");
+                assert!(err.to_string().contains("不能插入引用"));
+                assert_eq!(
+                    h.store.list_registry().unwrap().len(),
+                    before_count,
+                    "手动插入被拒时也不能顺手污染登记簿"
+                );
+                assert_eq!(h.doc.generated_markdown, NONSTANDARD_MARKDOWN);
+            }
+
+            // 界面层：「本篇引用」不给出改写正文链接；「更正登记」仍可用且能保存。
+            let picker = h.open_current_picker();
+            h.doc.reference_picker = Some(picker);
+            let mut harness = harness_ui_state(
+                |ui, h: &mut PickerHarness| {
+                    h.page().reference_picker_modal(ui.ctx());
+                },
+                h,
+            );
+            harness.run();
+            assert!(
+                harness.query_by_label("改为规范写法").is_none(),
+                "只读稿「本篇引用」不能出现「改为规范写法」入口"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_reference_registry_maintenance_still_works() {
+        use crate::test_support::harness_ui_state;
+
+        let mut h = PickerHarness::new(NONSTANDARD_MARKDOWN);
+        h.doc.manuscript_id = Some(9);
+        h.doc.record_status = ManuscriptStatus::Published;
+        let reg = h
+            .store
+            .register_document("建设实施方案", "项办函〔2026〕56号", false)
+            .unwrap();
+
+        let mut picker = h.open_current_picker();
+        picker.view = View::EditRegistry(reg.id);
+        picker.fill_form("更正后的方案名称", "项办函〔2026〕56号", false);
+        picker.registry_status = "active".into();
+        h.doc.reference_picker = Some(picker);
+
+        let mut harness = harness_ui_state(
+            |ui, h: &mut PickerHarness| {
+                h.page().reference_picker_modal(ui.ctx());
+            },
+            h,
+        );
+        harness.run();
+        harness.get_by_label("保存登记").click();
+        harness.run();
+
+        let updated = harness
+            .state()
+            .store
+            .get_registered(reg.id)
+            .unwrap()
+            .expect("登记仍存在");
+        assert_eq!(
+            updated.title, "更正后的方案名称",
+            "只读稿仍可更正公文登记簿"
+        );
+        assert_eq!(
+            harness.state().doc.generated_markdown,
+            NONSTANDARD_MARKDOWN,
+            "更正登记不能顺带改正文"
+        );
+    }
+
+    #[cfg(feature = "ai-workbench")]
+    #[test]
+    fn ai_workspace_view_blocks_reference_body_writes_but_allows_after_return() {
+        use crate::test_support::harness_ui_state;
+
+        let mut h = PickerHarness::new(NONSTANDARD_MARKDOWN);
+        h.doc.manuscript_id = Some(9);
+        h.doc.record_status = ManuscriptStatus::Draft;
+        h.doc.ai_panel.workspace_view = Some(1);
+        assert!(!h.doc.read_only(), "AI 工作区视图不等于整稿只读");
+        assert!(!h.doc.can_edit_body(), "但 AI 工作区视图不能写正文");
+        assert_insert_and_rewrite_rejected(&mut h);
+
+        // 界面层：AI 工作区视图下「本篇引用」不给出改写正文入口。
+        let picker = h.open_current_picker();
+        h.doc.reference_picker = Some(picker);
+        let mut harness = harness_ui_state(
+            |ui, h: &mut PickerHarness| {
+                h.page().reference_picker_modal(ui.ctx());
+            },
+            h,
+        );
+        harness.run();
+        assert!(
+            harness.query_by_label("改为规范写法").is_none(),
+            "AI 工作区视图下「改为规范写法」入口隐藏"
+        );
+        assert_eq!(harness.state().doc.generated_markdown, NONSTANDARD_MARKDOWN);
+
+        // 切回正文视图后恢复可编辑，同一篇稿的引用改写入口重新出现。
+        {
+            let h = harness.state_mut();
+            h.doc.ai_panel.workspace_view = None;
+            let picker = h.open_current_picker();
+            h.doc.reference_picker = Some(picker);
+        }
+        harness.run();
+        assert!(
+            harness.query_by_label("改为规范写法").is_some(),
+            "回到正文视图后「改为规范写法」入口恢复"
+        );
     }
 }

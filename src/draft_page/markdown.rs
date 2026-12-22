@@ -255,46 +255,196 @@ pub(crate) fn toggle_bold(text: &str, range: &Range<usize>) -> (String, Range<us
     (out, range.start + 2..range.end + 2)
 }
 
-/// 给选区切换楷体强调（`*文字*` / `_文字_`）。与加粗一样，选中文字连标记一起选
-/// 或只选中间都能取消；不会把 `**` / `__` 加粗标记误认成单个强调标记。
-/// 空选区插入一对 `*`，光标落在中间。
+/// 给选区切换楷体强调（`*文字*` / `_文字_`）。
+///
+/// 解包前先按导出器同一份行内配对（`inline_char_spans`）确认选区或左右紧邻字符确实是
+/// 一对纯楷体强调定界符：绝不把公式 `$a*b*c$`、网址、代码、转义字面 `*` 或两段相邻强调
+/// 之间的字面星号误删。加粗文字（`**…**`）因导出「加粗优先」不另排楷体，不盲目叠包成
+/// `****`；空选区插入一对 `*`，光标落在中间；无法安全处理时原样返回（与输入相同）。
 pub(crate) fn toggle_emphasis(text: &str, range: &Range<usize>) -> (String, Range<usize>) {
-    let selected = &text[range.clone()];
-    let mut out = text.to_string();
-    for marker in *b"*_" {
-        let bytes = selected.as_bytes();
-        if bytes.len() >= 3
-            && bytes[0] == marker
-            && bytes[bytes.len() - 1] == marker
-            && !bytes.starts_with(&[marker, marker])
-            && !bytes.ends_with(&[marker, marker])
-        {
-            let inner = selected[1..selected.len() - 1].to_string();
-            if !inner.is_empty() {
-                out.replace_range(range.clone(), &inner);
-                let end = range.start + inner.len();
-                return (out, range.start..end);
-            }
-        }
-    }
-    if !range.is_empty() {
+    use std::ops::Range as ByteRange;
+
+    let covered = |spans: &[(ByteRange<usize>, char, bool, bool)], pos: usize| {
+        spans.iter().any(|(s, ..)| s.start <= pos && pos < s.end)
+    };
+
+    // 判定 [open_pos, close_pos] 是否是一对单字节楷体强调定界符（* 或 _）。
+    let is_kai_pair = |open_pos: usize, close_pos: usize| -> bool {
         let bytes = text.as_bytes();
-        for marker in *b"*_" {
-            if range.start >= 1
-                && range.end < bytes.len()
-                && bytes[range.start - 1] == marker
-                && bytes[range.end] == marker
-                && !(range.start >= 2 && bytes[range.start - 2] == marker)
-                && !(range.end + 1 < bytes.len() && bytes[range.end + 1] == marker)
-            {
-                out.replace_range(range.end..range.end + 1, "");
-                out.replace_range(range.start - 1..range.start, "");
-                return (out, range.start - 1..range.end - 1);
-            }
+        let Some(&m) = bytes.get(open_pos) else {
+            return false;
+        };
+        if m != b'*' && m != b'_' || close_pos <= open_pos + 1 || bytes.get(close_pos) != Some(&m) {
+            return false;
         }
+        if open_pos > 0 && bytes[open_pos - 1] == m || bytes.get(close_pos + 1) == Some(&m) {
+            return false;
+        }
+        let spans = export::inline_char_spans(text);
+        // 字面或未转义星号必产生 atom；被成对定界符消耗的字节不落在任何 atom.source 内。
+        if covered(&spans, open_pos) || covered(&spans, close_pos) {
+            return false;
+        }
+        let inner: Vec<_> = spans
+            .iter()
+            .filter(|(s, ..)| s.end > open_pos + 1 && s.start < close_pos)
+            .collect();
+        if inner.is_empty() {
+            return false;
+        }
+        let Some(first) = inner.first() else {
+            return false;
+        };
+        let Some(last) = inner.last() else {
+            return false;
+        };
+        if first.0.start != open_pos + 1 || last.0.end != close_pos {
+            return false;
+        }
+        inner.iter().all(|a| !a.2 && a.3)
+    };
+
+    if range.start > range.end || range.end > text.len() {
+        return (text.to_string(), range.clone());
     }
+    // 连首尾单标记一起选中：仅当这对标记本身是合法楷体对时才解包。
+    if !range.is_empty() && is_kai_pair(range.start, range.end - 1) {
+        let inner = text[range.start + 1..range.end - 1].to_string();
+        let mut out = text.to_string();
+        out.replace_range(range.clone(), &inner);
+        let end = range.start + inner.len();
+        return (out, range.start..end);
+    }
+    // 只选中间内容：仅当紧邻左右两侧的字符正是包裹它的同一对强调定界符时才解包。
+    if !range.is_empty()
+        && range.start >= 1
+        && range.end < text.len()
+        && is_kai_pair(range.start - 1, range.end)
+    {
+        let mut out = text.to_string();
+        out.replace_range(range.end..range.end + 1, "");
+        out.replace_range(range.start - 1..range.start, "");
+        return (out, range.start - 1..range.end - 1);
+    }
+
+    if range.is_empty() {
+        let mut out = text.to_string();
+        out.insert_str(range.start, "**");
+        let caret = range.start + 1;
+        return (out, caret..caret);
+    }
+
+    // 以下情况不自动包裹（返回原文，由方法层给出如实原因）：
+    // 1) 选区首尾是空白（包出 `* … *` 按规则不成强调）；
+    // 2) 选区整体已是加粗（导出加粗优先，叠星号不会排楷体，重复点击还会膨胀成 ****）；
+    // 3) 选区含 `*` 或可能成为定界符的 `_`（会与原标记交叉配对）。
+    let selected = &text[range.clone()];
+    let first_ws = selected.chars().next().is_some_and(char::is_whitespace);
+    let last_ws = selected
+        .chars()
+        .next_back()
+        .is_some_and(char::is_whitespace);
+    if first_ws
+        || last_ws
+        || selected.contains('*')
+        || has_unprotected_underscore(text, range)
+        || wrap_intersects_literal_region(text, range)
+    {
+        return (text.to_string(), range.clone());
+    }
+    let spans = export::inline_char_spans(text);
+    let inner: Vec<_> = spans
+        .iter()
+        .filter(|(s, ..)| s.end > range.start && s.start < range.end)
+        .collect();
+    if !inner.is_empty() && inner.iter().all(|a| a.2) {
+        return (text.to_string(), range.clone());
+    }
+
+    let mut out = text.to_string();
     out.replace_range(range.clone(), &format!("*{selected}*"));
     (out, range.start + 1..range.end + 1)
+}
+
+/// 包裹分支不能落到公式、行内代码、网址内部或紧挨转义反斜杠：否则会把成对 `*` 写进
+/// LaTeX / URL / 代码源码里改变字面或链接（如 `$a*b*c$` 里选中 `b` 包成 `*b*`）。
+fn wrap_intersects_literal_region(text: &str, range: &Range<usize>) -> bool {
+    // 行内数学区间相交
+    if export::inline_math_spans(text)
+        .iter()
+        .any(|m| m.start < range.end && range.start < m.end)
+    {
+        return true;
+    }
+    // 行内反引号代码区间（单行 `…` 成对）相交
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'`' || (i > 0 && bytes[i - 1] == b'\\') {
+            i += 1;
+            continue;
+        }
+        // 跳过围栏（连续 3 个反引号）
+        if i + 2 < bytes.len() && bytes[i + 1] == b'`' && bytes[i + 2] == b'`' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(rel) = text[i + 1..].find('`') {
+            let end = i + 1 + rel + 1;
+            if i < range.end && range.start < end {
+                return true;
+            }
+            i = end;
+            continue;
+        }
+        break;
+    }
+    // 紧贴选区前的奇数个反斜杠（会把我们插入的开 `*` 转义掉）
+    if range.start > 0 {
+        let before = &text[..range.start];
+        let slashes = before.chars().rev().take_while(|&c| c == '\\').count();
+        if slashes % 2 == 1 {
+            return true;
+        }
+    }
+    // 选区落在 URL/邮箱 token 内部：扩到所在非空白 token 判断
+    let mut start = range.start.min(text.len());
+    while start > 0 {
+        let ch = text[..start].chars().next_back().unwrap_or(' ');
+        if ch.is_whitespace() {
+            break;
+        }
+        start -= ch.len_utf8();
+    }
+    let mut end = range.end.min(text.len());
+    while end < text.len() {
+        let ch = text[end..].chars().next().unwrap_or(' ');
+        if ch.is_whitespace() {
+            break;
+        }
+        end += ch.len_utf8();
+    }
+    let token = &text[start..end];
+    token.contains("://") || token.starts_with("www.") || token.contains('@')
+}
+
+/// 选区内是否有不能随外层强调安全保留的 `_`（排除 ASCII 字母数字之间的 `file_name` 词内下划线）。
+fn has_unprotected_underscore(text: &str, range: &Range<usize>) -> bool {
+    let bytes = text.as_bytes();
+    for pos in range.start..range.end {
+        if bytes[pos] != b'_' {
+            continue;
+        }
+        let prev = text[..pos].chars().next_back();
+        let next = text[pos + 1..].chars().next();
+        let alnum = |c: Option<char>| c.is_some_and(|ch| ch.is_ascii_alphanumeric());
+        if !alnum(prev) || !alnum(next) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 连续空行压成一行，行尾空格去掉，文末只留一个换行。
@@ -654,6 +804,16 @@ pub(crate) fn toggle_quote_region(
 }
 
 impl DraftPage<'_> {
+    fn self_bound_selection(&self, ctx: &egui::Context, text: &str) -> Option<Range<usize>> {
+        crate::draft_page::editor::bind_editor(ctx, self.doc.key);
+        editor_selection(ctx, text)
+    }
+
+    fn self_bound_cursor(&self, ctx: &egui::Context, text: &str) -> Option<usize> {
+        crate::draft_page::editor::bind_editor(ctx, self.doc.key);
+        editor_cursor(ctx, text)
+    }
+
     /// 以一次独立可撤销步骤写回正文，并把光标/选区放到指定字节范围。
     ///
     /// 菜单、右键等程序性改写统一走这里：执行前检查 [`DraftSession::can_edit_body`]，
@@ -678,8 +838,10 @@ impl DraftPage<'_> {
         }
         let start = floor_boundary(&replacement, selection.start);
         let end = floor_boundary(&replacement, selection.end.max(start)).max(start);
-        crate::draft_page::diff_editor::replace_with_undo_range(
+        crate::draft_page::diff_editor::replace_with_undo_for_key(
             ctx,
+            self.doc.key,
+            true,
             &mut self.doc.generated_markdown,
             replacement,
             start..end,
@@ -694,8 +856,50 @@ impl DraftPage<'_> {
         true
     }
 
+    /// 后台任务完成后的正文插入写回（如「插入文档/图片」后台入库完成）：
+    /// 由调用方明确告知目标稿件此刻是否为前台活动标签，按目标 DocKey 隔离撤销器与光标，
+    /// 绝不借用前台另一篇稿件的编辑器状态。
+    pub(crate) fn write_markdown_with_undo_for_key(
+        &mut self,
+        ctx: &egui::Context,
+        active_now: bool,
+        replacement: String,
+        selection: Range<usize>,
+    ) -> bool {
+        if !self.doc.can_edit_body() {
+            *self.status = "当前稿件只读或正在查看 AI 工作区，已取消后台插入。".into();
+            return false;
+        }
+        fn floor_boundary(text: &str, byte: usize) -> usize {
+            let mut byte = byte.min(text.len());
+            while byte > 0 && !text.is_char_boundary(byte) {
+                byte -= 1;
+            }
+            byte
+        }
+        let start = floor_boundary(&replacement, selection.start);
+        let end = floor_boundary(&replacement, selection.end.max(start)).max(start);
+        crate::draft_page::diff_editor::replace_with_undo_for_key(
+            ctx,
+            self.doc.key,
+            active_now,
+            &mut self.doc.generated_markdown,
+            replacement,
+            start..end,
+        );
+        self.doc.pending_source_jump = None;
+        self.doc.pending_source_selection = None;
+        if active_now {
+            if start == end {
+                self.doc.pending_source_jump = Some(start);
+            } else {
+                self.doc.pending_source_selection = Some(start..end);
+            }
+        }
+        true
+    }
+
     /// 大批量改写（清洗、全部替换）后的限时「撤销本次」小按钮。
-    /// 正文一旦又被编辑（不再等于 after_markdown）即自动隐藏，不覆盖新修改。
     pub(crate) fn batch_edit_undo_ui(&mut self, ui: &mut egui::Ui) {
         let now = ui.ctx().input(|input| input.time);
         let valid = self
@@ -744,7 +948,7 @@ impl DraftPage<'_> {
         }
         let mut text = self.doc.generated_markdown.clone();
         // 从没点进过编辑框：在文末另起一行插模板，不去包最后那一段。
-        let range = editor_selection(ctx, &text).unwrap_or_else(|| {
+        let range = self.self_bound_selection(ctx, &text).unwrap_or_else(|| {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
             }
@@ -774,7 +978,7 @@ impl DraftPage<'_> {
     /// 光标所在行受哪种对齐标记管，用来点亮「格式」分区里对应的按钮。
     pub(crate) fn align_at_cursor(&self, ctx: &egui::Context) -> Option<export::LineAlign> {
         let text = &self.doc.generated_markdown;
-        let cursor = editor_cursor(ctx, text)?;
+        let cursor = self.self_bound_cursor(ctx, text)?;
         let ranges = line_ranges(text);
         governing_align_marker(text, &ranges, line_at_byte(&ranges, cursor)).map(|(_, align)| align)
     }
@@ -785,7 +989,7 @@ impl DraftPage<'_> {
             return;
         }
         let text = self.doc.generated_markdown.clone();
-        let Some(range) = editor_selection(ctx, &text) else {
+        let Some(range) = self.self_bound_selection(ctx, &text) else {
             *self.status = "先在审校稿里把光标放到要对齐的行上，或选中这几行。".into();
             return;
         };
@@ -837,7 +1041,7 @@ impl DraftPage<'_> {
             return;
         }
         let before = self.doc.generated_markdown.clone();
-        let pos = editor_cursor(ctx, &before).unwrap_or(before.len());
+        let pos = self.self_bound_cursor(ctx, &before).unwrap_or(before.len());
         let (updated, inserted) = splice_own_line_text(&before, pos, marker);
         let caret = (inserted.end + 1).min(updated.len());
         self.write_markdown_with_undo(ctx, updated, caret..caret);
@@ -856,7 +1060,7 @@ impl DraftPage<'_> {
             return;
         }
         let before = self.doc.generated_markdown.clone();
-        let pos = editor_cursor(ctx, &before).unwrap_or(before.len());
+        let pos = self.self_bound_cursor(ctx, &before).unwrap_or(before.len());
         let (updated, inserted) = splice_own_line_text(&before, pos, "表：");
         self.write_markdown_with_undo(ctx, updated, inserted.end..inserted.end);
         *self.status = "已插入表题：写在表格上一行，冒号后填题名，不要自己编表号。".into();
@@ -867,7 +1071,7 @@ impl DraftPage<'_> {
             return;
         }
         let before = self.doc.generated_markdown.clone();
-        let cursor = editor_cursor(ctx, &before).unwrap_or(before.len());
+        let cursor = self.self_bound_cursor(ctx, &before).unwrap_or(before.len());
         match crate::preview::suggest_research_anchor(&before, cursor) {
             Ok(suggestion) => {
                 let label = format!(" {{#{}}}", suggestion.id);
@@ -900,10 +1104,22 @@ impl DraftPage<'_> {
     /// 由调用方配合 [`Self::write_markdown_with_undo`] 指定最终光标（表格落进首格、
     /// 导入正文落到末尾），保证整次插入只占一个撤销步骤。前后按规则补空行。
     pub(crate) fn block_insertion(&self, ctx: &egui::Context, markdown: &str) -> (String, usize) {
+        crate::draft_page::editor::bind_editor(ctx, self.doc.key);
+        let anchor = self.self_bound_cursor(ctx, &self.doc.generated_markdown);
+        self.block_insertion_at(anchor, markdown)
+    }
+
+    /// 指定字节锚点的块级插入（后台任务使用发起时记录的锚点，绝不读前台另一稿的光标）。
+    pub(crate) fn block_insertion_at(
+        &self,
+        anchor: Option<usize>,
+        markdown: &str,
+    ) -> (String, usize) {
         let mut text = self.doc.generated_markdown.clone();
-        let pos = editor_cursor(ctx, &text)
-            .unwrap_or(text.len())
-            .min(text.len());
+        let mut pos = anchor.unwrap_or(text.len()).min(text.len());
+        while pos > 0 && !text.is_char_boundary(pos) {
+            pos -= 1;
+        }
         let lead = blank_line_padding(text[..pos].trim_end_matches(' '), true);
         let tail = blank_line_padding(text[pos..].trim_start_matches(' '), false);
         let insertion = format!("{lead}{markdown}{tail}");
@@ -924,7 +1140,8 @@ impl DraftPage<'_> {
             return;
         }
         let before = self.doc.generated_markdown.clone();
-        let pos = editor_cursor(ctx, &before)
+        let pos = self
+            .self_bound_cursor(ctx, &before)
             .unwrap_or(before.len())
             .min(before.len());
         let mut updated = before;
@@ -937,11 +1154,12 @@ impl DraftPage<'_> {
     /// 研究报告的文献引用：把 `keys` 插成一组 `[@a; @b]`。光标在已有的 `[@…]` 里或
     /// 紧挨在它后面时并进那一组（组里已有的键不重复加），免得插出 `[@a][@b]`。
     pub(crate) fn insert_citations(&mut self, ctx: &egui::Context, keys: &[String]) {
-        if self.doc.read_only() || keys.is_empty() {
+        if !self.doc.can_edit_body() || keys.is_empty() {
             return;
         }
         let text = &self.doc.generated_markdown;
-        let cursor = editor_cursor(ctx, text)
+        let cursor = self
+            .self_bound_cursor(ctx, text)
             .unwrap_or(text.len())
             .min(text.len());
         if let Some((range, existing)) = export::crossref::citation_at(text, cursor) {
@@ -954,11 +1172,13 @@ impl DraftPage<'_> {
                 return;
             }
             let snippet: String = added.iter().map(|key| format!("; @{key}")).collect();
-            // 插在 `]` 前面，光标落到 `]` 之后，接着往下写。
             let at = range.end - 1;
-            self.doc.generated_markdown.insert_str(at, &snippet);
-            self.doc.pending_source_jump = Some(range.end + snippet.len());
-            *self.status = format!("已把 {} 条文献并入光标处的引用。", added.len());
+            let mut updated = text.to_string();
+            updated.insert_str(at, &snippet);
+            let caret = at + snippet.len() + 1;
+            if self.write_markdown_with_undo(ctx, updated, caret..caret) {
+                *self.status = format!("已把 {} 条文献并入光标处的引用。", added.len());
+            }
             return;
         }
         let snippet = format!(
@@ -968,19 +1188,22 @@ impl DraftPage<'_> {
                 .collect::<Vec<_>>()
                 .join("; ")
         );
-        self.doc.generated_markdown.insert_str(cursor, &snippet);
-        self.doc.pending_source_jump = Some(cursor + snippet.len());
-        *self.status = if keys.len() == 1 {
-            "已插入文献引用。".into()
-        } else {
-            format!("已插入 {} 条文献引用。", keys.len())
-        };
+        let mut updated = text.to_string();
+        updated.insert_str(cursor, &snippet);
+        let caret = cursor + snippet.len();
+        if self.write_markdown_with_undo(ctx, updated, caret..caret) {
+            *self.status = if keys.len() == 1 {
+                "已插入文献引用。".into()
+            } else {
+                format!("已插入 {} 条文献引用。", keys.len())
+            };
+        }
     }
 
     /// 光标所在行的标题层级，用来点亮「格式」分区里对应的那枚按钮。
     pub(crate) fn heading_level_at_cursor(&self, ctx: &egui::Context) -> Option<u8> {
         let text = &self.doc.generated_markdown;
-        let cursor = editor_cursor(ctx, text)?;
+        let cursor = self.self_bound_cursor(ctx, text)?;
         let ranges = line_ranges(text);
         let line = &text[ranges[line_at_byte(&ranges, cursor)].clone()];
         markdown_heading_level(line)
@@ -1012,19 +1235,61 @@ impl DraftPage<'_> {
             return;
         }
         let text = self.doc.generated_markdown.clone();
-        let range = editor_selection(ctx, &text).unwrap_or(text.len()..text.len());
+        let range = self
+            .self_bound_selection(ctx, &text)
+            .unwrap_or(text.len()..text.len());
         let (updated, span) = map_lines(&text, &range, edit);
         self.write_markdown_with_undo(ctx, updated, span.end..span.end);
         *self.status = done.to_string();
     }
 
     /// 把选区覆盖的行切换为有序列表，并用列表前是否保留空行确定段内/独立模式。
+    /// 光标（无编辑框焦点时取文末）是否位于 `<!-- [附件] -->` 附件区段内。
+    pub(crate) fn cursor_in_attachment_section(&self, ctx: &egui::Context) -> bool {
+        let text = &self.doc.generated_markdown;
+        let pos = self
+            .self_bound_cursor(ctx, text)
+            .unwrap_or(text.len())
+            .min(text.len());
+        let mut in_attachment = false;
+        for line in text[..pos].lines() {
+            if let Some(section) = export::parse_section_marker(line.trim()) {
+                in_attachment = matches!(section, export::MarkdownSection::Attachment);
+            }
+        }
+        in_attachment
+    }
+
+    pub(crate) fn can_use_list_tool(&self, ctx: &egui::Context) -> bool {
+        self.doc.can_edit_body()
+            && (self.doc.draft.kind.supports_lists() || self.cursor_in_attachment_section(ctx))
+    }
+
+    pub(crate) fn apply_bullet_list(&mut self, ctx: &egui::Context) {
+        if !self.can_use_list_tool(ctx) {
+            *self.status = if self.doc.can_edit_body() {
+                "该文种正文不使用 Markdown 列表：段内枚举请写「一是……；二是……」（附件区段内可插列表）。".into()
+            } else {
+                "当前稿件只读或正在查看 AI 工作区，不能修改列表。".into()
+            };
+            return;
+        }
+        self.apply_line_edit(ctx, toggle_bullet, "已切换列表项。");
+    }
+
     pub(crate) fn apply_ordered_list(&mut self, ctx: &egui::Context, inline: bool) {
-        if !self.doc.can_edit_body() {
+        if !self.can_use_list_tool(ctx) {
+            *self.status = if self.doc.can_edit_body() {
+                "该文种正文不使用 Markdown 列表：段内枚举请写「一是……；二是……」（附件区段内可插列表）。".into()
+            } else {
+                "当前稿件只读或正在查看 AI 工作区，不能修改列表。".into()
+            };
             return;
         }
         let text = self.doc.generated_markdown.clone();
-        let range = editor_selection(ctx, &text).unwrap_or(text.len()..text.len());
+        let range = self
+            .self_bound_selection(ctx, &text)
+            .unwrap_or(text.len()..text.len());
         let ranges = line_ranges(&text);
         let first = line_at_byte(&ranges, range.start);
         let was_ordered = export::parse_ordered_item(&text[ranges[first].clone()]).is_some();
@@ -1074,7 +1339,7 @@ impl DraftPage<'_> {
             return;
         }
         let text = self.doc.generated_markdown.clone();
-        let Some(range) = editor_selection(ctx, &text) else {
+        let Some(range) = self.self_bound_selection(ctx, &text) else {
             *self.status = "先在审校稿里选中要加粗的文字。".into();
             return;
         };
@@ -1099,7 +1364,7 @@ impl DraftPage<'_> {
             return;
         }
         let before = self.doc.generated_markdown.clone();
-        let pos = editor_cursor(ctx, &before).unwrap_or(before.len());
+        let pos = self.self_bound_cursor(ctx, &before).unwrap_or(before.len());
         let (updated, inserted) = splice_own_line_text(&before, pos, line);
         self.write_markdown_with_undo(ctx, updated, inserted.end..inserted.end);
         *self.status = format!("已插入{label}。");
@@ -1119,49 +1384,58 @@ impl DraftPage<'_> {
         }
     }
 
-    /// 编辑框右键「撤销 / 重做」：直接操作 TextEdit 的撤销器并同步选区与焦点。
+    /// 功能区/右键/命令面板「撤销 / 重做」：只操作当前稿件自己的 TextEdit 撤销器。
+    ///
+    /// 1) 按 DocKey 绑定/读取撤销器（`with_doc_editor_state`），绝不跨稿弹另一篇的历史；
+    /// 2) `undoer.undo()` 返回的就是 `undos.back()`（栈顶保留项），把它的 `next_cc` 原样写回
+    ///    光标，**不再**用 `pending_source_*` 二次规范化光标（否则 `h_pos`/选区方向被改后与
+    ///    栈顶不等，下一次撤销会空转卡在同一文本）；滚动交给只滚不动光标的 `pending_source_reveal`。
     pub(crate) fn editor_undo_redo(&mut self, ctx: &egui::Context, is_undo: bool) {
         if !self.doc.can_edit_body() {
             *self.status = "只读稿件不能撤销或重做正文修改。".into();
             return;
         }
-        let before_text = self.doc.generated_markdown.clone();
-        let mut state = egui::TextEdit::load_state(ctx, editor_id()).unwrap_or_default();
-        let cursor_range = state
-            .cursor
-            .char_range()
-            .unwrap_or_else(|| egui::text::CCursorRange::one(egui::text::CCursor::new(0)));
-        let current = (cursor_range, before_text.clone());
-        // state.undoer() 按值取出撤销器，用完必须 set_undoer 放回。
-        let mut undoer = state.undoer();
-        let next = if is_undo {
-            undoer.undo(&current)
-        } else {
-            undoer.redo(&current)
-        }
-        .map(|(cc, text)| (*cc, text.clone()));
-        state.set_undoer(undoer);
+        let doc_key = self.doc.key;
+        let text_ref = &mut self.doc.generated_markdown;
+        let mut changed = false;
+        crate::draft_page::editor::with_doc_editor_state(ctx, doc_key, true, |state| {
+            let before_text = text_ref.clone();
+            let cursor_range = state
+                .cursor
+                .char_range()
+                .unwrap_or_else(|| egui::text::CCursorRange::one(egui::text::CCursor::new(0)));
+            let current = (cursor_range, before_text);
+            let mut undoer = state.undoer();
+            let next = if is_undo {
+                undoer.undo(&current)
+            } else {
+                undoer.redo(&current)
+            }
+            .map(|(cc, text)| (*cc, text.clone()));
+            state.set_undoer(undoer);
+            if let Some((next_cc, next_text)) = next {
+                *text_ref = next_text;
+                state.cursor.set_char_range(Some(next_cc));
+                changed = true;
+            }
+        });
 
-        let Some((next_cc, next_text)) = next else {
+        if !changed {
             *self.status = if is_undo {
                 "没有可撤销的修改。".into()
             } else {
                 "没有可重做的修改。".into()
             };
             return;
-        };
-        let sorted = next_cc.sorted_cursors();
-        let byte_start = byte_at_char(&next_text, sorted[0].index.0);
-        let byte_end = byte_at_char(&next_text, sorted[1].index.0);
-        self.doc.generated_markdown = next_text;
-        state.cursor.set_char_range(Some(next_cc));
-        state.store(ctx, editor_id());
-        if byte_start == byte_end {
-            self.doc.pending_source_selection = None;
-            self.doc.pending_source_jump = Some(byte_start);
-        } else {
-            self.doc.pending_source_jump = None;
-            self.doc.pending_source_selection = Some(byte_start..byte_end);
+        }
+        self.doc.pending_source_jump = None;
+        self.doc.pending_source_selection = None;
+        self.doc.editor_selection.clear();
+        if matches!(
+            self.doc.preview_mode,
+            crate::draft_page::PreviewMode::Source | crate::draft_page::PreviewMode::Split
+        ) {
+            self.doc.pending_source_reveal = true;
         }
         ctx.memory_mut(|memory| memory.request_focus(editor_id()));
         *self.status = if is_undo {
@@ -1176,11 +1450,30 @@ impl DraftPage<'_> {
             return;
         }
         let text = self.doc.generated_markdown.clone();
-        let Some(range) = editor_selection(ctx, &text) else {
+        let Some(range) = self.self_bound_selection(ctx, &text) else {
             *self.status = "先在审校稿里选中要设为楷体强调的文字。".into();
             return;
         };
         let (updated, selection) = toggle_emphasis(&text, &range);
+        if updated == text {
+            if !range.is_empty() {
+                let spans = export::inline_char_spans(&text);
+                let inner: Vec<_> = spans
+                    .iter()
+                    .filter(|(s, ..)| s.end > range.start && s.start < range.end)
+                    .collect();
+                if !inner.is_empty() && inner.iter().all(|a| a.2) {
+                    *self.status =
+                        "所选文字已是加粗（排版加粗优先、不另排楷体），未改动；如需楷体请先取消加粗。"
+                            .into();
+                    return;
+                }
+            }
+            *self.status =
+                "选区含空白边缘、星号、公式/代码/网址内部或相邻标记，未安全改动；请调整选区。"
+                    .into();
+            return;
+        }
         let removed = updated.len() < text.len();
         self.write_markdown_with_undo(ctx, updated, selection);
         *self.status = if range.is_empty() {

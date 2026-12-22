@@ -255,7 +255,9 @@ fn join_inline(pieces: &[String]) -> String {
         }
         out.push_str(piece);
     }
-    out
+    // 相邻两段斜体（如 <i>第一</i><i>第二</i> 或两行 *第一* / *第二*）直接相接会
+    // 拼出 *第一**第二*；两段同为楷体强调，合并成 *第一第二* 可见文字不变且无接缝 **。
+    clean::merge_adjacent_emphasis(&out)
 }
 
 /// 共用的结构还原：平移样式标题 → 清洗 → 按公文版式还原标题与列表 → 收拾空行 →
@@ -620,5 +622,20 @@ mod tests {
                 "{markdown}"
             );
         }
+    }
+    #[test]
+    fn join_inline_heals_adjacent_emphasis_seams() {
+        let joined = join_inline(&["*第一*".to_string(), "*第二*".to_string()]);
+        assert_eq!(joined, "*第一第二*");
+        assert_eq!(crate::export::plain_text(&joined), "第一第二");
+        assert!(
+            crate::export::inline_segments(&joined)
+                .iter()
+                .all(|segment| segment.kai && !segment.text.contains('*')),
+            "合并后整体仍是楷体强调且无残留星号"
+        );
+        let bold = join_inline(&["**重点一**".to_string(), "**重点二**".to_string()]);
+        assert_eq!(bold, "**重点一重点二**");
+        assert_eq!(crate::export::plain_text(&bold), "重点一重点二");
     }
 }

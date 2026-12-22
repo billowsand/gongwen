@@ -129,14 +129,15 @@ impl TemplateKind {
         !self.is_research()
     }
 
-    /// 是否允许在正文中插入 Markdown 列表（`- ` / `1. `）。
+    /// 是否允许在**正文区段**中通过工具插入 Markdown 列表（`- ` / `1. `）。
     ///
-    /// 白头件、红头呈批件与会议纪要按行文规范不使用列表，段内枚举写「一是、二是……」；
-    /// 与技能包自检脚本 `check_gongwen_md.py` 的判据一致。
+    /// 白头件、红头呈批件与会议纪要段内枚举写「一是、二是……」，会议议程三节骨架只用
+    /// `1. ` 议程项，均不开放正文列表工具；各文种的 `<!-- [附件] -->` 附件区段不受此限，
+    /// 由功能区按光标所在区段另行放行（与 `check_gongwen_md.py` 的 not in_attachment 一致）。
     pub(crate) fn supports_lists(self) -> bool {
         !matches!(
             self,
-            Self::WhitePaper | Self::RedHeadApproval | Self::MeetingMinutes
+            Self::WhitePaper | Self::RedHeadApproval | Self::MeetingMinutes | Self::MeetingAgenda
         )
     }
 

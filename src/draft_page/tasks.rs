@@ -148,16 +148,27 @@ fn render_export_to(
             .unwrap_or_default();
         let is_receipt =
             selection.receipt && (name.contains("_签收记录单.") || name.starts_with("传发任务单-"));
-        if is_workbook {
+        let target_path = if is_workbook {
             let stem = logical_target
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("公文");
-            let xlsx = dir.join(format!("{stem}{}", export::vocabulary::FILE_SUFFIX));
-            to_write.insert(xlsx, extra_bytes);
-        } else if is_receipt && let Some(file_name) = path.file_name() {
-            to_write.insert(dir.join(file_name), extra_bytes);
-        }
+            dir.join(format!("{stem}{}", export::vocabulary::FILE_SUFFIX))
+        } else if is_receipt {
+            let Some(file_name) = path.file_name() else {
+                continue;
+            };
+            dir.join(file_name)
+        } else {
+            continue;
+        };
+        // 主成品与附加项共用同一批 persist：绝不能用 HashMap 同键覆盖主成品或另一附加项。
+        anyhow::ensure!(
+            target_path != logical_target && !to_write.contains_key(&target_path),
+            "导出附加项文件名与主成品或其它输出重名（{}）：请更换主成品文件名或关闭对应附加项",
+            target_path.display()
+        );
+        to_write.insert(target_path, extra_bytes);
     }
     let mut paths = guard.persist(to_write)?;
     let document = paths
@@ -782,20 +793,23 @@ impl DraftPage<'_> {
             .push(DraftAction::InsertImages { key: self.doc.key });
     }
 
-    /// 后台文档转换完成后在主线程执行：按当前光标块级插入、记一次撤销点并重新校验。
+    /// 后台文档转换完成后在主线程执行：按发起时锚点块级插入、记一次撤销点并重新校验。
+    /// `active_now = false`（用户已切到别的标签）时只写目标稿及其存档撤销器，不碰前台光标与撤销器。
     pub(crate) fn finish_background_doc_insert(
         &mut self,
         ctx: &egui::Context,
+        active_now: bool,
+        anchor: usize,
         path: &Path,
         imported: crate::doc_import::DraftImport,
     ) {
         if !self.doc.can_edit_body() {
-            *self.status = "稿件已变为只读或关闭，已取消导入插入。".into();
+            *self.status = "稿件已变为只读或正在查看 AI 工作区，已取消导入插入。".into();
             return;
         }
-        let (updated, position) = self.block_insertion(ctx, &imported.markdown);
+        let (updated, position) = self.block_insertion_at(Some(anchor), &imported.markdown);
         let caret = (position + imported.markdown.len()).min(updated.len());
-        if !self.write_markdown_with_undo(ctx, updated, caret..caret) {
+        if !self.write_markdown_with_undo_for_key(ctx, active_now, updated, caret..caret) {
             return;
         }
         self.revalidate();
@@ -815,6 +829,8 @@ impl DraftPage<'_> {
     pub(crate) fn finish_background_images_insert(
         &mut self,
         ctx: &egui::Context,
+        active_now: bool,
+        anchor: usize,
         markdowns: &[String],
     ) {
         if markdowns.is_empty() {
@@ -823,13 +839,17 @@ impl DraftPage<'_> {
             return;
         }
         if !self.doc.can_edit_body() {
-            *self.status = "稿件已变为只读，已取消图片插入。".into();
+            // 图片已入库但正文不能插入：回滚刚建立的别名并回收无引用对象，不留下孤儿资源。
+            crate::images::discard_markdown_refs(markdowns);
+            *self.status = "稿件已变为只读，已取消图片插入并清理本次已导入的图片资源。".into();
             return;
         }
         let joined = markdowns.join("\n");
-        let (updated, position) = self.block_insertion(ctx, &joined);
+        let (updated, position) = self.block_insertion_at(Some(anchor), &joined);
         let caret = (position + joined.len()).min(updated.len());
-        if !self.write_markdown_with_undo(ctx, updated, caret..caret) {
+        if !self.write_markdown_with_undo_for_key(ctx, active_now, updated, caret..caret) {
+            crate::images::discard_markdown_refs(markdowns);
+            *self.status = "图片插入未写入正文，已回滚本次导入的图片资源。".into();
             return;
         }
         self.revalidate();

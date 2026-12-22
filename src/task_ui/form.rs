@@ -26,7 +26,7 @@ pub(super) fn show(
         } else {
             "编辑任务"
         });
-        if is_dirty(d, data) {
+        if is_dirty(d, state, data) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 theme::caption(ui, "有未保存修改");
             });
@@ -71,20 +71,19 @@ pub(super) fn show(
             #[cfg(feature = "ai-workbench")]
             let result = if let Some(candidate_id) = state.candidate_create_id.as_deref() {
                 store.create_from_candidate(candidate_id, d)
+            } else if let Some(src) = state
+                .fill_source
+                .as_deref()
+                .map(str::trim)
+                .filter(|src| !src.is_empty() && !state.fill_marks.is_empty())
+            {
+                // 「从文字填写」有仍生效的填入值：新建与编辑都把材料快照、任务更新与来源历史同一事务落库。
+                let title =
+                    crate::task_assistant::extract::auto_title(src, crate::time_util::Local::now());
+                let action = if creating { "创建" } else { "编辑" };
+                store.save_with_source(d, action, &detail, &title, src, true)
             } else if creating {
-                if let Some(src) = state
-                    .fill_source
-                    .as_deref()
-                    .filter(|_| !state.fill_marks.is_empty())
-                {
-                    let title = crate::task_assistant::extract::auto_title(
-                        src,
-                        crate::time_util::Local::now(),
-                    );
-                    store.save_with_source(d, "创建", &detail, &title, src)
-                } else {
-                    store.save(d, "创建", &detail)
-                }
+                store.save(d, "创建", &detail)
             } else {
                 store.save_edit(d, &detail)
             };
@@ -115,8 +114,14 @@ pub(super) fn show(
     keep
 }
 
-/// 是否已有未保存改动：已有任务与库中版本比较，新任务看是否填了任何内容。
-fn is_dirty(d: &Task, data: &Snapshot) -> bool {
+/// 是否已有未保存改动：「从文字填写」里已粘贴未保存的原文也算；已有任务与库中版本比较，新任务看是否填了任何内容。
+pub(super) fn is_dirty(d: &Task, state: &State, data: &Snapshot) -> bool {
+    #[cfg(feature = "ai-workbench")]
+    if !state.fill_text.trim().is_empty() {
+        return true;
+    }
+    #[cfg(not(feature = "ai-workbench"))]
+    let _ = state;
     if d.revision == 0 {
         !d.name.trim().is_empty()
             || !d.next_step.trim().is_empty()

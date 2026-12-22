@@ -424,6 +424,19 @@ pub(crate) fn write_image_file(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// 丢弃一条刚写入的资源（导入中途失败回滚）。
+/// 取消正文插入时回滚刚入库的图片引用：删逻辑别名并回收不再被任何别名引用的对象。
+/// 仅供「后台已入库但正文最终未插入」的取消路径调用，不会删别的稿件仍引用的共享内容。
+pub(crate) fn discard_markdown_refs(markdowns: &[String]) {
+    for line in markdowns {
+        for src in image_refs(line) {
+            let (base, _) = split_page_anchor(&src);
+            if base.starts_with("images/") {
+                discard_stored(base);
+            }
+        }
+    }
+}
+
 fn discard_stored(logical: &str) {
     let _ = resources::remove_alias(logical);
     let _ = resources::gc_objects();

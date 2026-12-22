@@ -640,6 +640,51 @@ impl ManuscriptStore {
         Ok(())
     }
 
+    /// 在同一事务内先更新活稿快照/正文再提交一个新版本，且仅允许 `New`/`Draft` 状态稿件。
+    ///
+    /// 已发布（Published）与已归档（Archived）稿件一律拒绝；任一步失败通过外层 SAVEPOINT
+    /// 整体回滚，不会出现「活稿已被改写但版本没落上」的半截写入（版本提交内部的
+    /// `SAVEPOINT commit_version` 作为嵌套保存点在外层事务里正常工作）。
+    pub fn update_and_commit_version(
+        &mut self,
+        id: i64,
+        upd: &ManuscriptUpdate,
+        name: &str,
+        comment: &str,
+    ) -> Result<VersionRow> {
+        self.conn
+            .execute_batch("SAVEPOINT gw_update_commit_version")?;
+        let run = (|| -> Result<VersionRow> {
+            let status = self.status_of(id)?.context("稿件不存在，无法提交版本")?;
+            if !matches!(status, ManuscriptStatus::New | ManuscriptStatus::Draft) {
+                bail!("已发布或归档稿件的版本为只读；已发布稿件请先退回草稿");
+            }
+            self.update(id, upd)?;
+            self.commit_manuscript_version(
+                id,
+                name,
+                comment,
+                &upd.snapshot,
+                &upd.content_markdown,
+                &upd.notes,
+            )
+        })();
+        match run {
+            Ok(row) => {
+                if let Err(error) = self.conn.execute_batch("RELEASE gw_update_commit_version") {
+                    return Err(error.into());
+                }
+                Ok(row)
+            }
+            Err(error) => {
+                self.conn.execute_batch(
+                    "ROLLBACK TO gw_update_commit_version; RELEASE gw_update_commit_version",
+                )?;
+                Err(error)
+            }
+        }
+    }
+
     /// 状态流转。校验 `can_transition`；归档行拒绝任何改动；记录 published_at/archived_at。
     pub fn set_status(&mut self, id: i64, target: ManuscriptStatus) -> Result<()> {
         let current = self.status_of(id)?.context("稿件不存在")?;

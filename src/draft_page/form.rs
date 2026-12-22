@@ -2640,7 +2640,11 @@ fn summarize_issue_numbers(numbers: &[u32]) -> String {
 impl DraftPage<'_> {
     /// 执行文种切换：记录切换前的要素快照（供一键撤销），按用户选择保留或套用默认要素。
     pub(crate) fn apply_kind_switch(&mut self, new_kind: TemplateKind, preserve_filled: bool) {
-        if !self.doc.can_edit_body() || self.doc.draft.kind == new_kind {
+        if self.doc.read_only() {
+            *self.status = "只读稿件不能切换文种，请先退回草稿。".into();
+            return;
+        }
+        if self.doc.draft.kind == new_kind {
             return;
         }
         let old_kind = self.doc.draft.kind;
@@ -2676,19 +2680,22 @@ impl DraftPage<'_> {
             previous_research_security_years,
             switched_kind: new_kind,
             switched_profile: self.doc.draft.profile.clone(),
+            switched_manual_fields: self.doc.manual_fields.clone(),
+            switched_research_security: self.doc.draft.research.security.clone(),
+            switched_research_security_years: self.doc.draft.research.security_years.clone(),
         });
         *self.status = format!("已切换为「{}」。", new_kind.label());
     }
 
     fn kind_switch_undo_ui(&mut self, ui: &mut egui::Ui) {
-        if !self.doc.can_edit_body() {
+        if self.doc.read_only() {
             return;
         }
         let valid = self
             .doc
             .kind_switch_undo
             .as_ref()
-            .is_some_and(|undo| undo.valid_for(self.doc.draft.kind, &self.doc.draft.profile));
+            .is_some_and(|undo| undo.valid_for(self.doc));
         if !valid {
             self.doc.kind_switch_undo = None;
             return;
@@ -2707,14 +2714,16 @@ impl DraftPage<'_> {
     }
 
     pub(crate) fn undo_kind_switch(&mut self) {
-        if !self.doc.can_edit_body() {
+        if self.doc.read_only() {
+            *self.status = "只读稿件不能撤销文种切换。".into();
             return;
         }
         let Some(undo) = self.doc.kind_switch_undo.take() else {
             return;
         };
-        if !undo.valid_for(self.doc.draft.kind, &self.doc.draft.profile) {
-            *self.status = "文种切换后要素又改动过，没有自动覆盖，请手动核对。".into();
+        if !undo.valid_for(self.doc) {
+            *self.status =
+                "文种切换后要素又改动过（含密级或保密期限），没有自动覆盖，请手动核对。".into();
             return;
         }
         self.doc.draft.kind = undo.previous_kind;

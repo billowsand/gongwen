@@ -69,11 +69,14 @@ pub(crate) enum WorkerResult {
     DraftDocumentInsertFinished {
         key: crate::draft_page::DocKey,
         path: PathBuf,
+        /// 发起转换时记录的目标稿光标字节锚点（不用完成时的前台光标）。
+        anchor: usize,
         result: Result<crate::doc_import::DraftImport, String>,
     },
     /// 起草页「插入图片」后台按图注/页码入库完成：返回待插入的图片 Markdown 行。
     DraftImagesInsertFinished {
         key: crate::draft_page::DocKey,
+        anchor: usize,
         result: Result<Vec<String>, String>,
     },
     /// 探测一家提供商：连接结果与已加载模型清单。
@@ -700,12 +703,20 @@ impl GongwenApp {
                     ctx.request_repaint();
                     self.finish_document_import(&path, result);
                 }
-                WorkerResult::DraftDocumentInsertFinished { key, path, result } => {
+                WorkerResult::DraftDocumentInsertFinished {
+                    key,
+                    path,
+                    anchor,
+                    result,
+                } => {
                     if let Some(index) = self.doc_index_of_key(key) {
                         match result {
                             Ok(imported) => {
-                                self.draft_page_at(index)
-                                    .finish_background_doc_insert(ctx, &path, imported);
+                                let active_now =
+                                    self.tabs.get(self.active_tab) == Some(&TabRef::Doc(key));
+                                self.draft_page_at(index).finish_background_doc_insert(
+                                    ctx, active_now, anchor, &path, imported,
+                                );
                             }
                             Err(error) => {
                                 self.status = format!("导入文档失败：{error}");
@@ -713,12 +724,19 @@ impl GongwenApp {
                         }
                     }
                 }
-                WorkerResult::DraftImagesInsertFinished { key, result } => {
+                WorkerResult::DraftImagesInsertFinished {
+                    key,
+                    anchor,
+                    result,
+                } => {
                     if let Some(index) = self.doc_index_of_key(key) {
                         match result {
                             Ok(markdowns) => {
-                                self.draft_page_at(index)
-                                    .finish_background_images_insert(ctx, &markdowns);
+                                let active_now =
+                                    self.tabs.get(self.active_tab) == Some(&TabRef::Doc(key));
+                                self.draft_page_at(index).finish_background_images_insert(
+                                    ctx, active_now, anchor, &markdowns,
+                                );
                             }
                             Err(error) => {
                                 self.status = format!("插入图片失败：{error}");

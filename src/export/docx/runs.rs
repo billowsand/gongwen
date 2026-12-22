@@ -111,6 +111,21 @@ pub(crate) fn marked_runs(text: &str, base: impl Fn(&str) -> Run) -> Vec<Run> {
         .collect()
 }
 
+/// 输入已是剥掉行内标记的纯文本（只带花脸稿哨兵）：不再过 plain_text，
+/// 逐块套花脸稿样式后交给 base 构造 run。用于已按纯文本排好折行的标题与表格行。
+pub(crate) fn plain_marked_runs(text: &str, base: impl Fn(&str) -> Run) -> Vec<Run> {
+    let runs: Vec<Run> = redline_chunks(text)
+        .into_iter()
+        .filter(|chunk| !chunk.text.is_empty())
+        .map(|chunk| apply_redline(base(&chunk.text), chunk.kind))
+        .collect();
+    if runs.is_empty() {
+        vec![base("")]
+    } else {
+        runs
+    }
+}
+
 pub(crate) fn heiti_run(text: impl Into<String>) -> Run {
     Run::new()
         .add_text(text)
@@ -213,19 +228,29 @@ pub(crate) fn docx_name(value: &str, base_size: usize) -> (String, usize) {
     }
 }
 
-/// 公文主标题 run：小标宋，字号按排布方案给出（半磅）。
+/// 公文主标题 run（原始文本入口，剥一次行内标记）：小标宋，字号按排布方案给出（半磅）。
 pub(crate) fn title_run(text: &str, size: usize) -> Run {
+    title_plain_run(&plain_text(text), size)
+}
+
+/// 公文主标题纯文本 run：text 已剥过行内标记，原样落字（保留转义得来的字面星号）。
+pub(crate) fn title_plain_run(text: &str, size: usize) -> Run {
     Run::new()
-        .add_text(plain_text(text))
+        .add_text(text)
         .fonts(chinese_fonts("方正小标宋简体"))
         .size(size)
 }
 
-/// 表格 run。表头对齐 TeX 的 `row{1}={font=\heiti\enheiti}`：只换黑体，不加粗。
-/// `kai` 是序号表的分组行（`（一）大标题`）：整格换楷体，字号不变。
+/// 表格 run（原始文本入口，剥一次行内标记）。表头只换黑体，不加粗。
+/// kai 是序号表的分组行（「（一）大标题」）：整格换楷体，字号不变。
 pub(crate) fn table_run_sized(text: &str, header: bool, kai: bool, size: usize) -> Run {
+    table_plain_run(&plain_text(text), header, kai, size)
+}
+
+/// 表格纯文本 run：text 已剥过行内标记，不再二次 plain_text。
+pub(crate) fn table_plain_run(text: &str, header: bool, kai: bool, size: usize) -> Run {
     Run::new()
-        .add_text(plain_text(text))
+        .add_text(text)
         .fonts(chinese_fonts(table_family(header, kai)))
         .size(size)
 }
@@ -256,9 +281,9 @@ pub(crate) fn table_runs_sized(
     for chunk in redline_chunks(text) {
         for segment in inline_segments(&chunk.text) {
             let mut run = if segment.kai && !segment.bold {
-                table_run_sized(&segment.text, false, true, size)
+                table_plain_run(&segment.text, false, true, size)
             } else {
-                table_run_sized(&segment.text, false, kai, size)
+                table_plain_run(&segment.text, false, kai, size)
             };
             if segment.bold {
                 run = apply_bold(run, bold);
@@ -267,7 +292,7 @@ pub(crate) fn table_runs_sized(
         }
     }
     if runs.is_empty() {
-        return vec![table_run_sized("", false, kai, size)];
+        return vec![table_plain_run("", false, kai, size)];
     }
     runs
 }

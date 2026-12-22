@@ -98,6 +98,11 @@ pub enum Run {
     I {
         c: Vec<Run>,
     },
+    /// 楷体容器里的行内强调：排黑体、不加粗不斜体（终端下仍是终端黑体/等宽字面）。
+    #[serde(rename = "hk")]
+    HK {
+        c: Vec<Run>,
+    },
     Code {
         v: String,
     },
@@ -397,10 +402,14 @@ fn cover_of(meta: &front_matter::Metadata, title: Option<&str>) -> Cover {
             format!("{}年{}月", date.year(), date.month())
         });
     let title = match title {
-        Some(title) => crate::cover::title_lines(title, meta.title_lines.as_deref())
-            .iter()
-            .map(|line| heading_runs(line))
-            .collect(),
+        Some(title) => {
+            // 封面题名也是标题：先拍平强调标记再分行，避免星号参与断行宽度计算。
+            let clean = crate::common::inline::flatten(&crate::common::inline::parse(title));
+            crate::cover::title_lines(&clean, meta.title_lines.as_deref())
+                .iter()
+                .map(|line| heading_runs(line))
+                .collect()
+        }
         None => vec![vec![Run::S {
             v: "文档标题".into(),
         }]],
@@ -996,26 +1005,33 @@ impl Builder {
                                 .get(column)
                                 .map_or(ColumnAlignment::Left, |c| c.alignment)
                         };
+                        let header = row < header_rows;
+                        let group =
+                            is_group_cell(spans, header_rows, columns.len(), numbered, row, column);
+                        let build = |text: &str| {
+                            let inlines = crate::common::inline::parse(text);
+                            if header {
+                                // 表头去行内强调标记，统一排表头黑体（外层模板字体生效）。
+                                plain_inline_runs(&inlines)
+                            } else if group {
+                                cell_runs_mode(&inlines, true)
+                            } else {
+                                cell_runs(&inlines)
+                            }
+                        };
                         let lines = has_cell_break(text).then(|| {
                             cell_lines(text)
                                 .into_iter()
-                                .map(|line| cell_runs(&crate::common::inline::parse(line)))
+                                .map(|line| build(line))
                                 .collect()
                         });
                         Some(Cell {
-                            c: cell_runs(&crate::common::inline::parse(text)),
+                            c: build(text),
                             lines,
                             align: align.latex(),
                             colspan: span.map_or(1, |s| s.column_span),
                             rowspan: span.map_or(1, |s| s.row_span),
-                            kai: is_group_cell(
-                                spans,
-                                header_rows,
-                                columns.len(),
-                                numbered,
-                                row,
-                                column,
-                            ),
+                            kai: group,
                         })
                     })
                     .collect()
@@ -1023,7 +1039,7 @@ impl Builder {
             .collect();
         let number = caption.is_some().then(|| self.step_table());
         self.push(Item::Table(Table {
-            caption: caption.map(heading_runs),
+            caption: caption.map(caption_runs),
             number,
             label,
             cols,
@@ -1039,16 +1055,17 @@ impl Builder {
                 if items.is_empty() {
                     return;
                 }
-                let items = quote_lines(items, runs);
+                let items = quote_lines(items, container_runs);
                 self.push(Item::Quote { items });
             }
             QuoteKind::Box { name, title } => {
                 let number = self.step_box(name);
-                let items = quote_lines(items, cell_runs);
+                let items = quote_lines(items, box_item_runs);
                 self.push(Item::Box {
                     name: name.clone(),
                     number,
-                    title: cell_runs(title),
+                    // 文框标题本身黑体：强调标记拍平，不另换楷体。
+                    title: plain_inline_runs(title),
                     items,
                     label,
                 });
@@ -1210,6 +1227,15 @@ fn sole_image(inlines: &[Inline]) -> Option<(&str, &str, Option<&str>)> {
 
 /// 正文行内片段。
 fn runs(inlines: &[Inline]) -> Vec<Run> {
+    runs_mode(inlines, false)
+}
+
+/// 引文（楷体容器）的行内片段：强调片段用 HK（黑体不加粗），其余同正文。
+fn container_runs(inlines: &[Inline]) -> Vec<Run> {
+    runs_mode(inlines, true)
+}
+
+fn runs_mode(inlines: &[Inline], kai_container: bool) -> Vec<Run> {
     let mut out = Vec::with_capacity(inlines.len());
     for ip in inlines {
         if let Inline::Text(text) = ip {
@@ -1235,8 +1261,20 @@ fn runs(inlines: &[Inline]) -> Vec<Run> {
         }
         out.push(match ip {
             Inline::Text(t) => Run::S { v: t.clone() },
-            Inline::Bold(children) => Run::B { c: runs(children) },
-            Inline::Italic(children) => Run::I { c: runs(children) },
+            Inline::Bold(children) => Run::B {
+                c: runs_mode(children, kai_container),
+            },
+            Inline::Italic(children) => {
+                if kai_container {
+                    Run::HK {
+                        c: runs_mode(children, true),
+                    }
+                } else {
+                    Run::I {
+                        c: runs_mode(children, false),
+                    }
+                }
+            }
             Inline::Code(t) => Run::Code { v: t.clone() },
             Inline::Link { text, url } => Run::Link {
                 v: text.clone(),
@@ -1271,8 +1309,17 @@ fn runs(inlines: &[Inline]) -> Vec<Run> {
     out
 }
 
-/// 表格单元格、文框：脚注降为全角括注，行内图片降为替代文字、链接只留文字。
+/// 表格单元格：脚注降为全角括注，行内图片降为替代文字、链接只留文字。
 fn cell_runs(inlines: &[Inline]) -> Vec<Run> {
+    cell_runs_mode(inlines, false)
+}
+
+/// 楷体容器内文（文框正文）的单元格级片段：强调排 HK（黑体不加粗）。
+fn box_item_runs(inlines: &[Inline]) -> Vec<Run> {
+    cell_runs_mode(inlines, true)
+}
+
+fn cell_runs_mode(inlines: &[Inline], kai_container: bool) -> Vec<Run> {
     inlines
         .iter()
         .map(|ip| match ip {
@@ -1280,19 +1327,75 @@ fn cell_runs(inlines: &[Inline]) -> Vec<Run> {
                 v: format!("（{t}）"),
             },
             Inline::Bold(children) => Run::B {
-                c: cell_runs(children),
+                c: cell_runs_mode(children, kai_container),
             },
-            Inline::Italic(children) => Run::I {
-                c: cell_runs(children),
-            },
+            Inline::Italic(children) => {
+                if kai_container {
+                    Run::HK {
+                        c: cell_runs_mode(children, true),
+                    }
+                } else {
+                    Run::I {
+                        c: cell_runs_mode(children, false),
+                    }
+                }
+            }
             Inline::Image { alt, .. } => Run::S { v: alt.clone() },
-            other => runs(std::slice::from_ref(other)).remove(0),
+            other => runs_mode(std::slice::from_ref(other), kai_container).remove(0),
         })
         .collect()
 }
 
-/// 标题、题注、封面题名：只认行内公式，其余照字面印（与 `heading_latex` 同口径）。
+fn push_plain_s(out: &mut Vec<Run>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(Run::S { v }) = out.last_mut() {
+        v.push_str(text);
+    } else {
+        out.push(Run::S {
+            v: text.to_string(),
+        });
+    }
+}
+
+/// 拍平强调 / 加粗 / 代码 / 链接标记为普通文字片段（不套局部字体），行内公式保留 Math。
+fn plain_inline_runs(inlines: &[Inline]) -> Vec<Run> {
+    let mut out = Vec::new();
+    for ip in inlines {
+        match ip {
+            Inline::Bold(children) | Inline::Italic(children) => {
+                for child in plain_inline_runs(children) {
+                    match child {
+                        Run::S { v } => push_plain_s(&mut out, &v),
+                        other => out.push(other),
+                    }
+                }
+            }
+            Inline::Math(source) => out.push(Run::Math {
+                v: source.clone(),
+                d: false,
+            }),
+            Inline::DisplayMath(source) => out.push(Run::Math {
+                v: source.clone(),
+                d: true,
+            }),
+            other => push_plain_s(
+                &mut out,
+                &crate::common::inline::flatten(std::slice::from_ref(other)),
+            ),
+        }
+    }
+    out
+}
+
+/// 标题、封面题名：行内强调与加粗定界符剥掉、按标题本身字体排；行内公式保留数学片段。
 fn heading_runs(text: &str) -> Vec<Run> {
+    plain_inline_runs(&crate::common::inline::parse(text))
+}
+
+/// 研究图表题注：沿用原有「只认行内公式，其余照字面」口径（与本项标题修订分开）。
+fn caption_runs(text: &str) -> Vec<Run> {
     let inlines = crate::common::inline::parse(text);
     if !inlines.iter().any(|ip| matches!(ip, Inline::Math(_))) {
         return vec![Run::S {
@@ -1339,5 +1442,138 @@ mod tests {
         let cell = table.rows[1][1].as_ref().unwrap();
         assert_eq!(cell.lines.as_ref().map(Vec::len), Some(2));
         assert!(table.rows[1][0].as_ref().unwrap().lines.is_none());
+    }
+}
+
+#[cfg(test)]
+mod research_run_consistency_tests {
+    use super::*;
+    use crate::common::ast::{QuoteItem, TableSpan};
+
+    fn has_i(runs: &[Run]) -> bool {
+        runs.iter().any(|r| match r {
+            Run::I { .. } => true,
+            Run::B { c } | Run::HK { c } => has_i(c),
+            _ => false,
+        })
+    }
+
+    fn has_b(runs: &[Run]) -> bool {
+        runs.iter().any(|r| match r {
+            Run::B { .. } => true,
+            Run::I { c } | Run::HK { c } => has_b(c),
+            _ => false,
+        })
+    }
+
+    fn has_hk(runs: &[Run]) -> bool {
+        runs.iter().any(|r| match r {
+            Run::HK { .. } => true,
+            Run::B { c } | Run::I { c } => has_hk(c),
+            _ => false,
+        })
+    }
+
+    fn s_text(runs: &[Run]) -> String {
+        runs.iter()
+            .filter_map(|r| match r {
+                Run::S { v } => Some(v.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn headings_cover_and_header_and_kai_containers_map_runs_by_rule() {
+        let h = heading_runs("基本*概念*与**加粗** $x$");
+        assert!(
+            !has_i(&h) && !has_b(&h),
+            "标题强调/加粗拍平为标题普通文字：{h:?}"
+        );
+        assert_eq!(s_text(&h), "基本概念与加粗 ");
+        assert!(
+            h.iter()
+                .any(|r| matches!(r, Run::Math { v, .. } if v == "x")),
+            "公式保留 Math run"
+        );
+
+        let header = plain_inline_runs(&crate::common::inline::parse("_要点_与*其它*"));
+        assert!(header.iter().all(|r| matches!(r, Run::S { .. })));
+        assert_eq!(s_text(&header), "要点与其它");
+
+        let inlines = crate::common::inline::parse("底*强调*与**加粗**");
+        let normal = cell_runs(&inlines);
+        assert!(has_i(&normal) && !has_hk(&normal));
+        let container = cell_runs_mode(&inlines, true);
+        assert!(
+            !has_i(&container),
+            "楷体容器内不再出现 i run：{container:?}"
+        );
+        assert!(has_hk(&container) && has_b(&container), "{container:?}");
+        let cite = container_runs(&inlines);
+        assert!(has_hk(&cite) && !has_i(&cite));
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = Builder::new(dir.path());
+        let spans = [TableSpan {
+            row: 1,
+            column: 0,
+            row_span: 1,
+            column_span: 2,
+        }];
+        let rows = vec![
+            vec!["_表头_".to_string(), "数值".to_string()],
+            vec!["组内*强调*".to_string(), String::new()],
+        ];
+        b.table(&rows, &spans, 1, true, None);
+        let items = b.finish().0;
+        let Item::Table(t) = &items[0] else {
+            panic!("table item")
+        };
+        let header_cell = t.rows[0][0].as_ref().unwrap();
+        assert!(
+            !has_i(&header_cell.c) && !has_hk(&header_cell.c) && s_text(&header_cell.c) == "表头"
+        );
+        let group_cell = t.rows[1][0].as_ref().unwrap();
+        assert!(group_cell.kai);
+        assert!(
+            has_hk(&group_cell.c) && !has_i(&group_cell.c),
+            "分组行强调用 HK：{:?}",
+            group_cell.c
+        );
+
+        let mut b2 = Builder::new(dir.path());
+        b2.quote(
+            &QuoteKind::Citation,
+            &[QuoteItem::Paragraph(crate::common::inline::parse("引*强*"))],
+        );
+        b2.quote(
+            &QuoteKind::Box {
+                name: "案例".into(),
+                title: crate::common::inline::parse("框*题*"),
+            },
+            &[QuoteItem::Paragraph(crate::common::inline::parse("框*文*"))],
+        );
+        let items2 = b2.finish().0;
+        let Item::Quote { items } = &items2[0] else {
+            panic!("quote")
+        };
+        let QuoteLine::Par { c } = &items[0] else {
+            panic!("par")
+        };
+        assert!(has_hk(c) && !has_i(c));
+        let Item::Box {
+            title,
+            items: box_items,
+            ..
+        } = &items2[1]
+        else {
+            panic!("box")
+        };
+        assert!(title.iter().all(|r| matches!(r, Run::S { .. })) && s_text(title) == "框题");
+        let QuoteLine::Par { c: bc } = &box_items[0] else {
+            panic!("box par")
+        };
+        assert!(has_hk(bc) && !has_i(bc));
     }
 }

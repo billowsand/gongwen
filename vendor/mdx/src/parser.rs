@@ -16,6 +16,21 @@ use std::sync::OnceLock;
 use crate::common::ast::{Block, Inline, QuoteItem, QuoteKind};
 use crate::common::{heading, inline, markers, quote, quotes, table};
 
+/// 与公文助手 export::parse::parse_heading 一致的 ATX 标题起始判定：
+/// 1..=6 个 #，第 hashes 个字节存在且为 ASCII 空白（半角空格、制表符等）。
+fn heading_level(line: &str) -> Option<u8> {
+    let hashes = line.chars().take_while(|ch| *ch == '#').count();
+    if !(1..=6).contains(&hashes)
+        || !line
+            .as_bytes()
+            .get(hashes)
+            .is_some_and(u8::is_ascii_whitespace)
+    {
+        return None;
+    }
+    Some(hashes as u8)
+}
+
 /// 把整段 markdown 解析成 IR。
 pub fn parse(content: &str) -> Vec<Block> {
     let lines: Vec<String> = normalize_lines_except_code(content);
@@ -50,7 +65,7 @@ pub fn parse(content: &str) -> Vec<Block> {
             i += 1;
             continue;
         }
-        if !line.is_empty() && !line.starts_with('#') {
+        if !line.is_empty() && heading_level(line).is_none() {
             unnumbered_pending = false;
         }
 
@@ -109,15 +124,12 @@ pub fn parse(content: &str) -> Vec<Block> {
             continue;
         }
 
-        // 2) 标题 `#` ~ `######`（尾部 `{#id}` 剥离为交叉引用锚点）
-        if line.starts_with('#') {
+        // 2) 标题 `#` ~ `######`（尾部 `{#id}` 剥离为交叉引用锚点）；
+        // 起始判定与公文助手 parse_heading 完全一致：1..=6 个 # 且后一个字符是 ASCII 空白，
+        // 否则按普通正文解析（##标题、全角空格、裸 ##、七个 # 都不当标题占章号）。
+        if let Some(level) = heading_level(line) {
             list_indents.clear();
-            let mut level: u8 = 0;
-            let mut rest = line;
-            while rest.starts_with('#') && level < 6 {
-                level += 1;
-                rest = &rest[1..];
-            }
+            let rest = &line[level as usize..];
             let body = heading::clean(rest.trim());
             let (body, label) = strip_label_attr(&body);
             if std::mem::take(&mut unnumbered_pending) {
@@ -1344,5 +1356,39 @@ mod tests {
             _ => None,
         });
         assert_eq!(caption, Some("产品清单"));
+    }
+}
+
+#[cfg(test)]
+mod atx_start_rule_tests {
+    use super::*;
+
+    #[test]
+    fn non_atx_hash_lines_stay_paragraphs_without_losing_hashes() {
+        let blocks = parse("##标题\n\n##\u{3000}全角\n\n##\n\n####### 七级\n\n###### 六级\n");
+        let headings: Vec<(&u8, &str)> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Heading { level, text } => Some((level, text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(headings, vec![(&6, "六级")]);
+        let paras: Vec<String> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Paragraph(inlines) => Some(inline::flatten(inlines)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            paras,
+            vec![
+                "##标题".to_string(),
+                "##\u{3000}全角".to_string(),
+                "##".to_string(),
+                "####### 七级".to_string(),
+            ]
+        );
     }
 }

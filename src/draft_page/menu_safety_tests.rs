@@ -299,8 +299,11 @@ fn background_import_insert_is_undoable_and_guarded() {
     let mut h = Harness::new(doc, config);
     let ctx = h.ctx.clone();
 
+    let anchor0 = h.doc.generated_markdown.len();
     h.page().finish_background_images_insert(
         &ctx,
+        true,
+        anchor0,
         &["![](images/a)".to_string(), "![](images/b)".to_string()],
     );
     assert!(
@@ -314,7 +317,7 @@ fn background_import_insert_is_undoable_and_guarded() {
     h.doc.record_status = ManuscriptStatus::Published;
     let readonly_before = h.doc.generated_markdown.clone();
     h.page()
-        .finish_background_images_insert(&ctx, &["![](images/c)".to_string()]);
+        .finish_background_images_insert(&ctx, true, 0, &["![](images/c)".to_string()]);
     assert_eq!(h.doc.generated_markdown, readonly_before);
 
     // 普通草稿后台文档转换插入
@@ -325,13 +328,266 @@ fn background_import_insert_is_undoable_and_guarded() {
     std::fs::write(&txt, "第一段导入文字。\n第二段导入文字。\n").unwrap();
     let imported = crate::doc_import::to_draft_markdown(&txt, false).unwrap();
     let ctx2 = h2.ctx.clone();
+    let anchor2 = h2.doc.generated_markdown.len();
     h2.page()
-        .finish_background_doc_insert(&ctx2, &txt, imported);
+        .finish_background_doc_insert(&ctx2, true, anchor2, &txt, imported);
     assert!(h2.doc.generated_markdown.contains("已有。"), "原有正文保留");
     assert!(
         h2.doc.generated_markdown.contains("第一段导入文字"),
         "导入正文已插入"
     );
+}
+
+#[test]
+fn cross_document_menu_undo_never_pulls_other_doc_text() {
+    let config = AppConfig::default();
+    let ctx = egui::Context::default();
+    ctx.memory_mut(|m| m.request_focus(editor_id()));
+    let mut doc_a = DraftSession::with_markdown(1, &config, "A稿原始正文".to_string());
+    let mut doc_b = DraftSession::with_markdown(2, &config, "B稿独立正文".to_string());
+    // 与 markdown_editor 一致：每个稿件绘制前先 bind_editor 绑定自己的 TextEditState
+    let draw_for = |key: u64, text: &mut String, input: egui::RawInput| {
+        crate::draft_page::editor::bind_editor(&ctx, key);
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::TextEdit::multiline(text).id(editor_id()).show(ui);
+        });
+        out.textures_delta.clear();
+        // TextEdit::show 内部会把 state 存到 editor_id()，离开帧前按 markdown_editor 流程保留在 editor_id()
+        // 由 bind_editor 在切稿时归档；这里手动同步一次 owner 存档，保证后台无 draw 时也读到最新状态。
+    };
+    let raw0 = egui::RawInput {
+        time: Some(10.0),
+        ..Default::default()
+    };
+    draw_for(doc_a.key, &mut doc_a.generated_markdown, raw0);
+    let type_a = egui::RawInput {
+        time: Some(10.1),
+        events: vec![egui::Event::Text("新增字".into())],
+        ..Default::default()
+    };
+    draw_for(doc_a.key, &mut doc_a.generated_markdown, type_a);
+    let adv = egui::RawInput {
+        time: Some(11.6),
+        ..Default::default()
+    };
+    draw_for(doc_a.key, &mut doc_a.generated_markdown, adv);
+
+    let frame_b = egui::RawInput {
+        time: Some(11.65),
+        ..Default::default()
+    };
+    draw_for(doc_b.key, &mut doc_b.generated_markdown, frame_b);
+
+    let b_before = doc_b.generated_markdown.clone();
+    let a_before = doc_a.generated_markdown.clone();
+    let mut h = Harness::new(doc_b, config);
+    h.ctx = ctx;
+    let ctx2 = h.ctx.clone();
+    h.page().editor_undo_redo(&ctx2, true);
+    assert_eq!(
+        h.doc.generated_markdown, b_before,
+        "B 稿撤销绝不能把 A 稿撤销栈里的正文拉进 B"
+    );
+    assert_eq!(doc_a.generated_markdown, a_before);
+}
+
+#[test]
+fn programmatic_write_after_undo_clears_stale_redo() {
+    let config = AppConfig::default();
+    let doc = DraftSession::with_markdown(1, &config, "".to_string());
+    let mut h = Harness::new(doc, config);
+    let ctx = h.ctx.clone();
+    let mut clock = 1.0;
+    let key_ev = |redo: bool| egui::Event::Key {
+        key: egui::Key::Z,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: if redo {
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT
+        } else {
+            egui::Modifiers::COMMAND
+        },
+    };
+
+    draw_plain_text_frame(&ctx, &mut h.doc.generated_markdown, Vec::new(), clock);
+    ctx.memory_mut(|m| m.request_focus(editor_id()));
+    clock += 0.1;
+    draw_plain_text_frame(
+        &ctx,
+        &mut h.doc.generated_markdown,
+        vec![egui::Event::Text("AAAA".into())],
+        clock,
+    );
+    clock += 1.5;
+    draw_plain_text_frame(&ctx, &mut h.doc.generated_markdown, Vec::new(), clock);
+    clock += 0.1;
+    draw_plain_text_frame(
+        &ctx,
+        &mut h.doc.generated_markdown,
+        vec![egui::Event::Text("BBBB".into())],
+        clock,
+    );
+    clock += 1.5;
+    draw_plain_text_frame(&ctx, &mut h.doc.generated_markdown, Vec::new(), clock);
+    clock += 0.1;
+    draw_plain_text_frame(
+        &ctx,
+        &mut h.doc.generated_markdown,
+        vec![key_ev(false)],
+        clock,
+    );
+    assert_eq!(h.doc.generated_markdown, "AAAA");
+
+    // 功能区式程序写回：新文本为 AAAACCCC，撤销栈不得留下旧的 BBBB redo。
+    assert!(
+        h.page()
+            .write_markdown_with_undo(&ctx, "AAAACCCC".to_string(), 8..8,)
+    );
+    clock += 0.05;
+    draw_plain_text_frame(&ctx, &mut h.doc.generated_markdown, Vec::new(), clock);
+    clock += 0.05;
+    draw_plain_text_frame(
+        &ctx,
+        &mut h.doc.generated_markdown,
+        vec![key_ev(true)],
+        clock,
+    );
+    assert_eq!(
+        h.doc.generated_markdown, "AAAACCCC",
+        "新程序写入后按重做绝不能弹出旧撤销分支的 BBBB 覆盖新命令结果"
+    );
+
+    clock += 0.05;
+    draw_plain_text_frame(
+        &ctx,
+        &mut h.doc.generated_markdown,
+        vec![key_ev(false)],
+        clock,
+    );
+    assert_eq!(
+        h.doc.generated_markdown, "AAAA",
+        "一次 Ctrl+Z 撤回整次程序写入"
+    );
+    clock += 0.05;
+    draw_plain_text_frame(
+        &ctx,
+        &mut h.doc.generated_markdown,
+        vec![key_ev(true)],
+        clock,
+    );
+    assert_eq!(h.doc.generated_markdown, "AAAACCCC", "一次重做恢复程序写入");
+}
+
+#[test]
+fn consecutive_menu_undo_after_vertical_move_does_not_stall() {
+    let config = AppConfig::default();
+    let doc = DraftSession::with_markdown(
+        1,
+        &config,
+        "第一行内容\n第二行内容\n第三行内容\n".to_string(),
+    );
+    let mut h = Harness::new(doc, config);
+    let ctx = h.ctx.clone();
+    let mut clock = 10.0;
+    draw_plain_text_frame(&ctx, &mut h.doc.generated_markdown, Vec::new(), clock);
+    ctx.memory_mut(|m| m.request_focus(editor_id()));
+    clock += 0.05;
+    draw_plain_text_frame(
+        &ctx,
+        &mut h.doc.generated_markdown,
+        vec![egui::Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        clock,
+    );
+    clock += 1.5;
+    draw_plain_text_frame(&ctx, &mut h.doc.generated_markdown, Vec::new(), clock);
+    // 连续两次插入文本并各留足够时间形成独立撤销点
+    clock += 0.05;
+    draw_plain_text_frame(
+        &ctx,
+        &mut h.doc.generated_markdown,
+        vec![egui::Event::Text("甲甲".into())],
+        clock,
+    );
+    clock += 1.5;
+    draw_plain_text_frame(&ctx, &mut h.doc.generated_markdown, Vec::new(), clock);
+    clock += 0.05;
+    draw_plain_text_frame(
+        &ctx,
+        &mut h.doc.generated_markdown,
+        vec![egui::Event::Text("乙乙".into())],
+        clock,
+    );
+    let two_steps = h.doc.generated_markdown.clone();
+    assert!(two_steps.contains("甲甲乙乙"));
+
+    h.page().editor_undo_redo(&ctx, true);
+    assert!(h.doc.pending_source_selection.is_none() && h.doc.pending_source_jump.is_none());
+    clock += 0.05;
+    draw_plain_text_frame(&ctx, &mut h.doc.generated_markdown, Vec::new(), clock);
+    let after_first = h.doc.generated_markdown.clone();
+    assert!(after_first.contains("甲甲") && !after_first.contains("乙乙"));
+
+    h.page().editor_undo_redo(&ctx, true);
+    clock += 0.05;
+    draw_plain_text_frame(&ctx, &mut h.doc.generated_markdown, Vec::new(), clock);
+    assert_eq!(
+        h.doc.generated_markdown, "第一行内容\n第二行内容\n第三行内容\n",
+        "第二次菜单撤销必须继续退回更早的文本，不能卡在同一份快照"
+    );
+}
+
+#[test]
+fn kind_switch_undo_refuses_after_research_security_change() {
+    let config = AppConfig::default();
+    let mut doc = DraftSession::with_markdown(1, &config, "# 标题\n\n正文。\n".to_string());
+    doc.draft.kind = TemplateKind::OfficialLetter;
+    doc.draft.profile = config.profile(TemplateKind::OfficialLetter);
+    doc.draft.research.security = "公开".to_string();
+    let mut h = Harness::new(doc, config);
+    h.page()
+        .apply_kind_switch(TemplateKind::ResearchReport, true);
+    assert_eq!(h.doc.draft.kind, TemplateKind::ResearchReport);
+
+    // 切换后在研究报告封面把密级改为「秘密」、期限改为「10年」（不改 profile）
+    h.doc.draft.research.security = "秘密".into();
+    h.doc.draft.research.security_years = "10年".into();
+    assert!(
+        !h.doc.kind_switch_undo.as_ref().unwrap().valid_for(&h.doc),
+        "密级改动后撤销按钮应立即失效"
+    );
+    h.page().undo_kind_switch();
+    assert_eq!(
+        h.doc.draft.research.security, "秘密",
+        "撤销绝不能覆盖新设置的密级"
+    );
+    assert_eq!(h.doc.draft.research.security_years, "10年");
+}
+
+fn draw_plain_text_frame(
+    ctx: &egui::Context,
+    text: &mut String,
+    events: Vec<egui::Event>,
+    time: f64,
+) {
+    let raw = egui::RawInput {
+        time: Some(time),
+        events,
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| {
+        egui::TextEdit::multiline(text)
+            .id(editor_id())
+            .desired_width(800.0)
+            .show(ui);
+    });
+    out.textures_delta.clear();
 }
 
 #[test]

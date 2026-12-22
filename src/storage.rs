@@ -229,6 +229,29 @@ pub(crate) fn writes_blocked() -> bool {
 thread_local! {
     static TEST_CONFIG_DIR: std::cell::RefCell<Option<std::path::PathBuf>> =
         const { std::cell::RefCell::new(None) };
+    /// 未显式设置 TEST_CONFIG_DIR 时的兜底临时目录：按测试工作线程隔离，线程退出自动清理。
+    /// 防止任何忘记设置测试目录的测试（含 UI 测试触发 persist_ribbon、后台 worker 线程）
+    /// 读写开发者真实的 config.json / manuscripts.db / api-tests.json。
+    static DEFAULT_TEST_CONFIG_DIR: std::cell::RefCell<Option<tempfile::TempDir>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn default_test_config_dir() -> Result<PathBuf> {
+    DEFAULT_TEST_CONFIG_DIR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(
+                tempfile::Builder::new()
+                    .prefix("gongwen-test-config-")
+                    .tempdir()
+                    .context("创建测试默认临时配置目录失败")?,
+            );
+        }
+        slot.as_ref()
+            .map(|dir| dir.path().to_path_buf())
+            .context("获取测试默认临时配置目录失败")
+    })
 }
 
 #[cfg(test)]
@@ -325,20 +348,26 @@ fn project_dir(base: PathBuf, cache: bool) -> PathBuf {
 
 pub fn config_dir() -> Result<PathBuf> {
     #[cfg(test)]
-    if let Some(dir) = TEST_CONFIG_DIR.with(|cell| cell.borrow().clone()) {
-        return Ok(dir);
-    }
-    #[cfg(test)]
-    if let Some(dir) = TEST_CONFIG_DIR_GLOBAL
-        .read()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone()
     {
-        return Ok(dir);
+        if let Some(dir) = TEST_CONFIG_DIR.with(|cell| cell.borrow().clone()) {
+            return Ok(dir);
+        }
+        if let Some(dir) = TEST_CONFIG_DIR_GLOBAL
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+        {
+            return Ok(dir);
+        }
+        // 测试构建默认永远不回落到真实用户配置目录（见 DEFAULT_TEST_CONFIG_DIR 注释）。
+        default_test_config_dir()
     }
-    dirs::config_dir()
-        .map(|base| project_dir(base, false))
-        .context("无法确定用户配置目录")
+    #[cfg(not(test))]
+    {
+        dirs::config_dir()
+            .map(|base| project_dir(base, false))
+            .context("无法确定用户配置目录")
+    }
 }
 
 /// 本用户的缓存目录（预览之类可以随时重建的文件）。与系统临时目录不同，
