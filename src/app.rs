@@ -1843,26 +1843,56 @@ mod tests {
     use crate::app::management_samples;
     use crate::models::{SecurityLevel, VocabularyCategory, VocabularyEntry};
 
+    /// 2026-12-22 用户确认采用「开始」推荐版：高频的标题/加粗/楷体/常用插入/查找校验/
+    /// 快捷导出提到开始（与审校、格式、输出同源，写回都走统一撤销点），不再要求「开始」
+    /// 只能放稿件级动作；破坏性「清空审校稿」收进「更多」下拉，AI 专属入口按版本开关。
     #[test]
     fn writing_toolbar_matches_compiled_edition() {
         use egui_kittest::kittest::Queryable;
 
-        // 「开始」只留稿件级动作：保存与提交版本在顶栏快速访问，校验、查找替换与
-        // AI 文字复核都在「审校」，标题聚焦在「格式」——同一件事只留一处入口。
         let mut app = management_samples::fixture();
         app.config.ribbon_tab = crate::models::RibbonTab::Home;
         let mut home =
             crate::test_support::harness_ui_state(|ui, app| app.draft_page().ribbon(ui), app);
         home.set_size(egui::vec2(2200.0, 400.0));
         home.run();
+
+        for label in [
+            "撤销",
+            "加粗",
+            "楷体",
+            "标题层级",
+            "表格",
+            "公文引用",
+            "查找替换",
+            "重新校验",
+            "导出 PDF",
+        ] {
+            assert!(
+                home.query_by_label_contains(label).is_some(),
+                "推荐版「开始」应直接提供高频入口：{label}"
+            );
+        }
         assert_eq!(
             home.query_by_label_contains("智能写作").is_some(),
             cfg!(feature = "ai-workbench"),
-            "智能写作"
+            "智能写作入口只随 AI 版出现"
         );
-        assert!(home.query_by_label_contains("重新校验").is_none());
-        assert!(home.query_by_label_contains("查找替换").is_none());
+        assert!(
+            home.query_by_label_contains("清空审校稿").is_none(),
+            "清空审校稿是破坏性动作，不应平铺在开始主栏"
+        );
 
+        // 点开「更多」应能看到版本、清空等收纳项，且菜单真实可用。
+        home.get_by_label_contains("更多").click();
+        home.run();
+        assert!(
+            home.query_by_label_contains("清空审校稿").is_some(),
+            "点「更多」后应出现收进去的「清空审校稿」"
+        );
+        assert!(home.query_by_label_contains("提交版本…").is_some());
+
+        // 「审校」卡继续保留完整审校入口（与开始的高频快捷入口同源）。
         let mut app = management_samples::fixture();
         app.config.ribbon_tab = crate::models::RibbonTab::Review;
         let mut review =
@@ -1878,8 +1908,8 @@ mod tests {
         );
     }
 
-    /// 「视图」分区退役后，显示入口搬到状态栏右端：分栏两侧都能调，Markdown 模式
-    /// 只留源码显示、不出现倍率。点开的菜单要真能改到配置（走一次存盘）。
+    /// 显示开关的新分工：状态栏「倍率」只管缩放档位；纸面/源码显示开关集中在功能区
+    /// 视图旁的「显示」菜单（点开能真改到配置并保存）。Markdown 模式状态栏不显示倍率。
     #[test]
     fn status_bar_offers_display_entries_for_the_current_mode() {
         use crate::draft_page::PreviewMode;
@@ -1895,26 +1925,43 @@ mod tests {
         }
         let _reset = Reset;
 
+        // 1. 状态栏缩放菜单只放缩放选项
         let mut app = management_samples::fixture();
         app.docs[0].generated_markdown = "# 标题\n\n正文\n".into();
         app.docs[0].preview_mode = PreviewMode::Split;
-        let mut harness = crate::test_support::harness_ui_state(|ui, app| app.status_bar(ui), app);
-        harness.set_size(egui::vec2(1200.0, 500.0));
-        harness.run();
+        let mut bar = crate::test_support::harness_ui_state(|ui, app| app.status_bar(ui), app);
+        bar.set_size(egui::vec2(1200.0, 500.0));
+        bar.run();
+        bar.get_by_label("100%").click();
+        bar.run();
+        assert!(bar.query_by_label_contains("适应宽度").is_some());
+        assert!(
+            bar.query_by_label_contains("纸面行号").is_none(),
+            "缩放菜单不再混放纸面行号开关"
+        );
 
-        // 分栏：倍率常显，点开能选档位、也能切纸面显示项。
-        harness.get_by_label("100%").click();
-        harness.run();
-        assert!(harness.query_by_label_contains("适应宽度").is_some());
-        assert!(harness.query_by_label_contains("纸面行号").is_some());
-        harness.get_by_label("导航刻度").click();
-        harness.run();
-        assert!(!harness.state().config.show_preview_navigator);
+        bar.state_mut().docs[0].preview_mode = PreviewMode::Source;
+        bar.run();
+        assert!(bar.query_by_label_contains("100%").is_none());
 
-        // Markdown 模式没有纸面，倍率入口应当消失。
-        harness.state_mut().docs[0].preview_mode = PreviewMode::Source;
-        harness.run();
-        assert!(harness.query_by_label_contains("100%").is_none());
+        // 2. 功能区右上「显示」菜单集中放显示开关，勾选后写回配置
+        let mut app = management_samples::fixture();
+        app.docs[0].preview_mode = PreviewMode::Split;
+        app.config.show_preview_navigator = true;
+        app.config.ribbon_tab = crate::models::RibbonTab::Home;
+        let mut ribbon =
+            crate::test_support::harness_ui_state(|ui, app| app.draft_page().ribbon(ui), app);
+        ribbon.set_size(egui::vec2(1600.0, 400.0));
+        ribbon.run();
+        ribbon.get_by_label_contains("显示").click();
+        ribbon.run();
+        assert!(ribbon.query_by_label_contains("公文预览纸面行号").is_some());
+        ribbon.get_by_label("公文预览导航刻度").click();
+        ribbon.run();
+        assert!(
+            !ribbon.state().config.show_preview_navigator,
+            "在「显示」菜单里取消导航刻度应立即写回 config"
+        );
     }
 
     /// 构造一个单位候选池：`(取值, 上级)`，全称按上级递归拼接。

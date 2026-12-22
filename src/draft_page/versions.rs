@@ -2,13 +2,12 @@
 //!
 //! 由 src/draft_page.rs 拆分而来：本文件是模块 `draft_page::versions`，与其它子模块共享
 //! `draft_page` 根模块的私有可见性（结构体与根模块类型/常量仍在根文件中）。
-//! 第 ④ 期起旧的右侧版本抽屉下线，版本浏览并入版本对照模式左侧的时间轴
-//! （`draft_page::timeline` + `version_diff` 的 `timeline_ui`）。
+//! 版本浏览与对照在版本对照模式左侧的时间轴（draft_page::timeline），
+//! 「开始 → 更多 → 载入某个版本到编辑器」也复用这里的切换与确认逻辑。
 
-use crate::app::{DraftAction, VersionSwitchPrompt, VersionTarget, version_hover};
+use crate::app::{DraftAction, VersionSwitchPrompt, VersionTarget};
 use crate::draft_page::{DraftPage, PreviewMode};
 use crate::manuscript;
-use eframe::egui;
 use std::ops::Range;
 
 impl DraftPage<'_> {
@@ -16,64 +15,6 @@ impl DraftPage<'_> {
     pub(crate) fn jump_to_source(&mut self, range: Range<usize>) {
         self.switch_preview_mode(PreviewMode::Source);
         self.select_find_match(Some(range));
-    }
-
-    /// 起草页的版本切换下拉：紧跟"提交版本"，让"改完提交"与"回看旧版"在同一处闭合。
-    pub(crate) fn version_switch_picker(&mut self, ui: &mut egui::Ui) {
-        let versions = self.draft_version_rows();
-        let enabled = self.doc.manuscript_id.is_some() && !versions.is_empty();
-        let current = self.current_version_target();
-        // 功能区寸土寸金：这里只显示版本号，完整名称交给悬停说明。
-        let label = match current {
-            VersionTarget::Version(number) => format!("v{number}"),
-            VersionTarget::Working => "未提交".to_string(),
-        };
-        let mut picked = None;
-        ui.add_enabled_ui(enabled, |ui| {
-            let response = egui::ComboBox::from_id_salt("draft_version_switch")
-                .selected_text(label)
-                .width(84.0)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(current == VersionTarget::Working, "当前未提交内容")
-                        .on_hover_text("稿件库中这篇稿件的当前内容（尚未固化为版本）")
-                        .clicked()
-                    {
-                        picked = Some(VersionTarget::Working);
-                    }
-                    ui.separator();
-                    // 最新版在最上：回看历史时通常是从近往远找。
-                    for row in versions.iter().rev() {
-                        let text = format!(
-                            "v{} · {}{}",
-                            row.version_number,
-                            row.name,
-                            if row.is_latest { " · 最新" } else { "" }
-                        );
-                        if ui
-                            .selectable_label(
-                                current == VersionTarget::Version(row.version_number),
-                                text,
-                            )
-                            .on_hover_text(version_hover(row))
-                            .clicked()
-                        {
-                            picked = Some(VersionTarget::Version(row.version_number));
-                        }
-                    }
-                })
-                .response;
-            if self.doc.manuscript_id.is_none() {
-                response.on_hover_text("先“保存到稿件库”，才能切换版本");
-            } else if versions.is_empty() {
-                response.on_hover_text("这篇稿件还没有提交过版本，先点“提交版本”");
-            } else {
-                response.on_hover_text("切换起草页显示的版本；有未提交修改时会先问你怎么处置");
-            }
-        });
-        if let Some(target) = picked {
-            self.request_version_switch(target);
-        }
     }
 
     /// 起草页当前稿件的版本列表；没打开稿件时为空。

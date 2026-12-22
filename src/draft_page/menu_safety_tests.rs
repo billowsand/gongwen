@@ -333,3 +333,118 @@ fn background_import_insert_is_undoable_and_guarded() {
         "导入正文已插入"
     );
 }
+
+#[test]
+fn ribbon_tab_serde_and_hints_match_current_structure() {
+    for tab in crate::models::RibbonTab::ALL {
+        let json = serde_json::to_string(&tab).unwrap();
+        let back: crate::models::RibbonTab = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, tab);
+    }
+    let legacy: crate::models::RibbonTab = serde_json::from_str("\"View\"").unwrap();
+    assert_eq!(
+        legacy,
+        crate::models::RibbonTab::Home,
+        "旧配置里的 View 别名仍应兼容"
+    );
+
+    use crate::models::RibbonTab;
+    assert!(RibbonTab::Home.hint().contains("加粗"));
+    assert!(!RibbonTab::Home.hint().contains("AI 起草与优化"));
+    assert!(!RibbonTab::Insert.hint().contains("词库词条"));
+    assert!(!RibbonTab::Format.hint().contains("引号与空行"));
+    assert!(RibbonTab::Format.hint().contains("表格工具"));
+    assert!(RibbonTab::Review.hint().contains("文字复核"));
+}
+
+#[test]
+fn blank_of_kind_sets_kind_without_touching_last_template() {
+    let config = AppConfig {
+        last_template: TemplateKind::OfficialLetter,
+        ..AppConfig::default()
+    };
+    assert_eq!(TemplateKind::ALL.len(), 9);
+    for kind in TemplateKind::ALL {
+        let session = DraftSession::blank_of_kind(0, &config, kind);
+        assert_eq!(session.draft.kind, kind);
+        assert_eq!(session.draft.profile.kind, kind);
+        assert!(session.generated_markdown.is_empty());
+    }
+    assert_eq!(config.last_template, TemplateKind::OfficialLetter);
+}
+
+#[test]
+fn every_ribbon_tab_renders_across_kinds_and_readonly() {
+    // 整个测试只用一个 Context、只配一次字体与图标，避免在循环里反复触碰全局字体状态
+    // 干扰并行测试（如锁屏密码框配色测试）。
+    let ctx = egui::Context::default();
+    crate::theme::configure_icons(&ctx);
+    crate::theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+    let kinds = [
+        TemplateKind::OfficialLetter,
+        TemplateKind::WhitePaper,
+        TemplateKind::MeetingMinutes,
+        TemplateKind::MeetingAgenda,
+        TemplateKind::PhoneRecord,
+        TemplateKind::ResearchReport,
+    ];
+    for kind in kinds {
+        for status in [ManuscriptStatus::Draft, ManuscriptStatus::Published] {
+            let mut config = AppConfig {
+                ribbon_collapsed: false,
+                ..AppConfig::default()
+            };
+            let mut doc = DraftSession::with_markdown(
+                1,
+                &config,
+                "# 测试标题\n\n<!-- [正文] -->\n\n正文段落。\n\n| 甲 | 乙 |\n|---|---|\n| 1 | 2 |\n".to_string(),
+            );
+            doc.draft.kind = kind;
+            doc.draft.profile = config.profile(kind);
+            if status == ManuscriptStatus::Published {
+                doc.manuscript_id = Some(55);
+            }
+            doc.record_status = status;
+
+            for tab in crate::models::RibbonTab::ALL {
+                config.ribbon_tab = tab;
+                let (sender, _keep) = channel();
+                let mut status_msg = String::new();
+                let mut version_switch = None;
+                let mut revert_confirm = None;
+                let mut actions = Vec::new();
+                let mut export_links = ExportLinks::default();
+                let mut metrics = crate::metrics::Metrics::default();
+
+                for _ in 0..2 {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1280.0, 200.0),
+                        )),
+                        ..Default::default()
+                    };
+                    crate::test_support::run_ui(&ctx, raw, |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            let mut page = DraftPage {
+                                doc: &mut doc,
+                                config: &mut config,
+                                store: None,
+                                sender: &sender,
+                                status: &mut status_msg,
+                                version_switch: &mut version_switch,
+                                revert_confirm: &mut revert_confirm,
+                                metrics: &mut metrics,
+                                actions: &mut actions,
+                                export_links: &mut export_links,
+                            };
+                            page.ribbon(ui);
+                        });
+                    });
+                }
+            }
+        }
+    }
+    assert!(!crate::models::RibbonTab::Research.shown_for(TemplateKind::OfficialLetter));
+    assert!(crate::models::RibbonTab::Research.shown_for(TemplateKind::ResearchReport));
+}

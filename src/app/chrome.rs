@@ -398,7 +398,7 @@ impl GongwenApp {
         left.spacing_mut().item_spacing.x = 0.0;
         let response = self.chrome_menu_button(&mut left);
         response.on_hover_text(format!(
-            "{}：新建文档、稿件管理、词库与设置",
+            "{}：新建与文种选择、当前稿件操作、导入稿件包、页面导航与设置",
             version::APP_TITLE
         ));
         left.add_space(8.0);
@@ -683,14 +683,16 @@ impl GongwenApp {
         }
     }
 
-    /// 左上角菜单的内容：新建入口、常驻页面与设置。
+    /// 左上角菜单的内容：新建与文种、当前稿件操作（文件段）、常驻页面与设置。
     ///
-    /// 入口是顶栏左端的品牌标（见 [`menu_button`]），不再单占「菜单」两个字；
-    /// 悬停图标即可看到这组入口的说明。
+    /// 入口是顶栏左端的品牌标（不再单占「菜单」两个字）。当前稿件文件段把原先只能
+    /// 在顶栏图标或快捷键里触发的保存、提交版本、打印、导入稿件包、关闭标签摆进文字菜单。
     fn app_menu(&mut self, ui: &mut egui::Ui) {
         compact_menu(ui);
-        ui.set_min_width(148.0);
+        ui.set_min_width(212.0);
         self.new_document_items(ui);
+        ui.separator();
+        self.draft_file_menu_items(ui);
         ui.separator();
         self.nav_menu_item(ui, NavPage::Manuscript);
         self.nav_menu_item(ui, NavPage::IssueLedger);
@@ -744,6 +746,104 @@ impl GongwenApp {
         }
     }
 
+    /// 左上角主菜单的「当前稿件」文件段：保存、提交版本、打印、清空、导入稿件包、关闭标签。
+    fn draft_file_menu_items(&mut self, ui: &mut egui::Ui) {
+        let showing_doc = self.showing_doc();
+        let state = if showing_doc {
+            self.active_doc_ref().map(|doc| {
+                (
+                    doc.read_only(),
+                    doc.can_edit_body(),
+                    doc.manuscript_id,
+                    !doc.busy && !doc.generated_markdown.trim().is_empty(),
+                )
+            })
+        } else {
+            None
+        };
+        let active_doc = self.active_doc;
+        let can_save = state.is_some_and(|(ro, _, _, _)| !ro);
+        let can_commit = state.and_then(|(ro, _, id, _)| if !ro { id } else { None });
+        let can_print = state.is_some_and(|(_, _, _, ready)| ready)
+            && crate::print::printing_available_cached();
+        let can_clear = state.is_some_and(|(_, edit, _, _)| edit);
+
+        if ui
+            .add_enabled(
+                can_save,
+                theme::menu_item(theme::Icon::Save, "保存稿件")
+                    .right_text(muted_shortcut(&theme::primary_shortcut("S"))),
+            )
+            .on_disabled_hover_text("非稿件页或当前稿件只读")
+            .clicked()
+        {
+            self.draft_actions.push(DraftAction::SaveToLibrary);
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                can_commit.is_some(),
+                theme::menu_item(theme::Icon::GitCommit, "提交版本…"),
+            )
+            .on_disabled_hover_text("先保存到稿件库后，才能提交版本")
+            .clicked()
+        {
+            if let Some(id) = can_commit {
+                self.draft_actions
+                    .push(DraftAction::OpenVersionCommit(VersionScope::Manuscript(id)));
+            }
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                can_print,
+                theme::menu_item(theme::Icon::Print, "打印…")
+                    .right_text(muted_shortcut(&theme::primary_shortcut("P"))),
+            )
+            .on_disabled_hover_text("需要有正文且本机检测到打印服务（CUPS）")
+            .clicked()
+        {
+            self.draft_page().start_export_for_print();
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                can_clear,
+                theme::menu_item(theme::Icon::Trash, "清空当前正文…"),
+            )
+            .on_disabled_hover_text("当前稿件只读时不能清空正文")
+            .clicked()
+        {
+            if showing_doc && active_doc < self.docs.len() {
+                self.docs[active_doc].clear_review_confirm = true;
+            }
+            ui.close();
+        }
+        if ui
+            .add(theme::menu_item(
+                theme::Icon::PackageOpen,
+                "导入稿件包（.gwx）…",
+            ))
+            .on_hover_text("从 .gwx 稿件包（兼容旧 .zip）预览后导入；双击 .gwx 或拖入窗口也可导入")
+            .clicked()
+        {
+            ui.close();
+            self.start_import_manuscript();
+        }
+        if ui
+            .add_enabled(
+                !self.tabs.is_empty(),
+                theme::menu_item(theme::Icon::X, "关闭当前标签")
+                    .right_text(muted_shortcut(&theme::primary_shortcut("W"))),
+            )
+            .clicked()
+        {
+            let tab = self.active_tab;
+            ui.close();
+            self.request_close_tab(tab);
+        }
+    }
+
     /// 菜单里的一个常驻页面入口。
     fn nav_menu_item(&mut self, ui: &mut egui::Ui, page: NavPage) {
         // 菜单高亮表达“当前所在页”，不是“这个页面曾经开成了标签”。
@@ -773,6 +873,21 @@ impl GongwenApp {
             self.new_blank_manuscript();
             ui.close();
         }
+        ui.menu_button("按文种新建（9 种）", |ui| {
+            ui.set_min_width(210.0);
+            for kind in crate::models::TemplateKind::ALL {
+                if ui
+                    .add(theme::menu_text_item(kind.label()))
+                    .on_hover_text(kind.description())
+                    .clicked()
+                {
+                    self.new_manuscript_of_kind(kind);
+                    ui.close();
+                }
+            }
+            ui.separator();
+            ui.weak("各文种的默认套版要素可在左侧「文档要素」里「存为本文种默认」维护。");
+        });
         if ui
             .add(theme::menu_item(theme::Icon::FileUp, "从文件新建文档…"))
             .on_hover_text(format!(
@@ -1467,6 +1582,162 @@ impl GongwenApp {
             closed = true;
         }
 
+        // 文档标签右键菜单：把标签动作收进标准右键入口（不再只有小叉或 Ctrl+W）。
+        let mut choice: Option<u8> = None;
+        {
+            let is_doc = matches!(self.tabs.get(tab), Some(TabRef::Doc(_)));
+            let info = match self.tabs.get(tab) {
+                Some(TabRef::Doc(key)) => self.doc_index_of_key(*key).map(|index| {
+                    let doc = &self.docs[index];
+                    (
+                        doc.read_only(),
+                        doc.manuscript_id,
+                        !doc.busy && !doc.generated_markdown.trim().is_empty(),
+                        doc.is_dirty(),
+                    )
+                }),
+                _ => None,
+            };
+            let has_other_clean_doc = (0..self.tabs.len()).any(|other| {
+                other != tab
+                    && matches!(
+                        self.tabs.get(other),
+                        Some(TabRef::Doc(k)) if self
+                            .doc_index_of_key(*k)
+                            .is_some_and(|i| !self.docs[i].is_dirty() && !self.docs[i].busy && !self.docs[i].ai_running())
+                    )
+            });
+            let can_close_others = is_doc && has_other_clean_doc;
+
+            response.context_menu(|ui| {
+                compact_menu(ui);
+                ui.set_min_width(210.0);
+                if ui
+                    .add(
+                        theme::menu_item(theme::Icon::X, "关闭标签")
+                            .right_text(muted_shortcut(&theme::primary_shortcut("W"))),
+                    )
+                    .clicked()
+                {
+                    choice = Some(1);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        can_close_others,
+                        theme::menu_text_item("关闭其他已保存的稿件标签"),
+                    )
+                    .on_disabled_hover_text(
+                        "其他稿件标签要么未打开，要么有未保存修改或正在运行任务（已保留）",
+                    )
+                    .clicked()
+                {
+                    choice = Some(2);
+                    ui.close();
+                }
+                if is_doc {
+                    ui.separator();
+                    let read_only = info.is_some_and(|(ro, _, _, _)| ro);
+                    let mid = info.and_then(|(_, id, _, _)| id);
+                    let export_ready = info.is_some_and(|(_, _, r, _)| r);
+                    if ui
+                        .add_enabled(!read_only, theme::menu_text_item("保存"))
+                        .clicked()
+                    {
+                        choice = Some(3);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            mid.is_some() && !read_only,
+                            theme::menu_text_item("提交版本…"),
+                        )
+                        .on_disabled_hover_text("未保存到稿件库或稿件只读时不可提交")
+                        .clicked()
+                    {
+                        choice = Some(4);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(export_ready, theme::menu_text_item("导出 PDF 并打开"))
+                        .clicked()
+                    {
+                        choice = Some(5);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(mid.is_some(), theme::menu_text_item("在稿件管理中定位"))
+                        .on_disabled_hover_text("这篇稿件尚未入库；先保存后可在稿件管理中查看")
+                        .clicked()
+                    {
+                        choice = Some(6);
+                        ui.close();
+                    }
+                }
+            });
+        }
+
+        match choice {
+            Some(1) => closed = true,
+            Some(2) => {
+                // 只关闭「已保存且无任务在跑」的其它稿件标签；用 TabRef 比较识别保留项，
+                // 倒序删除时下标移动也不会关错标签。
+                let keep_ref = self.tabs.get(tab).cloned();
+                let mut indices: Vec<usize> = (0..self.tabs.len()).collect();
+                indices.sort_unstable_by(|a, b| b.cmp(a));
+                for idx in indices {
+                    let is_other_doc = match (self.tabs.get(idx), &keep_ref) {
+                        (Some(TabRef::Doc(k)), Some(keep)) if self.tabs.get(idx) != Some(keep) => {
+                            self.doc_index_of_key(*k).is_some_and(|i| {
+                                !self.docs[i].is_dirty()
+                                    && !self.docs[i].busy
+                                    && !self.docs[i].ai_running()
+                            })
+                        }
+                        _ => false,
+                    };
+                    if is_other_doc {
+                        self.request_close_tab(idx);
+                    }
+                }
+            }
+            Some(3) => {
+                self.activate_tab(tab);
+                self.draft_actions.push(DraftAction::SaveToLibrary);
+            }
+            Some(4) => {
+                self.activate_tab(tab);
+                let mid = match self.tabs.get(tab) {
+                    Some(TabRef::Doc(k)) => self
+                        .doc_index_of_key(*k)
+                        .and_then(|i| self.docs[i].manuscript_id),
+                    _ => None,
+                };
+                if let Some(id) = mid {
+                    self.draft_actions
+                        .push(DraftAction::OpenVersionCommit(VersionScope::Manuscript(id)));
+                }
+            }
+            Some(5) => {
+                self.activate_tab(tab);
+                self.draft_page()
+                    .start_export_and_open(crate::draft_page::ExportKind::Pdf);
+            }
+            Some(6) => {
+                let mid = match self.tabs.get(tab) {
+                    Some(TabRef::Doc(k)) => self
+                        .doc_index_of_key(*k)
+                        .and_then(|i| self.docs[i].manuscript_id),
+                    _ => None,
+                };
+                if let Some(id) = mid {
+                    self.open_page(NavPage::Manuscript);
+                    self.refresh_detail(id);
+                }
+            }
+            _ => {}
+        }
+
         (clicked, closed, rect)
     }
 
@@ -1676,9 +1947,9 @@ impl GongwenApp {
                             }
                         }
                         let version_tip = if saved {
-                            "版本历史".to_string()
+                            "版本对照与历史时间轴".to_string()
                         } else {
-                            "版本历史（先保存）".to_string()
+                            "版本对照与历史（先保存并提交版本后可对照）".to_string()
                         };
                         if status_icon_button(
                             ui,
@@ -1762,7 +2033,7 @@ impl GongwenApp {
         let _ = crate::storage::save(&self.config);
     }
 
-    /// 状态栏右端的「倍率」入口：百分比常显，点开选档位或切纸面显示项。
+    /// 状态栏右端的「倍率」入口：百分比常显，点开选缩放档位或适应宽度。
     ///
     /// 「视图」分区退役后，缩放、纸面行号与导航刻度由这里接管。它们回答的是
     /// 「这一篇现在怎么看」，属于状态；常显百分比还顺带说明「当前不是 100%」。
@@ -1806,31 +2077,9 @@ impl GongwenApp {
                         ui.close();
                     }
                 }
-                ui.separator();
-                ui.label(egui::RichText::new("版式").color(theme::text_muted()));
-                let mut paper_lines = self.config.show_preview_line_numbers;
-                if ui
-                    .checkbox(&mut paper_lines, "纸面行号")
-                    .on_hover_text(
-                        "投屏对稿用：公文预览的左页边逐行标号，点一下号码把光标带到那一行",
-                    )
-                    .changed()
-                {
-                    self.config.show_preview_line_numbers = paper_lines;
-                    self.persist_view_prefs();
-                }
-                let mut navigator = self.config.show_preview_navigator;
-                if ui
-                    .checkbox(&mut navigator, "导航刻度")
-                    .on_hover_text("版式右缘按标题显示刻度；鼠标靠近右缘展开标题列表")
-                    .changed()
-                {
-                    self.config.show_preview_navigator = navigator;
-                    self.persist_view_prefs();
-                }
             })
             .0
-            .on_hover_text("预览倍率与纸面显示项");
+            .on_hover_text("预览倍率（纸面行号、导航刻度等显示开关在功能区右上「显示」菜单）");
     }
 
     /// 状态栏右端的「源码显示」入口：目录、缩略图与编辑区行号。
@@ -1885,7 +2134,7 @@ impl GongwenApp {
                 }
             })
             .0
-            .on_hover_text("源码模式的目录、缩略图与行号");
+            .on_hover_text("目录、缩略图（仅 Markdown 模式）与编辑区行号");
     }
 }
 

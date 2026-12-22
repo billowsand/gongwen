@@ -73,9 +73,9 @@ pub(crate) use find::{
 };
 pub(crate) use form::FormSectionState;
 pub(crate) use markdown::{
-    body_stats, continue_ordered_list, display_width, editor_cursor, editor_selection,
-    is_table_separator_line, is_table_source_line, line_at_byte, line_ranges,
-    markdown_heading_level, split_row, tidy_blank_lines, toggle_bullet,
+    continue_ordered_list, display_width, editor_cursor, editor_selection, is_table_separator_line,
+    is_table_source_line, line_at_byte, line_ranges, markdown_heading_level, split_row,
+    tidy_blank_lines, toggle_bullet,
 };
 // test-only names: only compiled in test builds
 #[cfg(test)]
@@ -637,6 +637,25 @@ impl DraftSession {
     /// 新开一篇空白稿件。文种与版式沿用配置里最近一次使用的。
     pub(crate) fn blank(key: DocKey, config: &AppConfig) -> Self {
         Self::with_markdown(key, config, String::new())
+    }
+
+    /// 按指定文种新建一篇空白稿（主菜单「按文种新建」子菜单用，不改全局默认文种配置）。
+    pub(crate) fn blank_of_kind(key: DocKey, config: &AppConfig, kind: TemplateKind) -> Self {
+        let mut profile = config.profile(kind);
+        if profile.document_year.trim().is_empty() {
+            profile.document_year = crate::time_util::Local::now().format("%Y").to_string();
+        }
+        let mut draft = DraftInput {
+            kind,
+            profile,
+            ..Default::default()
+        };
+        if kind == TemplateKind::PhoneRecord && draft.phone_record.call_time.trim().is_empty() {
+            draft.phone_record.call_time = crate::time_util::Local::now()
+                .format("%Y年%-m月%-d日")
+                .to_string();
+        }
+        Self::from_parts(key, None, draft, String::new())
     }
 
     /// 新开一篇以现成正文打底的稿件（从外部文档导入）。要素仍按配置留空，

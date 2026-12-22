@@ -1136,6 +1136,16 @@ impl GongwenApp {
         self.status = "已新建空白稿件：点“保存到稿件库”将新增一条草稿记录。".into();
     }
 
+    /// 主菜单「按文种新建」：直接以指定文种和对应默认套版要素开一篇空白稿。
+    pub(crate) fn new_manuscript_of_kind(&mut self, kind: crate::models::TemplateKind) {
+        let session = DraftSession::blank_of_kind(0, &self.config, kind);
+        self.open_doc(session);
+        self.status = format!(
+            "已新建空白「{}」文档：点左上角「保存」或按 Ctrl+S 存入稿件库。",
+            kind.label()
+        );
+    }
+
     /// 选一个现成文档，把它转成 markdown，作为一篇新稿件打开。
     /// 只带正文——抬头、文号这些要素还得在左侧要素区自己填。
     pub(crate) fn new_manuscript_from_document(&mut self) {

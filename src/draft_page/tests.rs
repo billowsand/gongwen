@@ -736,7 +736,7 @@ fn body_stats_counts_visible_text_only() {
 ![图](images/a.png)
 
 又一段。";
-    let (characters, paragraphs) = body_stats(markdown);
+    let (characters, paragraphs) = super::markdown::body_stats(markdown);
     // 测试函(3) + 要求(2，标题里手写的“一、”由导出器统一编号，不计)
     // + 重点内容。(5) + 表格四格(4) + 又一段。(4)
     assert_eq!(characters, 18);

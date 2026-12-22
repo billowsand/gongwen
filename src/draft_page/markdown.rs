@@ -325,6 +325,7 @@ pub(crate) fn tidy_blank_lines(text: &str) -> String {
 
 /// 正文字数与段落数。按导出器的分块统计：Markdown 标记、表格竖线、图片引用
 /// 与区段标记都不计入，所以数出来的是「排到纸上有多少字」。
+#[cfg(test)]
 pub(crate) fn body_stats(markdown: &str) -> (usize, usize) {
     let mut characters = 0usize;
     let mut paragraphs = 0usize;
@@ -910,7 +911,7 @@ impl DraftPage<'_> {
         (text, pos + lead.len())
     }
 
-    /// 在光标处插入一段行内文字（词库词条、日期、符号）。`back` 是插完之后
+    /// 在光标处插入一段行内片段（公式、占位符等）。`back` 是插完之后
     /// 光标要往回退几个字节，用来把光标放进成对符号的中间。
     pub(crate) fn insert_inline(
         &mut self,
