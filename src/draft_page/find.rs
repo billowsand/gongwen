@@ -357,26 +357,35 @@ impl DraftPage<'_> {
         if let Some(error) = &regex_error {
             ui.colored_label(warn(), format!("正则表达式无效：{error}"));
         }
+        let body_editable = self.doc.can_edit_body();
         ui.horizontal(|ui| {
             ui.strong("替换");
-            let input_width = (ui.available_width() - 220.0).clamp(120.0, 300.0);
+            let can_replace = body_editable && !matches.is_empty();
+            if !body_editable {
+                ui.weak("只读仅可查找");
+            }
+            let input_width = (ui.available_width() - 260.0).clamp(120.0, 300.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.doc.markdown_find.replacement)
                     .desired_width(input_width)
-                    .hint_text("输入替换文字"),
+                    .hint_text("输入替换文字")
+                    .interactive(body_editable),
             );
             if ui
-                .add_enabled(!matches.is_empty(), egui::Button::new("替换"))
+                .add_enabled(can_replace, egui::Button::new("替换"))
+                .on_disabled_hover_text("只读稿件不能替换正文")
                 .clicked()
             {
                 action = Some(FindAction::Replace);
             }
             if ui
-                .add_enabled(!matches.is_empty(), egui::Button::new("全部替换"))
+                .add_enabled(can_replace, egui::Button::new("全部替换"))
+                .on_disabled_hover_text("只读稿件不能替换正文")
                 .clicked()
             {
                 action = Some(FindAction::ReplaceAll);
             }
+            self.batch_edit_undo_ui(ui);
         });
 
         if close {
@@ -396,7 +405,7 @@ impl DraftPage<'_> {
             return;
         }
         if let Some(action) = action {
-            self.run_find_action(action, matches);
+            self.run_find_action(ui.ctx(), action, matches);
         }
     }
 
@@ -436,7 +445,12 @@ impl DraftPage<'_> {
                 });
     }
 
-    pub(crate) fn run_find_action(&mut self, action: FindAction, matches: Vec<Range<usize>>) {
+    pub(crate) fn run_find_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: FindAction,
+        matches: Vec<Range<usize>>,
+    ) {
         if matches.is_empty() {
             return;
         }
@@ -455,14 +469,17 @@ impl DraftPage<'_> {
                 self.select_find_match(matches.get(self.doc.markdown_find.current).cloned());
             }
             FindAction::Replace => {
+                if !self.doc.can_edit_body() {
+                    *self.status = "只读稿件不能替换正文。".into();
+                    return;
+                }
                 let range = matches[self.doc.markdown_find.current].clone();
                 let replacement = self.find_replacement(&range);
-                self.doc
-                    .generated_markdown
-                    .replace_range(range.clone(), &replacement);
+                let mut updated = self.doc.generated_markdown.clone();
+                updated.replace_range(range.clone(), &replacement);
                 let next_offset = range.start + replacement.len();
                 let refreshed = markdown_matches_mode(
-                    &self.doc.generated_markdown,
+                    &updated,
                     &self.doc.markdown_find.query,
                     self.doc.markdown_find.case_sensitive,
                     self.doc.markdown_find.regex,
@@ -472,34 +489,61 @@ impl DraftPage<'_> {
                     .iter()
                     .position(|candidate| candidate.start >= next_offset)
                     .unwrap_or(0);
+                crate::draft_page::diff_editor::replace_with_undo(
+                    ctx,
+                    &mut self.doc.generated_markdown,
+                    updated,
+                    next_offset,
+                );
                 self.select_find_match(refreshed.get(self.doc.markdown_find.current).cloned());
                 *self.status = "已替换当前匹配。".into();
             }
             FindAction::ReplaceAll => {
+                if !self.doc.can_edit_body() {
+                    *self.status = "只读稿件不能替换正文。".into();
+                    return;
+                }
                 let count = matches.len();
+                let before = self.doc.generated_markdown.clone();
+                let mut updated = before.clone();
                 if self.doc.markdown_find.regex {
                     let pattern = self.doc.markdown_find.query.clone();
                     if let Ok(regex) = regex::RegexBuilder::new(&pattern)
                         .case_insensitive(!self.doc.markdown_find.case_sensitive)
                         .build()
                     {
-                        self.doc.generated_markdown = regex
-                            .replace_all(
-                                &self.doc.generated_markdown,
-                                self.doc.markdown_find.replacement.as_str(),
-                            )
+                        updated = regex
+                            .replace_all(&before, self.doc.markdown_find.replacement.as_str())
                             .into_owned();
                     }
                 } else {
                     for range in matches.into_iter().rev() {
-                        self.doc
-                            .generated_markdown
-                            .replace_range(range, &self.doc.markdown_find.replacement);
+                        updated.replace_range(range, &self.doc.markdown_find.replacement);
                     }
                 }
+                if updated == before {
+                    *self.status = "替换内容与原文字相同，未做修改。".into();
+                    return;
+                }
+                let caret_before = crate::draft_page::editor_cursor(ctx, &before)
+                    .unwrap_or(0)
+                    .min(before.len());
+                crate::draft_page::diff_editor::replace_with_undo(
+                    ctx,
+                    &mut self.doc.generated_markdown,
+                    updated.clone(),
+                    caret_before.min(updated.len()),
+                );
+                self.doc.batch_edit_undo = Some(crate::draft_page::BatchEditUndo {
+                    label: "全部替换".to_string(),
+                    before_markdown: before,
+                    after_markdown: updated,
+                    caret_before,
+                    created_at: ctx.input(|input| input.time),
+                });
                 self.doc.markdown_find.current = 0;
                 self.select_find_match(None);
-                *self.status = format!("已替换 {count} 处匹配。");
+                *self.status = format!("已替换 {count} 处匹配（可按 Ctrl+Z 撤销）。");
             }
         }
     }

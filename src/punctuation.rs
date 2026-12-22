@@ -492,13 +492,14 @@ fn apply_edits(markdown: &str, edits: Vec<Edit>) -> String {
     output
 }
 
-/// 只对代码围栏与行内代码之外的文字做引号配对。
+/// 只对代码围栏、行内代码、数学公式与网址之外的普通文字做引号配对。
 ///
 /// `normalize_chinese_quotes` 是逐字符一对一替换，本身不改长度；但 `inline_atoms`
 /// 会把行内代码也当成普通字符，代码里的 `"` 会被改成中文引号。保存时先把代码段
 /// 摘出来，避免把示例代码改坏。
-fn normalize_quotes_outside_code(text: &str) -> String {
+pub(crate) fn normalize_quotes_outside_code(text: &str) -> String {
     let mut ranges = code_ranges(text);
+    ranges.extend(crate::doc_import::clean::math_ranges(text));
     ranges.extend(
         document_reference::detect_numbered(text)
             .into_iter()

@@ -510,6 +510,82 @@ fn find_sequence(chars: &[char], from: usize, needle: &str) -> Option<usize> {
     (from..=end).find(|&start| chars[start..start + needle.len()] == needle[..])
 }
 
+/// 文本里成对 $…$ / $$…$$ 数学段的字节范围（跳过围栏代码、行内代码与 HTML 注释行）。
+///
+/// 供引号规范化避开公式内的英文引号与撇号（如 `f'(x)`），公式收尾识别规则与
+/// convert_punctuation 跳过公式时一致。返回原字符串的字节下标。
+pub(crate) fn math_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut line_start = 0usize;
+    let mut fence: Option<&'static str> = None;
+    for raw_line in text.split_inclusive('\n') {
+        let trimmed = raw_line.trim_start();
+        if let Some(marker) = fence {
+            if trimmed.starts_with(marker) {
+                fence = None;
+            }
+            line_start += raw_line.len();
+            continue;
+        }
+        if let Some(marker) = fence_marker(trimmed) {
+            fence = Some(marker);
+            line_start += raw_line.len();
+            continue;
+        }
+        if !trimmed.starts_with("<!--") {
+            let pairs: Vec<(usize, char)> = raw_line.char_indices().collect();
+            let byte_at: Vec<usize> = pairs.iter().map(|(b, _)| *b).collect();
+            let chars: Vec<char> = pairs.into_iter().map(|(_, ch)| ch).collect();
+            let mut i = 0usize;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '`'
+                    && let Some(close) = find_char(&chars, i + 1, '`')
+                {
+                    i = close + 1;
+                    continue;
+                }
+                if chars[i] == '$'
+                    && let Some(end) = dollar_end(&chars, i)
+                {
+                    let start_byte = line_start + byte_at[i];
+                    let end_byte = if end < byte_at.len() {
+                        line_start + byte_at[end]
+                    } else {
+                        let mut line_end = raw_line.len();
+                        while line_end > 0
+                            && matches!(raw_line.as_bytes()[line_end - 1], b'\n' | b'\r')
+                        {
+                            line_end -= 1;
+                        }
+                        line_start + line_end
+                    };
+                    ranges.push(start_byte..end_byte);
+                    i = end;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+        line_start += raw_line.len();
+    }
+    ranges.sort_by_key(|range| range.start);
+    let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    merged
+}
+
 /// 行内公式 / 公式块的收尾位置（返回值是开区间终点）。
 fn dollar_end(chars: &[char], start: usize) -> Option<usize> {
     if starts_with(chars, start, "$$") {
@@ -783,6 +859,13 @@ fn collect_footnotes(lines: &[&str]) -> (HashMap<String, String>, Vec<bool>) {
             continue;
         }
         if let Some(captures) = footnote_definition_re().captures(line) {
+            let content = captures[2].trim_start();
+            // 研究报告的合法行内脚注写作 [^id]:(内容) / [^id]:（内容）：即使恰好出现在
+            // 某行行首也不是「参考式脚注定义」，绝不能整行丢弃或收进 definitions。
+            if content.starts_with('(') || content.starts_with('（') {
+                current = None;
+                continue;
+            }
             let id = captures[1].trim().to_string();
             let content = captures[2].trim().to_string();
             definitions.insert(id.clone(), content);

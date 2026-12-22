@@ -5,8 +5,9 @@
 
 use crate::app::{
     CONTENT_WIDTH, DraftAction, FORM_CONTROL_HEIGHT, FORM_FIELD_MIN_WIDTH, FORM_LAYOUT_GUTTER,
-    LABEL_WIDTH, SelectOption, layout_options, multi_select, plain_options, responsible_editor,
-    row_label, row_label_with_info, single_select, switch_template_profile, warn,
+    LABEL_WIDTH, SelectOption, kind_switch_uncarried_fields, layout_options, multi_select,
+    plain_options, responsible_editor, row_label, row_label_with_info, single_select,
+    switch_template_profile, warn,
 };
 use crate::draft_page::DraftPage;
 use crate::element_fields::{self, FieldId};
@@ -1026,6 +1027,7 @@ impl DraftPage<'_> {
         let field_width =
             (content_width - LABEL_WIDTH - FORM_LAYOUT_GUTTER).max(FORM_FIELD_MIN_WIDTH);
         let old_kind = self.doc.draft.kind;
+        let mut chosen_kind = old_kind;
 
         egui::Grid::new("template_grid")
             .num_columns(2)
@@ -1048,11 +1050,11 @@ impl DraftPage<'_> {
                         field_width
                     };
                     egui::ComboBox::from_id_salt("template_kind")
-                        .selected_text(self.doc.draft.kind.label())
+                        .selected_text(chosen_kind.label())
                         .width(kind_width)
                         .show_ui(ui, |ui| {
                             for kind in TemplateKind::ALL {
-                                ui.selectable_value(&mut self.doc.draft.kind, kind, kind.label());
+                                ui.selectable_value(&mut chosen_kind, kind, kind.label());
                             }
                         });
                     if versioned {
@@ -1125,26 +1127,16 @@ impl DraftPage<'_> {
                 }
             });
 
-        if self.doc.draft.kind != old_kind {
-            // 换模板等于换版式，上一次量到的孤行结果一律作废，交给下次编译重测。
-            self.doc.proof_warnings.clear();
-            self.doc.proof_markdown.clear();
-            self.doc.warnings = switch_template_profile(
-                self.config,
-                &mut self.doc.draft,
-                &self.doc.generated_markdown,
-                old_kind,
-            )
-            .into_iter()
-            .map(ReviewNote::from)
-            .collect();
-            self.doc.warnings.extend(validator::estimate_layout_notes(
-                &self.doc.generated_markdown,
-            ));
-            self.doc.output_files.clear();
-            self.doc.export_error = None;
-            self.notice_hidden_send_package(old_kind);
+        if chosen_kind != old_kind {
+            let uncarried =
+                kind_switch_uncarried_fields(&self.doc.draft.profile, old_kind, chosen_kind);
+            if uncarried.is_empty() {
+                self.apply_kind_switch(chosen_kind, true);
+            } else {
+                self.doc.pending_kind_switch = Some(chosen_kind);
+            }
         }
+        self.kind_switch_undo_ui(ui);
 
         if self.doc.draft.kind.is_research() {
             ui.add_space(6.0);
@@ -2646,4 +2638,153 @@ fn summarize_issue_numbers(numbers: &[u32]) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("、")
+}
+
+impl DraftPage<'_> {
+    /// 执行文种切换：记录切换前的要素快照（供一键撤销），按用户选择保留或套用默认要素。
+    pub(crate) fn apply_kind_switch(&mut self, new_kind: TemplateKind, preserve_filled: bool) {
+        if !self.doc.can_edit_body() || self.doc.draft.kind == new_kind {
+            return;
+        }
+        let old_kind = self.doc.draft.kind;
+        let previous_profile = self.doc.draft.profile.clone();
+        let previous_manual_fields = self.doc.manual_fields.clone();
+        let previous_research_security = self.doc.draft.research.security.clone();
+        let previous_research_security_years = self.doc.draft.research.security_years.clone();
+
+        self.doc.draft.kind = new_kind;
+        self.doc.proof_warnings.clear();
+        self.doc.proof_markdown.clear();
+        self.doc.warnings = switch_template_profile(
+            self.config,
+            &mut self.doc.draft,
+            &self.doc.generated_markdown,
+            old_kind,
+            preserve_filled,
+        )
+        .into_iter()
+        .map(ReviewNote::from)
+        .collect();
+        self.doc.warnings.extend(validator::estimate_layout_notes(
+            &self.doc.generated_markdown,
+        ));
+        self.doc.output_files.clear();
+        self.doc.export_error = None;
+        self.notice_hidden_send_package(old_kind);
+        self.doc.kind_switch_undo = Some(crate::draft_page::KindSwitchUndo {
+            previous_kind: old_kind,
+            previous_profile,
+            previous_manual_fields,
+            previous_research_security,
+            previous_research_security_years,
+            switched_kind: new_kind,
+            switched_profile: self.doc.draft.profile.clone(),
+        });
+        *self.status = format!("已切换为「{}」。", new_kind.label());
+    }
+
+    fn kind_switch_undo_ui(&mut self, ui: &mut egui::Ui) {
+        if !self.doc.can_edit_body() {
+            return;
+        }
+        let valid = self
+            .doc
+            .kind_switch_undo
+            .as_ref()
+            .is_some_and(|undo| undo.valid_for(self.doc.draft.kind, &self.doc.draft.profile));
+        if !valid {
+            self.doc.kind_switch_undo = None;
+            return;
+        }
+        let to_label = self.doc.draft.kind.label();
+        ui.horizontal(|ui| {
+            if ui
+                .small_button("撤销文种切换")
+                .on_hover_text(format!("恢复切换到「{to_label}」之前的文种与要素"))
+                .clicked()
+            {
+                self.undo_kind_switch();
+            }
+            ui.weak(format!("已切换为「{to_label}」，切换后未再改要素时可恢复"));
+        });
+    }
+
+    pub(crate) fn undo_kind_switch(&mut self) {
+        if !self.doc.can_edit_body() {
+            return;
+        }
+        let Some(undo) = self.doc.kind_switch_undo.take() else {
+            return;
+        };
+        if !undo.valid_for(self.doc.draft.kind, &self.doc.draft.profile) {
+            *self.status = "文种切换后要素又改动过，没有自动覆盖，请手动核对。".into();
+            return;
+        }
+        self.doc.draft.kind = undo.previous_kind;
+        self.doc.draft.profile = undo.previous_profile;
+        self.doc.manual_fields = undo.previous_manual_fields;
+        self.doc.draft.research.security = undo.previous_research_security;
+        self.doc.draft.research.security_years = undo.previous_research_security_years;
+        self.config.upsert_profile(self.doc.draft.profile.clone());
+        self.doc.proof_warnings.clear();
+        self.doc.proof_markdown.clear();
+        self.revalidate();
+        *self.status = format!(
+            "已撤销文种切换，恢复为「{}」。",
+            self.doc.draft.kind.label()
+        );
+    }
+
+    /// 切换文种会丢带不走已填要素时弹确认：让用户在「保留可用要素」与「套用默认套版」之间选。
+    pub(crate) fn kind_switch_modal(&mut self, ctx: &egui::Context) {
+        let Some(target_kind) = self.doc.pending_kind_switch else {
+            return;
+        };
+        let uncarried =
+            kind_switch_uncarried_fields(&self.doc.draft.profile, self.doc.draft.kind, target_kind);
+        let mut choice: Option<u8> = None;
+        let response = egui::Modal::new(egui::Id::unique(("kind_switch_confirm", self.doc.key)))
+            .frame(theme::card())
+            .show(ctx, |ui| {
+                ui.set_width(430.0);
+                ui.heading(format!("切换为「{}」？", target_kind.label()));
+                ui.add_space(4.0);
+                ui.label("以下当前已填内容不会原样带入新文种的对应字段：");
+                ui.add_space(4.0);
+                for label in &uncarried {
+                    ui.label(format!("· {label}"));
+                }
+                ui.add_space(6.0);
+                ui.weak("原文种已填内容会记入它的默认套版，切回原时可以找回；正文 Markdown 不受切换影响。");
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    if theme::primary_icon_button(ui, theme::Icon::Check, "保留可用要素并切换").clicked() {
+                        choice = Some(1);
+                        ui.close();
+                    }
+                    if ui.button("套用目标文种默认配置").clicked() {
+                        choice = Some(2);
+                        ui.close();
+                    }
+                    if ui.button("取消").clicked() {
+                        choice = Some(0);
+                        ui.close();
+                    }
+                });
+            });
+        match choice {
+            Some(1) => {
+                self.doc.pending_kind_switch = None;
+                self.apply_kind_switch(target_kind, true);
+            }
+            Some(2) => {
+                self.doc.pending_kind_switch = None;
+                self.apply_kind_switch(target_kind, false);
+            }
+            _ if response.should_close() => {
+                self.doc.pending_kind_switch = None;
+            }
+            _ => {}
+        }
+    }
 }

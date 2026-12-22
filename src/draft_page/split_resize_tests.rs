@@ -440,7 +440,7 @@ fn clearing_review_output_resets_dependent_ui_state() {
             export_links: &mut harness.export_links,
             metrics: &mut harness.metrics,
         };
-        page.clear_review_output();
+        page.clear_review_output(&harness.ctx);
     }
 
     assert!(harness.doc.generated_markdown.is_empty());
@@ -495,11 +495,11 @@ fn a_lexicon_hit_becomes_an_acceptable_revision() {
     assert!(hit.is_actionable(), "刚校验出来的必错建议应当可以一键采纳");
     let id = hit.id;
 
-    page.accept_revision(id);
+    page.accept_revision(&harness.ctx, id);
     assert_eq!(page.doc.generated_markdown, "# 标题\n\n按上级部署办理。\n");
     assert_eq!(page.doc.revisions.applied_count(), 1);
 
-    page.undo_revision();
+    page.undo_revision(&harness.ctx);
     assert_eq!(
         page.doc.generated_markdown, "# 标题\n\n按上级布署办理。\n",
         "撤销应当把原文一字不差地还回来"

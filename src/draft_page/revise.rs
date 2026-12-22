@@ -87,20 +87,31 @@ fn level_soft(level: Level) -> egui::Color32 {
 
 impl DraftPage<'_> {
     /// 采纳一条建议。两道闸门都在这里合上。
-    pub(crate) fn accept_revision(&mut self, id: RevisionId) {
+    pub(crate) fn accept_revision(&mut self, ctx: &egui::Context, id: RevisionId) {
+        if !self.doc.can_edit_body() {
+            *self.status = "只读稿件不能采纳修订建议；如需修改请先退回草稿。".into();
+            return;
+        }
         let lexicon = proofread::Lexicon::resolved(&self.config.proofread);
         let draft = self.doc.draft.clone();
-        // 建议集合与正文都挂在 `self.doc` 上，闸门又要读 `self.config`，
-        // 只能先把两者取出来，做完再放回去。
+        // 在局部副本上试改：闸门通过才写回正文，不通过时正文一个字不动。
         let mut revisions = std::mem::take(&mut self.doc.revisions);
-        let mut markdown = std::mem::take(&mut self.doc.generated_markdown);
+        let mut markdown = self.doc.generated_markdown.clone();
         let outcome = revisions.apply(id, &mut markdown, |old, new| {
             verify_no_new_mustfix(&lexicon, &draft, old, new)
         });
-        self.doc.generated_markdown = markdown;
         self.doc.revisions = revisions;
         match outcome {
             Ok((label, source)) => {
+                let cursor = crate::draft_page::editor_cursor(ctx, &self.doc.generated_markdown)
+                    .unwrap_or(0)
+                    .min(markdown.len());
+                crate::draft_page::diff_editor::replace_with_undo(
+                    ctx,
+                    &mut self.doc.generated_markdown,
+                    markdown,
+                    cursor,
+                );
                 self.metrics.record_accept(&source);
                 *self.status = format!("已采纳：{label}。");
             }
@@ -112,16 +123,39 @@ impl DraftPage<'_> {
     ///
     /// 逐条走 [`Self::accept_revision`]，闸门一条也不少——批量只是省点击次数，
     /// 不是降低标准。中途被闸门拦下的那条留在列表里，不影响其余。
-    pub(crate) fn accept_all(&mut self, level: Level) {
+    pub(crate) fn accept_all(&mut self, ctx: &egui::Context, level: Level) {
+        if !self.doc.can_edit_body() {
+            *self.status = "只读稿件不能采纳修订建议；如需修改请先退回草稿。".into();
+            return;
+        }
+        let lexicon = proofread::Lexicon::resolved(&self.config.proofread);
+        let draft = self.doc.draft.clone();
         let ids = self.doc.revisions.actionable_ids(level);
         let total = ids.len();
         let mut done = 0usize;
+        let mut revisions = std::mem::take(&mut self.doc.revisions);
+        let original_markdown = self.doc.generated_markdown.clone();
+        let mut markdown = original_markdown.clone();
         for id in ids {
-            let before = self.doc.revisions.applied_count();
-            self.accept_revision(id);
-            if self.doc.revisions.applied_count() > before {
+            if let Ok((_label, source)) = revisions.apply(id, &mut markdown, |old, new| {
+                verify_no_new_mustfix(&lexicon, &draft, old, new)
+            }) {
+                self.metrics.record_accept(&source);
                 done += 1;
             }
+        }
+        self.doc.revisions = revisions;
+        if markdown != original_markdown {
+            // 整批采纳只占一个撤销步骤，Ctrl+Z 一次退回采纳前。
+            let cursor = crate::draft_page::editor_cursor(ctx, &original_markdown)
+                .unwrap_or(0)
+                .min(markdown.len());
+            crate::draft_page::diff_editor::replace_with_undo(
+                ctx,
+                &mut self.doc.generated_markdown,
+                markdown,
+                cursor,
+            );
         }
         *self.status = if done == total {
             format!("已采纳全部 {done} 条「{}」建议。", level.label())
@@ -159,12 +193,26 @@ impl DraftPage<'_> {
         }
     }
 
-    pub(crate) fn undo_revision(&mut self) {
+    pub(crate) fn undo_revision(&mut self, ctx: &egui::Context) {
+        if !self.doc.can_edit_body() {
+            *self.status = "只读稿件不能撤销修订；如需修改请先退回草稿。".into();
+            return;
+        }
         let mut revisions = std::mem::take(&mut self.doc.revisions);
-        let outcome = revisions.undo_last(&mut self.doc.generated_markdown);
+        let mut markdown = self.doc.generated_markdown.clone();
+        let outcome = revisions.undo_last(&mut markdown);
         self.doc.revisions = revisions;
         match outcome {
             Ok((label, source)) => {
+                let cursor = crate::draft_page::editor_cursor(ctx, &self.doc.generated_markdown)
+                    .unwrap_or(0)
+                    .min(markdown.len());
+                crate::draft_page::diff_editor::replace_with_undo(
+                    ctx,
+                    &mut self.doc.generated_markdown,
+                    markdown,
+                    cursor,
+                );
                 self.metrics.record_undo(&source);
                 *self.status = format!("已撤销：{label}。");
             }
@@ -181,6 +229,7 @@ impl DraftPage<'_> {
             return;
         }
         let mut action = None;
+        let editable = self.doc.can_edit_body();
 
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("修订建议 {pending}"));
@@ -206,19 +255,24 @@ impl DraftPage<'_> {
         ui.horizontal_wrapped(|ui| {
             let must = self.doc.revisions.actionable_ids(Level::MustFix).len();
             if must > 0
-                && theme::primary_icon_button(
+                && theme::primary_icon_button_enabled(
                     ui,
+                    editable,
                     theme::Icon::SquareCheck,
                     &format!("采纳全部必错（{must}）"),
                 )
                 .on_hover_text("逐条采纳并逐条复核，任何一条引入新问题都会自动回滚")
+                .on_disabled_hover_text("只读稿件不能采纳修改；如需修改请先退回草稿")
                 .clicked()
             {
                 action = Some(ReviseAction::AcceptAll(Level::MustFix));
             }
             if applied > 0
                 && ui
-                    .add(theme::icon_text_button(theme::Icon::Undo, "撤销上一处"))
+                    .add_enabled(
+                        editable,
+                        theme::icon_text_button(theme::Icon::Undo, "撤销上一处"),
+                    )
                     .on_hover_text(match self.doc.revisions.last_applied_label() {
                         Some(label) => format!("撤销：{label}"),
                         None => "撤销最近一次采纳".to_string(),
@@ -231,7 +285,7 @@ impl DraftPage<'_> {
         ui.add_space(4.0);
 
         for item in self.doc.revisions.items() {
-            if let Some(picked) = revision_card(ui, item) {
+            if let Some(picked) = revision_card(ui, item, editable) {
                 action = Some(picked);
             }
             ui.add_space(4.0);
@@ -242,15 +296,15 @@ impl DraftPage<'_> {
         // 循环里重建列表会让它自己收集的那批 id 失效。
         match action {
             Some(ReviseAction::Accept(id)) => {
-                self.accept_revision(id);
+                self.accept_revision(ui.ctx(), id);
                 self.revalidate();
             }
             Some(ReviseAction::AcceptAll(level)) => {
-                self.accept_all(level);
+                self.accept_all(ui.ctx(), level);
                 self.revalidate();
             }
             Some(ReviseAction::Undo) => {
-                self.undo_revision();
+                self.undo_revision(ui.ctx());
                 self.revalidate();
             }
             Some(ReviseAction::Locate(span)) => self.jump_to_source(span),
@@ -264,7 +318,7 @@ impl DraftPage<'_> {
 }
 
 /// 一条建议的卡片。抽屉只有 300 点上下，所以分三行排：级别与来源、改法、理由。
-fn revision_card(ui: &mut egui::Ui, item: &Revision) -> Option<ReviseAction> {
+fn revision_card(ui: &mut egui::Ui, item: &Revision, editable: bool) -> Option<ReviseAction> {
     let mut action = None;
     let stale = item.state == RevisionState::Stale;
     theme::card()
@@ -324,11 +378,15 @@ fn revision_card(ui: &mut egui::Ui, item: &Revision) -> Option<ReviseAction> {
                 if item.after.is_some() {
                     if theme::primary_icon_button_enabled(
                         ui,
-                        item.is_actionable(),
+                        item.is_actionable() && editable,
                         theme::Icon::SquareCheck,
                         "采纳",
                     )
-                    .on_disabled_hover_text("正文已改动，请重新校验后再采纳")
+                    .on_disabled_hover_text(if editable {
+                        "正文已改动，请重新校验后再采纳"
+                    } else {
+                        "只读稿件不能修改正文"
+                    })
                     .clicked()
                     {
                         action = Some(ReviseAction::Accept(item.id));

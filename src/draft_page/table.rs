@@ -581,42 +581,43 @@ pub(crate) fn table_grid_picker(ui: &mut egui::Ui) -> Option<(usize, usize)> {
 impl DraftPage<'_> {
     /// 在光标处插入一张空白表格。
     pub(crate) fn insert_table(&mut self, ctx: &egui::Context, rows: usize, columns: usize) {
-        if self.doc.read_only() {
+        if !self.doc.can_edit_body() {
             return;
         }
         let markdown = blank_table(rows, columns);
-        let position = self.insert_block(ctx, &markdown);
+        let (updated, position) = self.block_insertion(ctx, &markdown);
         // 光标落进表头第一格，接着就能打字。
-        self.doc.pending_source_jump = Some(position + 2);
+        let caret = (position + 2).min(updated.len());
+        self.write_markdown_with_undo(ctx, updated, caret..caret);
         *self.status = format!("已插入 {rows} 行 {columns} 列表格。");
     }
 
     /// 在光标处插入一张序号表格：标记行 + 表头 + 一条分组行 + 两条数据行。
     pub(crate) fn insert_numbered_table(&mut self, ctx: &egui::Context, columns: usize) {
-        if self.doc.read_only() {
+        if !self.doc.can_edit_body() {
             return;
         }
         let markdown = numbered_table_skeleton(columns);
-        let position = self.insert_block(ctx, &markdown);
+        let (updated, position) = self.block_insertion(ctx, &markdown);
         // 光标落进表头第一格：先跨过标记行与行首的 "| "。
         let marker = NUMBERED_TABLE_MARKER.len() + 1;
-        self.doc.pending_source_jump = Some(position + marker + 2);
+        let caret = (position + marker + 2).min(updated.len());
+        self.write_markdown_with_undo(ctx, updated, caret..caret);
         *self.status = "已插入序号表格：首列编号与分组行由程序生成。".into();
     }
 
     /// 把光标所在的表格设为（或取消）序号表格——在表格上方插入或删掉标记行。
     pub(crate) fn set_numbered_table(&mut self, ctx: &egui::Context, numbered: bool) {
-        if self.doc.read_only() {
+        if !self.doc.can_edit_body() {
             return;
         }
         let Some(table) = self.table_at_cursor(ctx) else {
             *self.status = "把光标放进表格里再用这个按钮。".into();
             return;
         };
-        let text = &mut self.doc.generated_markdown;
-        let ranges = line_ranges(text);
+        let ranges = line_ranges(&self.doc.generated_markdown);
         let first = line_at_byte(&ranges, table.span.start);
-        let marked = numbered_table_marker_line(text, &ranges, first);
+        let marked = numbered_table_marker_line(&self.doc.generated_markdown, &ranges, first);
         if marked.is_some() == numbered {
             *self.status = if numbered {
                 "这张表已经是序号表格。".into()
@@ -625,7 +626,7 @@ impl DraftPage<'_> {
             };
             return;
         }
-        let cursor = editor_cursor(ctx, text).unwrap_or(table.span.start);
+        let cursor = editor_cursor(ctx, &self.doc.generated_markdown).unwrap_or(table.span.start);
         let (at, removed) = match marked {
             // 取消：连同行尾换行一起删掉，不留空行。
             Some(line) => (
@@ -637,17 +638,18 @@ impl DraftPage<'_> {
             ),
             None => (ranges[first].start, 0),
         };
+        let mut updated = self.doc.generated_markdown.clone();
         let inserted = if marked.is_none() {
-            text.insert_str(at, &format!("{NUMBERED_TABLE_MARKER}\n"));
+            updated.insert_str(at, &format!("{NUMBERED_TABLE_MARKER}\n"));
             NUMBERED_TABLE_MARKER.len() + 1
         } else {
-            text.replace_range(at..at + removed, "");
+            updated.replace_range(at..at + removed, "");
             0
         };
         // 光标跟着正文一起平移，转换完还停在原来那一行。
         let shift = inserted as isize - removed as isize;
-        let moved = (cursor as isize + shift).clamp(0, text.len() as isize) as usize;
-        self.doc.pending_source_jump = Some(moved);
+        let moved = (cursor as isize + shift).clamp(0, updated.len() as isize) as usize;
+        self.write_markdown_with_undo(ctx, updated, moved..moved);
         *self.status = if numbered {
             "已设为序号表格：首列自动编号，首格写标题、其余留空的行整行合并并靠左。".into()
         } else {
@@ -670,7 +672,7 @@ impl DraftPage<'_> {
     /// 表格的行列增删与列对齐。改完整张表按最宽的单元格重新对齐竖线，
     /// 让源码保持能读——手工维护的表格几行之后就会歪得没法看。
     pub(crate) fn apply_table_op(&mut self, ctx: &egui::Context, op: TableOp) {
-        if self.doc.read_only() {
+        if !self.doc.can_edit_body() {
             return;
         }
         let Some(mut table) = self.table_at_cursor(ctx) else {
@@ -775,10 +777,10 @@ impl DraftPage<'_> {
             .map(|line| line.len() + 1)
             .sum::<usize>();
         let start = table.span.start;
-        self.doc
-            .generated_markdown
-            .replace_range(table.span.clone(), &rendered);
-        self.doc.pending_source_jump = Some(start + offset + 2);
+        let mut updated = self.doc.generated_markdown.clone();
+        updated.replace_range(table.span.clone(), &rendered);
+        let caret = start + offset + 2;
+        self.write_markdown_with_undo(ctx, updated, caret..caret);
         *self.status = message;
     }
 }

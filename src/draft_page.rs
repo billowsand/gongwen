@@ -442,6 +442,46 @@ pub(crate) struct IssueHintRequest {
 }
 
 /// 一篇打开的稿件：内容、审校结果与这篇稿子自己的视图状态。
+/// 一次大批量改写（清洗、全部替换）后的限时「撤销本次」入口。
+///
+/// 正文又被人手改过（不再等于 after_markdown）时自动失效，绝不覆盖用户的新修改。
+pub(crate) struct BatchEditUndo {
+    pub(crate) label: String,
+    pub(crate) before_markdown: String,
+    pub(crate) after_markdown: String,
+    pub(crate) caret_before: usize,
+    pub(crate) created_at: f64,
+}
+
+impl BatchEditUndo {
+    pub(crate) const TTL_SECS: f64 = 60.0;
+
+    pub(crate) fn valid_for(&self, markdown: &str, now: f64) -> bool {
+        markdown == self.after_markdown && now - self.created_at <= Self::TTL_SECS
+    }
+
+    pub(crate) fn remaining(&self, now: f64) -> f64 {
+        (Self::TTL_SECS - (now - self.created_at)).max(0.0)
+    }
+}
+
+/// 文种切换前的要素快照：只在切换后文种与要素未再被改动时允许一键撤销。
+pub(crate) struct KindSwitchUndo {
+    pub(crate) previous_kind: TemplateKind,
+    pub(crate) previous_profile: TemplateProfile,
+    pub(crate) previous_manual_fields: std::collections::BTreeSet<String>,
+    pub(crate) previous_research_security: String,
+    pub(crate) previous_research_security_years: String,
+    pub(crate) switched_kind: TemplateKind,
+    pub(crate) switched_profile: TemplateProfile,
+}
+
+impl KindSwitchUndo {
+    pub(crate) fn valid_for(&self, kind: TemplateKind, profile: &TemplateProfile) -> bool {
+        kind == self.switched_kind && profile == &self.switched_profile
+    }
+}
+
 pub(crate) struct DraftSession {
     pub(crate) key: DocKey,
     /// 对应稿件库记录；为 None 时首次保存会新建记录。
@@ -474,6 +514,12 @@ pub(crate) struct DraftSession {
     pub(crate) draft_diff: DraftDiffState,
     /// 已切换为“手工输入”的字段 id；其余字段一律从标准词库选择。
     pub(crate) manual_fields: BTreeSet<String>,
+    /// 大批量改写后的限时撤销入口（仅内存，不随稿件持久化）。
+    pub(crate) batch_edit_undo: Option<BatchEditUndo>,
+    /// 文种切换的一键撤销快照（仅内存）。
+    pub(crate) kind_switch_undo: Option<KindSwitchUndo>,
+    /// 正在等待用户确认处置已填要素的目标文种。
+    pub(crate) pending_kind_switch: Option<TemplateKind>,
     /// 文号行取号卡的缓存与查询请求。只在内存里，不随稿件存盘。
     pub(crate) issue_hint: IssueHint,
     pub(crate) issue_hint_request: Option<IssueHintRequest>,
@@ -659,6 +705,9 @@ impl DraftSession {
             loaded_version: None,
             draft_diff: DraftDiffState::default(),
             manual_fields: BTreeSet::new(),
+            batch_edit_undo: None,
+            kind_switch_undo: None,
+            pending_kind_switch: None,
             issue_hint: IssueHint::default(),
             issue_hint_request: None,
             // 打开稿件第一眼就是满屏审校稿；要改抬头文号再展开要素区。
@@ -732,6 +781,15 @@ impl DraftSession {
                 self.record_status,
                 ManuscriptStatus::Published | ManuscriptStatus::Archived
             )
+    }
+
+    /// 程序性命令（清洗、格式、插入、查找替换、修订采纳等）能否改写正文。
+    ///
+    /// 比 [`Self::read_only`] 多排除 AI 工作区视图：那个视图里的正文是暂存稿，
+    /// 不能由起草页普通编辑按钮就地覆盖。所有程序写入口在执行层也要查这一道，
+    /// 不能只靠按钮置灰（只读稿的 Ctrl+F、旧状态残留面板都可能绕过界面禁用）。
+    pub(crate) fn can_edit_body(&self) -> bool {
+        !self.read_only() && !self.ai_workspace_open()
     }
 
     /// 打开之后真的动过内容——尚未入库的新稿据此决定要不要自动建记录。
@@ -953,6 +1011,8 @@ pub(crate) enum PreviewMode {
 // 下面这一组都是纯字符串函数：功能区的按钮只负责取光标位置、调用它们、把结果
 // 写回审校稿。逻辑不碰 egui，所以能单独测。
 
+#[cfg(test)]
+mod menu_safety_tests;
 #[cfg(test)]
 mod split_resize_tests;
 #[cfg(test)]

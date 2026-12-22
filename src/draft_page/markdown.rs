@@ -261,7 +261,7 @@ pub(crate) fn toggle_bold(text: &str, range: &Range<usize>) -> (String, Range<us
 pub(crate) fn toggle_emphasis(text: &str, range: &Range<usize>) -> (String, Range<usize>) {
     let selected = &text[range.clone()];
     let mut out = text.to_string();
-    for marker in [b'*', b'_'] {
+    for marker in *b"*_" {
         let bytes = selected.as_bytes();
         if bytes.len() >= 3
             && bytes[0] == marker
@@ -279,7 +279,7 @@ pub(crate) fn toggle_emphasis(text: &str, range: &Range<usize>) -> (String, Rang
     }
     if !range.is_empty() {
         let bytes = text.as_bytes();
-        for marker in [b'*', b'_'] {
+        for marker in *b"*_" {
             if range.start >= 1
                 && range.end < bytes.len()
                 && bytes[range.start - 1] == marker
@@ -397,6 +397,12 @@ pub(crate) fn byte_at_char(text: &str, index: usize) -> usize {
 /// 区段标记、表题这些「必须独占一行」的东西都走这里。插在行首而不是光标处，
 /// 是为了让光标停在某一行上时，插进来的这行正好落到它上方：表题因此落到表格
 /// 首行之上，正是解析器认表题的位置。所在行本来就空就不再补空行。
+fn splice_own_line_text(before: &str, pos: usize, line: &str) -> (String, Range<usize>) {
+    let mut out = before.to_string();
+    let inserted = splice_own_line(&mut out, pos, line);
+    (out, inserted)
+}
+
 fn splice_own_line(text: &mut String, pos: usize, line: &str) -> Range<usize> {
     let pos = pos.min(text.len());
     let line_start = text[..pos].rfind('\n').map_or(0, |index| index + 1);
@@ -647,10 +653,92 @@ pub(crate) fn toggle_quote_region(
 }
 
 impl DraftPage<'_> {
+    /// 以一次独立可撤销步骤写回正文，并把光标/选区放到指定字节范围。
+    ///
+    /// 菜单、右键等程序性改写统一走这里：执行前检查 [`DraftSession::can_edit_body`]，
+    /// 写回时显式打撤销点（不与前一秒的打字合并），并同步 pending_source_* 让
+    /// 编辑框下一帧的选区记忆落在同一位置。返回 false 表示未写入。
+    pub(crate) fn write_markdown_with_undo(
+        &mut self,
+        ctx: &egui::Context,
+        replacement: String,
+        selection: Range<usize>,
+    ) -> bool {
+        if !self.doc.can_edit_body() {
+            *self.status = "当前稿件只读或正在查看 AI 工作区，不能修改正文。".into();
+            return false;
+        }
+        fn floor_boundary(text: &str, byte: usize) -> usize {
+            let mut byte = byte.min(text.len());
+            while byte > 0 && !text.is_char_boundary(byte) {
+                byte -= 1;
+            }
+            byte
+        }
+        let start = floor_boundary(&replacement, selection.start);
+        let end = floor_boundary(&replacement, selection.end.max(start)).max(start);
+        crate::draft_page::diff_editor::replace_with_undo_range(
+            ctx,
+            &mut self.doc.generated_markdown,
+            replacement,
+            start..end,
+        );
+        if start == end {
+            self.doc.pending_source_selection = None;
+            self.doc.pending_source_jump = Some(start);
+        } else {
+            self.doc.pending_source_jump = None;
+            self.doc.pending_source_selection = Some(start..end);
+        }
+        true
+    }
+
+    /// 大批量改写（清洗、全部替换）后的限时「撤销本次」小按钮。
+    /// 正文一旦又被编辑（不再等于 after_markdown）即自动隐藏，不覆盖新修改。
+    pub(crate) fn batch_edit_undo_ui(&mut self, ui: &mut egui::Ui) {
+        let now = ui.ctx().input(|input| input.time);
+        let valid = self
+            .doc
+            .batch_edit_undo
+            .as_ref()
+            .is_some_and(|undo| undo.valid_for(&self.doc.generated_markdown, now));
+        if !valid {
+            if self.doc.batch_edit_undo.is_some() {
+                self.doc.batch_edit_undo = None;
+            }
+            return;
+        }
+        let label = self
+            .doc
+            .batch_edit_undo
+            .as_ref()
+            .map(|undo| undo.label.clone())
+            .unwrap_or_else(|| "本次改写".to_string());
+        if ui
+            .button(format!("撤销{label}"))
+            .on_hover_text(
+                "把正文恢复到这次批量改写之前（记为一次独立撤销点，也可再按 Ctrl+Z 反悔）",
+            )
+            .clicked()
+            && let Some(undo) = self.doc.batch_edit_undo.take()
+        {
+            let caret = undo.caret_before;
+            self.write_markdown_with_undo(ui.ctx(), undo.before_markdown, caret..caret);
+            *self.status = format!("已撤销{label}。");
+        }
+        let remaining = self
+            .doc
+            .batch_edit_undo
+            .as_ref()
+            .map_or(0.05, |undo| undo.remaining(now).max(0.05));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+    }
+
     /// 研究报告的「引文」「文框」按钮：见 [`toggle_quote_region`]。
     /// `name` 为 None 是引文，否则是文框名称（专栏、案例……）。
     pub(crate) fn toggle_quote(&mut self, ctx: &egui::Context, name: Option<&str>) {
-        if self.doc.read_only() {
+        if !self.doc.can_edit_body() {
             return;
         }
         let mut text = self.doc.generated_markdown.clone();
@@ -662,12 +750,7 @@ impl DraftPage<'_> {
             text.len()..text.len()
         });
         let (updated, selection, edit) = toggle_quote_region(&text, &range, name);
-        self.doc.generated_markdown = updated;
-        if selection.is_empty() {
-            self.doc.pending_source_jump = Some(selection.start);
-        } else {
-            self.doc.pending_source_selection = Some(selection);
-        }
+        self.write_markdown_with_undo(ctx, updated, selection);
         let what = name.unwrap_or("引文");
         *self.status = match (edit, name) {
             (QuoteEdit::Template, None) => {
@@ -697,7 +780,7 @@ impl DraftPage<'_> {
 
     /// 把选区覆盖的几行设成居中 / 居右；已经是同一种对齐的再点一次取消。
     pub(crate) fn toggle_align(&mut self, ctx: &egui::Context, align: export::LineAlign) {
-        if self.doc.read_only() {
+        if !self.doc.can_edit_body() {
             return;
         }
         let text = self.doc.generated_markdown.clone();
@@ -715,8 +798,7 @@ impl DraftPage<'_> {
             return;
         }
         let (updated, caret, edit) = toggle_align_region(&text, &range, align);
-        self.doc.generated_markdown = updated;
-        self.doc.pending_source_jump = Some(caret);
+        self.write_markdown_with_undo(ctx, updated, caret..caret);
         let label = match align {
             export::LineAlign::Center => "居中",
             export::LineAlign::Right => "居右",
@@ -734,7 +816,7 @@ impl DraftPage<'_> {
     /// 每次都代表一份新材料；不编号标记每个不编号的标题前各写一个，部分标记
     /// 从别的区段切回部分段时也要再写一次，两者同样可重复。
     pub(crate) fn insert_section_marker(&mut self, ctx: &egui::Context, marker: &str, label: &str) {
-        if self.doc.read_only() {
+        if !self.doc.can_edit_body() {
             return;
         }
         if ![
@@ -753,11 +835,12 @@ impl DraftPage<'_> {
             *self.status = format!("{label}已在稿中，不重复插入。");
             return;
         }
-        let inserted = self.insert_own_line(ctx, marker);
+        let before = self.doc.generated_markdown.clone();
+        let pos = editor_cursor(ctx, &before).unwrap_or(before.len());
+        let (updated, inserted) = splice_own_line_text(&before, pos, marker);
+        let caret = (inserted.end + 1).min(updated.len());
+        self.write_markdown_with_undo(ctx, updated, caret..caret);
         *self.status = format!("已插入{label}。");
-        // 让编辑框下一次绘制时把光标挪到插入内容之后并滚动到位。
-        // `+ 1` 跨过行尾那个换行，落到被顶下去的那一行行首。
-        self.doc.pending_source_jump = Some(inserted.end + 1);
     }
 
     /// 研究报告的表题 `表：`：插到光标所在行的行首，把原来那一行顶下去，
@@ -768,43 +851,30 @@ impl DraftPage<'_> {
     /// 是为了让光标落在表格首行时表题正好落到表格上方那一行。
     /// 表号由 LaTeX 的表格计数器生成，题名里不写。
     pub(crate) fn insert_table_caption(&mut self, ctx: &egui::Context) {
-        if self.doc.read_only() {
+        if !self.doc.can_edit_body() {
             return;
         }
-        let inserted = self.insert_own_line(ctx, "表：");
+        let before = self.doc.generated_markdown.clone();
+        let pos = editor_cursor(ctx, &before).unwrap_or(before.len());
+        let (updated, inserted) = splice_own_line_text(&before, pos, "表：");
+        self.write_markdown_with_undo(ctx, updated, inserted.end..inserted.end);
         *self.status = "已插入表题：写在表格上一行，冒号后填题名，不要自己编表号。".into();
-        self.doc.pending_source_jump = Some(inserted.end);
     }
 
-    /// 把一行内容插到光标所在行的行首；从没点进过编辑框时追加到文末。
-    /// 返回插入内容本身（不含为独占一行补出来的换行）的字节范围。
-    fn insert_own_line(&mut self, ctx: &egui::Context, line: &str) -> Range<usize> {
-        let cursor = editor_cursor(ctx, &self.doc.generated_markdown);
-        let text = &mut self.doc.generated_markdown;
-        let pos = cursor.unwrap_or(text.len());
-        splice_own_line(text, pos, line)
-    }
-
-    /// 研究报告的「锚点」按钮：按光标所在的块挂一个自动起名的锚点。
-    ///
-    /// 挂在哪一行、叫什么由 `preview::suggest_research_anchor` 定：光标在表格里
-    /// 挂到表题行，在文框里挂到首行；id 是「前缀:标题拼音」，全文不重复（见
-    /// `preview::research_anchor`）。挂不了（正文段落、不编号标题、没图注的图……）
-    /// 就在状态栏说明原因；这一处已有锚点就把光标移过去，不再挂第二个。
     pub(crate) fn insert_label(&mut self, ctx: &egui::Context) {
-        if self.doc.read_only() {
+        if !self.doc.can_edit_body() {
             return;
         }
-        let text = &self.doc.generated_markdown;
-        let cursor = editor_cursor(ctx, text).unwrap_or(text.len());
-        match crate::preview::suggest_research_anchor(text, cursor) {
+        let before = self.doc.generated_markdown.clone();
+        let cursor = editor_cursor(ctx, &before).unwrap_or(before.len());
+        match crate::preview::suggest_research_anchor(&before, cursor) {
             Ok(suggestion) => {
                 let label = format!(" {{#{}}}", suggestion.id);
-                self.doc
-                    .generated_markdown
-                    .insert_str(suggestion.line_end, &label);
+                let mut updated = before.clone();
+                updated.insert_str(suggestion.line_end, &label);
                 // 光标停在 id 末尾：想改名直接往前删改。
-                self.doc.pending_source_jump = Some(suggestion.line_end + label.len() - 1);
+                let caret = suggestion.line_end + label.len() - 1;
+                self.write_markdown_with_undo(ctx, updated, caret..caret);
                 *self.status = format!(
                     "已插入锚点 {{#{}}}。引用时在「交叉引用」下拉里选它；改 id 要连同引用一起改。",
                     suggestion.id
@@ -824,17 +894,20 @@ impl DraftPage<'_> {
     ///
     /// 插入点取编辑框记着的光标（没有就用文末），前后按需补空行——插的是标题、
     /// 表格这类块级内容，紧贴着上一行会被 markdown 当成同一段，表格更是不成表。
-    pub(crate) fn insert_block(&mut self, ctx: &egui::Context, markdown: &str) -> usize {
-        let cursor = editor_cursor(ctx, &self.doc.generated_markdown);
-        let text = &mut self.doc.generated_markdown;
-        let pos = cursor.unwrap_or(text.len()).min(text.len());
+    /// 计算把块级 Markdown 插到光标处之后的新全文与插入内容起始字节（不改稿）。
+    ///
+    /// 由调用方配合 [`Self::write_markdown_with_undo`] 指定最终光标（表格落进首格、
+    /// 导入正文落到末尾），保证整次插入只占一个撤销步骤。前后按规则补空行。
+    pub(crate) fn block_insertion(&self, ctx: &egui::Context, markdown: &str) -> (String, usize) {
+        let mut text = self.doc.generated_markdown.clone();
+        let pos = editor_cursor(ctx, &text)
+            .unwrap_or(text.len())
+            .min(text.len());
         let lead = blank_line_padding(text[..pos].trim_end_matches(' '), true);
         let tail = blank_line_padding(text[pos..].trim_start_matches(' '), false);
         let insertion = format!("{lead}{markdown}{tail}");
         text.insert_str(pos, &insertion);
-        // 光标落到插入内容的末尾，方便接着往下写。
-        self.doc.pending_source_jump = Some(pos + lead.len() + markdown.len());
-        pos + lead.len()
+        (text, pos + lead.len())
     }
 
     /// 在光标处插入一段行内文字（词库词条、日期、符号）。`back` 是插完之后
@@ -931,20 +1004,19 @@ impl DraftPage<'_> {
         edit: impl Fn(&str) -> String,
         done: &str,
     ) {
-        if self.doc.read_only() {
+        if !self.doc.can_edit_body() {
             return;
         }
         let text = self.doc.generated_markdown.clone();
         let range = editor_selection(ctx, &text).unwrap_or(text.len()..text.len());
         let (updated, span) = map_lines(&text, &range, edit);
-        self.doc.generated_markdown = updated;
-        self.doc.pending_source_jump = Some(span.end);
+        self.write_markdown_with_undo(ctx, updated, span.end..span.end);
         *self.status = done.to_string();
     }
 
     /// 把选区覆盖的行切换为有序列表，并用列表前是否保留空行确定段内/独立模式。
     pub(crate) fn apply_ordered_list(&mut self, ctx: &egui::Context, inline: bool) {
-        if self.doc.read_only() {
+        if !self.doc.can_edit_body() {
             return;
         }
         let text = self.doc.generated_markdown.clone();
@@ -975,14 +1047,13 @@ impl DraftPage<'_> {
         let affected_line = line_at_byte(&line_ranges(&updated), span.end);
         // `toggle_ordered` 逐行加的都是 `1. `；整组一起重排成 1. 2. 3.，
         // 源码里才看得出第几项，和回车续写出来的编号也是同一套。
-        self.doc.generated_markdown =
+        let updated =
             export::renumber_ordered_groups(&export::normalize_ordered_list_punctuation(&updated));
-        let normalized_ranges = line_ranges(&self.doc.generated_markdown);
-        self.doc.pending_source_jump = Some(
-            normalized_ranges
-                .get(affected_line)
-                .map_or(self.doc.generated_markdown.len(), |range| range.end),
-        );
+        let normalized_ranges = line_ranges(&updated);
+        let caret = normalized_ranges
+            .get(affected_line)
+            .map_or(updated.len(), |range| range.end);
+        self.write_markdown_with_undo(ctx, updated, caret..caret);
         *self.status = if was_ordered {
             "已取消有序列表。".into()
         } else if inline {
@@ -995,7 +1066,7 @@ impl DraftPage<'_> {
     /// 给选中的文字加粗；已经加粗的再来一次就是取消。加粗之后保持选中，
     /// 与各家编辑器的主快捷键+B 一致。
     pub(crate) fn toggle_bold(&mut self, ctx: &egui::Context) {
-        if self.doc.read_only() {
+        if !self.doc.can_edit_body() {
             return;
         }
         let text = self.doc.generated_markdown.clone();
@@ -1005,8 +1076,7 @@ impl DraftPage<'_> {
         };
         let (updated, selection) = toggle_bold(&text, &range);
         let removed = updated.len() < text.len();
-        self.doc.generated_markdown = updated;
-        self.doc.pending_source_selection = Some(selection);
+        self.write_markdown_with_undo(ctx, updated, selection);
         *self.status = if range.is_empty() {
             "已插入一对加粗标记。".into()
         } else if removed {
@@ -1019,7 +1089,7 @@ impl DraftPage<'_> {
     /// 给选中的文字加楷体强调（Markdown 斜体写法 `*…*`）；再次点击取消。
     /// 排版上排楷体、不排斜体，与主快捷键+I 一致。
     pub(crate) fn toggle_emphasis(&mut self, ctx: &egui::Context) {
-        if self.doc.read_only() {
+        if !self.doc.can_edit_body() {
             return;
         }
         let text = self.doc.generated_markdown.clone();
@@ -1029,8 +1099,7 @@ impl DraftPage<'_> {
         };
         let (updated, selection) = toggle_emphasis(&text, &range);
         let removed = updated.len() < text.len();
-        self.doc.generated_markdown = updated;
-        self.doc.pending_source_selection = Some(selection);
+        self.write_markdown_with_undo(ctx, updated, selection);
         *self.status = if range.is_empty() {
             "已插入一对楷体强调标记。".into()
         } else if removed {

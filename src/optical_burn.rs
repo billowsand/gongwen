@@ -1,5 +1,7 @@
 //! 数据光盘刻录。镜像始终由调用方从内存供给。
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(any(windows, test))]
+use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, bail, ensure};
 use zeroize::Zeroizing;
@@ -60,7 +62,7 @@ impl Drive {
         self.next_lba
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn format(&self) -> Option<DiscFormat> {
         self.format
     }
@@ -164,10 +166,12 @@ pub(crate) fn append_files(
     }
 }
 
+#[cfg(any(windows, test))]
 pub(crate) type NamePlan = (Vec<(String, String)>, Vec<(String, String)>);
 
 /// 为 UDF 追加规划新文件名：旧文件原样保留，新文件在忽略大小写冲突时自动改名为
 /// `主名 (2).扩展名`，结果按原有顺序返回 (原文件名, 实际写入名) 与改名清单。
+#[cfg(any(windows, test))]
 pub(crate) fn udf_name_plan(
     existing: &[String],
     incoming: &BTreeMap<String, Vec<u8>>,

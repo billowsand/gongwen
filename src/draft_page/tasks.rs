@@ -75,6 +75,18 @@ pub(crate) fn reviewed_draft(
     }
 }
 
+/// 把设置页的全局附加项并入本次导出选择：词库 Excel 不随打印或 Markdown 源码包附带，
+/// 追溯码只跟随非打印导出（由导出器决定哪些格式实际使用）。
+pub(crate) fn apply_global_export_addons(
+    selection: &mut ExportSelection,
+    configured: &ExportSelection,
+    print: bool,
+) {
+    selection.print_trace = configured.print_trace.clone();
+    selection.referenced_vocabulary =
+        !print && !selection.markdown && configured.referenced_vocabulary;
+}
+
 /// 生成的是调用时传入的正文与要素快照；旧成品不参与另存。
 fn render_export_to(
     input: &DraftInput,
@@ -85,9 +97,9 @@ fn render_export_to(
     guard: &export::protection::DocumentGuard,
 ) -> anyhow::Result<crate::app::widgets::ExportOutcome> {
     let memory_root = Path::new("memory-export");
-    let mut selection = kind.selection(true, false);
+    let mut selection = kind.selection(true, config.export.receipt);
     selection.print_trace = config.export.print_trace.clone();
-    selection.referenced_vocabulary = config.export.referenced_vocabulary;
+    selection.referenced_vocabulary = !selection.markdown && config.export.referenced_vocabulary;
     let (result, mut files) = mdx::memory_files::capture_outputs(|| {
         export_and_compile(
             memory_root,
@@ -120,14 +132,43 @@ fn render_export_to(
         ExportKind::Ofd if guard.encrypts() => ofd_plaintext_target(target),
         _ => target.to_path_buf(),
     };
-    let workbook = files.into_iter().find_map(|(path, bytes)| {
-        path.extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"))
-            .then_some(bytes)
-    });
-    let (document, workbook) =
-        export::vocabulary::write_document_with_workbook(guard, &logical_target, bytes, workbook)?;
-    outcome.files = std::iter::once(document).chain(workbook).collect();
+    // 另存与直接导出遵循同一套附加项规则：勾选词库就写同名词库 Excel；公函 PDF/Word
+    // 勾选随行单据时把签收单、传发任务单写到所选位置同目录。所有文件放进同一批
+    // guard.persist：涉密时随行单据同样加密，绝不出现正文密文而单据明文混落一盘。
+    let mut to_write = std::collections::HashMap::new();
+    to_write.insert(logical_target.clone(), bytes);
+    let dir = logical_target.parent().unwrap_or_else(|| Path::new(""));
+    for (path, extra_bytes) in files {
+        let is_workbook = selection.referenced_vocabulary
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"));
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        let is_receipt =
+            selection.receipt && (name.contains("_签收记录单.") || name.starts_with("传发任务单-"));
+        if is_workbook {
+            let stem = logical_target
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("公文");
+            let xlsx = dir.join(format!("{stem}{}", export::vocabulary::FILE_SUFFIX));
+            to_write.insert(xlsx, extra_bytes);
+        } else if is_receipt && let Some(file_name) = path.file_name() {
+            to_write.insert(dir.join(file_name), extra_bytes);
+        }
+    }
+    let mut paths = guard.persist(to_write)?;
+    let document = paths
+        .remove(&logical_target)
+        .ok_or_else(|| anyhow::anyhow!("成品路径缺失"))?;
+    let mut written = vec![document];
+    let mut extras: Vec<PathBuf> = paths.into_values().collect();
+    extras.sort();
+    written.extend(extras);
+    outcome.files = written;
     Ok(outcome)
 }
 
@@ -200,8 +241,7 @@ impl DraftPage<'_> {
         open: Option<ExportKind>,
         print: bool,
     ) {
-        selection.print_trace = self.config.export.print_trace.clone();
-        selection.referenced_vocabulary = !print && self.config.export.referenced_vocabulary;
+        apply_global_export_addons(&mut selection, &self.config.export, print);
         if self.doc.busy || self.doc.generated_markdown.trim().is_empty() || !selection.any() {
             // 沿用原入口的错误提示，不为不会启动的任务弹风险框。
             self.start_confirmed_export(
@@ -535,6 +575,10 @@ impl DraftPage<'_> {
         if self.doc.busy {
             return;
         }
+        if !self.doc.can_edit_body() {
+            *self.status = "只读稿件不需要文字复核；如需复核请先退回草稿。".into();
+            return;
+        }
         if !self.config.revise_model.enabled {
             *self.status =
                 "文字复核未启用：请先在「AI 管理 → 模型服务」配置复核用的小模型。".into();
@@ -797,7 +841,13 @@ impl DraftPage<'_> {
         markdown: &str,
         path: &Path,
     ) {
-        self.insert_block(ctx, markdown);
+        if !self.doc.can_edit_body() {
+            *self.status = "当前稿件只读，不能插入导入内容。".into();
+            return;
+        }
+        let (updated, position) = self.block_insertion(ctx, markdown);
+        let caret = (position + markdown.len()).min(updated.len());
+        self.write_markdown_with_undo(ctx, updated, caret..caret);
         self.revalidate();
         *self.status = format!(
             "已从 {} 导入 {} 字。",
@@ -876,6 +926,36 @@ mod delivery_tests {
                 "连隐藏导出清单或空的业务目录也不能落盘"
             );
         }
+    }
+
+    #[test]
+    fn markdown_selection_never_attaches_reference_workbook() {
+        let mut configured = ExportSelection {
+            referenced_vocabulary: true,
+            ..ExportSelection::default()
+        };
+        configured.print_trace.enabled = true;
+        let mut md_sel = ExportSelection {
+            markdown: true,
+            docx: false,
+            pdf: false,
+            receipt: false,
+            referenced_vocabulary: false,
+            ..ExportSelection::default()
+        };
+        apply_global_export_addons(&mut md_sel, &configured, false);
+        assert!(
+            !md_sel.referenced_vocabulary,
+            "源码包不得随全局开关夹带词库 Excel"
+        );
+
+        let mut pdf_sel = ExportKind::Pdf.selection(true, true);
+        apply_global_export_addons(&mut pdf_sel, &configured, false);
+        assert!(pdf_sel.referenced_vocabulary);
+        assert!(
+            pdf_sel.receipt,
+            "公函 PDF 快捷导出继续继承设置里的随行单据勾选"
+        );
     }
 
     #[test]

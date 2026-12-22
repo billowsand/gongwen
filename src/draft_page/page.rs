@@ -117,6 +117,7 @@ impl DraftPage<'_> {
         self.clear_review_confirm_modal(ui.ctx());
         self.heading_focus_modal(ui.ctx());
         self.reference_picker_modal(ui.ctx());
+        self.kind_switch_modal(ui.ctx());
     }
 
     /// 清空审校稿的确认框使用真正的 Modal：遮罩会阻止点击穿透到编辑器或功能区，
@@ -136,7 +137,7 @@ impl DraftPage<'_> {
                 ui.label("正文、审校提示、查找状态和本次导出结果都会被清除。");
                 ui.colored_label(
                     theme::warn(),
-                    "此操作不可恢复，但不会删除稿件库中的已保存版本。",
+                    "正文清空后可按 Ctrl+Z 撤销恢复；不会删除稿件库中的已保存版本。",
                 );
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -153,9 +154,10 @@ impl DraftPage<'_> {
             });
 
         if confirm {
-            self.clear_review_output();
+            self.clear_review_output(ctx);
             self.doc.clear_review_confirm = false;
-            *self.status = "已清空审校稿；稿件库中的已保存版本未受影响。".into();
+            *self.status =
+                "已清空审校稿（可按 Ctrl+Z 撤销正文）；稿件库中的已保存版本未受影响。".into();
         } else if response.should_close() {
             self.doc.clear_review_confirm = false;
         }
@@ -163,10 +165,20 @@ impl DraftPage<'_> {
 
     /// 清空与审校稿内容绑定的全部瞬时状态，避免正文没了但旧提示、旧导出链接或
     /// “来自版本 vN”的横幅仍留在界面上。
-    pub(crate) fn clear_review_output(&mut self) {
-        self.doc.generated_markdown.clear();
+    pub(crate) fn clear_review_output(&mut self, ctx: &egui::Context) {
+        if !self.doc.can_edit_body() {
+            *self.status = "当前稿件只读，不能清空正文。".into();
+            return;
+        }
+        crate::draft_page::diff_editor::replace_with_undo(
+            ctx,
+            &mut self.doc.generated_markdown,
+            String::new(),
+            0,
+        );
+        self.doc.batch_edit_undo = None;
         self.doc.warnings.clear();
-        // 建议全都锚在这份正文上，正文没了就一条也不成立；撤销栈同理。
+        // 建议全都锚在这份正文上，正文没了就一条也不成立；旧建议清单重置，正文本身可 Ctrl+Z 撤销。
         self.doc.revisions.clear();
         self.doc.proof_warnings.clear();
         self.doc.proof_markdown.clear();

@@ -471,22 +471,51 @@ pub(crate) fn replace_with_undo(
     replacement: String,
     cursor_byte: usize,
 ) {
+    replace_with_undo_range(ctx, text, replacement, cursor_byte..cursor_byte);
+}
+
+/// 与 [`replace_with_undo`] 相同，但写回后落在指定的字节选区（空选区即光标）。
+///
+/// 菜单、右键、清洗、查找替换、修订采纳等程序性改写统一走这里：显式插入前态与
+/// 后态撤销点，避免 egui 按 1 秒时间窗把这次命令和用户刚打的字合并成一步撤销。
+pub(crate) fn replace_with_undo_range(
+    ctx: &egui::Context,
+    text: &mut String,
+    replacement: String,
+    selection_after: std::ops::Range<usize>,
+) {
     use egui::text::{CCursor, CCursorRange};
+
+    fn floor_boundary(text: &str, byte: usize) -> usize {
+        let mut byte = byte.min(text.len());
+        while byte > 0 && !text.is_char_boundary(byte) {
+            byte -= 1;
+        }
+        byte
+    }
+
+    let start = floor_boundary(&replacement, selection_after.start);
+    let end = floor_boundary(&replacement, selection_after.end.max(start)).max(start);
+    let start_cursor = CCursor::new(replacement[..start].chars().count());
+    let end_cursor = CCursor::new(replacement[..end].chars().count());
+    let cursor = if start == end {
+        CCursorRange::one(start_cursor)
+    } else {
+        CCursorRange::two(start_cursor, end_cursor)
+    };
+
     let mut state = egui::TextEdit::load_state(ctx, editor_id()).unwrap_or_default();
     let before = state
         .cursor
         .char_range()
         .unwrap_or(CCursorRange::one(CCursor::new(0)));
-    let mut undoer = state.undoer();
-    undoer.add_undo(&(before, text.clone()));
-    *text = replacement;
-    let mut cursor_byte = cursor_byte.min(text.len());
-    while !text.is_char_boundary(cursor_byte) {
-        cursor_byte -= 1;
+    if *text != replacement {
+        let mut undoer = state.undoer();
+        undoer.add_undo(&(before, text.clone()));
+        *text = replacement;
+        undoer.add_undo(&(cursor, text.clone()));
+        state.set_undoer(undoer);
     }
-    let cursor = CCursorRange::one(CCursor::new(text[..cursor_byte].chars().count()));
-    undoer.add_undo(&(cursor, text.clone()));
-    state.set_undoer(undoer);
     state.cursor.set_char_range(Some(cursor));
     state.store(ctx, editor_id());
 }

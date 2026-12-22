@@ -1156,20 +1156,20 @@ impl DraftPage<'_> {
                 action = Some(CleanAction::CleanAll);
             }
         });
+        self.batch_edit_undo_ui(ui);
         if let Some(action) = action {
-            self.apply_clean(action);
+            self.apply_clean(ui.ctx(), action);
         }
     }
 
     /// 执行「清洗」分区的一条命令：只改审校稿，有变化才写回并重新校验。
-    fn apply_clean(&mut self, action: CleanAction) {
+    fn apply_clean(&mut self, ctx: &egui::Context, action: CleanAction) {
         // 按钮在只读与 AI 工作区视图下已经禁用；这里再挡一道，免得以后有人
         // 从别处调用时把不该改的稿子改了。
-        if self.doc.read_only() || self.doc.ai_workspace_open() {
+        if !self.doc.can_edit_body() {
             return;
         }
-        let before = std::mem::take(&mut self.doc.generated_markdown);
-        // 研究报告的标题与区段口径跟公文不同（部分区可以多个一级标题），清洗时分开处理。
+        let before = self.doc.generated_markdown.clone();
         let research = self.doc.draft.kind.is_research();
         let after = match action {
             CleanAction::NormalizeStructure => format_clean::normalize_structure(&before, research),
@@ -1181,15 +1181,18 @@ impl DraftPage<'_> {
             CleanAction::NormalizeTables => format_clean::normalize_tables(&before),
             CleanAction::CleanAll => {
                 let text = clean::clean_before_structure(&before);
-                let text = export::normalize_chinese_quotes(&text);
+                // 引号只规范代码/公式/网址之外的普通文字，避免把 Mermaid 饼图的英文双引号
+                // 和公式撇号改成中文弯引号。
+                let text = crate::punctuation::normalize_quotes_outside_code(&text);
                 let text = format_clean::normalize_structure(&text, research);
                 tidy_blank_lines(&text)
             }
-            CleanAction::NormalizeQuotes => export::normalize_chinese_quotes(&before),
+            CleanAction::NormalizeQuotes => {
+                crate::punctuation::normalize_quotes_outside_code(&before)
+            }
             CleanAction::TidyBlankLines => tidy_blank_lines(&before),
         };
         if after == before {
-            self.doc.generated_markdown = before;
             *self.status = "没有可清理的内容。".into();
             return;
         }
@@ -1209,12 +1212,26 @@ impl DraftPage<'_> {
             CleanAction::StripConverterNoise => format!("已删掉转换残留（{changed} 行有变化）。"),
             CleanAction::NormalizeTables => format!("已规范表格（{changed} 行有变化）。"),
             CleanAction::CleanAll => format!("已按顺序完成一轮规范（{changed} 行有变化）。"),
-            CleanAction::NormalizeQuotes => "已把全文引号规范为中文引号。".to_string(),
+            CleanAction::NormalizeQuotes => {
+                "已把正文引号规范为中文引号（代码与公式保持原样）。".to_string()
+            }
             CleanAction::TidyBlankLines => "已清理多余空行与行尾空格。".to_string(),
         };
-        self.doc.generated_markdown = after;
-        self.revalidate();
-        *self.status = status;
+        let caret_before = crate::draft_page::editor_cursor(ctx, &before)
+            .unwrap_or(0)
+            .min(before.len());
+        let caret_after = caret_before.min(after.len());
+        if self.write_markdown_with_undo(ctx, after.clone(), caret_after..caret_after) {
+            self.doc.batch_edit_undo = Some(crate::draft_page::BatchEditUndo {
+                label: "本次规范".to_string(),
+                before_markdown: before,
+                after_markdown: after,
+                caret_before,
+                created_at: ctx.input(|input| input.time),
+            });
+            self.revalidate();
+            *self.status = format!("{status}（可按 Ctrl+Z 或点右侧「撤销本次规范」恢复）");
+        }
     }
 
     /// 审校：校验、版本比对、查找，外加一个字数。
@@ -1239,7 +1256,10 @@ impl DraftPage<'_> {
         // 一个靠小模型，用户不该为了它们跑两个地方。
         #[cfg(feature = "ai-workbench")]
         {
-            let review_ready = has_draft && self.config.revise_model.enabled && !self.doc.busy;
+            let review_ready = has_draft
+                && self.doc.can_edit_body()
+                && self.config.revise_model.enabled
+                && !self.doc.busy;
             if ui
                 .add_enabled(
                     review_ready,

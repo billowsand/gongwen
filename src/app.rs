@@ -1198,6 +1198,7 @@ pub(crate) fn switch_template_profile(
     draft: &mut DraftInput,
     markdown: &str,
     old_kind: TemplateKind,
+    preserve_filled: bool,
 ) -> Vec<String> {
     if draft.kind == TemplateKind::PhoneRecord && draft.phone_record.call_time.trim().is_empty() {
         draft.phone_record.call_time = crate::time_util::Local::now()
@@ -1207,8 +1208,200 @@ pub(crate) fn switch_template_profile(
     let mut previous_profile = draft.profile.clone();
     previous_profile.kind = old_kind;
     config.upsert_profile(previous_profile);
-    draft.profile = config.profile(draft.kind);
+    let mut next_profile = config.profile(draft.kind);
+    if preserve_filled {
+        merge_reusable_profile(&draft.profile, &mut next_profile, draft.kind);
+        // 公文与研究报告的密级存在不同字段里：跨体系切换时把已标密级带过去，
+        // 不能从涉密公文切到研究报告却默认回落成「公开」。
+        if draft.kind.is_research() {
+            if !old_kind.is_research()
+                && !draft.profile.security_level.trim().is_empty()
+                && draft.profile.security_level.trim() != "公开"
+            {
+                draft.research.security = draft.profile.security_level.clone();
+                draft.research.security_years = draft.profile.security_period.clone();
+            }
+        } else if old_kind.is_research() && !draft.research.security.trim().is_empty() {
+            next_profile.security_level = draft.research.security.clone();
+            next_profile.security_period = draft.research.security_years.clone();
+        }
+    }
+    draft.profile = next_profile;
     validator::validate(draft, markdown, &config.vocabulary, &config.security_rules)
+}
+
+fn kind_uses_issuing(kind: TemplateKind) -> bool {
+    matches!(
+        kind,
+        TemplateKind::OfficialLetter
+            | TemplateKind::PhoneNotice
+            | TemplateKind::RedHeadApproval
+            | TemplateKind::MeetingMinutes
+    )
+}
+
+fn kind_uses_recipient(kind: TemplateKind) -> bool {
+    matches!(
+        kind,
+        TemplateKind::OfficialLetter | TemplateKind::PhoneNotice
+    )
+}
+
+fn kind_uses_copies(kind: TemplateKind) -> bool {
+    matches!(
+        kind,
+        TemplateKind::OfficialLetter | TemplateKind::MeetingMinutes
+    )
+}
+
+fn kind_uses_leaders(kind: TemplateKind) -> bool {
+    matches!(
+        kind,
+        TemplateKind::WhitePaper | TemplateKind::RedHeadApproval
+    )
+}
+
+fn kind_uses_signing(kind: TemplateKind) -> bool {
+    matches!(
+        kind,
+        TemplateKind::WhitePaper | TemplateKind::RedHeadApproval
+    )
+}
+
+fn kind_uses_responsible(kind: TemplateKind) -> bool {
+    matches!(
+        kind,
+        TemplateKind::OfficialLetter | TemplateKind::RedHeadApproval
+    )
+}
+
+fn kind_uses_location(kind: TemplateKind) -> bool {
+    matches!(
+        kind,
+        TemplateKind::MeetingAgenda | TemplateKind::MeetingMinutes
+    )
+}
+
+fn kind_uses_letter_version(kind: TemplateKind) -> bool {
+    !matches!(
+        kind,
+        TemplateKind::PhoneRecord | TemplateKind::PlainDocument | TemplateKind::ResearchReport
+    )
+}
+
+fn non_empty(value: &str) -> bool {
+    !value.trim().is_empty()
+}
+
+/// 把当前稿件 profile 中非空、且目标文种表单也用得上的字段带进新 profile。
+/// 序号（`document_number`）不跨文种搬运，避免把公函流水号带成纪要或红头呈批件序号。
+fn merge_reusable_profile(
+    current: &crate::models::TemplateProfile,
+    next: &mut crate::models::TemplateProfile,
+    new_kind: TemplateKind,
+) {
+    if kind_uses_issuing(new_kind) && non_empty(&current.issuing_unit) {
+        next.issuing_unit = current.issuing_unit.clone();
+    }
+    if kind_uses_recipient(new_kind) && non_empty(&current.recipient) {
+        next.recipient = current.recipient.clone();
+    }
+    if kind_uses_copies(new_kind) && non_empty(&current.copies_to) {
+        next.copies_to = current.copies_to.clone();
+    }
+    if kind_uses_leaders(new_kind) && non_empty(&current.reporting_leaders) {
+        next.reporting_leaders = current.reporting_leaders.clone();
+    }
+    if kind_uses_signing(new_kind) && non_empty(&current.signing_unit) {
+        next.signing_unit = current.signing_unit.clone();
+    }
+    if kind_uses_responsible(new_kind) {
+        if non_empty(&current.responsible_unit) {
+            next.responsible_unit = current.responsible_unit.clone();
+        }
+        if non_empty(&current.joint_responsible_units) {
+            next.joint_responsible_units = current.joint_responsible_units.clone();
+        }
+        if non_empty(&current.contact_person) {
+            next.contact_person = current.contact_person.clone();
+        }
+        if non_empty(&current.contact_phone) {
+            next.contact_phone = current.contact_phone.clone();
+        }
+        if !current.joint_contacts.is_empty() {
+            next.joint_contacts = current.joint_contacts.clone();
+        }
+        if !current.additional_responsible_contacts.is_empty() {
+            next.additional_responsible_contacts = current.additional_responsible_contacts.clone();
+        }
+    }
+    if kind_uses_location(new_kind) && non_empty(&current.meeting_location) {
+        next.meeting_location = current.meeting_location.clone();
+    }
+    if !new_kind.is_research() && non_empty(&current.security_level) {
+        next.security_level = current.security_level.clone();
+        if non_empty(&current.security_period) {
+            next.security_period = current.security_period.clone();
+        }
+    }
+    if new_kind.has_document_number() && non_empty(&current.department_code) {
+        next.department_code = current.department_code.clone();
+    }
+    if (new_kind.has_document_number() || new_kind.has_minutes_number())
+        && non_empty(&current.document_year)
+    {
+        next.document_year = current.document_year.clone();
+    }
+    if kind_uses_letter_version(new_kind) {
+        next.letter_version = current.letter_version;
+    }
+}
+
+/// 列出「当前已填非空、但按保留规则不会带进目标文种」的要素名，供切换确认框如实说明。
+/// 列表为空说明直接按保留规则切换也不会丢任何已填内容，无需打扰用户弹确认。
+pub(crate) fn kind_switch_uncarried_fields(
+    current: &crate::models::TemplateProfile,
+    old_kind: TemplateKind,
+    new_kind: TemplateKind,
+) -> Vec<&'static str> {
+    let mut labels = Vec::new();
+    if non_empty(&current.issuing_unit) && !kind_uses_issuing(new_kind) {
+        labels.push("发文单位");
+    }
+    if non_empty(&current.recipient) && !kind_uses_recipient(new_kind) {
+        labels.push("主送单位");
+    }
+    if non_empty(&current.copies_to) && !kind_uses_copies(new_kind) {
+        labels.push("抄送单位");
+    }
+    if non_empty(&current.reporting_leaders) && !kind_uses_leaders(new_kind) {
+        labels.push("呈报领导");
+    }
+    if non_empty(&current.signing_unit) && !kind_uses_signing(new_kind) {
+        labels.push("落款单位");
+    }
+    let has_responsible = non_empty(&current.responsible_unit)
+        || non_empty(&current.joint_responsible_units)
+        || non_empty(&current.contact_person)
+        || non_empty(&current.contact_phone)
+        || !current.joint_contacts.is_empty()
+        || !current.additional_responsible_contacts.is_empty();
+    if has_responsible && !kind_uses_responsible(new_kind) {
+        labels.push("承办单位与联系信息");
+    }
+    if non_empty(&current.meeting_location) && !kind_uses_location(new_kind) {
+        labels.push("会议地点");
+    }
+    if non_empty(&current.department_code) && !new_kind.has_document_number() {
+        labels.push("发文代字");
+    }
+    if non_empty(&current.document_number)
+        && (old_kind.has_document_number() || old_kind.has_minutes_number())
+        && !new_kind.has_document_number()
+    {
+        labels.push("发文序号");
+    }
+    labels
 }
 
 impl GongwenApp {
@@ -1892,7 +2085,13 @@ mod tests {
             kind: TemplateKind::PhoneRecord,
             ..Default::default()
         };
-        switch_template_profile(&mut config, &mut draft, "", TemplateKind::OfficialLetter);
+        switch_template_profile(
+            &mut config,
+            &mut draft,
+            "",
+            TemplateKind::OfficialLetter,
+            true,
+        );
         assert_eq!(
             draft.phone_record.call_time,
             crate::time_util::Local::now()
@@ -1900,33 +2099,57 @@ mod tests {
                 .to_string()
         );
         draft.phone_record.call_time = "2025年11月25日 10:30".into();
-        switch_template_profile(&mut config, &mut draft, "", TemplateKind::PhoneNotice);
+        switch_template_profile(&mut config, &mut draft, "", TemplateKind::PhoneNotice, true);
         assert_eq!(draft.phone_record.call_time, "2025年11月25日 10:30");
     }
 
     #[test]
-    fn switching_template_preserves_markdown_and_loads_its_profile() {
+    fn switching_template_preserves_markdown_and_merges_filled_fields() {
         let mut config = AppConfig::default();
         let old_kind = TemplateKind::OfficialLetter;
         let new_kind = TemplateKind::PhoneNotice;
 
         let mut draft = DraftInput {
-            kind: new_kind,
+            kind: old_kind,
             profile: config.profile(old_kind),
             ..Default::default()
         };
         draft.profile.issuing_unit = "原函稿单位".into();
+        draft.profile.recipient = "某主送单位".into();
+        draft.profile.document_number = "7".into();
+        draft.kind = new_kind;
         let markdown = "# 已有正文\n\n切换版式后不得清空。".to_string();
 
-        let _warnings = switch_template_profile(&mut config, &mut draft, &markdown, old_kind);
+        switch_template_profile(&mut config, &mut draft, &markdown, old_kind, true);
 
         assert_eq!(markdown, "# 已有正文\n\n切换版式后不得清空。");
         assert_eq!(draft.profile.kind, new_kind);
-        assert!(draft.profile.issuing_unit.is_empty());
+        assert_eq!(
+            draft.profile.issuing_unit, "原函稿单位",
+            "发文单位非空应带入新文种"
+        );
+        assert_eq!(
+            draft.profile.recipient, "某主送单位",
+            "主送单位非空应带入新文种"
+        );
+        assert!(
+            draft.profile.document_number.is_empty(),
+            "序号不应从公函搬到不设函号的电话通知"
+        );
         assert_eq!(
             config.profile(old_kind).issuing_unit,
             "原函稿单位",
             "切换后仍应保存原模板的版式配置"
+        );
+
+        // 明确选择「套用目标文种默认套版」时才不保留当前非空字段
+        draft.profile.issuing_unit = "后来手改的单位".into();
+        draft.kind = TemplateKind::OfficialLetter;
+        switch_template_profile(&mut config, &mut draft, &markdown, new_kind, false);
+        assert_eq!(
+            draft.profile.issuing_unit,
+            config.profile(TemplateKind::OfficialLetter).issuing_unit,
+            "preserve_filled=false 时应取目标文种套版"
         );
     }
 
