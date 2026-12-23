@@ -146,6 +146,7 @@ impl GongwenApp {
         let produce_slot = Arc::clone(&slot);
         let done_slot = Arc::clone(&slot);
         let error_slot = Arc::clone(&slot);
+        let cancel_slot = Arc::clone(&slot);
         let reject_slot = slot;
 
         let sensitivity = Sensitivity::from_markings(markings.iter().map(String::as_str));
@@ -205,6 +206,11 @@ impl GongwenApp {
                 }
                 None => app.manuscript_disposal = None,
             }
+        }));
+        request.on_cancel = Some(Box::new(move |app| {
+            // 向导阶段取消不会触发 on_error：把预览原样放回，保住用户已改内容与已预留编号。
+            let review = cancel_slot.lock().ok().and_then(|mut guard| guard.take());
+            app.manuscript_disposal = review.map(DisposalDialog::Review);
         }));
         if !self.open_export_session(ctx, request) {
             let review = reject_slot.lock().ok().and_then(|mut guard| guard.take());
@@ -402,6 +408,58 @@ mod tests {
         assert_eq!(retry.len(), 2);
         assert_eq!(review.batch.discs[0].number, "GCB-0001");
         assert_eq!(store.disposal_batch(&[id]).unwrap().last_disc_serial, 1);
+    }
+
+    #[test]
+    fn disposal_export_wizard_cancel_restores_preview_review() {
+        struct ResetDir;
+        impl Drop for ResetDir {
+            fn drop(&mut self) {
+                crate::storage::set_test_config_dir(None);
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let cfg = directory.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        crate::storage::set_test_config_dir(Some(cfg));
+        let _reset = ResetDir;
+
+        let db = crate::storage::manuscript_db_path().unwrap();
+        let mut store = ManuscriptStore::open(&db).unwrap();
+        let id = store
+            .create(
+                &NewManuscript {
+                    content_markdown: "# 工作通知\n\n正文".into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let review = DisposalReview {
+            batch: store.disposal_batch(&[id]).unwrap(),
+            file: true,
+            disc: true,
+            active_form: FormKind::File,
+            notice: Some("用户在预览里的修改".into()),
+        };
+        let mut app = crate::app::management_samples::fixture();
+        app.manuscript_disposal = Some(DisposalDialog::Review(review));
+        let ctx = egui::Context::default();
+        app.choose_disposal_output(&ctx);
+        assert!(
+            app.manuscript_disposal.is_none(),
+            "进入向导时预览暂存到导出会话闭包"
+        );
+        assert!(app.export_session.is_some());
+        app.close_export_session_as_cancelled("已取消导出，未生成文件。");
+        assert!(app.export_session.is_none(), "向导应已关闭");
+        match app.manuscript_disposal {
+            Some(DisposalDialog::Review(restored)) => {
+                assert!(restored.disc, "取消后预览中的表单勾选必须保留");
+                assert_eq!(restored.notice.as_deref(), Some("用户在预览里的修改"));
+            }
+            _ => panic!("取消导出向导后必须恢复销毁审批表预览"),
+        }
     }
 
     fn assert_docx_valid(bytes: &[u8]) {

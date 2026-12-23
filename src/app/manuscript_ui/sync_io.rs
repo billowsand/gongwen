@@ -6,8 +6,8 @@
 use crate::app::export_flow::{DestinationOffer, ExportRequest, PasswordOffer, SealOffer};
 use crate::app::file_dialog::FileDialogSpec;
 use crate::app::manuscript_ui::{
-    ImportPreparation, ImportPreview, ManuscriptImportJob, PendingMergeDialog, ZipPasswordDialog,
-    ZipPasswordPurpose,
+    ImportAutoProbe, ImportPreparation, ImportPreview, ImportProbeEvent, ManuscriptImportJob,
+    PendingMergeDialog, ZipPasswordDialog, ZipPasswordPurpose,
 };
 use crate::app::{GongwenApp, NavPage, WorkerResult};
 use crate::doc_import;
@@ -612,6 +612,7 @@ impl GongwenApp {
         self.manuscript_zip_password.is_some()
             || self.manuscript_import_preview.is_some()
             || self.import_preparation.is_some()
+            || self.import_auto_probe.is_some()
             || self.pending_merge.is_some()
     }
 
@@ -631,12 +632,97 @@ impl GongwenApp {
         };
         self.open_page(NavPage::Manuscript);
         self.active_import = Some(next.clone());
-        self.open_zip_password_dialog(ZipPasswordPurpose::Import(next));
+        self.start_import_auto_probe(next);
         if !self.pending_imports.is_empty() {
             self.status = format!(
                 "这个稿件包处理完后还有 {} 个等待导入。",
                 self.pending_imports.len()
             );
+        }
+    }
+
+    /// 弹口令框前先在后台用「已保存导出密码 → 记住的导入密码」试开容器：
+    /// 命中直接进预览；明确不是稿件包（如误拖入的 PDF 7z、词表 7z）不弹密码框直接提示；
+    /// 都试不开才弹人工输入密码框。
+    fn start_import_auto_probe(&mut self, path: PathBuf) {
+        let mut candidates: Vec<String> = Vec::new();
+        if let Ok(Some(protection)) = crate::export::protection::Protection::saved_password() {
+            let saved = protection.password_text().to_owned();
+            if !saved.is_empty() {
+                candidates.push(saved);
+            }
+        }
+        if let Some(remembered) = self
+            .remembered_zip_password
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            && !candidates.iter().any(|c| c == remembered)
+        {
+            candidates.push(remembered.to_owned());
+        }
+        if candidates.is_empty() {
+            self.open_zip_password_dialog(ZipPasswordPurpose::Import(path));
+            return;
+        }
+        self.status = "正在检查稿件包并尝试本机已保存的导出密码…".into();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.import_auto_probe = Some(ImportAutoProbe {
+            path: path.clone(),
+            rx,
+        });
+        thread::spawn(move || {
+            for candidate in &candidates {
+                match manuscript_io::probe_package_for_import(&path, candidate) {
+                    Ok(()) => {
+                        let _ = tx.send(ImportProbeEvent::Opened(candidate.clone()));
+                        return;
+                    }
+                    Err(error) => match error.kind {
+                        manuscript_io::PackageProbeKind::WrongPassword => continue,
+                        manuscript_io::PackageProbeKind::NotManuscriptPackage => {
+                            let _ = tx.send(ImportProbeEvent::Skip(error.detail));
+                            return;
+                        }
+                        manuscript_io::PackageProbeKind::InvalidPackage => {
+                            let _ = tx.send(ImportProbeEvent::Skip(error.detail));
+                            return;
+                        }
+                    },
+                }
+            }
+            let _ = tx.send(ImportProbeEvent::NeedPassword);
+        });
+    }
+
+    fn poll_import_auto_probe(&mut self) {
+        let Some(probe) = self.import_auto_probe.take() else {
+            return;
+        };
+        match probe.rx.try_recv() {
+            Ok(ImportProbeEvent::Opened(password)) => {
+                self.prepare_import_manuscript(probe.path, password, false);
+                self.status = "已使用本机保存的密码打开稿件包，正在读取导入预览…".into();
+            }
+            Ok(ImportProbeEvent::NeedPassword) => {
+                self.open_zip_password_dialog(ZipPasswordPurpose::Import(probe.path));
+            }
+            Ok(ImportProbeEvent::Skip(detail)) => {
+                let name = probe
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| probe.path.display().to_string());
+                self.status = format!(
+                    "未导入「{name}」：{detail}。如需导入词表、备份或接口配置，请到对应功能页操作。"
+                );
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.import_auto_probe = Some(probe);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                // 后台探测异常退出时退回手动密码框，不让导入无声消失。
+                self.open_zip_password_dialog(ZipPasswordPurpose::Import(probe.path));
+            }
         }
     }
 
@@ -674,6 +760,8 @@ impl GongwenApp {
                 );
             }
             let result: anyhow::Result<ImportPreview> = (|| {
+                manuscript_io::probe_package_for_import(&path, &worker_password)
+                    .map_err(anyhow::Error::new)?;
                 let manifest = manuscript_io::read_manifest(&path, &worker_password)?;
                 let (vocabulary, vocabulary_error) =
                     match manuscript_io::read_vocabulary(&path, &worker_password) {
@@ -772,6 +860,7 @@ impl GongwenApp {
     }
 
     pub(crate) fn poll_import_preparation(&mut self) {
+        self.poll_import_auto_probe();
         let Some(pending) = self.import_preparation.take() else {
             return;
         };
@@ -792,13 +881,35 @@ impl GongwenApp {
                 self.update_remembered_zip_password(pending.remember.then_some(pending.password));
             }
             Err(error) => {
-                self.status = format!("读取稿件包失败：{error:#}");
-                let mut dialog =
-                    ZipPasswordDialog::new(ZipPasswordPurpose::Import(pending.path), None);
-                dialog.password = pending.password;
-                dialog.remember = pending.remember;
-                dialog.error = Some(self.status.clone());
-                self.manuscript_zip_password = Some(dialog);
+                let probe_kind = error
+                    .downcast_ref::<manuscript_io::PackageProbeError>()
+                    .map(|e| e.kind);
+                let retry_password = match probe_kind {
+                    Some(manuscript_io::PackageProbeKind::WrongPassword) => true,
+                    Some(_) => false,
+                    None => pending.password.is_empty(),
+                };
+                if retry_password {
+                    self.status = format!("读取稿件包失败：{error:#}");
+                    let mut dialog =
+                        ZipPasswordDialog::new(ZipPasswordPurpose::Import(pending.path), None);
+                    dialog.password = pending.password;
+                    dialog.remember = pending.remember;
+                    dialog.error = Some(self.status.clone());
+                    self.manuscript_zip_password = Some(dialog);
+                } else {
+                    // 密码已正确但包内无稿件清单或内容损坏：不再弹密码框诱导无限重输。
+                    let name = pending
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| pending.path.display().to_string());
+                    self.status = format!("未导入「{name}」：{error:#}");
+                    if probe_kind == Some(manuscript_io::PackageProbeKind::NotManuscriptPackage) {
+                        self.status
+                            .push_str("。如需导入词表、备份或接口配置，请到对应功能页操作");
+                    }
+                }
             }
         }
     }
@@ -1629,6 +1740,134 @@ fn paint_drop_hint(ctx: &egui::Context) {
         egui::StrokeKind::Inside,
     );
     painter.galley(card.center() - text.size() / 2.0, text, theme::text());
+}
+
+#[cfg(test)]
+mod package_import_auto_password_tests {
+    use super::*;
+    use crate::app::management_samples::fixture;
+    use crate::export::protection::ExportPolicy;
+    use crate::manuscript::NewManuscript;
+    use std::time::{Duration, Instant};
+
+    struct EnvGuard;
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            crate::vault::clear_key_handle();
+            crate::storage::set_writes_blocked(false);
+            storage::set_test_config_dir(None);
+        }
+    }
+
+    fn setup_saved_password_workspace() -> (tempfile::TempDir, EnvGuard) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        storage::set_test_config_dir(Some(cfg));
+        crate::vault::clear_key_handle();
+        crate::vault::set_key_handle([88; 32], false);
+        ExportPolicy {
+            enabled: true,
+            password: "Jade!River7Cloud".into(),
+        }
+        .save(&crate::vault::key_handle().unwrap())
+        .unwrap();
+        (dir, EnvGuard)
+    }
+
+    fn wait_for_import_state(app: &mut crate::app::GongwenApp, timeout_ms: u64) {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            app.poll_import_preparation();
+            app.pump_pending_imports();
+            if app.manuscript_import_preview.is_some() || app.manuscript_zip_password.is_some() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn gwx_exported_with_saved_export_password_imports_without_password_prompt() {
+        let (dir, _guard) = setup_saved_password_workspace();
+        let db_path = storage::manuscript_db_path().unwrap();
+        let mut store = ManuscriptStore::open(&db_path).unwrap();
+        let id = store
+            .create(
+                &NewManuscript {
+                    content_markdown: "# 同步测试\n\n正文".into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let pkg_path = dir.path().join("导出稿件.gwx");
+        manuscript_io::export_zip_selected(
+            &mut store,
+            &[id],
+            &[],
+            &pkg_path,
+            "Jade!River7Cloud",
+            false,
+        )
+        .unwrap();
+
+        let staged =
+            package_file::stage(&pkg_path, &package_file::staging_root().unwrap()).unwrap();
+        let mut app = fixture();
+        app.pending_imports.push_back(staged);
+        app.pump_pending_imports();
+        assert!(
+            app.manuscript_zip_password.is_none(),
+            "有已保存导出密码时不得立刻弹密码框，应先后台自动尝试"
+        );
+        wait_for_import_state(&mut app, 8000);
+        assert!(
+            app.manuscript_import_preview.is_some(),
+            "默认导出密码加密的 .gwx 应无需手输密码直接进预览，status={}，zip_dialog={}",
+            app.status,
+            app.manuscript_zip_password.is_some()
+        );
+        assert!(app.manuscript_zip_password.is_none());
+    }
+
+    #[test]
+    fn non_manuscript_7z_with_saved_password_is_not_trapped_in_password_loop() {
+        let (dir, _guard) = setup_saved_password_workspace();
+        let other_path = dir.path().join("批量PDF集合.7z");
+        let bytes = crate::export::pipeline::archive7z::encode_archive_memory(
+            vec![("a.pdf".to_owned(), b"%PDF-1.4 fake".to_vec())],
+            "Jade!River7Cloud",
+        )
+        .unwrap();
+        std::fs::write(&other_path, bytes).unwrap();
+
+        let staged =
+            package_file::stage(&other_path, &package_file::staging_root().unwrap()).unwrap();
+        let mut app = fixture();
+        app.pending_imports.push_back(staged);
+        app.pump_pending_imports();
+        // 给探测线程留足时间，再连续泵多帧确认不会弹密码框也不会反复重试。
+        for _ in 0..100 {
+            app.poll_import_preparation();
+            app.pump_pending_imports();
+            std::thread::sleep(Duration::from_millis(10));
+            assert!(
+                app.manuscript_zip_password.is_none(),
+                "非稿件 7z 不得弹出口令框，status={}",
+                app.status
+            );
+        }
+        assert!(app.manuscript_import_preview.is_none());
+        assert!(
+            app.active_import.is_none(),
+            "跳过后暂存副本应由后续 pump 清理"
+        );
+        assert!(app.status.contains("未导入"), "status={}", app.status);
+    }
 }
 
 #[cfg(test)]

@@ -192,6 +192,18 @@ pub(crate) struct ImportPreparation {
     pub(super) rx: std::sync::mpsc::Receiver<anyhow::Result<ImportPreview>>,
 }
 
+/// 导入稿件包前在后台自动尝试已保存导出密码 / 记住密码的结果。
+pub(super) enum ImportProbeEvent {
+    Opened(String),
+    NeedPassword,
+    Skip(String),
+}
+
+pub(super) struct ImportAutoProbe {
+    pub(super) path: PathBuf,
+    pub(super) rx: std::sync::mpsc::Receiver<ImportProbeEvent>,
+}
+
 pub(crate) struct PendingMergeDialog {
     manuscript_id: i64,
     preview: manuscript_io::sync::PendingPreview,

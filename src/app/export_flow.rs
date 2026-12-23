@@ -100,6 +100,7 @@ pub(crate) struct FlowOutcome {
 pub(crate) type BeforeRunFn = Box<dyn FnOnce(&mut GongwenApp) -> anyhow::Result<()> + Send>;
 pub(crate) type OnFlowDoneFn = Box<dyn FnOnce(&mut GongwenApp, &FlowOutcome) + Send>;
 pub(crate) type OnFlowErrorFn = Box<dyn FnOnce(&mut GongwenApp, &str) + Send>;
+pub(crate) type OnFlowCancelFn = Box<dyn FnOnce(&mut GongwenApp) + Send>;
 type QuickRiskActionFn = Box<dyn FnOnce(&mut GongwenApp, PlaintextPermit) + 'static>;
 
 pub(crate) struct ExportRequest {
@@ -122,6 +123,8 @@ pub(crate) struct ExportRequest {
     pub before_run: Option<BeforeRunFn>,
     pub on_done: Option<OnFlowDoneFn>,
     pub on_error: Option<OnFlowErrorFn>,
+    /// 用户在向导阶段取消（或作用域失效自动关闭，尚未进入后台任务）时调用，用于恢复调用方预览状态。
+    pub on_cancel: Option<OnFlowCancelFn>,
     pub job: ExportJob,
 }
 
@@ -157,6 +160,7 @@ impl ExportRequest {
             before_run: None,
             on_done: None,
             on_error: None,
+            on_cancel: None,
             job: ExportJob::default(),
         }
     }
@@ -413,15 +417,29 @@ impl GongwenApp {
                 allow_archive7z,
             } => {
                 if default == SealMode::Plaintext && !policy.default_plaintext(false) {
-                    if allow_native {
+                    if allow_native && scope.unlock.is_some() {
                         SealMode::NativeFile
                     } else {
                         SealMode::Archive7z
                     }
-                } else if default == SealMode::NativeFile && !allow_native {
-                    SealMode::Archive7z
+                } else if default == SealMode::NativeFile
+                    && (!allow_native || scope.unlock.is_none())
+                {
+                    if scope.unlock.is_none() && policy.allow_plaintext(false) {
+                        SealMode::Plaintext
+                    } else if allow_archive7z {
+                        SealMode::Archive7z
+                    } else {
+                        SealMode::Plaintext
+                    }
                 } else if default == SealMode::Archive7z && !allow_archive7z {
-                    SealMode::NativeFile
+                    if allow_native && scope.unlock.is_some() {
+                        SealMode::NativeFile
+                    } else if policy.allow_plaintext(false) {
+                        SealMode::Plaintext
+                    } else {
+                        SealMode::Archive7z
+                    }
                 } else {
                     default
                 }
@@ -429,7 +447,9 @@ impl GongwenApp {
         };
         let default_dir_ok = request.default_dir.is_some();
         let use_default_dir = default_dir_ok && request.prefer_default_dir;
-        let use_saved_password = request.password_offer == PasswordOffer::Export;
+        // 已保存导出密码依赖解锁句柄读取；无锁普通工作区默认直接用「本次密码」，不再卡在无密码框的坏状态。
+        let use_saved_password =
+            request.password_offer == PasswordOffer::Export && scope.unlock.is_some();
         let mut archive_stem = request.archive_stem.clone();
         archive_stem = archive_stem.trim_end_matches(".7z").to_owned();
         let mut request = request;
@@ -658,8 +678,7 @@ impl GongwenApp {
             .as_ref()
             .is_some_and(|session| session.step != Step::Running && session.scope.verify().is_err())
         {
-            self.export_session = None;
-            self.status = "工作区状态已变化，本次导出已取消。".into();
+            self.close_export_session_as_cancelled("工作区状态已变化，本次导出已取消。");
             return;
         }
 
@@ -709,8 +728,7 @@ impl GongwenApp {
             SessionUiAction::None => {}
             SessionUiAction::Close => {
                 if !checking {
-                    self.export_session = None;
-                    self.status = "已取消导出，未生成文件。".into();
+                    self.close_export_session_as_cancelled("已取消导出，未生成文件。");
                 }
             }
             SessionUiAction::Rescan => {
@@ -887,17 +905,24 @@ impl GongwenApp {
         session.pw.notice = "正在校验密码…".into();
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<()> {
-                let vault = crate::vault::Vault::load()?;
+                // 无锁普通工作区可能没有 vault.dat（从未设锁或已停用锁）：没有登录密码可比，
+                // 只需校验密码强度与 PDF 字节长度上限，不能因此拒绝自定义密码 7z 导出。
+                let vault = crate::vault::Vault::load().ok();
                 match kind {
-                    PwCheckKind::ExportRules => {
-                        crate::export::protection::validate_password_with_vault(&password, &vault)
-                    }
+                    PwCheckKind::ExportRules => match vault.as_ref() {
+                        Some(vault) => crate::export::protection::validate_password_with_vault(
+                            &password, vault,
+                        ),
+                        None => crate::export::protection::validate_password(&password),
+                    },
                     PwCheckKind::BackupRules => {
                         crate::password_policy::validate_export(&password)?;
-                        anyhow::ensure!(
-                            !vault.accepts_password(&password),
-                            "备份密码不能与登录密码相同，请另设一个密码"
-                        );
+                        if let Some(vault) = vault.as_ref() {
+                            anyhow::ensure!(
+                                !vault.accepts_password(&password),
+                                "备份密码不能与登录密码相同，请另设一个密码"
+                            );
+                        }
                         Ok(())
                     }
                 }
@@ -923,7 +948,12 @@ impl GongwenApp {
                 workspace_blocked_for_scope(&session.scope),
             );
             if !policy.allow_plaintext(session.target_medium) {
-                session.mode = SealMode::NativeFile;
+                session.mode = match session.request.seal_offer {
+                    SealOffer::Choose {
+                        allow_native: true, ..
+                    } if session.scope.unlock.is_some() => SealMode::NativeFile,
+                    _ => SealMode::Archive7z,
+                };
             } else if session.permit.is_none() {
                 session.step = Step::Risk;
                 self.export_session = Some(session);
@@ -1255,6 +1285,15 @@ impl GongwenApp {
         }
     }
 
+    pub(crate) fn close_export_session_as_cancelled(&mut self, status_message: &str) {
+        if let Some(mut session) = self.export_session.take()
+            && let Some(on_cancel) = session.request.on_cancel.take()
+        {
+            on_cancel(self);
+        }
+        self.status = status_message.to_owned();
+    }
+
     pub(crate) fn cancel_export_session_on_lock(&mut self) {
         self.export_session = None;
         self.export_quick_risk = None;
@@ -1278,17 +1317,25 @@ fn normalize_choices(session: &mut ExportSession, policy: &PolicyEngine) {
         } => {
             if session.mode == SealMode::Plaintext && !policy.allow_plaintext(session.target_medium)
             {
-                session.mode = if allow_native {
+                session.mode = if allow_native && policy.has_unlock_key {
                     SealMode::NativeFile
                 } else {
                     SealMode::Archive7z
                 };
             }
-            if session.mode == SealMode::NativeFile && !allow_native {
-                session.mode = SealMode::Archive7z;
+            if session.mode == SealMode::NativeFile && (!allow_native || !policy.has_unlock_key) {
+                session.mode = if policy.allow_plaintext(session.target_medium) {
+                    SealMode::Plaintext
+                } else {
+                    SealMode::Archive7z
+                };
             }
             if session.mode == SealMode::Archive7z && !allow_archive7z {
-                session.mode = SealMode::NativeFile;
+                session.mode = if allow_native && policy.has_unlock_key {
+                    SealMode::NativeFile
+                } else {
+                    SealMode::Plaintext
+                };
             }
         }
     }
@@ -1338,12 +1385,14 @@ fn render_configure(
                         && session.target_medium
                         && session.mode == SealMode::Plaintext
                     {
-                        // 介质刻录默认加密（D2）：从本机明文切到介质时回到 NativeFile。
+                        // 介质刻录默认加密（D2）：从本机明文切到介质时回到 NativeFile（无锁时退回 7z）。
                         session.mode = match session.request.seal_offer {
-                            SealOffer::Choose { allow_native, .. } if !allow_native => {
-                                SealMode::Archive7z
+                            SealOffer::Choose { allow_native, .. }
+                                if allow_native && policy.has_unlock_key =>
+                            {
+                                SealMode::NativeFile
                             }
-                            _ => SealMode::NativeFile,
+                            _ => SealMode::Archive7z,
                         };
                     }
                 });
@@ -1373,11 +1422,21 @@ fn render_configure(
                     ..
                 } => {
                     if allow_native {
-                        ui.radio_value(
-                            &mut session.mode,
-                            SealMode::NativeFile,
-                            "文件本身加密（PDF/Office 保留扩展名）",
+                        let native_radio = ui.add_enabled(
+                            policy.has_unlock_key,
+                            egui::RadioButton::new(
+                                session.mode == SealMode::NativeFile,
+                                "文件本身加密（PDF/Office 保留扩展名）",
+                            ),
                         );
+                        if native_radio.clicked() {
+                            session.mode = SealMode::NativeFile;
+                        }
+                        if !policy.has_unlock_key {
+                            native_radio.on_disabled_hover_text(
+                                "文件本身加密需在已解锁的加密工作区中使用；当前可选择密码 7z 包或明文导出",
+                            );
+                        }
                     }
                     if allow_archive7z {
                         ui.radio_value(
@@ -1422,13 +1481,31 @@ fn render_configure(
                     ui.weak("全量备份使用独立密码，不保存到本机；恢复还需备份当时的应用锁密码。");
                     render_password_fields(ui, session, true, false);
                 } else {
+                    if !policy.has_unlock_key && session.use_saved_password {
+                        session.use_saved_password = false;
+                    }
                     ui.horizontal(|ui| {
-                        ui.radio_value(
-                            &mut session.use_saved_password,
-                            true,
-                            "使用导出密码（默认）",
+                        let saved_radio = ui.add_enabled(
+                            policy.has_unlock_key,
+                            egui::RadioButton::new(
+                                session.use_saved_password,
+                                "使用导出密码（默认）",
+                            ),
                         );
-                        ui.radio_value(&mut session.use_saved_password, false, "本次使用其他密码");
+                        if saved_radio.clicked() {
+                            session.use_saved_password = true;
+                        }
+                        if !policy.has_unlock_key {
+                            saved_radio.on_disabled_hover_text(
+                                "使用已保存导出密码需先解锁加密工作区；请直接输入本次导出密码",
+                            );
+                        }
+                        let custom_label = if policy.has_unlock_key {
+                            "本次使用其他密码"
+                        } else {
+                            "输入本次导出密码"
+                        };
+                        ui.radio_value(&mut session.use_saved_password, false, custom_label);
                     });
                     let missing_saved = session.use_saved_password
                         && matches!(
@@ -1951,6 +2028,152 @@ mod tests {
         }
         assert_eq!(app.status, "inbound:initial-pw");
         assert!(app.inbound_password.is_none());
+    }
+
+    #[test]
+    fn passwordless_workspace_archive7z_custom_password_works_without_vault_file() {
+        let (dir, _reset) = plain_workspace();
+        assert!(crate::vault::key_handle().is_none());
+        assert!(
+            crate::vault::Vault::load().is_err(),
+            "前置条件：本用例模拟从未建过 vault.dat 的 Probe::Absent 无锁工作区"
+        );
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let req = ExportRequest {
+            native_ext: "txt",
+            archive_stem: "pkg".into(),
+            expected_single: true,
+            seal_offer: SealOffer::ArchiveOnly,
+            default_dir: Some(out_dir.clone()),
+            prefer_default_dir: true,
+            ..ExportRequest::new(
+                "导出稿件包",
+                "测试无锁工作区密码 7z 自定义密码导出",
+                Sensitivity::Classified,
+                "pkg",
+            )
+        }
+        .with_memory_job(|_, _| Ok(vec![("note.txt".to_owned(), b"secret-body".to_vec())]));
+        let mut app = crate::app::management_samples::fixture();
+        let ctx = egui::Context::default();
+        assert!(app.open_export_session(&ctx, req));
+        {
+            let session = app.export_session.as_mut().unwrap();
+            assert_eq!(session.mode, SealMode::Archive7z);
+            assert!(
+                !session.use_saved_password,
+                "无锁工作区默认必须走自定义本次密码，而不是坏掉的已保存导出密码"
+            );
+            session.pw.password = "Jade!River7Cloud".to_owned().into();
+            session.pw.confirm = "Jade!River7Cloud".to_owned().into();
+            session.scan_rx = None;
+            session.medium_scan = Some(MediaScan::default());
+        }
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_session_window(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(2);
+            harness.get_by_label("下一步：加密导出").click();
+            harness.run_steps(1);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut finished = false;
+        while std::time::Instant::now() < deadline {
+            if app.export_session.is_some() {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 700.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(raw, |ui| app.export_session_window(ui.ctx()));
+                output.textures_delta.clear();
+            }
+            while let Ok(message) = app.receiver.try_recv() {
+                if let WorkerResult::ExportFlowFinished { session_id, result } = message {
+                    app.handle_export_flow_finished(session_id, result);
+                    finished = true;
+                }
+            }
+            if finished && app.export_session.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(finished, "无锁自定义密码 7z 导出应完成：{}", app.status);
+        let sealed = out_dir.join("pkg.7z");
+        assert!(sealed.exists(), "应生成密码 7z 包：{}", app.status);
+        let map = crate::export::pipeline::inbound::read_7z_entries(
+            &std::fs::read(&sealed).unwrap(),
+            "Jade!River7Cloud",
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(map.get("note.txt").unwrap(), b"secret-body");
+        assert!(
+            crate::vault::Vault::load().is_err(),
+            "自定义密码导出不应顺手创建锁文件 vault.dat"
+        );
+    }
+
+    #[test]
+    fn passwordless_workspace_native_default_falls_back_to_plaintext() {
+        let (_dir, _reset) = plain_workspace();
+        let mut app = crate::app::management_samples::fixture();
+        let req = ExportRequest {
+            seal_offer: SealOffer::Choose {
+                default: SealMode::NativeFile,
+                allow_native: true,
+                allow_archive7z: true,
+            },
+            ..ExportRequest::new(
+                "定稿导出",
+                "测试无锁涉密默认",
+                Sensitivity::Classified,
+                "note",
+            )
+        }
+        .with_memory_job(|_, _| Ok(vec![("note.txt".into(), b"ok".to_vec())]));
+        assert!(app.open_export_session(&egui::Context::default(), req));
+        assert_eq!(
+            app.export_session.as_ref().unwrap().mode,
+            SealMode::Plaintext
+        );
+    }
+
+    #[test]
+    fn wizard_cancel_invokes_on_cancel_callback() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (_dir, _reset) = plain_workspace();
+        let mut app = crate::app::management_samples::fixture();
+        let called = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&called);
+        let mut req = ExportRequest::new(
+            "可取消导出",
+            "测试取消回调",
+            Sensitivity::AuxiliarySensitive,
+            "x",
+        )
+        .with_memory_job(|_, _| Ok(Vec::new()));
+        req.on_cancel = Some(Box::new(move |_app| flag.store(true, Ordering::SeqCst)));
+        assert!(app.open_export_session(&egui::Context::default(), req));
+        app.export_session.as_mut().unwrap().scan_rx = None;
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_session_window(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(2);
+            harness.get_by_label("取消").click();
+            harness.run_steps(1);
+        }
+        assert!(called.load(Ordering::SeqCst), "取消向导必须触发 on_cancel");
+        assert!(app.export_session.is_none());
     }
 
     #[test]

@@ -297,7 +297,7 @@ pub(crate) fn zip_password_form(ui: &mut egui::Ui, dialog: &mut ZipPasswordDialo
             if let Some(name) = path.file_name() {
                 ui.label(egui::RichText::new(name.to_string_lossy()).strong());
             }
-            ui.label("必须输入正确密码后才能读取和导入稿件包。");
+            ui.label("稿件包默认使用导出密码加密，请输入导出时的导出密码（或导出时另设的密码）。");
         }
     }
     ui.add_space(4.0);

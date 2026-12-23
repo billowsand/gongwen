@@ -48,11 +48,12 @@ pub(crate) enum WorkerResult {
     IssueLedgerSynced(Result<usize, String>),
     /// 文件汇编：编译合并后的内存 PDF。
     CompilationMerged(Result<Vec<u8>, String>),
-    /// 风格档案密码 7z 后台解密与文本读取结果（Err 为字符串错误描述）。
+    /// 风格档案密码 7z 后台解密与文本读取结果（Err 为字符串错误描述，password_retryable 表示可换密码重试）。
     #[cfg(feature = "ai-workbench")]
     StyleImportDecoded {
         path: PathBuf,
         password: Option<String>,
+        password_retryable: bool,
         result: Result<String, String>,
     },
     /// 外部程序把文件放进系统剪贴板的结果，后台线程执行。
@@ -653,11 +654,13 @@ impl GongwenApp {
                 WorkerResult::StyleImportDecoded {
                     path,
                     password,
+                    password_retryable,
                     result,
                 } => {
                     self.apply_style_import_decode(
                         path,
                         password,
+                        password_retryable,
                         result.map_err(|e| anyhow::anyhow!(e)),
                     );
                 }

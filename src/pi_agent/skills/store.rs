@@ -435,38 +435,53 @@ fn extract_package(files: &Package, prefix: &str) -> Package {
     }
 }
 
+fn archive_package_limits() -> Limits {
+    // 归档可有外层封装目录；技能内部仍在 check_import 中按 PI 深度逐项校验。
+    Limits {
+        max_depth: 64,
+        ..LIMITS
+    }
+}
+
+fn packages_from_archive_files(
+    files: &Package,
+    fallback_stem: &str,
+    label: &str,
+) -> Result<BTreeMap<String, Package>, String> {
+    let mut packages = BTreeMap::new();
+    if files.files.contains_key("SKILL.md") {
+        packages.insert(fallback_stem.to_string(), files.clone());
+    }
+    let roots = files
+        .files
+        .keys()
+        .filter_map(|name| name.strip_suffix("/SKILL.md").map(str::to_owned))
+        .collect::<Vec<_>>();
+    for root in roots {
+        let id = root.rsplit('/').next().unwrap_or_default().to_string();
+        if packages
+            .insert(id.clone(), extract_package(files, &root))
+            .is_some()
+        {
+            return Err(format!("技能包里有两个同名的技能「{id}」。"));
+        }
+    }
+    if packages.is_empty() {
+        return Err(format!("{label} 里没有找到 SKILL.md。"));
+    }
+    Ok(packages)
+}
+
 fn collect_packages(path: &Path) -> Result<BTreeMap<String, Package>, String> {
     let mut packages = BTreeMap::new();
     if path.is_file() {
-        // 归档可有外层封装目录；技能内部仍在 check_import 中按 PI 深度逐项校验。
-        let archive_limits = Limits {
-            max_depth: 64,
-            ..LIMITS
-        };
-        let files =
-            Package::read_zip_with(path, archive_limits).map_err(|error| format!("{error:#}"))?;
-        if files.files.contains_key("SKILL.md") {
-            let id = path
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default()
-                .to_string();
-            packages.insert(id, files.clone());
-        }
-        let roots = files
-            .files
-            .keys()
-            .filter_map(|name| name.strip_suffix("/SKILL.md").map(str::to_owned))
-            .collect::<Vec<_>>();
-        for root in roots {
-            let id = root.rsplit('/').next().unwrap_or_default().to_string();
-            if packages
-                .insert(id.clone(), extract_package(&files, &root))
-                .is_some()
-            {
-                return Err(format!("技能包里有两个同名的技能「{id}」。"));
-            }
-        }
+        let files = Package::read_zip_with(path, archive_package_limits())
+            .map_err(|error| format!("{error:#}"))?;
+        let stem = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        return packages_from_archive_files(&files, stem, &path.display().to_string());
     } else if path.join("SKILL.md").is_file() {
         let id = path
             .file_name()
@@ -535,6 +550,30 @@ fn check_import(name: &str, package: &Package) -> Result<(), String> {
 /// 导入文件夹或标准技能包。先校验全部包，再逐个安装；任何一个不合规都不写盘。
 pub(crate) fn import(path: &Path) -> Result<Vec<String>, String> {
     let packages = collect_packages(path)?;
+    install_packages(packages)
+}
+
+/// 导入已在内存解密完成的 7z 条目（统一导出默认的密码 7z 技能包回导）。
+pub(crate) fn import_decrypted_archive(
+    entries: BTreeMap<String, Vec<u8>>,
+    fallback_stem: &str,
+) -> Result<Vec<String>, String> {
+    let mut files = Package::default();
+    for (name, bytes) in entries {
+        files
+            .insert_with(name, bytes, archive_package_limits())
+            .map_err(|error| format!("{error:#}"))?;
+    }
+    let label = if fallback_stem.is_empty() {
+        "技能 7z 包".to_string()
+    } else {
+        fallback_stem.to_string()
+    };
+    let packages = packages_from_archive_files(&files, fallback_stem, &label)?;
+    install_packages(packages)
+}
+
+fn install_packages(packages: BTreeMap<String, Package>) -> Result<Vec<String>, String> {
     for (name, package) in &packages {
         check_import(name, package)?;
     }
@@ -622,6 +661,40 @@ mod tests {
             crate::storage::set_test_config_dir(None);
             let _ = &self.dir;
         }
+    }
+
+    #[test]
+    fn decrypted_7z_skill_entries_install_like_exported_archive() {
+        let _dir = ConfigDir::new();
+        const PW: &str = "Jade!River7Cloud";
+        let skill_md =
+            "---\nname: zip-roundtrip\ndescription: 7z 往返演示\n---\n\n# 步骤\n正文保留。\n";
+        // 与用户技能导出一致：条目为 `<技能名>/SKILL.md`。
+        let archive = crate::export::pipeline::archive7z::encode_archive_memory(
+            vec![(
+                "zip-roundtrip/SKILL.md".to_owned(),
+                skill_md.as_bytes().to_vec(),
+            )],
+            PW,
+        )
+        .unwrap();
+        let entries = crate::export::pipeline::inbound::read_7z_entries(
+            &archive,
+            PW,
+            &crate::export::pipeline::inbound::InboundLimits {
+                max_entries: 2048,
+                max_entry_bytes: 8 * 1024 * 1024,
+                max_total_bytes: 64 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+        let ids = import_decrypted_archive(entries, "zip-roundtrip").unwrap();
+        assert_eq!(ids, vec!["zip-roundtrip".to_string()]);
+        assert!(skill_text("zip-roundtrip").unwrap().contains("正文保留"));
+
+        let not_skill = BTreeMap::from([("note.txt".to_owned(), b"hi".to_vec())]);
+        let err = import_decrypted_archive(not_skill, "other").unwrap_err();
+        assert!(err.contains("SKILL.md"), "{err}");
     }
 
     #[test]

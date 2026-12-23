@@ -368,11 +368,11 @@ impl GongwenApp {
 
     pub(super) fn apis_section_ui(&mut self, ui: &mut egui::Ui) {
         section_ui(ui, &mut self.agent_settings.apis, &self.config);
-        self.poll_api_dialogs();
+        self.poll_api_dialogs(ui.ctx());
     }
 
     /// 处理页面上点到的文件对话框请求：对话框开在后台线程，用户挑完再接着做。
-    fn poll_api_dialogs(&mut self) {
+    fn poll_api_dialogs(&mut self, ctx: &egui::Context) {
         // 同一时间只开一个对话框：「从文档添加」里的「选文件…」优先。
         let pick_doc = self
             .agent_settings
@@ -405,14 +405,22 @@ impl GongwenApp {
         };
         match dialog {
             ApiDialog::ImportConfig => {
+                let ctx_for_cb = ctx.clone();
                 self.request_files(
                     FileDialogSpec::pick_files()
-                        .filter("接口文件", &["json", "yaml", "yml", "txt", "sh"]),
-                    |app, paths| {
+                        .filter("接口文件", &["json", "yaml", "yml", "txt", "sh", "7z"]),
+                    move |app, paths| {
                         let Some(paths) = paths else {
                             return;
                         };
-                        import_config(&mut app.agent_settings.apis, paths);
+                        let (archives, plain): (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) =
+                            paths.into_iter().partition(|p| is_7z_path(p));
+                        if !plain.is_empty() {
+                            import_config(&mut app.agent_settings.apis, plain);
+                        }
+                        if !archives.is_empty() {
+                            start_api_7z_import(app, &ctx_for_cb, archives);
+                        }
                     },
                 );
             }
@@ -708,6 +716,10 @@ fn import_config(page: &mut ApisPage, paths: Vec<std::path::PathBuf>) {
             Err(error) => errors.push(format!("{name}：读不了（{error}）")),
         }
     }
+    apply_api_import(page, files, errors);
+}
+
+fn apply_api_import(page: &mut ApisPage, files: Vec<(String, String)>, errors: Vec<String>) {
     let first_new = page.store.endpoints.len();
     let outcome = apidef::import::import_files(&mut page.store, &files);
     for (name, value) in outcome.secrets {
@@ -722,6 +734,8 @@ fn import_config(page: &mut ApisPage, paths: Vec<std::path::PathBuf>) {
         page.dirty = true;
         lines.insert(0, format!("导入了 {} 个接口，记得保存。", outcome.added));
         page.open(first_new);
+    } else if lines.is_empty() {
+        lines.push("压缩包内没有可导入的接口定义。".to_owned());
     }
     page.message = Some((
         outcome.added > 0,
@@ -730,6 +744,150 @@ fn import_config(page: &mut ApisPage, paths: Vec<std::path::PathBuf>) {
 ",
         ),
     ));
+}
+
+type LoadedApi7z = (std::path::PathBuf, std::sync::Arc<[u8]>);
+
+fn is_7z_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("7z"))
+}
+
+/// 接口 7z 导入限额与 `InboundLimits::default()` 的解压预算对齐。
+const API_7Z_FILE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 用给定密码解密一批接口 7z：返回 `(可用文本, 未能解开的包, 已解开但无接口文件的错误说明)`。
+/// 密码已解开但包内没有接口 json/yaml 时不算「密码错」，避免把非接口 7z 拖进重输密码循环。
+fn decrypt_api_7z_batch(
+    archives: &[LoadedApi7z],
+    password: &str,
+) -> (Vec<(String, String)>, Vec<LoadedApi7z>, Vec<String>) {
+    use crate::export::pipeline::inbound;
+
+    let limits = inbound::InboundLimits::default();
+    let mut files = Vec::new();
+    let mut remaining = Vec::new();
+    let mut errors = Vec::new();
+    for (path, bytes) in archives {
+        let display = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        match inbound::read_7z_entries(bytes, password, &limits) {
+            Ok(entries) => {
+                let mut found = 0usize;
+                for (name, body) in &entries {
+                    let lower = name.to_ascii_lowercase();
+                    if !(lower.ends_with(".json")
+                        || lower.ends_with(".yaml")
+                        || lower.ends_with(".yml"))
+                    {
+                        continue;
+                    }
+                    match std::str::from_utf8(body) {
+                        Ok(text) => {
+                            files.push((name.clone(), text.to_owned()));
+                            found += 1;
+                        }
+                        Err(_) => {
+                            errors.push(format!("{display} 内的 {name}：不是 UTF-8 文本，已跳过"));
+                        }
+                    }
+                }
+                if found == 0 {
+                    errors.push(format!(
+                        "{display}：密码包内没有找到接口配置文件（json/yaml），已跳过"
+                    ));
+                }
+            }
+            Err(_) => remaining.push((path.clone(), std::sync::Arc::clone(bytes))),
+        }
+    }
+    (files, remaining, errors)
+}
+
+/// 接口导出默认是密码 7z（D1），导入后台先试已保存导出密码，失败再弹一次密码框。
+fn start_api_7z_import(app: &mut GongwenApp, ctx: &egui::Context, paths: Vec<std::path::PathBuf>) {
+    use crate::app::lexicon_jobs::deliver_main;
+
+    let sender = app.sender.clone();
+    let ctx = ctx.clone();
+    let saved = crate::export::protection::Protection::saved_password()
+        .ok()
+        .flatten()
+        .map(|p| p.password_text().to_owned());
+    std::thread::spawn(move || {
+        let mut loaded = Vec::new();
+        let mut errors = Vec::new();
+        for path in paths {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            match crate::file_limits::read_bytes(&path, API_7Z_FILE_MAX_BYTES, "接口 7z 包") {
+                Ok(bytes) => loaded.push((path.clone(), std::sync::Arc::from(bytes))),
+                Err(error) => errors.push(format!("{name}：读取失败（{error:#}）")),
+            }
+        }
+        let (files, remaining) = match saved.as_deref() {
+            Some(pw) => {
+                let (f, rem, errs) = decrypt_api_7z_batch(&loaded, pw);
+                errors.extend(errs);
+                (f, rem)
+            }
+            None => (Vec::new(), loaded),
+        };
+        if remaining.is_empty() {
+            deliver_main(&sender, &ctx, move |app| {
+                apply_api_import(&mut app.agent_settings.apis, files, errors);
+            });
+            return;
+        }
+        let ctx_for_prompt = ctx.clone();
+        deliver_main(&sender, &ctx, move |app| {
+            prompt_api_7z_password(app, &ctx_for_prompt, remaining, files, errors);
+        });
+    });
+}
+
+fn prompt_api_7z_password(
+    app: &mut GongwenApp,
+    ctx: &egui::Context,
+    remaining: Vec<LoadedApi7z>,
+    mut files: Vec<(String, String)>,
+    mut errors: Vec<String>,
+) {
+    use crate::app::lexicon_jobs::deliver_main;
+
+    let count = remaining.len();
+    let sender = app.sender.clone();
+    let ctx = ctx.clone();
+    app.request_inbound_password(
+        "输入接口包密码",
+        format!(
+            "有 {count} 个接口 7z 包未能用已保存导出密码打开。请输入导出时使用的导出密码（或自定义密码）："
+        ),
+        "",
+        move |_app, password| {
+            std::thread::spawn(move || {
+                let (extra_files, still_failed, mut extra_errors) =
+                    decrypt_api_7z_batch(&remaining, &password);
+                files.extend(extra_files);
+                errors.append(&mut extra_errors);
+                for (path, _) in still_failed {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    errors.push(format!("{name}：密码错误或压缩包损坏，未导入"));
+                }
+                deliver_main(&sender, &ctx, move |app| {
+                    apply_api_import(&mut app.agent_settings.apis, files, errors);
+                });
+            });
+        },
+    );
 }
 
 /// 一组接口的 Key 状态。
@@ -1283,6 +1441,66 @@ pub(super) mod tests {
             collect(&clipped.shape, &mut texts);
         }
         texts
+    }
+
+    #[test]
+    fn default_archive7z_api_export_roundtrips_through_decrypt_batch() {
+        const PW: &str = "Jade!River7Cloud";
+        let yaml = "openapi: 3.0.0\ninfo:\n  title: 测试服务\n  version: 1.0.0\npaths:\n  /hello:\n    get:\n      summary: 问好\n      operationId: hello\n      responses:\n        '200':\n          description: ok\n";
+        let mut source_store = crate::agent::api::ApiStore::default();
+        let imported = apidef::import::import_files(
+            &mut source_store,
+            &[("demo.openapi.yaml".to_owned(), yaml.to_owned())],
+        );
+        assert!(
+            imported.added > 0,
+            "样例 OpenAPI 应能导入：{:?}",
+            imported.report
+        );
+
+        // 完全按导出向导的格式生成密码 7z 包。
+        let exported = apidef::export(&source_store);
+        assert!(!exported.is_empty());
+        let entries: Vec<(String, Vec<u8>)> = exported
+            .into_iter()
+            .map(|(name, doc)| (name, apidef::to_text(&doc, false).unwrap().into_bytes()))
+            .collect();
+        let archive_bytes =
+            crate::export::pipeline::archive7z::encode_archive_memory(entries, PW).unwrap();
+        let loaded: Vec<LoadedApi7z> = vec![(
+            std::path::PathBuf::from("接口导出.7z"),
+            std::sync::Arc::from(archive_bytes),
+        )];
+
+        // 密码错时才进入待密码队列。
+        let (wrong_files, remaining, _) = decrypt_api_7z_batch(&loaded, "wrong-password");
+        assert!(wrong_files.is_empty() && remaining.len() == 1);
+
+        // 正确密码（对应默认自动尝试已保存导出密码或密码框重试）直接解开并导入新页。
+        let (files, remaining, errors) = decrypt_api_7z_batch(&loaded, PW);
+        assert!(remaining.is_empty(), "正确密码不应再要求重输");
+        let mut target = page_with(Vec::new());
+        apply_api_import(&mut target, files, errors);
+        assert_eq!(target.store.endpoints.len(), source_store.endpoints.len());
+        assert!(target.dirty);
+    }
+
+    #[test]
+    fn decrypted_non_api_7z_reports_content_error_without_asking_password_again() {
+        const PW: &str = "Jade!River7Cloud";
+        let bytes = crate::export::pipeline::archive7z::encode_archive_memory(
+            vec![("说明.txt".to_owned(), b"plain notes".to_vec())],
+            PW,
+        )
+        .unwrap();
+        let loaded: Vec<LoadedApi7z> = vec![(
+            std::path::PathBuf::from("词表.7z"),
+            std::sync::Arc::from(bytes),
+        )];
+        let (files, remaining, errors) = decrypt_api_7z_batch(&loaded, PW);
+        assert!(files.is_empty());
+        assert!(remaining.is_empty(), "已解开但非接口包不得当成密码错重问");
+        assert!(errors.iter().any(|e| e.contains("没有找到接口配置文件")));
     }
 
     #[test]

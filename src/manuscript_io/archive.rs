@@ -74,6 +74,135 @@ pub(super) enum PackageReader {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PackageProbeKind {
+    WrongPassword,
+    NotManuscriptPackage,
+    InvalidPackage,
+}
+
+#[derive(Debug)]
+pub(crate) struct PackageProbeError {
+    pub(crate) kind: PackageProbeKind,
+    pub(crate) detail: String,
+}
+
+impl std::fmt::Display for PackageProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.detail)
+    }
+}
+
+impl std::error::Error for PackageProbeError {}
+
+fn probe_err(kind: PackageProbeKind, detail: impl Into<String>) -> PackageProbeError {
+    PackageProbeError {
+        kind,
+        detail: detail.into(),
+    }
+}
+
+/// 导入前轻量探测：只解容器目录并读 `manifests.json`，不解压任何正文/附件/PDF。
+/// 用类型化错误区分「密码不对」「不是稿件包」「文件损坏」，调用方据此决定重输密码还是直接提示原因。
+pub(crate) fn probe_package_for_import(
+    path: &Path,
+    password: &str,
+) -> std::result::Result<(), PackageProbeError> {
+    use zip::result::ZipError;
+
+    let mut magic_file = File::open(path).map_err(|e| {
+        probe_err(
+            PackageProbeKind::InvalidPackage,
+            format!("无法打开文件：{e}"),
+        )
+    })?;
+    let mut magic = [0u8; 6];
+    let magic_ok = magic_file.read_exact(&mut magic).is_ok();
+    drop(magic_file);
+    if !magic_ok {
+        return Err(probe_err(
+            PackageProbeKind::InvalidPackage,
+            "文件太小或无法读取，不是有效的稿件包",
+        ));
+    }
+    let is_7z = &magic == archive7z::SEVEN_Z_MAGIC;
+    let is_zip = magic.starts_with(b"PK\x03\x04") || magic.starts_with(b"PK\x05\x06");
+    if !is_7z && !is_zip {
+        return Err(probe_err(
+            PackageProbeKind::NotManuscriptPackage,
+            "不是 7z 或 ZIP 压缩包，不能作为稿件包导入",
+        ));
+    }
+
+    let mut reader = match PackageReader::open(path, password) {
+        Ok(reader) => reader,
+        Err(error) => {
+            // 7z 头部本身加密：打不开说明密码错误或文件头损坏；ZIP 中央目录不加密，打不开多为结构损坏。
+            if is_7z {
+                return Err(probe_err(
+                    PackageProbeKind::WrongPassword,
+                    if password.is_empty() {
+                        "请输入密码"
+                    } else {
+                        "密码错误或 7z 文件损坏，请重试"
+                    },
+                ));
+            }
+            return Err(probe_err(
+                PackageProbeKind::InvalidPackage,
+                format!("ZIP 压缩包结构无法读取（文件可能已损坏）：{error:#}"),
+            ));
+        }
+    };
+    if !reader.contains(super::MANIFEST_NAME) {
+        return Err(probe_err(
+            PackageProbeKind::NotManuscriptPackage,
+            "压缩包内没有稿件清单（manifests.json），不是公文助手稿件包",
+        ));
+    }
+
+    if let PackageReader::Zip(archive) = &mut reader {
+        let entry = archive
+            .by_name_decrypt(super::MANIFEST_NAME, password.as_bytes())
+            .map_err(|e| {
+                let wrong_pw = matches!(e, ZipError::InvalidPassword)
+                    || matches!(&e, ZipError::UnsupportedArchive(m) if m.trim() == ZipError::PASSWORD_REQUIRED);
+                if wrong_pw {
+                    probe_err(PackageProbeKind::WrongPassword, "ZIP 密码错误，请重新输入")
+                } else {
+                    probe_err(
+                        PackageProbeKind::InvalidPackage,
+                        format!("无法读取包内清单：{e}"),
+                    )
+                }
+            })?;
+        if entry.size() > super::MANIFEST_MAX_BYTES {
+            return Err(probe_err(
+                PackageProbeKind::InvalidPackage,
+                "包内清单文件超过大小上限",
+            ));
+        }
+        read_bounded(entry, super::MANIFEST_MAX_BYTES).map_err(|e| {
+            probe_err(
+                PackageProbeKind::InvalidPackage,
+                format!("清单数据读取失败：{e}"),
+            )
+        })?;
+        return Ok(());
+    }
+
+    // 7z 走到这里头部已用该密码解开，密码已确认正确；再失败就是数据块损坏，不该让人重输密码。
+    reader
+        .read(super::MANIFEST_NAME, password, super::MANIFEST_MAX_BYTES)
+        .map_err(|e| {
+            probe_err(
+                PackageProbeKind::InvalidPackage,
+                format!("稿件清单数据损坏或无法解压：{e:#}"),
+            )
+        })?;
+    Ok(())
+}
+
 impl PackageReader {
     pub(super) fn open(path: &Path, password: &str) -> Result<Self> {
         let mut file =

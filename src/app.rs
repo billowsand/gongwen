@@ -347,6 +347,8 @@ pub struct GongwenApp {
     pending_document_imports: VecDeque<PathBuf>,
     document_import_busy: bool,
     import_preparation: Option<manuscript_ui::ImportPreparation>,
+    /// 弹口令框前先自动尝试已保存导出密码的后台探测。
+    import_auto_probe: Option<manuscript_ui::ImportAutoProbe>,
     /// 正在口令框或导入预览里处理的那个副本，处理完删掉。
     active_import: Option<PathBuf>,
     /// 主实例的锁，随 App 活到进程结束；`--new-window` 或锁不可用时为 None。
@@ -973,6 +975,7 @@ impl GongwenApp {
             pending_document_imports: VecDeque::new(),
             document_import_busy: false,
             import_preparation: None,
+            import_auto_probe: None,
             active_import: None,
             forwarded_requests: forwarded_requests.or_else(|| {
                 instance
@@ -1469,6 +1472,7 @@ impl GongwenApp {
         self.poll_file_dialogs(&ctx);
         if self.package_staging_busy
             || self.import_preparation.is_some()
+            || self.import_auto_probe.is_some()
             || self.document_import_busy
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));

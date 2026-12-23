@@ -151,6 +151,7 @@ pub(crate) fn fixture() -> GongwenApp {
         pending_document_imports: Default::default(),
         document_import_busy: false,
         import_preparation: None,
+        import_auto_probe: None,
         active_import: None,
         _instance: None,
         vault_locked: false,

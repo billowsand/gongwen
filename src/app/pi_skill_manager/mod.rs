@@ -73,23 +73,32 @@ pub(super) struct PiSkillsPage {
 impl GongwenApp {
     pub(super) fn skills_section_ui(&mut self, ui: &mut egui::Ui) {
         self.agent_settings.skills.ui(ui);
-        self.run_pi_skill_dialog();
+        self.run_pi_skill_dialog(ui.ctx());
     }
 
     /// 技能页请求的文件对话框：对话框在后台线程开，主线程不阻塞。
-    fn run_pi_skill_dialog(&mut self) {
+    fn run_pi_skill_dialog(&mut self, ctx: &egui::Context) {
         let Some(request) = self.agent_settings.skills.dialog_request.take() else {
             return;
         };
         match request {
             PiSkillDialog::ImportPackage => {
+                let ctx_for_cb = ctx.clone();
                 self.request_file(
-                    FileDialogSpec::pick_file().filter("标准技能包", &["zip", "skill"]),
-                    |app, path| {
+                    FileDialogSpec::pick_file().filter("标准技能包", &["zip", "skill", "7z"]),
+                    move |app, path| {
                         let Some(path) = path else {
                             return;
                         };
-                        app.agent_settings.skills.import(&path);
+                        let is_7z = path
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("7z"));
+                        if is_7z {
+                            start_skill_7z_import(app, &ctx_for_cb, path);
+                        } else {
+                            app.agent_settings.skills.import(&path);
+                        }
                     },
                 );
             }
@@ -380,16 +389,23 @@ impl PiSkillsPage {
         }
     }
 
-    fn import(&mut self, path: &Path) {
-        if self
-            .buffers
+    fn has_unsaved_buffers(&self) -> bool {
+        self.buffers
             .values()
             .any(|buffer| buffer.text != buffer.saved)
-        {
+    }
+
+    fn import(&mut self, path: &Path) {
+        if self.has_unsaved_buffers() {
             self.message = Some((false, "请先保存或放弃未保存的修改，再导入技能。".into()));
             return;
         }
-        match pi_skills::store::import(path) {
+        let result = pi_skills::store::import(path);
+        self.apply_import_result(result);
+    }
+
+    fn apply_import_result(&mut self, result: Result<Vec<String>, String>) {
+        match result {
             Ok(ids) => {
                 let list = ids.join("、");
                 self.buffers.clear();
@@ -1027,6 +1043,104 @@ impl PiSkillsPage {
         });
         self.create_open &= open;
     }
+}
+
+fn skill_7z_limits() -> crate::export::pipeline::inbound::InboundLimits {
+    crate::export::pipeline::inbound::InboundLimits {
+        max_entries: 2048,
+        max_entry_bytes: 8 * 1024 * 1024,
+        max_total_bytes: 64 * 1024 * 1024,
+    }
+}
+
+fn apply_skill_7z_entries(
+    app: &mut GongwenApp,
+    entries: std::collections::BTreeMap<String, Vec<u8>>,
+    fallback_stem: &str,
+) {
+    // 安装走主线程：与原有目录/ZIP 导入一致，且保持加密槽位句柄的线程上下文。
+    let result = pi_skills::store::import_decrypted_archive(entries, fallback_stem);
+    app.agent_settings.skills.apply_import_result(result);
+}
+
+fn start_skill_7z_import(app: &mut GongwenApp, ctx: &egui::Context, path: std::path::PathBuf) {
+    use crate::app::lexicon_jobs::deliver_main;
+
+    if app.agent_settings.skills.has_unsaved_buffers() {
+        app.agent_settings.skills.message =
+            Some((false, "请先保存或放弃未保存的修改，再导入技能。".into()));
+        return;
+    }
+    let fallback_stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "skill".to_owned());
+    let saved = crate::export::protection::Protection::saved_password()
+        .ok()
+        .flatten()
+        .map(|p| p.password_text().to_owned());
+    let sender = app.sender.clone();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let limits = skill_7z_limits();
+        let bytes = match crate::file_limits::read_bytes(&path, 128 * 1024 * 1024, "技能 7z 包")
+        {
+            Ok(bytes) => std::sync::Arc::<[u8]>::from(bytes),
+            Err(error) => {
+                let message = format!("读取技能包失败：{error:#}");
+                deliver_main(&sender, &ctx, move |app| {
+                    app.agent_settings.skills.message = Some((false, message));
+                });
+                return;
+            }
+        };
+        if let Some(pw) = saved.as_deref()
+            && let Ok(entries) =
+                crate::export::pipeline::inbound::read_7z_entries(&bytes, pw, &limits)
+        {
+            deliver_main(&sender, &ctx, move |app| {
+                apply_skill_7z_entries(app, entries, &fallback_stem);
+            });
+            return;
+        }
+        let ctx_for_prompt = ctx.clone();
+        deliver_main(&sender, &ctx, move |app| {
+            let sender = app.sender.clone();
+            let ctx_for_cb = ctx_for_prompt;
+            app.request_inbound_password(
+                "输入技能包密码",
+                format!(
+                    "正在导入「{fallback_stem}」。请输入导出时使用的导出密码（或自定义密码）："
+                ),
+                "",
+                move |_app, password| {
+                    let sender = sender.clone();
+                    let ctx = ctx_for_cb.clone();
+                    let bytes = std::sync::Arc::clone(&bytes);
+                    std::thread::spawn(move || {
+                        match crate::export::pipeline::inbound::read_7z_entries(
+                            &bytes,
+                            &password,
+                            &skill_7z_limits(),
+                        ) {
+                            Ok(entries) => {
+                                deliver_main(&sender, &ctx, move |app| {
+                                    apply_skill_7z_entries(app, entries, &fallback_stem);
+                                });
+                            }
+                            Err(error) => {
+                                let message =
+                                    format!("技能包解密失败（密码错误或内容不合规）：{error:#}");
+                                deliver_main(&sender, &ctx, move |app| {
+                                    app.agent_settings.skills.message = Some((false, message));
+                                });
+                            }
+                        }
+                    });
+                },
+            );
+        });
+    });
 }
 
 fn file_rows(package: &Package) -> Vec<(String, usize)> {

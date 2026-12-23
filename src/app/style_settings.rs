@@ -543,7 +543,7 @@ impl GongwenApp {
             }
             PageAction::ChooseImportFile => {
                 self.request_file(
-                    FileDialogSpec::pick_file().filter("风格档案", &["json"]),
+                    FileDialogSpec::pick_file().filter("风格档案", &["json", "7z"]),
                     |app, path| {
                         let Some(path) = path else {
                             return;
@@ -686,6 +686,7 @@ impl GongwenApp {
         &mut self,
         path: std::path::PathBuf,
         password: Option<String>,
+        password_retryable: bool,
         result: anyhow::Result<String>,
     ) {
         match result {
@@ -700,22 +701,18 @@ impl GongwenApp {
                 });
                 self.styles_page.stale = stale_map(&self.styles_page.book);
             }
+            Err(error) if password_retryable => {
+                self.request_inbound_password(
+                    "输入风格档案密码",
+                    format!(
+                        "无法解密这个密码 7z 包（{error:#}）。请输入导出时使用的密码（默认为导出密码）："
+                    ),
+                    password.as_deref().unwrap_or(""),
+                    move |app, pw| spawn_style_decode(app, path.clone(), Some(pw), true),
+                );
+            }
             Err(error) => {
-                let is_7z = std::fs::read(&path)
-                    .map(|bytes| crate::export::pipeline::inbound::is_7z(&bytes))
-                    .unwrap_or(false);
-                if is_7z {
-                    self.request_inbound_password(
-                        "输入风格档案密码",
-                        format!(
-                            "无法解密这个密码 7z 包（{error:#}）。请输入导出时使用的密码重试："
-                        ),
-                        password.as_deref().unwrap_or(""),
-                        move |app, pw| spawn_style_decode(app, path.clone(), Some(pw), true),
-                    );
-                } else {
-                    self.styles_page.message = Some((false, format!("导入失败：{error:#}")));
-                }
+                self.styles_page.message = Some((false, format!("导入失败：{error:#}")));
             }
         }
     }
@@ -729,32 +726,40 @@ fn spawn_style_decode(
 ) {
     let tx = app.sender.clone();
     std::thread::spawn(move || {
-        let result = (|| -> anyhow::Result<String> {
-            let bytes = std::fs::read(&path)?;
-            anyhow::ensure!(
-                bytes.len() as u64 <= crate::file_limits::MAX_DOCUMENT_BYTES,
-                "风格档案文件过大"
-            );
+        // 第二个元素表示是否值得弹密码框重试：只有 7z 解密失败才是 true；
+        // 文件读取失败、包内无 JSON 或内容编码错误都不是密码问题，不反复弹框。
+        let outcome = (|| -> Result<String, (bool, String)> {
+            let bytes =
+                std::fs::read(&path).map_err(|e| (false, format!("读取文件失败：{e:#}")))?;
+            if bytes.len() as u64 > crate::file_limits::MAX_DOCUMENT_BYTES {
+                return Err((false, "风格档案文件过大".to_owned()));
+            }
             if crate::export::pipeline::inbound::is_7z(&bytes) {
                 let entries = crate::export::pipeline::inbound::read_7z_entries(
                     &bytes,
                     password.as_deref().unwrap_or(""),
                     &crate::export::pipeline::inbound::InboundLimits::default(),
-                )?;
+                )
+                .map_err(|e| (true, format!("{e:#}")))?;
                 let json = entries
                     .iter()
                     .find(|(name, _)| name.ends_with(".json"))
                     .map(|(_, body)| body)
-                    .ok_or_else(|| anyhow::anyhow!("密码包内没有找到 JSON 风格档案"))?;
-                String::from_utf8(json.clone()).map_err(Into::into)
+                    .ok_or_else(|| (false, "密码包内没有找到 JSON 风格档案".to_owned()))?;
+                String::from_utf8(json.clone()).map_err(|e| (false, format!("JSON 编码无效：{e}")))
             } else {
-                String::from_utf8(bytes).map_err(Into::into)
+                String::from_utf8(bytes).map_err(|e| (false, format!("文件不是 UTF-8 文本：{e}")))
             }
         })();
+        let (password_retryable, result) = match outcome {
+            Ok(text) => (false, Ok(text)),
+            Err((retryable, error)) => (retryable, Err(error)),
+        };
         let _ = tx.send(crate::app::WorkerResult::StyleImportDecoded {
             path,
             password,
-            result: result.map_err(|e| format!("{e:#}")),
+            password_retryable,
+            result,
         });
     });
 }
@@ -1036,6 +1041,110 @@ mod tests {
                 .contains("智能写作")
         );
         assert!(app.styles_page.editor.is_none());
+    }
+
+    #[test]
+    fn default_archive7z_style_export_decodes_and_only_password_errors_retry() {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::storage::set_test_config_dir(None);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::set_test_config_dir(Some(dir.path().to_path_buf()));
+        let _guard = Guard;
+
+        const PW: &str = "Jade!River7Cloud";
+        let book = crate::ai_services::style::StyleBook {
+            styles: vec![StyleProfile {
+                name: "7z回导风格".into(),
+                ..Default::default()
+            }],
+        };
+        let json = serde_json::to_vec_pretty(&book).unwrap();
+        let good_7z = crate::export::pipeline::archive7z::encode_archive_memory(
+            vec![("风格档案.json".to_owned(), json)],
+            PW,
+        )
+        .unwrap();
+        let good_path = dir.path().join("风格档案.7z");
+        std::fs::write(&good_path, good_7z).unwrap();
+
+        let mut app = crate::app::management_samples::fixture();
+        spawn_style_decode(&mut app, good_path.clone(), Some(PW.into()), false);
+        let msg = app
+            .receiver
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("后台解码应返回");
+        let crate::app::WorkerResult::StyleImportDecoded {
+            path,
+            password,
+            password_retryable,
+            result,
+        } = msg
+        else {
+            panic!("应收到 StyleImportDecoded");
+        };
+        assert!(!password_retryable);
+        app.apply_style_import_decode(
+            path,
+            password,
+            password_retryable,
+            result.map_err(|e| anyhow::anyhow!(e)),
+        );
+        assert!(
+            app.inbound_password.is_none(),
+            "正确密码直接导入，不弹密码框"
+        );
+        assert!(
+            app.styles_page
+                .book
+                .styles
+                .iter()
+                .any(|s| s.name == "7z回导风格"),
+            "默认导出的 风格档案.7z 应能回导进风格库：{:?}",
+            app.styles_page.message
+        );
+
+        // 密码正确但包内没有 JSON：给出内容错误，不得再弹密码框。
+        let no_json_7z = crate::export::pipeline::archive7z::encode_archive_memory(
+            vec![("说明.txt".to_owned(), b"hello".to_vec())],
+            PW,
+        )
+        .unwrap();
+        let no_json_path = dir.path().join("非风格包.7z");
+        std::fs::write(&no_json_path, no_json_7z).unwrap();
+        spawn_style_decode(&mut app, no_json_path, Some(PW.into()), false);
+        let msg = app
+            .receiver
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("后台解码应返回");
+        let crate::app::WorkerResult::StyleImportDecoded {
+            path,
+            password,
+            password_retryable,
+            result,
+        } = msg
+        else {
+            panic!("应收到 StyleImportDecoded");
+        };
+        assert!(!password_retryable, "包内缺 JSON 不是密码错误");
+        app.apply_style_import_decode(
+            path,
+            password,
+            password_retryable,
+            result.map_err(|e| anyhow::anyhow!(e)),
+        );
+        assert!(app.inbound_password.is_none());
+        assert!(
+            app.styles_page
+                .message
+                .as_ref()
+                .unwrap()
+                .1
+                .contains("没有找到 JSON")
+        );
     }
 
     #[test]

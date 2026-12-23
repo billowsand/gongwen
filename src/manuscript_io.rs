@@ -28,6 +28,7 @@ use zip::write::SimpleFileOptions;
 use zip::{AesMode, ZipWriter};
 
 mod archive;
+pub(crate) use archive::{PackageProbeError, PackageProbeKind, probe_package_for_import};
 use archive::{PackageReader, PackageWriter};
 
 pub mod send_package;
@@ -1447,6 +1448,39 @@ mod tests {
             1,
             "失败不留下明文或半成品临时文件"
         );
+    }
+
+    #[test]
+    fn probe_package_for_import_separates_wrong_password_from_non_package() {
+        use crate::export::pipeline::archive7z;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = mem_store();
+        let id = seed(&mut store);
+        let gwx = dir.path().join("good.gwx");
+        prepare_package(&mut store, &[id], &[])
+            .unwrap()
+            .write(&gwx, TEST_PASSWORD)
+            .unwrap();
+        assert!(probe_package_for_import(&gwx, TEST_PASSWORD).is_ok());
+
+        let wrong = probe_package_for_import(&gwx, "wrong-password").unwrap_err();
+        assert_eq!(wrong.kind, PackageProbeKind::WrongPassword);
+
+        // 批量 PDF 集合、词表等其它 7z：密码对但包内无 manifests.json，必须判非稿件包而不是密码错。
+        let other_7z = dir.path().join("pdf-collection.7z");
+        let bytes = archive7z::encode_archive_memory(
+            vec![("关于通知.pdf".to_owned(), b"pdf-bytes".to_vec())],
+            TEST_PASSWORD,
+        )
+        .unwrap();
+        std::fs::write(&other_7z, bytes).unwrap();
+        let non_pkg = probe_package_for_import(&other_7z, TEST_PASSWORD).unwrap_err();
+        assert_eq!(non_pkg.kind, PackageProbeKind::NotManuscriptPackage);
+
+        let plain_file = dir.path().join("not-archive.gwx");
+        std::fs::write(&plain_file, b"not a compressed archive").unwrap();
+        let not_pkg = probe_package_for_import(&plain_file, TEST_PASSWORD).unwrap_err();
+        assert_eq!(not_pkg.kind, PackageProbeKind::NotManuscriptPackage);
     }
 
     #[test]
