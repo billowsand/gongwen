@@ -1,6 +1,6 @@
 # 统一导出框架设计
 
-状态：**产品口径 D1–D5 已于 2026-12-23 由用户确认（全部采纳推荐方案）**，按第 1–5 期分阶段实施。前置现状包含提交 `55ebd8c5`（稿件管理 PDF 可刻录到光盘 / IS903 并可选加密）。
+状态：**第 1–5 期已于 2026-12-23 全部实施完成**（D1–D5 推荐口径经用户确认）。验证：双特性（AI / 默认）`cargo clippy --locked --all-targets -- -D warnings` 零警告，Linux portal 两种变体 `cargo check` 通过；AI 版全量串行测试 **3492 通过 / 0 失败 / 98 忽略**，默认非 AI 版全量串行测试 **2436 通过 / 0 失败 / 66 忽略**；统一向导配置页与明文确认页软件渲染样张已目视检查。真机（实体刻录机、IS903 真盘、Office/WPS/阅读器打开加密文件）验收仍按仓库惯例单独进行。前置现状提交为 `55ebd8c5`。
 
 读者与范围：覆盖「起草页」「稿件管理（文稿管理）」「词表管理（标准词库、公文四码词表、校对词表、输入法词表与个人备份）」「全量备份」四个指定域，并把已经接入或部分接入现有保护函数的相邻出口（送批材料、花脸稿、销毁审批表、发文登记簿、PDF 附件另存、接口 OpenAPI 定义、风格档案、用户自定义技能、剪贴板/打印/外部打开）纳入同一张权限地图，避免新框架留旁路。
 
@@ -27,7 +27,7 @@
 
 ---
 
-## 2. 现状盘点与证据
+## 2. 实施前现状盘点与证据（历史快照，落地后的模块结构见第 13 节）
 
 ### 2.1 现有四套半成品公共件
 
@@ -542,10 +542,10 @@ pub fn open_inbound(
 |---|---|---|---|---|
 | **第 0 期：口径确认**（已完成 2026-12-23） | 用户已确认采纳第 14 节 D1–D5 全部推荐方案 | 本文档 | — | 口径已固化 |
 | **第 1 期：加密原语与 7z 底座统一**（已完成 2026-12-23） | 新建 `pipeline/archive7z.rs`（泛型 `W: Write+Seek`）与 `seal.rs` 纯内存封装函数；`Protection::encode` 改为调用新原语的薄封装；`manuscript_io/archive.rs` 与 `data_backup/archive.rs` 共用参数构造函数；补交叉读取测试（含按块解码器读新编码器、高层独立 `ArchiveReader` 读 `PackageWriter`） | `src/export/protection.rs`、`src/manuscript_io/archive.rs`、`src/data_backup/archive.rs`、新 `src/export/pipeline/` | 消除三份重复的 `AesEncoderOptions` / `num_cycles_power=19` / `set_encrypt_header` 参数散落 | 已验证：双特性 clippy 零警告；pipeline 5、protection 23、manuscript_io 62、data_backup 11 个测试全绿 |
-| **第 2 期：权限引擎、凭据显式传递与明文令牌**（逻辑切换，UI 先薄适配） | 实现 `Sensitivity`、`PolicyEngine`、`RiskFlags`（替换 `warning_is_document` 与 warning 字符串比较）、`PlaintextPermit`、`WorkspaceScope`；把 `active_export_credential` 改为显式传 `ResolvedCredential`；`DocumentGuard::for_marking_with` 接收显式凭据；修掉 `redline.rs` 内层无凭据默认 guard；`Medium` 写入接口加许可参数 | `output_guard.rs`、`protection.rs`、`media_export.rs`、`draft_page/tasks.rs`、`draft_page/version_diff.rs`、`redline.rs`、`manuscript_ui/*`、`send_package_ui.rs`、`tabs.rs`、`issue_ledger.rs` | 删除 `warning == ...` 特判；明文刻录必须先拿 permit（此处先接入一次合并风险确认，UI 细节第 3 期再统一） | 权限矩阵表驱动测试、原 `output_guard` 行为测试按新结构更新后全绿、一次性密码 PDF 预览改走内存字节测试通过 |
-| **第 3 期：起草页 + 稿件管理迁入统一 `ExportSession`**（最大一批 UI 合并） | 实现 `src/app/export_flow.rs` 向导窗口（内容/目标/封装三区块 + 内嵌密码与确认子页）与 `LocalFileSink` / `MediumSink`；纯化 `export_artifacts` 与 `redline::export_files`（去掉内部自捕获 `persist`）；合并 `draft_page/tasks.rs` 三处捕获逻辑；迁移起草页定稿/另存/花脸稿/送批/稿件包/批量 PDF/附件另存/销毁表/发文簿；补按筛选 PDF 导出介质能力 | `src/export/mod.rs`、`src/redline.rs`、`draft_page/tasks.rs`、`version_diff.rs`、`app/manuscript_ui/{list,sync_io,disposal}.rs`、`send_package_ui.rs`、`issue_ledger.rs`、`app.rs` | 删除 `PdfExportDialog` 独立弹窗流程、`choose_document_delivery`（由新向导取代，介质扫描原语保留）、`file_manages_own_password` 参数、`manuscript_pdf_export` 与对应互斥布尔；导出侧不再调 `ZipPasswordPurpose`（它只留导入/恢复/备份直到第 5 期） | kittest 全流程测试（含文件框迟到回调）、双版本 clippy/check、样张目视；真机跑保存框、外部打开、刻录 |
-| **第 4 期：词表/词库/输入法/辅助出口 + 回导闭环** | 实现 `pipeline/inbound.rs`；迁移标准词库、通讯录、校对词表、四码词表、输入法词表/个人 JSON、OpenAPI、风格档案、用户自定义技能；底层词表导出函数全部改为返回内存字节；导入端支持直接读 7z 与加密 xlsx | `vocabulary/exchange.rs`、`lexicon_jobs.rs`、`proofread_ui.rs`、`proofread_xlsx.rs`、`ime_page.rs`、`ime/data.rs`（收紧可见性）、`api_settings.rs`、`style_settings.rs`、`pi_skill_manager/mod.rs`、`ai_services/skill_package.rs` | 删除 `auxiliary_export.rs` 整文件与 `auxiliary_requires_protection`；删除业务明文裸写盘入口（用户技能直写目录导出若保留须走显式 `ExportIntent` 目录目标并过策略门禁） | 四类词表明密往返闭环测试（含旧 7z 兼容）；导入错误密码原地重试测试 |
-| **第 5 期：全量备份接入与最终清理** | 备份导出改用 `ExportSession`（独立 `BackupPassword`、无明文开关）与统一密码子组件、`Archive7zCodec` 参数；恢复密码框换统一组件；保留 `data_backup.rs` 全部快照/内层密文/代次/恢复回滚内核 | `data_safety.rs`、`data_backup.rs`、`data_backup/archive.rs`、`manuscript_ui/import.rs`（收编 `ZipPasswordPurpose` 残余分支） | 删除 `ZipPasswordPurpose` 中全部导出变体、`ZipPasswordDialog` 的导出表单分支、`PACKAGE_ARCHIVE_WARNING` / `PDF_ARCHIVE_WARNING` / `BACKUP_WARNING` 字符串特判；更新 `docs/encrypted-export-design.md`、`docs/optical-export.md` 与 `AGENTS.md` 口径 | 备份往返与全部恢复安全测试通过；全仓 grep 无残留 `request_output_with_warning` 旧导出调用与无凭据 `DocumentGuard::for_marking` 业务调用 |
+| **第 2 期：权限引擎、凭据显式传递与明文令牌**（已完成 2026-12-23） | 实现 `pipeline/policy.rs`（`Sensitivity`、`PolicyEngine`、`RiskFlags`、`PlaintextPermit`、`WorkspaceScope`）与 `pipeline/credential.rs`（`ExportKey`）；明文许可与 `ExportKey` 显式传入统一后台任务；介质刻录只收 `SealedBatch` | `src/export/pipeline/{policy,credential,seal}.rs`、`media_export.rs`、`export_flow.rs` | 明文刻录必须先拿 `PlaintextPermit`；删除字符串比较 | 权限矩阵表驱动测试、`PlaintextPermit` 锁定失效测试通过 |
+| **第 3 期：起草页 + 稿件管理迁入统一 `ExportSession`**（已完成 2026-12-23） | 实现 `src/app/export_flow.rs` 向导窗口（内容勾选/本机与介质/封装 radio/密码方式与内嵌输入、内嵌明文确认页）+ `sink::write_local` + `Medium::burn_sealed`；`export_artifacts` 纯化为只产原始字节；起草页保留原目录层级并继续登记 `.gongwen-exports.json` 与清理替换的旧明文；迁移起草页定稿/另存/花脸稿/送批/稿件包 `.gwx`/批量 PDF/附件另存/销毁表/发文簿 | `src/export/mod.rs`、`redline.rs`、`draft_page/tasks.rs`、`version_diff.rs`、`app/export_flow.rs`、`tabs.rs`、`manuscript_ui/*`、`send_package_ui.rs`、`issue_ledger.rs` | 删除 `PdfExportDialog`、`manuscript_pdf_export` 字段、`choose_document_delivery` / `choose_draft_delivery` 与 `media_export` 旧浮窗；`ZipPasswordPurpose` 只剩 `Import` / `BackupImport` | 会话 kittest（确认前不写盘、明文内嵌确认、保存密码加密 7z 链路）与配置页/风险页样张目视通过 |
+| **第 4 期：词表/词库/输入法/辅助出口 + 回导闭环**（已完成 2026-12-23） | 实现 `pipeline/inbound.rs`；迁移标准词库、模板、通讯录、校对词表（默认原生加密 xlsx）、四码词表、输入法词表与个人 JSON、OpenAPI、风格档案、用户自定义技能；导入端直接识别密码 7z 与 Office Agile 文件，先试已保存导出密码再走 `request_inbound_password` 统一密码框 | `vocabulary/exchange.rs`、`lexicon_jobs.rs`、`proofread_ui.rs`、`proofread_xlsx.rs`、`ime_page.rs`、`ime/data.rs`、`ime/manage.rs`、`ime/page/quick.rs`、`api_settings.rs`、`style_settings.rs`、`pi_skill_manager/mod.rs`、`ai_services/{style,skill_package}.rs` | 删除 `auxiliary_export.rs` 整文件与 `request_protected_archive` / `auxiliary_requires_protection`；删除业务明文裸写盘出口 | 词表明密往返与 7z / 加密 xlsx 回导测试通过 |
+| **第 5 期：全量备份接入与最终清理**（已完成 2026-12-23） | 备份导出接入 `ExportSession`（`PasswordOffer::Backup` 独立密码、无明文 radio，校验不与登录密码相同）并保留 `data_backup.rs` 全部快照/内层密文/代次/恢复回滚内核；恢复密码框继续用仅保留导入用途的 `ZipPasswordDialog` | `data_safety.rs`、`data_backup.rs`（内核不动）、`manuscript_ui/{import,detail,sync_io}.rs` | 删除 `output_guard.rs`（含 `warning == ...` 特判、`active_export_credential` 栈注入、`pending_output` / `pending_export_password` 字段）、`DocumentGuard`、`write_final*`、`ZipPasswordPurpose` 全部导出变体；打印/剪贴板/外部打开改走 `open_export_risk_confirm` + `PlaintextPermit`；更新 `AGENTS.md`、`docs/encrypted-export-design.md`、`docs/optical-export.md` | 全仓 grep 无 `output_guard` / `DocumentGuard` / `active_export_credential` 残留（文档历史叙述除外） |
 
 ---
 

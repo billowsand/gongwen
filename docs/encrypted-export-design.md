@@ -177,3 +177,15 @@ AES-256/SHA-512。应用可以导入普通 XLSX 或本应用生成的 Agile XLSX
 - 回归：`output_guard` 覆盖缺密码弹框并取消不落盘、一次性密码加密成功且不写导出设置、
   勾选保存后后续导出不弹框、两次输入不一致与登录密码相同被拒、损坏设置不弹补设框、
   对话框期间锁定自动取消；既有「内部/公开/未标密明文确认」「已保存密码直接导出」用例保持通过。
+
+## 2026-12-23 统一导出框架取代分散弹窗与栈注入凭据
+
+产品方案与 D1–D5 确认口径见 `docs/unified-export-design.md`（本节优先于上文历史口径）。关键变化：
+
+- **一个会话窗口与状态机**：交互导出（起草页、稿件管理、送批、花脸稿、词表、输入法、备份导出）统一打开 `ExportSession`（`src/app/export_flow.rs`），在同一个窗口内完成内容勾选、本机/介质选择、原生加密（`NativeFile`）/密码 7z（`Archive7z`）/明文（`Plaintext`）封装、密码输入与明文风险确认；不再叠「交付窗口 → 独立 ZIP 密码框 → 保存框 → 风险确认框」的多层模态。
+- **D1 默认导出密码统一日常加密交付**：`.gwx` 稿件包与批量 PDF 7z 本机导出默认使用已保存导出密码（不再每次弹窗敲两遍独立密码），向导中可选「本次使用其他密码」。旧 `.gwx`（任意密码 7z 或旧 ZIP）导入完全兼容；导入侧密码框继续保留给 `.gwx` 导入与全量备份恢复。
+- **D2 介质刻录默认加密、明文凭许可**：所有业务介质刻录默认 `NativeFile` 加密；勾选明文必须在内嵌确认页确认一次风险，由 `PolicyEngine` 签发 `PlaintextPermit`。加密批次封装为字段私有的 `SealedBatch`（外部无法伪造），介质刻录只接收 `SealedBatch`，明文写出必须走其中持有的 `PlaintextGrant` 复核槽位、解锁身份与 `writes_blocked`。设置页新增 `export_policy.allow_plaintext_local` 与 `allow_plaintext_media` 两个开关。
+- **D3 `.gwx` 恒加密、D4 无锁业务明文也确认、D5 非涉密本机默认明文**：本机涉密强制加密；无锁普通工作区词表/输入法等业务明文导出也弹一次明文确认（消除 `PII_EXPORT_WARNING` 等在 `!has_key` 时静默直写的旧分支）。
+- **取消字符串分支与 `active_export_credential` 栈注入**：风险类别改用结构化 `RiskFlags`（位标志）生成确认文案并签发 permit；`PlaintextPermit` 与 `ExportKey` 作为显式参数移交给后台线程并在写出前 `check_slot` / `scope.verify()`，不再靠 `warning == 常量` 判断类型，也不再把临时凭据塞进 `GongwenApp.active_export_credential` 做同步栈替换。一次性密码加密的 PDF 在导出后应用内预览直接消费内存 PDF 字节，不再从磁盘重开并依赖保存密码解密。
+- **7z 底座统一与导入回导**：`export/pipeline/archive7z.rs` 统一 AES-256（`2^19` KDF、头部加密）与逐条目 salt/IV 刷新参数，`Protection`、`.gwx` 与备份共用；`inbound.rs` 让词表等导入端按魔数直接读取本软件导出的密码 7z 与 Office Agile 文件（先试保存的导出密码，失败再走统一 `request_inbound_password` 密码框），在内存解出条目，不写明文临时文件。
+- **全量备份边界不变**：备份仍强制外层独立手输备份密码（不保存到设置，且校验不与登录密码相同）+ 内层应用锁 DEK 密文，永不提供明文选项；数据库一致快照、`vault.dat` 代次比对、恢复暂存校验与回滚、恢复后强制重解锁逻辑保持不变。
