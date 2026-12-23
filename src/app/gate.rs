@@ -1293,14 +1293,26 @@ impl AppShell {
         if matches!(self.phase, ShellPhase::Gate(_) | ShellPhase::Unlocking(_)) {
             let minimal = self.compact_startup;
             let native = self.startup.as_ref().and_then(|s| s.macos_titlebar_metrics);
-            egui::Panel::top("gate_titlebar")
+            let bar_rect = egui::Panel::top("gate_titlebar")
                 .show_separator_line(!theme::smartisan::active())
                 .frame(
                     egui::Frame::new()
                         .fill(theme::surface())
                         .inner_margin(egui::Margin::ZERO),
                 )
-                .show(ui, |ui| bare_titlebar(ui, minimal, native));
+                .show(ui, |ui| bare_titlebar(ui, minimal, native))
+                .inner;
+            #[cfg(target_os = "macos")]
+            if native.is_some() {
+                let origin_y = ctx.viewport_rect().top();
+                frame.set_traffic_lights_position(
+                    &ctx,
+                    egui::Rangef::new(bar_rect.top() - origin_y, bar_rect.bottom() - origin_y),
+                    crate::macos_window::TRAFFIC_LIGHT_LEFT_MARGIN,
+                );
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = bar_rect;
         }
 
         enum After {
@@ -1615,11 +1627,12 @@ fn bare_titlebar(
     ui: &mut egui::Ui,
     minimal: bool,
     native: Option<crate::macos_window::NativeTitlebarMetrics>,
-) {
+) -> egui::Rect {
     let ctx = ui.ctx().clone();
     let native_size = native.map(|metrics| metrics.reserved_size(&ctx));
     let height = if let Some(size) = native_size {
-        34.0_f32.max(size.y)
+        // 与工作区顶栏同高，解锁前后红绿灯与工作区顶栏中线不跳动。
+        super::chrome::RAIL_HEIGHT.max(size.y)
     } else if theme::smartisan::active() {
         30.0
     } else {
@@ -1806,6 +1819,7 @@ fn bare_titlebar(
         }
         None => {}
     }
+    rect
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

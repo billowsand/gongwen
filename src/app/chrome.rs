@@ -218,10 +218,14 @@ const THEME_SWATCH_SIZE: f32 = 14.0;
 
 /// 合并后整条顶栏的高度：标签胶囊 28 + 上下各 6 —— 正是过去标签行的高度，
 /// 标题栏那一行（34 px）整行省掉。
-const RAIL_HEIGHT: f32 = 40.0;
+pub(crate) const RAIL_HEIGHT: f32 = 40.0;
 /// 左侧固定簇宽度：10 内边距 + 菜单 40 + 8 + 分隔 1 + 7 + 保存 28 + 2 + 提交 28 + 10。
 /// 标签从左簇之后起排；非稿件页保存/提交变灰而不消失，起点才不会跳。
 const RAIL_LEFT_WIDTH: f32 = 134.0;
+/// macOS 左簇只放快速访问（菜单挪到右端）：10 内边距 + 保存 28 + 2 + 提交 28 + 10 右留白。
+const MACOS_RAIL_LEFT_WIDTH: f32 = 78.0;
+/// macOS 右端菜单按钮与检索/换肤工具组之间的间距，中间画一道短分隔线。
+const MACOS_RAIL_MENU_TOOLS_GAP: f32 = 16.0;
 /// 右端工具组（检索 + 换肤）宽 58：28 + 2 + 28。
 const RAIL_TOOLS_WIDTH: f32 = 58.0;
 /// 工具组与窗口按钮之间：10 空白 + 1 分隔线 + 10 空白。
@@ -322,7 +326,8 @@ impl GongwenApp {
     ///
     /// 两条布局约束在这里立住：左簇宽度固定（保存/提交在非稿件页变灰而不消失），
     /// 标签起点不随页面切换跳；右端先留 40 px 拖拽带再放工具，窗口再窄也拖得动。
-    pub(crate) fn window_titlebar(&mut self, ui: &mut egui::Ui) {
+    /// 顶栏本身的几何矩形一并返回，供调用方（macOS）把原生红绿灯对齐到这条矩形的中线。
+    pub(crate) fn window_titlebar(&mut self, ui: &mut egui::Ui) -> egui::Rect {
         let ctx = ui.ctx().clone();
         let native = self
             .macos_titlebar_metrics
@@ -340,6 +345,7 @@ impl GongwenApp {
         } else {
             3
         };
+        let menu_right = native.is_some();
 
         let (rect, _) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), height),
@@ -358,7 +364,12 @@ impl GongwenApp {
             );
         }
 
-        let zones = rail_zones(rect, native.map_or(0.0, |size| size.x), window_buttons);
+        let zones = rail_zones(
+            rect,
+            native.map_or(0.0, |size| size.x),
+            window_buttons,
+            menu_right,
+        );
 
         // 整条先铺一层拖拽区，后面加的控件自然盖在它上面：空白带拖动窗口、双击最大化。
         // 不必再像过去那样把拖拽区切成两段、绕开快速访问。
@@ -380,6 +391,14 @@ impl GongwenApp {
         self.chrome_left_cluster(ui, rect, zones);
         self.chrome_tab_strip(ui, zones);
         self.chrome_tools(ui, zones);
+        if let Some(menu_rect) = zones.menu_rect {
+            let mut menu = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(menu_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            self.chrome_menu_button(&mut menu);
+        }
         if window_buttons > 0 {
             let buttons: &[TitlebarBtn] = if hyprland {
                 &[TitlebarBtn::Close]
@@ -392,10 +411,25 @@ impl GongwenApp {
             };
             chrome_window_buttons(ui, rect, zones, buttons, maximized, focused);
         }
+        rect
     }
 
-    /// 左簇：菜单（品牌标 + 小箭头）、分隔线、保存与提交。
+    /// 左簇：桌面平台是菜单（品牌标 + 小箭头）、分隔线、保存与提交；
+    /// macOS（`zones.menu_rect.is_some()`）把菜单放到右端，左簇只留保存与提交。
     fn chrome_left_cluster(&mut self, ui: &mut egui::Ui, rect: egui::Rect, zones: RailZones) {
+        if zones.menu_rect.is_some() {
+            let mut left = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(egui::Rect::from_min_max(
+                        egui::pos2(zones.tabs.left() - MACOS_RAIL_LEFT_WIDTH + 10.0, rect.top()),
+                        egui::pos2(zones.tabs.left() - 10.0, rect.bottom()),
+                    ))
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            left.spacing_mut().item_spacing.x = 0.0;
+            self.titlebar_quick_access(&mut left);
+            return;
+        }
         let mut left = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(egui::Rect::from_min_size(
@@ -405,11 +439,7 @@ impl GongwenApp {
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         left.spacing_mut().item_spacing.x = 0.0;
-        let response = self.chrome_menu_button(&mut left);
-        response.on_hover_text(format!(
-            "{}：新建与文种选择、当前稿件操作、导入稿件包、页面导航与设置",
-            version::APP_TITLE
-        ));
+        self.chrome_menu_button(&mut left);
         left.add_space(8.0);
         theme::divider_v(&mut left, RAIL_DIVIDER_HEIGHT);
         left.add_space(7.0);
@@ -454,7 +484,10 @@ impl GongwenApp {
         egui::Popup::menu(&response)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| self.app_menu(ui));
-        response
+        response.on_hover_text(format!(
+            "{}：新建与文种选择、当前稿件操作、导入稿件包、页面导航与设置",
+            version::APP_TITLE
+        ))
     }
 
     /// 标签条：从左簇之后排到右侧工具前的拖拽带。
@@ -470,7 +503,8 @@ impl GongwenApp {
         self.tab_strip(&mut strip);
     }
 
-    /// 右端工具组：检索与换肤。窗口按钮前留一道短分隔线，关闭键不挨着功能键。
+    /// 右端工具组：检索与换肤。桌面平台在窗口按钮前留一道短分隔线；
+    /// macOS 上分隔线画在工具组与最右端菜单按钮之间。
     fn chrome_tools(&mut self, ui: &mut egui::Ui, zones: RailZones) {
         let mut tools = ui.new_child(
             egui::UiBuilder::new()
@@ -565,7 +599,12 @@ impl GongwenApp {
         }
     }
 
-    /// 无边框窗口的自绘缩放边框。
+    /// macOS 保留原生窗口边框，winit 在 macOS 也不支持 `BeginResize`（返回 `NotSupported`），
+    /// 不铺自绘缩放热区，避免假缩放光标挡住内侧内容。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn window_resize_borders(&mut self, _ctx: &egui::Context) {}
+
+    /// Windows / Linux 无边框窗口的自绘缩放边框。
     ///
     /// `with_decorations(false)` 之后，winit 会用自定义 `WM_NCCALCSIZE` 把非客户区
     /// 吃掉，DefWindowProc 对窗口四周几乎一律返回 `HTCLIENT`，系统那圈缩放边框只
@@ -575,6 +614,7 @@ impl GongwenApp {
     /// 每个命中区各自是一个窄 `Area`，不能合成一个铺满窗口的大 `Area`：
     /// `Areas::layer_id_at` 只认最上面那层，一个满屏的可交互层会让底下所有
     /// `ScrollArea` 收不到滚轮、tooltip 也不再弹出。
+    #[cfg(not(target_os = "macos"))]
     pub(crate) fn window_resize_borders(&mut self, ctx: &egui::Context) {
         use egui::ResizeDirection as Dir;
         /// 四边命中带宽度。
@@ -2186,13 +2226,15 @@ impl GongwenApp {
 /// 一条顶栏的横向分区（窗口坐标，逻辑像素）。
 #[derive(Debug, Clone, Copy)]
 struct RailZones {
-    /// 菜单按钮左沿。
+    /// 菜单按钮左沿（桌面左簇布局使用）。
     menu_left: f32,
+    /// macOS 右端菜单按钮的矩形；桌面左簇布局为 `None`。
+    menu_rect: Option<egui::Rect>,
     /// 标签条：高度已经收成胶囊高，竖直居中。
     tabs: egui::Rect,
     /// 检索 / 换肤两枚工具。
     tools: egui::Rect,
-    /// 工具与窗口按钮之间的分隔线；macOS 没有窗口按钮，也就没有这条线。
+    /// 工具与窗口按钮（或 macOS 最右端菜单按钮）之间的分隔线。
     divider: Option<egui::Rect>,
     /// 窗口按钮区左沿；macOS 用不上。
     controls_left: f32,
@@ -2202,12 +2244,34 @@ struct RailZones {
 ///
 /// 抽成纯函数是为了脱开 egui 上下文测两条硬约束：标签永远不许压到右侧工具，
 /// 并且两者之间至少留出 [`RAIL_DRAG_MIN`] 的拖拽带——窗口再窄也要拖得动。
-fn rail_zones(rect: egui::Rect, native_left: f32, window_buttons: usize) -> RailZones {
+/// `menu_right` 用于 macOS：菜单挪到最右端，左簇只留保存与提交。
+fn rail_zones(
+    rect: egui::Rect,
+    native_left: f32,
+    window_buttons: usize,
+    menu_right: bool,
+) -> RailZones {
     let left = rect.left() + native_left;
     let controls_left = rect.right() - window_buttons as f32 * RAIL_CONTROL_WIDTH;
-    let (tools_right, divider) = if window_buttons == 0 {
-        // macOS：红黄绿灯在左，右侧没有窗口按钮，工具组自己收边。
-        (rect.right() - 12.0, None)
+    let (tools_right, divider, menu_rect, left_width) = if menu_right {
+        let menu_right_edge = rect.right() - 12.0;
+        let half_menu = MENU_BUTTON_H / 2.0;
+        let menu_rect = egui::Rect::from_min_max(
+            egui::pos2(menu_right_edge - MENU_BUTTON_W, rect.center().y - half_menu),
+            egui::pos2(menu_right_edge, rect.center().y + half_menu),
+        );
+        let tools_right = menu_rect.left() - MACOS_RAIL_MENU_TOOLS_GAP;
+        let divider = Some(egui::Rect::from_min_size(
+            egui::pos2(
+                menu_rect.left() - MACOS_RAIL_MENU_TOOLS_GAP / 2.0 - 0.5,
+                rect.center().y - RAIL_DIVIDER_HEIGHT / 2.0,
+            ),
+            egui::vec2(1.0, RAIL_DIVIDER_HEIGHT),
+        ));
+        (tools_right, divider, Some(menu_rect), MACOS_RAIL_LEFT_WIDTH)
+    } else if window_buttons == 0 {
+        // 无原生红绿灯又无窗口按钮（理论上不走这里）：工具组自己收边。
+        (rect.right() - 12.0, None, None, RAIL_LEFT_WIDTH)
     } else {
         let divider_x = controls_left - 11.0;
         (
@@ -2216,17 +2280,20 @@ fn rail_zones(rect: egui::Rect, native_left: f32, window_buttons: usize) -> Rail
                 egui::pos2(divider_x, rect.center().y - RAIL_DIVIDER_HEIGHT / 2.0),
                 egui::vec2(1.0, RAIL_DIVIDER_HEIGHT),
             )),
+            None,
+            RAIL_LEFT_WIDTH,
         )
     };
     let tools = egui::Rect::from_min_max(
         egui::pos2(tools_right - RAIL_TOOLS_WIDTH, rect.top()),
         egui::pos2(tools_right, rect.bottom()),
     );
-    let tabs_left = left + RAIL_LEFT_WIDTH;
+    let tabs_left = left + left_width;
     let tabs_right = (tools.left() - RAIL_DRAG_MIN).max(tabs_left);
     let half = TOOLBAR_CONTROL_HEIGHT / 2.0;
     RailZones {
         menu_left: left + 10.0,
+        menu_rect,
         tabs: egui::Rect::from_min_max(
             egui::pos2(tabs_left, rect.center().y - half),
             egui::pos2(tabs_right, rect.center().y + half),
@@ -2371,8 +2438,9 @@ mod rail_tests {
 
     #[test]
     fn the_tabs_start_after_a_fixed_left_cluster() {
-        let zones = rail_zones(rail(1560.0), 0.0, 3);
+        let zones = rail_zones(rail(1560.0), 0.0, 3, false);
         assert!((zones.tabs.left() - RAIL_LEFT_WIDTH).abs() < f32::EPSILON);
+        assert!(zones.menu_rect.is_none());
         assert!(
             (zones.controls_left - (1560.0 - 3.0 * RAIL_CONTROL_WIDTH)).abs() < f32::EPSILON,
             "窗口按钮从右沿往前排"
@@ -2382,7 +2450,7 @@ mod rail_tests {
     #[test]
     fn the_tabs_always_leave_a_drag_band_before_the_tools() {
         for width in [760.0, 900.0, 1280.0, 1560.0, 2560.0] {
-            let zones = rail_zones(rail(width), 0.0, 3);
+            let zones = rail_zones(rail(width), 0.0, 3, false);
             assert!(
                 zones.tabs.right() <= zones.tools.left() - RAIL_DRAG_MIN + 0.01,
                 "{width} px 宽时标签压到了工具"
@@ -2396,18 +2464,29 @@ mod rail_tests {
 
     #[test]
     fn the_window_buttons_keep_their_distance() {
-        let zones = rail_zones(rail(1560.0), 0.0, 3);
+        let zones = rail_zones(rail(1560.0), 0.0, 3, false);
         let divider = zones.divider.expect("有窗口按钮就该有分隔线");
         assert!(zones.tools.right() <= divider.left());
         assert!(divider.right() + 9.0 <= zones.controls_left);
     }
 
     #[test]
-    fn macos_leaves_room_for_the_traffic_lights() {
-        let zones = rail_zones(rail(1560.0), 70.0, 0);
-        assert!((zones.tabs.left() - (70.0 + RAIL_LEFT_WIDTH)).abs() < f32::EPSILON);
-        assert!(zones.divider.is_none());
-        assert!((zones.tools.right() - (1560.0 - 12.0)).abs() < f32::EPSILON);
+    fn macos_leaves_room_for_the_traffic_lights_and_puts_menu_on_the_right() {
+        for width in [760.0, 1280.0, 1560.0] {
+            let zones = rail_zones(rail(width), 88.0, 0, true);
+            assert!((zones.tabs.left() - (88.0 + MACOS_RAIL_LEFT_WIDTH)).abs() < f32::EPSILON);
+            let menu = zones.menu_rect.expect("macOS 菜单应在右端");
+            assert!((menu.right() - (width - 12.0)).abs() < f32::EPSILON);
+            assert!((menu.center().y - RAIL_HEIGHT / 2.0).abs() < f32::EPSILON);
+            assert!(menu.left() >= zones.tools.right() + MACOS_RAIL_MENU_TOOLS_GAP - 0.01);
+            assert!(zones.tools.left() > zones.tabs.right());
+            assert!(
+                zones.tabs.right() <= zones.tools.left() - RAIL_DRAG_MIN + 0.01,
+                "macOS {width} px 宽时标签与右侧工具之间也要留出拖拽带"
+            );
+            let divider = zones.divider.expect("工具组与菜单之间应有分隔线");
+            assert!(zones.tools.right() <= divider.left() && divider.right() <= menu.left());
+        }
     }
 }
 

@@ -1447,7 +1447,7 @@ pub(crate) fn kind_switch_uncarried_fields(
 impl GongwenApp {
     /// 外壳（`app::gate::AppShell`）解锁后每帧调用；锁屏期间整个工作区
     /// 已被丢弃，本方法不运行。自动锁定在最前面检查，超时这一帧就不再往下走。
-    pub(crate) fn update_workspace(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    pub(crate) fn update_workspace(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.tick_vault_idle(&ctx);
         // 跟随系统明暗：窗口刚建好时首帧才拿到系统主题，这里校正一次配色与图标；
@@ -1490,14 +1490,31 @@ impl GongwenApp {
         }
         // 顶栏只有一条：菜单、保存/提交、标签、检索/换肤与窗口按钮共用 40 px，
         // 标题栏那一行整行让给正文（见 chrome::window_titlebar）。
-        egui::Panel::top("window_chrome")
+        let chrome_rect = egui::Panel::top("window_chrome")
             .show_separator_line(!theme::smartisan::active())
             .frame(
                 egui::Frame::new()
                     .fill(theme::surface())
                     .inner_margin(egui::Margin::ZERO),
             )
-            .show(ui, |ui| self.window_titlebar(ui));
+            .show(ui, |ui| self.window_titlebar(ui))
+            .inner;
+        // macOS 原生红绿灯默认停在 32pt 原生标题栏的中线（y≈16），比 40pt 顶栏中线
+        // 高 4pt；每帧对齐到顶栏实际矩形，同时由 eframe 撑高原生标题栏容器保证点击热区。
+        #[cfg(target_os = "macos")]
+        if self.macos_titlebar_metrics.is_some() {
+            let origin_y = ctx.viewport_rect().top();
+            frame.set_traffic_lights_position(
+                &ctx,
+                egui::Rangef::new(
+                    chrome_rect.top() - origin_y,
+                    chrome_rect.bottom() - origin_y,
+                ),
+                crate::macos_window::TRAFFIC_LIGHT_LEFT_MARGIN,
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = chrome_rect;
         egui::Panel::bottom("app_status")
             .frame(theme::panel(theme::surface(), 8))
             .show(ui, |ui| self.status_bar(ui));
