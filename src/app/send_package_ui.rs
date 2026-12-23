@@ -81,7 +81,40 @@ struct SortUndo {
 
 pub(crate) enum DeliveryReceipt {
     File(PathBuf, Option<PathBuf>),
+    /// 本机导出的密码 7z 包（不是介质刻录）：记录真实压缩包路径，不打开 PDF 预览。
+    Archive(PathBuf),
     Medium(String),
+}
+
+/// 按交付目标与封装结果生成交付回执：只有真正刻到介质才算 `Medium`，
+/// 本机 7z 包不再误入介质分支而写成「已刻录并校验」与空路径。
+pub(crate) fn delivery_receipt_for_flow(
+    is_medium: bool,
+    flow: &crate::app::export_flow::FlowOutcome,
+) -> DeliveryReceipt {
+    if is_medium {
+        return DeliveryReceipt::Medium(flow.message.clone());
+    }
+    if flow.seal_mode != crate::export::pipeline::seal::SealMode::Archive7z
+        && let Some(pdf) = flow.files.iter().find(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+        })
+    {
+        let xlsx_path = flow.files.iter().find(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"))
+        });
+        return DeliveryReceipt::File(pdf.clone(), xlsx_path.cloned());
+    }
+    if let Some(archive) = flow.files.iter().find(|path| {
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("7z"))
+    }) {
+        return DeliveryReceipt::Archive(archive.clone());
+    }
+    // 理论上本机非 7z 非介质必有成品文件；兜底也保留首文件路径而不是空路径。
+    DeliveryReceipt::Archive(flow.files.first().cloned().unwrap_or_default())
 }
 
 /// 后台导出线程发回的消息。
@@ -1531,6 +1564,9 @@ impl GongwenApp {
 
         let outcome_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
         let warning_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let pdf_bytes_slot: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let producer_pdf_bytes = std::sync::Arc::clone(&pdf_bytes_slot);
         let produce_outcome = std::sync::Arc::clone(&outcome_slot);
         let produce_warning = std::sync::Arc::clone(&warning_slot);
 
@@ -1571,6 +1607,9 @@ impl GongwenApp {
                 progress,
                 Ok,
             )?;
+            if let Ok(mut slot) = producer_pdf_bytes.lock() {
+                *slot = Some(pdf.clone());
+            }
             let mut entries = vec![(send_package_filename(&run_plan), pdf)];
             if let Some(workbook) = workbook {
                 entries.push((
@@ -1592,14 +1631,21 @@ impl GongwenApp {
         });
         request.native_ext = "pdf";
         request.archive_stem = file_stem;
-        request.expected_single = false;
+        // 无引用词库附件时本机只有一份 PDF：恢复保存文件框（含 .7z 单包）；有词库时需多文件落目录。
+        request.expected_single = !with_vocabulary;
         request.destination_offer = crate::app::export_flow::DestinationOffer::LocalAndMedium;
         request.password_offer = crate::app::export_flow::PasswordOffer::Export;
         request.seal_offer = crate::app::export_flow::SealOffer::Choose {
-            default: crate::export::pipeline::seal::SealMode::NativeFile,
+            // 非涉密默认明文（仍需风险确认），涉密默认原生加密（D4 / 起草页一致）。
+            default: if sensitivity.is_classified() {
+                crate::export::pipeline::seal::SealMode::NativeFile
+            } else {
+                crate::export::pipeline::seal::SealMode::Plaintext
+            },
             allow_native: true,
             allow_archive7z: true,
         };
+        let preview_title = title.clone();
         request.before_run = Some(Box::new(move |app| {
             let Some(panel) = app.send_package.as_mut().filter(|panel| {
                 panel.confirm.as_ref().is_some_and(|current| {
@@ -1619,26 +1665,20 @@ impl GongwenApp {
             app.status = format!("正在导出《{title}》的送批材料…");
             Ok(())
         }));
+        let preview_pdf_slot = std::sync::Arc::clone(&pdf_bytes_slot);
         request.on_done = Some(Box::new(move |app, flow| {
             let outcome = outcome_slot.lock().ok().and_then(|mut slot| slot.take());
             let vocabulary_warning = warning_slot.lock().ok().and_then(|mut slot| slot.take());
             match outcome {
                 Some(send_outcome) => {
-                    let receipt = if flow.is_medium {
-                        DeliveryReceipt::Medium(flow.message.clone())
+                    let receipt = delivery_receipt_for_flow(flow.is_medium, flow);
+                    let preview_pdf = if matches!(receipt, DeliveryReceipt::File(..)) {
+                        preview_pdf_slot
+                            .lock()
+                            .ok()
+                            .and_then(|mut slot| slot.take())
                     } else {
-                        let pdf_path = flow.files.iter().find(|path| {
-                            path.extension()
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
-                        });
-                        let xlsx_path = flow.files.iter().find(|path| {
-                            path.extension()
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"))
-                        });
-                        match pdf_path {
-                            Some(pdf) => DeliveryReceipt::File(pdf.clone(), xlsx_path.cloned()),
-                            None => DeliveryReceipt::Medium(flow.message.clone()),
-                        }
+                        None
                     };
                     app.handle_send_package_event(SendPackageEvent::Done {
                         owner_id,
@@ -1646,6 +1686,18 @@ impl GongwenApp {
                         result: Ok((send_outcome, receipt)),
                         vocabulary_warning,
                     });
+                    if let Some(bytes) = preview_pdf {
+                        app.open_pdf_fresh_memory(
+                            format!("{preview_title}（送批材料）"),
+                            bytes,
+                            crate::print::PrintHints {
+                                duplex_typeset: false,
+                                send_package: true,
+                                numbered_copies_pdf: false,
+                            },
+                            "send-package",
+                        );
+                    }
                 }
                 None => {
                     app.send_package_export = None;
@@ -1692,6 +1744,10 @@ impl GongwenApp {
                                 }
                                 (path.to_string_lossy(), location)
                             }
+                            DeliveryReceipt::Archive(archive) => {
+                                let location = format!("密码 7z 包：{}", archive.display());
+                                (archive.to_string_lossy(), location)
+                            }
                             DeliveryReceipt::Medium(label) => {
                                 ("".into(), format!("已刻录并校验：{label}"))
                             }
@@ -1736,17 +1792,8 @@ impl GongwenApp {
                         {
                             panel.reload(store);
                         }
-                        if let DeliveryReceipt::File(path, _) = receipt {
-                            self.open_pdf_with_hints(
-                                path,
-                                Some(format!("{title}（送批材料）")),
-                                crate::print::PrintHints {
-                                    duplex_typeset: false,
-                                    send_package: true,
-                                    numbered_copies_pdf: false,
-                                },
-                            );
-                        }
+                        // 预览改由上面 on_done 直接用内存 PDF 字节打开：
+                        // 自定义密码加密的 NativeFile 不再从磁盘用「已保存密码」重解失败。
                     }
                     Err(error) => {
                         self.status = format!("送批材料导出失败：{error}");
@@ -1820,5 +1867,94 @@ fn send_package_workbook(
                 "随附引用词库未生成：{error:#}；如需只导出送批材料，请取消勾选后重发"
             )),
         ),
+    }
+}
+
+#[cfg(test)]
+mod receipt_classification_tests {
+    use super::*;
+    use crate::app::export_flow::FlowOutcome;
+    use crate::export::pipeline::seal::SealMode;
+
+    fn outcome(mode: SealMode, is_medium: bool, files: Vec<PathBuf>) -> FlowOutcome {
+        FlowOutcome {
+            message: "已写出文件".into(),
+            files,
+            is_medium,
+            is_encrypted: mode != SealMode::Plaintext,
+            seal_mode: mode,
+            mapping: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn local_7z_receipt_records_archive_path_not_media_and_not_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let seven_z = dir.path().join("送批合并.7z");
+        let flow = outcome(SealMode::Archive7z, false, vec![seven_z.clone()]);
+        assert!(matches!(
+            delivery_receipt_for_flow(false, &flow),
+            DeliveryReceipt::Archive(ref p) if p == &seven_z
+        ));
+
+        let mut app = crate::app::management_samples::fixture();
+        let mut store = crate::manuscript::ManuscriptStore::open(&dir.path().join("m.db")).unwrap();
+        let owner = store
+            .create(
+                &crate::manuscript::NewManuscript {
+                    content_markdown: "正文".into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        app.manuscript_store = Some(store);
+        app.handle_send_package_event(SendPackageEvent::Done {
+            owner_id: owner,
+            with_toc: false,
+            result: Ok((
+                crate::manuscript_io::send_package::SendPackageOutcome {
+                    total_pages: 2,
+                    toc: None,
+                    items: Vec::new(),
+                },
+                DeliveryReceipt::Archive(seven_z.clone()),
+            )),
+            vocabulary_warning: None,
+        });
+        assert!(
+            !app.status.contains("已刻录"),
+            "本机 7z 不能提示刻录：{}",
+            app.status
+        );
+        assert!(
+            app.status.contains("密码 7z 包"),
+            "应提示本机 7z：{}",
+            app.status
+        );
+        assert!(app.pdfs.is_empty(), "7z 导出不应打开 PDF 预览");
+        let records = app
+            .manuscript_store
+            .as_ref()
+            .unwrap()
+            .send_package_exports(owner)
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].output_path, seven_z.to_string_lossy());
+    }
+
+    #[test]
+    fn medium_and_native_file_receipts_stay_distinct() {
+        let flow = outcome(SealMode::NativeFile, true, Vec::new());
+        assert!(matches!(
+            delivery_receipt_for_flow(true, &flow),
+            DeliveryReceipt::Medium(_)
+        ));
+        let pdf = PathBuf::from("/tmp/送批合并.pdf");
+        let native = outcome(SealMode::NativeFile, false, vec![pdf.clone()]);
+        assert!(matches!(
+            delivery_receipt_for_flow(false, &native),
+            DeliveryReceipt::File(ref p, _) if p == &pdf
+        ));
     }
 }

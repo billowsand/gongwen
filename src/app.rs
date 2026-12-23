@@ -242,6 +242,9 @@ pub struct GongwenApp {
     pub(crate) export_session: Option<export_flow::ExportSession>,
     pub(crate) export_quick_risk: Option<export_flow::QuickRiskConfirm>,
     pub(crate) inbound_password: Option<export_flow::InboundPasswordPrompt>,
+    /// 并发导入任务同时请求密码时的排队队列：避免后到的请求直接覆盖前一个回调。
+    pub(crate) inbound_password_queue:
+        std::collections::VecDeque<export_flow::InboundPasswordPrompt>,
     clipboard: clipboard::Clipboard,
     /// 送批材料面板；None 表示未打开。
     send_package: Option<SendPackagePanel>,
@@ -855,6 +858,7 @@ impl GongwenApp {
             export_session: None,
             export_quick_risk: None,
             inbound_password: None,
+            inbound_password_queue: std::collections::VecDeque::new(),
             clipboard: clipboard::Clipboard::default(),
             send_package: None,
             send_package_export: None,

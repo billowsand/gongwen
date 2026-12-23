@@ -529,8 +529,8 @@ impl KeyHandle {
 }
 
 /// 后台任务开始时的密钥与槽位是否仍是当前这一份：没有开始锁定、槽位未变，
-/// 且（有密钥时）DEK 相同。导入 worker 在提交前用它自检，避免锁定/切槽后
-/// 仍把数据写进错误的库。
+/// 且（有密钥时）属于同一次解锁（unlock_id 相同，而非仅 DEK 碰巧相同——锁定后
+/// 重新解锁会换 unlock_id，旧任务不应再往新会话写）。导入/导出 worker 在提交前用它自检。
 pub(crate) fn workspace_matches(
     expected: Option<&KeyHandle>,
     slot: crate::storage::DataSlot,
@@ -540,7 +540,7 @@ pub(crate) fn workspace_matches(
     }
     match (expected, key_handle()) {
         (Some(expected), Some(current)) => {
-            expected.slot() == current.slot() && expected.dek() == current.dek()
+            expected.slot() == current.slot() && expected.same_unlock(&current)
         }
         (None, None) => true,
         _ => false,
@@ -2813,5 +2813,22 @@ mod tests {
         );
         drop(dir);
         reset();
+    }
+    #[test]
+    fn workspace_matches_rejects_reunlock_with_same_dek() {
+        crate::storage::set_writes_blocked(false);
+        crate::vault::clear_key_handle();
+        set_key_handle([51; 32], false);
+        let slot = crate::storage::current_slot();
+        let first = key_handle().expect("已设置测试句柄");
+        assert!(workspace_matches(Some(&first), slot));
+
+        // 同一 DEK 重新解锁（生成新 unlock_id）后，旧任务捕获的句柄不再匹配。
+        set_key_handle([51; 32], false);
+        assert!(!workspace_matches(Some(&first), slot));
+        let second = key_handle().expect("第二次句柄仍在");
+        assert!(workspace_matches(Some(&second), slot));
+
+        crate::vault::clear_key_handle();
     }
 }

@@ -47,6 +47,7 @@ pub(crate) fn fixture() -> GongwenApp {
         export_session: None,
         export_quick_risk: None,
         inbound_password: None,
+        inbound_password_queue: std::collections::VecDeque::new(),
         clipboard: super::clipboard::Clipboard::default(),
         send_package: None,
         send_package_export: None,

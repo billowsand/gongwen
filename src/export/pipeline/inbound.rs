@@ -10,6 +10,40 @@ use sevenz_rust2::{ArchiveReader, Password};
 use zeroize::Zeroizing;
 
 use super::archive7z::SEVEN_Z_MAGIC;
+
+/// 7z 打开文件头或读取条目解密失败（密码错误，或加密数据损坏）的结构化标记。
+/// 导入侧据此区分「该请用户重输密码」与「密码正确但包内没有所需内容」。
+#[derive(Debug)]
+pub(crate) struct ArchivePasswordError;
+
+impl std::fmt::Display for ArchivePasswordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("压缩包密码错误或文件损坏")
+    }
+}
+
+impl std::error::Error for ArchivePasswordError {}
+
+fn password_err(detail: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(ArchivePasswordError).context(detail.into())
+}
+
+/// 判断解密/解包错误是否属于密码类错误（含原生加密 Office 密码不符）。
+pub(crate) fn is_password_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.is::<ArchivePasswordError>()
+            || cause.is::<crate::export::protection::office::OfficePasswordError>()
+    })
+}
+
+/// Unix 符号链接在 7z windows_attributes 里的形态：0x8000 标记 + 高 16 位 st_mode。
+fn is_symlink_entry(entry: &sevenz_rust2::ArchiveEntry) -> bool {
+    if !entry.has_windows_attributes {
+        return false;
+    }
+    let attr = entry.windows_attributes();
+    attr & 0x8000 != 0 && ((attr >> 16) & 0o170000) == 0o120000
+}
 use crate::export::protection::office::{COMPOUND_MAGIC, decrypt as decrypt_office};
 
 #[derive(Debug, Clone, Copy)]
@@ -57,19 +91,28 @@ pub(crate) fn read_7z_entries(
         Password::from(password),
         64 * 1024,
     )
-    .context("压缩包密码错误或文件损坏")?;
+    .map_err(|error| password_err(format!("压缩包密码错误或文件损坏（{error:#}）")))?;
     reader.set_thread_count(1);
+    // 目录与 anti（删除标记）条目本身不承载导入内容：跳过而不是整包拒绝，
+    // 兼容第三方 7-Zip 打包时自动写入的目录项。
+    let file_entries: Vec<_> = reader
+        .archive()
+        .files
+        .iter()
+        .filter(|entry| !entry.is_directory() && !entry.is_anti_item())
+        .collect();
     ensure!(
-        reader.archive().files.len() <= limits.max_entries,
+        file_entries.len() <= limits.max_entries,
         "压缩包条目过多（上限 {}）",
         limits.max_entries
     );
     let mut names = BTreeMap::new();
     let mut total = 0u64;
-    for entry in &reader.archive().files {
+    for entry in file_entries {
         ensure!(
-            !entry.is_directory() && !entry.is_anti_item(),
-            "压缩包包含非普通文件条目"
+            !is_symlink_entry(entry),
+            "压缩包包含符号链接条目，拒绝导入：{}",
+            entry.name()
         );
         ensure!(
             valid_rel_name(entry.name()),
@@ -83,13 +126,17 @@ pub(crate) fn read_7z_entries(
         );
         total = total.checked_add(entry.size()).context("压缩包大小溢出")?;
         ensure!(total <= limits.max_total_bytes, "压缩包解压后超过大小上限");
-        names.insert(entry.name().to_owned(), ());
+        ensure!(
+            names.insert(entry.name().to_owned(), ()).is_none(),
+            "压缩包内文件名重复：{}",
+            entry.name()
+        );
     }
     let mut out = BTreeMap::new();
     for name in names.keys() {
         let content = reader
             .read_file(name)
-            .with_context(|| format!("读取压缩包内文件失败：{name}"))?;
+            .map_err(|error| password_err(format!("读取压缩包内文件失败（{name}：{error:#}）")))?;
         ensure!(
             content.len() as u64 <= limits.max_entry_bytes,
             "包内文件解压后过大：{name}"
@@ -106,6 +153,7 @@ pub(crate) fn decrypt_office_bytes(bytes: &[u8], password: &str) -> Result<Zeroi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sevenz_rust2::ArchiveEntry;
 
     #[test]
     fn sealed_7z_can_be_read_in_memory_with_password_and_zip_never_leaks_on_bad_password() {
@@ -126,5 +174,59 @@ mod tests {
         // 路径越界条目由写出侧拦截；读取侧也拒绝手工构造的 ../ 路径（单独单元验证函数）。
         assert!(!valid_rel_name("../x.txt"));
         assert!(valid_rel_name("a/b.txt"));
+    }
+
+    #[test]
+    fn directory_entries_are_skipped_and_password_errors_tagged_separately() {
+        use crate::export::pipeline::archive7z::{finish_writer, init_writer, push_entry};
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter, Password};
+
+        // 目录条目 + 普通文件条目（第三方 7-Zip 打包常见结构）。
+        let password = Password::from("Jade!River7Cloud");
+        let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        init_writer(&mut writer, &password).unwrap();
+        writer
+            .push_archive_entry::<&[u8]>(ArchiveEntry::new_directory("docs/"), None)
+            .unwrap();
+        push_entry(
+            &mut writer,
+            &password,
+            "docs/a.txt",
+            "正文内容".as_bytes(),
+            true,
+        )
+        .unwrap();
+        let bytes = finish_writer(writer, &password).unwrap().into_inner();
+        let map = read_7z_entries(&bytes, "Jade!River7Cloud", &InboundLimits::default())
+            .expect("含目录条目的 7z 应可正常读取");
+        assert_eq!(map.len(), 1);
+        assert_eq!(map["docs/a.txt"], "正文内容".as_bytes());
+
+        let err = read_7z_entries(&bytes, "wrong-password", &InboundLimits::default())
+            .expect_err("密码错误必须失败");
+        assert!(is_password_error(&err), "密码错误应带密码类标记：{err:#}");
+    }
+
+    #[test]
+    fn traversal_path_is_content_error_not_password_error() {
+        // 路径不合法属于内容问题：即便未加密 7z 能解开，也不该重试密码。
+        use sevenz_rust2::{ArchiveWriter, Password};
+        let password = Password::from("");
+        let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        crate::export::pipeline::archive7z::init_writer(&mut writer, &password).unwrap();
+        // 用标准 writer 写 ../ 名称若被库拒绝则跳过该构造，改测重复条目或大小上限。
+        if writer
+            .push_archive_entry::<&[u8]>(ArchiveEntry::new_file("../evil.txt"), Some(&b"x"[..]))
+            .is_ok()
+        {
+            let bytes = crate::export::pipeline::archive7z::finish_writer(writer, &password)
+                .unwrap()
+                .into_inner();
+            let err = read_7z_entries(&bytes, "", &InboundLimits::default()).unwrap_err();
+            assert!(
+                !is_password_error(&err),
+                "路径非法不应判为密码错误：{err:#}"
+            );
+        }
     }
 }

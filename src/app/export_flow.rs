@@ -93,6 +93,7 @@ pub(crate) struct FlowOutcome {
     pub files: Vec<PathBuf>,
     pub is_medium: bool,
     pub is_encrypted: bool,
+    pub seal_mode: SealMode,
     /// 本机写出的 `(原始逻辑路径, 实际路径)` 映射；介质与流式直写为空。
     pub mapping: Vec<(PathBuf, PathBuf)>,
 }
@@ -383,11 +384,15 @@ impl GongwenApp {
     /// 打开统一导出向导。若已有导出会话或处于锁定过渡态则拒绝并说明。
     pub(crate) fn open_export_session(
         &mut self,
-        ctx: &egui::Context,
+        _ctx: &egui::Context,
         request: ExportRequest,
     ) -> bool {
         if self.export_session.is_some() || self.export_quick_risk.is_some() {
             self.status = "请先处理当前的导出窗口。".into();
+            return false;
+        }
+        if self.inbound_password.is_some() {
+            self.status = "请先处理当前的导入密码窗口。".into();
             return false;
         }
         let scope = WorkspaceScope::capture();
@@ -454,7 +459,7 @@ impl GongwenApp {
         archive_stem = archive_stem.trim_end_matches(".7z").to_owned();
         let mut request = request;
         request.archive_stem = archive_stem;
-        let mut session = ExportSession {
+        let session = ExportSession {
             id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             scope,
             step: Step::Configure,
@@ -480,7 +485,6 @@ impl GongwenApp {
                 ..PasswordEditor::default()
             },
         };
-        self.start_medium_scan_for(&mut session, ctx, true);
         self.export_session = Some(session);
         true
     }
@@ -524,18 +528,35 @@ impl GongwenApp {
         initial_password: &str,
         on_submit: impl FnOnce(&mut GongwenApp, String) + 'static,
     ) {
-        self.inbound_password = Some(InboundPasswordPrompt {
+        const MAX_QUEUED_PROMPTS: usize = 16;
+        let prompt = InboundPasswordPrompt {
             title: title.into(),
             subtitle: subtitle.into(),
             password: Zeroizing::new(initial_password.to_owned()),
             show: false,
             notice: None,
             on_submit: Box::new(on_submit) as InboundSubmitFn,
-        });
+        };
+        if self.inbound_password.is_some() {
+            if self.inbound_password_queue.len() >= MAX_QUEUED_PROMPTS {
+                self.status = "导入密码请求过多，已忽略多余的重复请求。".into();
+                return;
+            }
+            self.inbound_password_queue.push_back(prompt);
+        } else {
+            self.inbound_password = Some(prompt);
+        }
     }
 
     /// 密码校验失败后保留原标题与回调重开（调用方重新提供回调）。
+    /// 若当前正开着导出向导/风险确认框则暂缓弹出，避免两个模态框叠放。
     pub(crate) fn inbound_password_window(&mut self, ctx: &egui::Context) {
+        if self.export_session.is_some() || self.export_quick_risk.is_some() {
+            return;
+        }
+        if self.inbound_password.is_none() {
+            self.inbound_password = self.inbound_password_queue.pop_front();
+        }
         let Some(pending) = self.inbound_password.as_mut() else {
             return;
         };
@@ -575,8 +596,8 @@ impl GongwenApp {
             },
         );
         if cancel || response.dismissed {
-            self.inbound_password = None;
-            self.status = "已取消导入。".into();
+            self.inbound_password = self.inbound_password_queue.pop_front();
+            // 不覆盖全局 status：其它后台导入/导出任务可能刚写入了结果提示。
             return;
         }
         if ok && let Some(pending) = self.inbound_password.take() {
@@ -586,6 +607,9 @@ impl GongwenApp {
             }
             let password = pending.password.to_string();
             (pending.on_submit)(self, password);
+            if self.inbound_password.is_none() {
+                self.inbound_password = self.inbound_password_queue.pop_front();
+            }
         }
     }
 
@@ -1137,6 +1161,7 @@ impl GongwenApp {
                             _ => anyhow::bail!("流式导出缺少单文件目标路径"),
                         };
                         key.check_scope()?;
+                        scope.verify()?;
                         let (written, summary) =
                             stream_fn(&target_path, key.password_text(), &options, &mut progress)?;
                         scope.verify()?;
@@ -1145,6 +1170,7 @@ impl GongwenApp {
                             files: vec![written],
                             is_medium: false,
                             is_encrypted: true,
+                            seal_mode: mode,
                             mapping: Vec::new(),
                         });
                     }
@@ -1184,10 +1210,13 @@ impl GongwenApp {
                         files: Vec::new(),
                         is_medium: true,
                         is_encrypted,
+                        seal_mode: mode,
                         mapping: Vec::new(),
                     });
                 }
                 let target = local_target.context("缺少本机导出位置")?;
+                // 封装加密可能耗时较久：写盘覆盖目标前再次确认工作区未锁定/切换、未开始停写。
+                scope.verify()?;
                 let written = write_local(batch, target)?;
                 let files = written.files;
                 let mapping = written.mapping;
@@ -1225,6 +1254,7 @@ impl GongwenApp {
                     files,
                     is_medium: false,
                     is_encrypted,
+                    seal_mode: mode,
                     mapping,
                 })
             })();
@@ -1285,6 +1315,13 @@ impl GongwenApp {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn take_export_before_run_for_test(&mut self) -> Option<BeforeRunFn> {
+        self.export_session
+            .as_mut()
+            .and_then(|session| session.request.before_run.take())
+    }
+
     pub(crate) fn close_export_session_as_cancelled(&mut self, status_message: &str) {
         if let Some(mut session) = self.export_session.take()
             && let Some(on_cancel) = session.request.on_cancel.take()
@@ -1298,6 +1335,7 @@ impl GongwenApp {
         self.export_session = None;
         self.export_quick_risk = None;
         self.inbound_password = None;
+        self.inbound_password_queue.clear();
     }
 
     pub(crate) fn export_flow_busy(&self) -> bool {
@@ -1377,13 +1415,28 @@ fn render_configure(
             ui.separator();
             ui.strong("交付位置");
             if session.request.destination_offer == DestinationOffer::LocalAndMedium {
+                if !policy.has_unlock_key {
+                    session.target_medium = false;
+                }
                 ui.horizontal(|ui| {
                     ui.radio_value(&mut session.target_medium, false, "本机文件");
-                    if ui
-                        .radio_value(&mut session.target_medium, true, "光盘 / IS903 设备")
-                        .changed()
-                        && session.target_medium
+                    let medium_radio = ui.add_enabled(
+                        policy.has_unlock_key,
+                        egui::RadioButton::new(session.target_medium, "光盘 / IS903 设备"),
+                    );
+                    let medium_radio = if !policy.has_unlock_key {
+                        medium_radio.on_disabled_hover_text(
+                            "刻录到光盘或 IS903 需要已解锁的加密工作区（用于核对刻录与授权身份）",
+                        )
+                    } else {
+                        medium_radio
+                    };
+                    if medium_radio.clicked() && policy.has_unlock_key {
+                        session.target_medium = true;
+                    }
+                    if session.target_medium
                         && session.mode == SealMode::Plaintext
+                        && medium_radio.changed()
                     {
                         // 介质刻录默认加密（D2）：从本机明文切到介质时回到 NativeFile（无锁时退回 7z）。
                         session.mode = match session.request.seal_offer {
@@ -1563,6 +1616,12 @@ fn render_media_picker(
     session: &mut ExportSession,
     action: &mut SessionUiAction,
 ) {
+    // 纯本机请求不在打开向导时扫介质；切到介质页（含默认位置未扫过）才用真实 ui.ctx() 发起扫描。
+    if session.medium_scan.is_none() && session.scan_rx.is_none() {
+        session.medium_scan = None;
+        session.selected_device = 0;
+        session.scan_rx = Some(start_scan(ui.ctx(), crate::vault::key_handle()));
+    }
     if session.medium_scan.is_none() && session.scan_rx.is_some() {
         ui.horizontal(|ui| {
             ui.spinner();
@@ -1574,7 +1633,26 @@ fn render_media_picker(
             ui.weak("未检测到可用的刻录介质。IS903 需先在「设置 → 导出」完成设备认证；实体光盘需有可刻录盘片。");
         } else {
             for (index, medium) in scan.devices.iter().enumerate() {
-                ui.radio_value(&mut session.selected_device, index, medium.label());
+                let label = match medium {
+                    crate::app::media_export::Medium::Is903(_) => {
+                        format!("{}（整盘覆盖原内容）", medium.label())
+                    }
+                    crate::app::media_export::Medium::Optical(_) => medium.label(),
+                };
+                ui.radio_value(&mut session.selected_device, index, label);
+            }
+            if let Some(selected) = scan.devices.get(session.selected_device) {
+                match selected {
+                    crate::app::media_export::Medium::Is903(_) => {
+                        ui.colored_label(
+                            crate::theme::danger(),
+                            "注意：IS903 刻录会整盘覆盖，盘内原有文件将被全部清空（不是追加）。请先备份需要保留的内容。",
+                        );
+                    }
+                    crate::app::media_export::Medium::Optical(_) => {
+                        ui.weak("实体光盘为追加刻录，保留盘上已有文件。");
+                    }
+                }
             }
         }
         for notice in &scan.notices {
@@ -2028,6 +2106,73 @@ mod tests {
         }
         assert_eq!(app.status, "inbound:initial-pw");
         assert!(app.inbound_password.is_none());
+    }
+
+    #[test]
+    fn inbound_password_prompts_queue_and_cancel_preserves_other_status() {
+        let (_dir, _reset) = plain_workspace();
+        let mut app = crate::app::management_samples::fixture();
+        app.status = "其它后台任务已完成。".into();
+
+        let second_called = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let second_for_cb = std::sync::Arc::clone(&second_called);
+        app.request_inbound_password("第一个包密码", "包一", "", move |_app, _pw| {
+            panic!("第一个弹窗被取消后回调不应执行");
+        });
+        app.request_inbound_password("第二个包密码", "包二", "pw-two", move |_app, pw| {
+            *second_for_cb.lock().unwrap() = Some(pw);
+        });
+        assert!(
+            app.inbound_password_queue.len() == 1,
+            "第二个请求应排队而不是覆盖"
+        );
+
+        // 先取消第一个：弹出第二个且不覆盖已有全局 status。
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_windows_ui(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(2);
+            harness.get_by_label("取消").click();
+            harness.run_steps(2);
+        }
+        assert_eq!(app.status, "其它后台任务已完成。");
+        assert_eq!(
+            app.inbound_password.as_ref().map(|p| p.title.as_str()),
+            Some("第二个包密码")
+        );
+        assert!(app.inbound_password_queue.is_empty());
+
+        // 输入密码确认后调用第二个回调并清空弹窗。
+        app.inbound_password.as_mut().unwrap().password = Zeroizing::new("typed-pw".to_owned());
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_windows_ui(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(2);
+            harness.get_by_label("确认").click();
+            harness.run_steps(2);
+        }
+        assert_eq!(second_called.lock().unwrap().as_deref(), Some("typed-pw"));
+        assert!(app.inbound_password.is_none());
+    }
+
+    #[test]
+    fn open_export_session_refused_while_inbound_password_active() {
+        let (_dir, _reset) = plain_workspace();
+        let mut app = crate::app::management_samples::fixture();
+        app.request_inbound_password("词表密码", "请输入", "", |_app, _pw| {});
+        let request = ExportRequest::new(
+            "测试导出",
+            "测试",
+            crate::export::pipeline::policy::Sensitivity::Classified,
+            "test",
+        );
+        assert!(!app.open_export_session(&egui::Context::default(), request));
+        assert!(app.export_session.is_none());
+        assert_eq!(app.status, "请先处理当前的导入密码窗口。");
     }
 
     #[test]

@@ -55,7 +55,8 @@ fn run_inbound_done<T>(slot: &InboundDone<T>, app: &mut GongwenApp, value: T) {
     }
 }
 
-/// 先试已保存导出密码在后台解开容器；失败或没有保存密码时弹统一导入密码框，密码错误可继续重试。
+/// 先试已保存导出密码在后台解开容器；密码类错误弹统一导入密码框供重试，
+/// 内容/条目不符（密码已正确解开）直接报错，不再反复索要密码。
 pub(in crate::app) fn start_inbound_decrypt<T: Send + 'static>(
     sender: mpsc::Sender<WorkerResult>,
     ctx: egui::Context,
@@ -65,6 +66,7 @@ pub(in crate::app) fn start_inbound_decrypt<T: Send + 'static>(
     extract: InboundExtract<T>,
     on_done: InboundDone<T>,
 ) {
+    use crate::export::pipeline::inbound::is_password_error;
     let thread_extract = Arc::clone(&extract);
     let thread_done = Arc::clone(&on_done);
     std::thread::spawn(move || {
@@ -72,15 +74,26 @@ pub(in crate::app) fn start_inbound_decrypt<T: Send + 'static>(
             .ok()
             .flatten()
             .map(|p| p.password_text().to_owned());
-        if let Some(password) = saved.as_deref()
-            && let Ok(value) = thread_extract(&bytes, password)
-        {
-            deliver_main(&sender, &ctx, move |app| {
-                run_inbound_done(&thread_done, app, value);
-            });
-            return;
+        let mut hint = None;
+        if let Some(password) = saved.as_deref() {
+            match thread_extract(&bytes, password) {
+                Ok(value) => {
+                    deliver_main(&sender, &ctx, move |app| {
+                        run_inbound_done(&thread_done, app, value);
+                    });
+                    return;
+                }
+                Err(error) if is_password_error(&error) => {
+                    hint = Some("已保存的导出密码无法打开该包，请手动输入密码。".to_owned());
+                }
+                Err(error) => {
+                    deliver_main(&sender, &ctx, move |app| {
+                        app.status = format!("导入失败：{error:#}");
+                    });
+                    return;
+                }
+            }
         }
-        let had_saved = saved.is_some();
         let sender_for_cb = sender.clone();
         let ctx_for_cb = ctx.clone();
         deliver_main(&sender, &ctx, move |app| {
@@ -90,7 +103,7 @@ pub(in crate::app) fn start_inbound_decrypt<T: Send + 'static>(
                 title,
                 subtitle,
                 String::new(),
-                had_saved,
+                hint,
                 extract,
                 on_done,
                 sender_for_cb,
@@ -107,16 +120,15 @@ fn prompt_inbound_retry<T: Send + 'static>(
     title: String,
     subtitle: String,
     initial_password: String,
-    wrong_password: bool,
+    hint: Option<String>,
     extract: InboundExtract<T>,
     on_done: InboundDone<T>,
     sender: mpsc::Sender<WorkerResult>,
     ctx: egui::Context,
 ) {
-    let prompt_subtitle = if wrong_password {
-        format!("密码错误，请重试。{subtitle}")
-    } else {
-        subtitle.clone()
+    let prompt_subtitle = match &hint {
+        Some(hint) => format!("{hint}{subtitle}"),
+        None => subtitle.clone(),
     };
     app.request_inbound_password(
         title.clone(),
@@ -134,14 +146,15 @@ fn prompt_inbound_retry<T: Send + 'static>(
             let sender_for_worker = sender.clone();
             let ctx_for_prompt = ctx.clone();
             let ctx_for_worker = ctx.clone();
-            std::thread::spawn(
-                move || match extract_for_worker(&bytes_for_worker, &password) {
+            std::thread::spawn(move || {
+                use crate::export::pipeline::inbound::is_password_error;
+                match extract_for_worker(&bytes_for_worker, &password) {
                     Ok(value) => {
                         deliver_main(&sender_for_worker, &ctx_for_worker, move |app| {
                             run_inbound_done(&done_for_worker, app, value);
                         });
                     }
-                    Err(_) => {
+                    Err(error) if is_password_error(&error) => {
                         deliver_main(&sender_for_worker, &ctx_for_worker, move |app| {
                             prompt_inbound_retry(
                                 app,
@@ -149,7 +162,7 @@ fn prompt_inbound_retry<T: Send + 'static>(
                                 title_for_worker,
                                 subtitle_for_worker,
                                 password_for_prompt,
-                                true,
+                                Some("密码错误，请重试。".to_owned()),
                                 extract_for_worker,
                                 done_for_worker,
                                 sender_for_prompt,
@@ -157,8 +170,13 @@ fn prompt_inbound_retry<T: Send + 'static>(
                             );
                         });
                     }
-                },
-            );
+                    Err(error) => {
+                        deliver_main(&sender_for_worker, &ctx_for_worker, move |app| {
+                            app.status = format!("导入失败：{error:#}");
+                        });
+                    }
+                }
+            });
         },
     );
 }
@@ -168,21 +186,30 @@ pub(in crate::app) fn pick_main_table_from_entries(
     entries: BTreeMap<String, Vec<u8>>,
 ) -> anyhow::Result<(String, Vec<u8>)> {
     let expected = export::suggested_file_name();
+    let base_name = |name: &str| {
+        std::path::Path::new(name)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default()
+    };
     let mut candidates: Vec<(String, Vec<u8>)> = entries
         .into_iter()
         .filter(|(name, _)| {
-            let base = std::path::Path::new(name)
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default();
+            let base = base_name(name);
             let lower = base.to_ascii_lowercase();
             (lower.ends_with(".txt") || lower.ends_with(".tsv")) && !base.contains("重码")
         })
         .collect();
     anyhow::ensure!(!candidates.is_empty(), "压缩包里找不到主码表 txt 条目");
+    // 先按完整文件名（含当天日期）匹配；跨天导出的日期文件名退而按主码表前缀匹配。
     let pos = candidates
         .iter()
-        .position(|(name, _)| name == &expected)
+        .position(|(name, _)| base_name(name) == expected)
+        .or_else(|| {
+            candidates
+                .iter()
+                .position(|(name, _)| base_name(name).starts_with("公文助手-四码词表-"))
+        })
         .unwrap_or(0);
     Ok(candidates.swap_remove(pos))
 }

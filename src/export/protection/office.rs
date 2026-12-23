@@ -58,6 +58,18 @@ fn decrypt_blocks(bytes: &mut [u8], key: &[u8; 32], iv: &[u8; 16]) -> Result<()>
 }
 
 // Office Agile AES-256/SHA-512。文件上限、加密描述和 KDF 迭代次数均在分配/计算前检查。
+/// Office 密码不符（HMAC 校验失败）的结构化标记，供导入侧识别「可换密码重试」。
+#[derive(Debug)]
+pub(crate) struct OfficePasswordError;
+
+impl std::fmt::Display for OfficePasswordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("工作簿密码错误或文件已损坏")
+    }
+}
+
+impl std::error::Error for OfficePasswordError {}
+
 pub(crate) fn decrypt(bytes: &[u8], password: &str) -> Result<Zeroizing<Vec<u8>>> {
     let limit = crate::file_limits::MAX_DOCUMENT_BYTES;
     ensure!(bytes.len() as u64 <= limit, "加密工作簿超过大小上限");
@@ -138,7 +150,7 @@ pub(crate) fn decrypt(bytes: &[u8], password: &str) -> Result<Zeroizing<Vec<u8>>
     let mut mac = Hmac::<Sha512>::new_from_slice(&auth_key[..])?;
     mac.update(&payload);
     mac.verify_slice(&expected[..])
-        .map_err(|_| anyhow::anyhow!("工作簿密码错误或文件已损坏"))?;
+        .map_err(|_| anyhow::Error::new(OfficePasswordError))?;
 
     let length = u64::from_le_bytes(payload[..8].try_into()?);
     ensure!(

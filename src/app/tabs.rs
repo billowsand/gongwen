@@ -281,6 +281,25 @@ impl GongwenApp {
         self.activate_tab(self.tabs.len() - 1);
     }
 
+    /// 用内存中的明文 PDF 字节新开一个预览标签（不复用旧标签，避免导出后预览到上一版），
+    /// 并附带打印提示。用于刚导出的加密/明文 PDF 免密码免读盘预览。
+    pub(crate) fn open_pdf_fresh_memory(
+        &mut self,
+        title: String,
+        bytes: Vec<u8>,
+        hints: crate::print::PrintHints,
+        identity_tag: &str,
+    ) {
+        let key = self.next_pdf_key;
+        self.next_pdf_key += 1;
+        let identity = PathBuf::from(format!("{identity_tag}-{key}"));
+        let mut session = PdfSession::from_memory(key, identity, title, bytes, self.sender.clone());
+        session.set_print_hints(hints);
+        self.pdfs.push(session);
+        self.tabs.push(TabRef::Pdf(key));
+        self.activate_tab(self.tabs.len() - 1);
+    }
+
     /// 打开刚导出的 PDF。同一路径已经开着时先关掉旧标签再重开：「覆盖同名」策略下
     /// 新文件就写在原处，旧标签里还是上一版的页面。
     pub(crate) fn reopen_exported_pdf(&mut self, path: PathBuf, hints: crate::print::PrintHints) {
@@ -726,12 +745,9 @@ impl GongwenApp {
             SealMode::Plaintext
         };
         let title = crate::export::document_title(&input, &markdown);
-        let safe_stem = crate::export::safe_filename(&title);
-        let archive_stem = if safe_stem.trim().is_empty() {
-            "公文导出".to_owned()
-        } else {
-            safe_stem
-        };
+        // 7z 文件名用带文种前缀的文稿目录名（如「公文-标题」），避免纯标题同名跨文种互相覆盖，
+        // 并与本机文稿目录命名一致；包内条目本身仍保留文稿目录层级。
+        let archive_stem = crate::export::document_stem_prefix(&input, &title);
         let mut config = self.config.clone();
         if self.docs[index].record_status == ManuscriptStatus::Archived {
             config.vocabulary.clear();
@@ -741,8 +757,8 @@ impl GongwenApp {
             matches!(kind, ExportKind::Word | ExportKind::Wps | ExportKind::Ofd)
         });
 
-        self.docs[index].output_files.clear();
-        self.docs[index].export_error = None;
+        // 不在打开向导时清空 output_files：用户取消或导出失败时保留上一次成品列表，
+        // 成功后在 on_done 里一次性替换。
 
         let meta_slot: Arc<Mutex<Option<DraftExportMeta>>> = Arc::new(Mutex::new(None));
         let producer_slot = Arc::clone(&meta_slot);
@@ -840,7 +856,9 @@ impl GongwenApp {
                     app.status.push_str(&format!(" {sheets_tail}。"));
                 }
 
-                if !outcome.files.is_empty() {
+                if !outcome.files.is_empty() && outcome.seal_mode != SealMode::Archive7z {
+                    // 7z 是独立归档包（落在 output_dir 根下），不往文稿目录写明文清单、
+                    // 也不误把 7z 所在目录当成文稿目录清理文件。
                     let input_snapshot = app.docs[index].draft.clone();
                     let markdown_snapshot = app.docs[index].generated_markdown.clone();
                     if let Err(error) = crate::export::record_draft_export_manifest(
@@ -936,6 +954,10 @@ impl GongwenApp {
         }
         let sensitivity = Sensitivity::from_markings([input.security_marking().0]);
         let default_dir = PathBuf::from(&self.config.output_dir);
+        let redline_title =
+            crate::export::strip_redline(&crate::export::document_title(&input, &doc.markdown));
+        let redline_archive_stem =
+            format!("{}-花脸稿", crate::export::safe_filename(&redline_title));
         let fonts = self.config.fonts.clone();
         let numbering = self.config.numbering;
         let vocabulary = self.config.vocabulary.clone();
@@ -949,7 +971,7 @@ impl GongwenApp {
                 default_dir.display()
             ),
             sensitivity,
-            "花脸稿导出",
+            redline_archive_stem,
         )
         .with_memory_job(move |_, _| {
             let display = crate::units::UnitDisplay::new(&vocabulary);

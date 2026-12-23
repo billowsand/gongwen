@@ -179,6 +179,7 @@ impl GongwenApp {
             return;
         };
         let vocabulary = self.config.vocabulary.clone();
+        let before_source = source.clone();
         let mut request = ExportRequest::new(
             "导出稿件包（.gwx）",
             "导出稿件包：全部正文、历史版本、图片、PDF 附件与词库（恒为密码 7z 容器）",
@@ -228,8 +229,13 @@ impl GongwenApp {
         request.destination_offer = DestinationOffer::LocalAndMedium;
         request.password_offer = PasswordOffer::Export;
         request.package_send_option = true;
-        request.before_run = Some(Box::new(|app| {
-            app.save_open_manuscripts_for_zip(None)?;
+        request.before_run = Some(Box::new(move |app| {
+            // 按所选导出只保存所选稿件的脏修改，不顺带改写未勾选稿件的库内状态。
+            let selected = match &before_source {
+                PackageExportSource::Selected(ids) => Some(ids.as_slice()),
+                PackageExportSource::Filtered(_) => None,
+            };
+            app.save_open_manuscripts_for_zip(selected)?;
             app.manuscript_package_export_busy = true;
             Ok(())
         }));
@@ -1788,6 +1794,79 @@ mod package_import_auto_password_tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn package_export_selected_saves_only_selected_dirty_manuscripts() {
+        use crate::draft_page::DraftSession;
+        let (_dir, _guard) = setup_saved_password_workspace();
+        let db_path = storage::manuscript_db_path().unwrap();
+        let mut store = ManuscriptStore::open(&db_path).unwrap();
+        let id1 = store
+            .create(
+                &NewManuscript {
+                    content_markdown: "# 稿一\n\n原文一".into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let id2 = store
+            .create(
+                &NewManuscript {
+                    content_markdown: "# 稿二\n\n原文二".into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        drop(store);
+
+        let mut app = fixture();
+        app.manuscript_store = Some(ManuscriptStore::open(&db_path).unwrap());
+        for id in [id1, id2] {
+            let store = ManuscriptStore::open(&db_path).unwrap();
+            let record = store.get_for_editor(id).unwrap().unwrap();
+            drop(store);
+            let session =
+                DraftSession::from_parts(0, Some(id), record.snapshot, record.content_markdown);
+            app.open_doc(session);
+        }
+        // 在 open_doc（其内部会建立保存基线）之后再写入编辑，确保两份均为脏稿。
+        for doc in app.docs.iter_mut().filter(|d| d.manuscript_id.is_some()) {
+            doc.generated_markdown = format!("{}\n\n未保存的新增段落", doc.generated_markdown);
+            assert!(doc.is_dirty(), "open_doc 后注入修改应使文档变脏");
+        }
+
+        app.open_package_export_session(
+            PackageExportSource::Selected(vec![id1]),
+            "按所选导出".into(),
+            Sensitivity::Unclassified { internal: false },
+        );
+        let before = app
+            .take_export_before_run_for_test()
+            .expect("before_run 已设置");
+        before(&mut app).expect("保存所选脏稿应成功");
+        app.manuscript_package_export_busy = false;
+
+        let store = ManuscriptStore::open(&db_path).unwrap();
+        let md1 = store.get_for_editor(id1).unwrap().unwrap().content_markdown;
+        let md2 = store.get_for_editor(id2).unwrap().unwrap().content_markdown;
+        assert!(
+            md1.contains("未保存的新增段落"),
+            "所选稿一的修改应入库：{md1}"
+        );
+        assert!(
+            !md2.contains("未保存的新增段落"),
+            "未选中的稿二不能被顺带落库：{md2}"
+        );
+        assert!(
+            app.docs
+                .iter()
+                .find(|d| d.manuscript_id == Some(id2))
+                .unwrap()
+                .is_dirty()
+        );
     }
 
     #[test]
