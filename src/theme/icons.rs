@@ -397,6 +397,7 @@ pub(crate) fn primary_shortcut(key: &str) -> String {
 /// 为开发运行的裸二进制设置 Dock 图标。发布包也通过 ICNS 提供系统图标。
 #[cfg(target_os = "macos")]
 pub(crate) fn apply_macos_dock_icon() {
+    use objc2::AnyThread as _;
     use objc2::ClassType as _;
     use objc2_app_kit::{NSApplication, NSImage};
     use objc2_foundation::{MainThreadMarker, NSData};

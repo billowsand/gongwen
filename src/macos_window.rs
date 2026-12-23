@@ -76,9 +76,9 @@ fn configure_native_titlebar_impl(
     // 使用 NSWindow 自己的按钮实例，保留系统目标/动作、Option 点击、
     // 全屏过渡动画、悬停菜单和辅助功能信息，不再手工绑定 performZoom:。
     for kind in [
-        NSWindowButton::NSWindowCloseButton,
-        NSWindowButton::NSWindowMiniaturizeButton,
-        NSWindowButton::NSWindowZoomButton,
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
     ] {
         let button = window.standardWindowButton(kind)?;
         button.setHidden(false);

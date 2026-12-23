@@ -32,7 +32,7 @@ mod platform {
         let url = unsafe { NSURL::fileURLWithPath(&NSString::from_str(path)) };
         let object: objc2::rc::Retained<ProtocolObject<dyn NSPasteboardWriting>> =
             ProtocolObject::from_retained(url);
-        let objects = NSArray::from_vec(vec![object]);
+        let objects = NSArray::from_retained_slice(&[object]);
         // SAFETY: 取系统通用剪贴板没有前置条件；返回值由 `Retained` 持有，
         // 下面的清空与写入都作用在这个存活的对象上。只在 UI 主线程调用。
         let pasteboard = unsafe { NSPasteboard::generalPasteboard() };
