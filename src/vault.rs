@@ -993,13 +993,17 @@ pub(crate) fn ensure_slot_encrypted() -> Result<()> {
 }
 
 /// `pi/` 等私有目录里不参与资源加密的瞬时文件：Node host 的 SQLite 占用锁
-/// （`host-owner.lock` 与它的 -wal/-shm）、Rust 的 `rust-owner.lock`、原子写
-/// 残留的 `*.tmp`。它们不含业务数据；一旦被当成资源封成 GWA2，host 下次用
-/// SQLite 打开锁文件会报「file is not a database」，恢复/续写直接失败。
+/// （`host-owner.lock` 与它的 -wal/-shm）、Rust 的 `rust-owner.lock`，以及
+/// 原子写临时文件（`.tmp` 后接随机字母数字）。它们不含业务数据；一旦被当成
+/// 资源封成 GWA2，轻则残留无法识别的 `.tmpXXXXXX` 密文，重则让 host 打开
+/// 锁文件报「file is not a database」。备份排除也复用这一判定。
 pub(crate) fn is_transient_private_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
+    if crate::storage::is_atomic_write_temp_name(name) {
+        return true;
+    }
     let Some(run) = path.parent() else {
         return false;
     };
@@ -1978,6 +1982,17 @@ fn hex_decode_vec(text: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_write_temp_names_are_transient_but_user_dot_tmp_files_are_not() {
+        assert!(is_transient_private_file(Path::new(
+            "/data/apis/.tmpAbCdEf"
+        )));
+        assert!(!is_transient_private_file(Path::new("/data/apis/keep.tmp")));
+        assert!(is_transient_private_file(Path::new(
+            "/data/pi/workspaces/doc-1/run-1/host-owner.lock"
+        )));
+    }
 
     fn use_temp_dir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();

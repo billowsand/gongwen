@@ -96,7 +96,8 @@ pub(crate) fn security_line(
     true
 }
 
-/// 发文字号：代字〔年〕序号 号。预览版把流水号留成 1em 空位，与导出一致。
+/// 发文字号：公函「代字〔年〕序号 号」，红头呈批件序号紧挨「号」。预览版把流水号留成
+/// 1em 空位，与导出一致。
 pub(crate) fn document_number(input: &DraftInput) -> String {
     let (code, year, serial) = crate::export::element_display::number_display_parts(input);
     let serial = if crate::export::element_display::is_preview_version(input) {
@@ -104,7 +105,12 @@ pub(crate) fn document_number(input: &DraftInput) -> String {
     } else {
         serial.as_str()
     };
-    format!("{code}〔{year}〕{serial} 号")
+    let gap = if crate::export::element_display::number_space_before_hao(input.kind) {
+        " "
+    } else {
+        ""
+    };
+    format!("{code}〔{year}〕{serial}{gap}号")
 }
 
 /// 红头（发文机关标志）：小标宋 29 磅红色，排得下就只拉开字距（上限 1em）、
@@ -172,8 +178,13 @@ pub(crate) fn serial_and_number(
     elements: &ElementMarks,
 ) {
     let number_changed = elements.number().iter().any(|part| part.changed());
+    let gap = if crate::export::element_display::number_space_before_hao(input.kind) {
+        " "
+    } else {
+        ""
+    };
     let number = if number_changed {
-        elements.number_marked_line(" ")
+        elements.number_marked_line(gap)
     } else {
         document_number(input)
     };
@@ -258,5 +269,31 @@ pub(crate) fn header_block(
             }
         }
         TemplateKind::ResearchReport | TemplateKind::PhoneRecord => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::LetterVersion;
+
+    #[test]
+    fn document_number_space_follows_template_kind() {
+        let mut input = DraftInput {
+            kind: TemplateKind::OfficialLetter,
+            ..Default::default()
+        };
+        input.profile.department_code = "某函".into();
+        input.profile.document_year = "2025".into();
+        input.profile.document_number = "8".into();
+        assert_eq!(document_number(&input), "某函〔2025〕8 号");
+
+        input.kind = TemplateKind::RedHeadApproval;
+        assert_eq!(document_number(&input), "某函〔2025〕8号");
+
+        input.profile.letter_version = LetterVersion::Preview;
+        assert_eq!(document_number(&input), "某函〔2025〕\u{2003}号");
+        input.kind = TemplateKind::OfficialLetter;
+        assert_eq!(document_number(&input), "某函〔2025〕\u{2003} 号");
     }
 }

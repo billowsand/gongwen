@@ -992,12 +992,30 @@ impl GongwenApp {
         if self.pi_workspace_busy {
             return;
         }
+        // 在主线程先读出风格档案引用的工作区标签：仍引用的上传样稿目录不删。
+        // 读不出档案（如加密未解锁/文件损坏）时宁可本轮不清理，也不冒删样稿的风险。
+        let protected: std::collections::BTreeSet<String> =
+            match crate::ai_services::style::StyleBook::load() {
+                Ok(book) => book
+                    .styles
+                    .into_iter()
+                    .map(|profile| profile.learning_workspace.trim().to_string())
+                    .filter(|label| !label.is_empty())
+                    .collect(),
+                Err(error) => {
+                    self.pi_workspace_error = Some(format!(
+                        "读取风格档案失败，本轮暂不清理 Pi 工作区：{error:#}"
+                    ));
+                    return;
+                }
+            };
         self.pi_workspace_busy = true;
         let sender = self.sender.clone();
         std::thread::spawn(move || {
             let result = crate::pi_agent::prune_workspaces(
                 3,
                 std::time::Duration::from_secs(7 * 24 * 60 * 60),
+                &protected,
             );
             let _ = sender.send(crate::app::WorkerResult::PiWorkspacePruned(result));
         });

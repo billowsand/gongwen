@@ -618,6 +618,7 @@ fn task_assistant_fill_validates_fields_individually() {
     assert!(fill.owner.is_some() && fill.progress.is_some() && fill.risks.is_some());
     assert!(fill.deadline.is_none());
     assert_eq!((fill.dropped, fill.others), (1, 2));
+    // fields 内未知栏目与 host 一致仍拒绝；只有顶层多余说明字段放宽。
     let legacy = r#"{"fields":{"goal":{"value":"旧栏","evidence":"编制方案"}},"others":0}"#;
     assert!(parse_fill(legacy, source, "2026-10-29").is_err());
 }
@@ -626,12 +627,20 @@ fn task_assistant_fill_validates_fields_individually() {
 fn task_assistant_fill_rejects_protocol_and_keeps_only_eligible_context() {
     for raw in [
         "不是JSON",
-        r#"{"fields":{},"others":0,"extra":1}"#,
         r#"{"fields":{"status":null},"others":0}"#,
         r#"{"fields":{},"others":101}"#,
     ] {
         assert!(parse_fill(raw, "原文", "2026-10-29").is_err());
     }
+    // 顶层多余说明字段不再让整轮交付失败。
+    assert!(
+        parse_fill(
+            r#"{"fields":{},"others":0,"extra":1}"#,
+            "原文",
+            "2026-10-29"
+        )
+        .is_ok()
+    );
     assert!(parse_fill(&"x".repeat(MAX_OUTPUT_BYTES + 1), "原文", "2026-10-29").is_err());
     let malformed = r#"{"fields":{"name":3},"others":0}"#;
     assert_eq!(

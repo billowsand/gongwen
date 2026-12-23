@@ -1036,16 +1036,19 @@ fn strip_metadata_echoes(input: &DraftInput, generated: &str) -> String {
         format!("{level}★{period}")
     };
     let has_security = !level.is_empty();
-    let document_number = (!profile.document_number.trim().is_empty()
-        && !profile.department_code.trim().is_empty())
-    .then(|| {
-        format!(
-            "{}〔{}〕{}号",
-            profile.department_code.trim(),
-            Local::now().format("%Y"),
-            profile.document_number.trim()
-        )
-    });
+    let year = input.document_year();
+    let serial = profile.document_number.trim();
+    let mut document_numbers: Vec<String> = Vec::new();
+    if !year.is_empty() && !serial.is_empty() {
+        let code = profile.department_code.trim();
+        // 代字为空时只拼「〔年〕序号号」，不留下多余代字位。
+        let prefix = if code.is_empty() {
+            String::new()
+        } else {
+            code.to_string()
+        };
+        document_numbers.push(compact_whitespace(&format!("{prefix}〔{year}〕{serial}号")));
+    }
 
     // 会议纪要：纪要标志（含写成 `# ` 标题的）、编号与「……印发」行也是程序排的。
     let minutes = input.kind == TemplateKind::MeetingMinutes;
@@ -1054,11 +1057,19 @@ fn strip_metadata_echoes(input: &DraftInput, generated: &str) -> String {
     } else {
         input.minutes.heading.trim().to_string()
     };
-    let minutes_number = format!(
-        "〔{}〕{}号",
-        input.document_year(),
-        profile.document_number.trim()
-    );
+    // 与 export::minutes::minutes_number_text 同口径（含可选纪要代字）；同时兼容
+    // 预览留白占位与模型按真实序号回显两种写法。
+    let mut minutes_numbers = vec![compact_whitespace(
+        &crate::export::minutes::minutes_number_text(input),
+    )];
+    if !year.is_empty() && !serial.is_empty() {
+        let code = profile.department_code.trim();
+        minutes_numbers.push(compact_whitespace(&if code.is_empty() {
+            format!("〔{year}〕{serial}号")
+        } else {
+            format!("{code}〔{year}〕{serial}号")
+        }));
+    }
 
     let mut kept: Vec<String> = Vec::new();
     for raw in generated.lines() {
@@ -1091,21 +1102,22 @@ fn strip_metadata_echoes(input: &DraftInput, generated: &str) -> String {
         }
         if minutes {
             let bare = cleaned.trim_start_matches('#').trim();
+            let compact_bare = compact_whitespace(bare);
             let echoed = MINUTES_PREFIXES
                 .iter()
                 .any(|prefix| cleaned.starts_with(prefix))
                 || bare == minutes_heading
-                || bare == minutes_number
+                || minutes_numbers.contains(&compact_bare)
                 || (cleaned.ends_with("印发") && cleaned.contains('年'));
             if echoed {
                 continue;
             }
         }
-        if document_number
-            .as_ref()
-            .is_some_and(|number| &cleaned == number)
-        {
-            continue;
+        if !document_numbers.is_empty() {
+            let compact_line = compact_whitespace(&cleaned);
+            if document_numbers.contains(&compact_line) {
+                continue;
+            }
         }
         // “某某单位：”这样的主送/呈报抬头。
         if cleaned.ends_with(['：', ':']) {
@@ -1144,6 +1156,10 @@ fn strip_metadata_echoes(input: &DraftInput, generated: &str) -> String {
         output.push('\n');
     }
     output.trim().to_string()
+}
+
+fn compact_whitespace(value: &str) -> String {
+    value.chars().filter(|ch| !ch.is_whitespace()).collect()
 }
 
 fn is_bare_document_date(value: &str) -> bool {
@@ -1712,6 +1728,41 @@ mod tests {
     }
 
     #[test]
+    fn metadata_echo_stripping_uses_document_year_and_minutes_code() {
+        let mut input = DraftInput::default();
+        input.kind = TemplateKind::OfficialLetter;
+        input.profile.department_code = "某教函".into();
+        input.profile.document_year = "2024".into();
+        input.date = "2024年5月6日".into();
+        input.profile.document_number = "12".into();
+        let raw = "某教函〔2024〕12 号\n\n# 关于开展工作的函\n\n根据某教函〔2024〕12号文件精神，现函告如下。\n\n某教函〔2024〕12号";
+        let cleaned = normalize_generated_markdown(&input, raw);
+        assert_eq!(
+            cleaned,
+            "# 关于开展工作的函\n\n根据某教函〔2024〕12号文件精神，现函告如下。"
+        );
+
+        // 机关代字留空时只剥「〔年份〕序号号」，不拼空代字位。
+        input.profile.department_code.clear();
+        let codeless =
+            normalize_generated_markdown(&input, "〔2024〕12 号\n\n# 关于某事项的函\n\n正文。");
+        assert_eq!(codeless, "# 关于某事项的函\n\n正文。");
+
+        // 纪要编号带代字、非当前年份也能剥掉。
+        let mut minutes = DraftInput::default();
+        minutes.kind = TemplateKind::MeetingMinutes;
+        minutes.profile.issuing_unit = "某某局".into();
+        minutes.profile.department_code = "某纪".into();
+        minutes.profile.document_year = "2025".into();
+        minutes.profile.document_number = "7".into();
+        let generated = "某纪〔2025〕7 号\n\n<!-- [正文] -->\n\n会议要求，抓好落实。";
+        assert_eq!(
+            normalize_generated_markdown(&minutes, generated),
+            "<!-- [正文] -->\n\n会议要求，抓好落实。"
+        );
+    }
+
+    #[test]
     fn meeting_agenda_prompt_contains_literal_schema() {
         let mut input = DraftInput::default();
         input.kind = TemplateKind::MeetingAgenda;
@@ -1896,14 +1947,24 @@ mod tests {
         if markdown.contains("```") {
             issues.push("输出带代码围栏".into());
         }
-        let in_body = |line: &str, seen_attachment: bool| {
-            !(seen_attachment || line.trim().starts_with("<!--"))
-        };
         let mut seen_attachment = false;
         for line in markdown.lines() {
             let line = line.trim_end();
             if line.trim() == "<!-- [附件] -->" {
                 seen_attachment = true;
+            } else if line.trim() == "<!-- [正文] -->" {
+                seen_attachment = false;
+            }
+            let body_line = line.trim();
+            if !seen_attachment && !body_line.starts_with("<!--") && list_item.is_match(body_line) {
+                if matches!(
+                    kind,
+                    TemplateKind::WhitePaper | TemplateKind::RedHeadApproval
+                ) {
+                    issues.push(format!("呈批件正文用了列表：{body_line}"));
+                } else if kind == TemplateKind::MeetingMinutes {
+                    issues.push(format!("会议纪要正文用了列表：{body_line}"));
+                }
             }
             if let Some(heading) = line.strip_prefix('#') {
                 if line.starts_with('#') && !line.starts_with("# ") {
@@ -1940,20 +2001,10 @@ mod tests {
                     issues.push("议程骨架里出现了 Markdown 标题".into());
                 }
             }
-            TemplateKind::WhitePaper | TemplateKind::RedHeadApproval => {
-                for line in markdown.lines() {
-                    let line = line.trim();
-                    if in_body(line, seen_attachment) && list_item.is_match(line) {
-                        issues.push(format!("呈批件正文用了列表：{line}"));
-                    }
-                }
-            }
+            TemplateKind::WhitePaper | TemplateKind::RedHeadApproval => {}
             TemplateKind::MeetingMinutes => {
                 for line in markdown.lines() {
                     let line = line.trim();
-                    if in_body(line, seen_attachment) && list_item.is_match(line) {
-                        issues.push(format!("会议纪要正文用了列表：{line}"));
-                    }
                     if MINUTES_PREFIXES
                         .iter()
                         .any(|prefix| line.starts_with(prefix))

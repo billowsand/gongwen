@@ -1,0 +1,11 @@
+{
+  "case": "fill 缺 fields：两边都拒",
+  "skill": "gongwen-task-fill",
+  "source": "办公室牵头编制台账。",
+  "today": "2026-11-10",
+  "expectOk": false,
+  "payload": {
+    "mode": "fill",
+    "notes": []
+  }
+}

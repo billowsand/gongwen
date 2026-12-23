@@ -25,14 +25,45 @@ pub(crate) fn clean_heading_number(text: &str) -> String {
         r"^\d+[.．、]\s+",
         r"^\d{1,3}\s+",
     ];
+    // 多级点号编号单独处理：公文允许 `1.1标题` 不空格，但 `3.2个百分点`、`1.5万元`
+    // 是小数带单位，不能把小数剥成「个百分点」当标题（Rust regex 无 lookahead）。
+    const DOTTED_INDEX: usize = 7;
+    const DECIMAL_TAILS: &[&str] = &[
+        "个百分点",
+        "百分点",
+        "千分点",
+        "个基点",
+        "亿元",
+        "万元",
+        "元",
+        "倍",
+    ];
     static REGEXES: OnceLock<Vec<Regex>> = OnceLock::new();
     let mut cleaned = text.to_string();
-    for regex in REGEXES.get_or_init(|| {
-        PATTERNS
-            .iter()
-            .map(|pattern| Regex::new(pattern).expect("valid heading pattern"))
-            .collect()
-    }) {
+    for (index, regex) in REGEXES
+        .get_or_init(|| {
+            PATTERNS
+                .iter()
+                .map(|pattern| Regex::new(pattern).expect("valid heading pattern"))
+                .collect()
+        })
+        .iter()
+        .enumerate()
+    {
+        if index == DOTTED_INDEX {
+            if let Some(found) = regex.find(&cleaned) {
+                let rest = cleaned[found.end()..].trim_start();
+                let decimal_tail = rest
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_digit() || matches!(ch, '%' | '％' | '‰'))
+                    || DECIMAL_TAILS.iter().any(|unit| rest.starts_with(unit));
+                if !decimal_tail {
+                    cleaned = cleaned[found.end()..].to_string();
+                }
+            }
+            continue;
+        }
         cleaned = regex.replace(&cleaned, "").to_string();
     }
     cleaned.trim().to_string()
@@ -223,6 +254,17 @@ mod tests {
         assert_eq!(clean_heading_number("1 事项"), "事项");
         assert_eq!(clean_heading_number("1. 事项"), "事项");
         assert_eq!(clean_heading_number("一、事项"), "事项");
+    }
+
+    #[test]
+    fn heading_number_cleanup_keeps_decimals_but_strips_dotted_numbers() {
+        assert_eq!(clean_heading_number("3.2个百分点"), "3.2个百分点");
+        assert_eq!(clean_heading_number("3.2 个百分点"), "3.2 个百分点");
+        assert_eq!(clean_heading_number("1.5万元"), "1.5万元");
+        assert_eq!(clean_heading_number("3.2%"), "3.2%");
+        assert_eq!(clean_heading_number("1.1概述"), "概述");
+        assert_eq!(clean_heading_number("1.2.3 部署"), "部署");
+        assert_eq!(clean_heading_number("3.2.1 指导思想"), "指导思想");
     }
 
     #[test]

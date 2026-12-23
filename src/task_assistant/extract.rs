@@ -149,7 +149,6 @@ pub struct Proposal {
     pub evidence: String,
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Envelope {
     /// 任务作业交付的 JSON 带 `mode` 与 `notes`；只有 `items` 数组的旧格式照常接受。
     #[serde(default)]
@@ -322,7 +321,6 @@ pub fn proposal_task(p: &Proposal) -> Task {
 
 /// 单任务填表：值与连续原文摘录一起返回，逐栏失败不会丢掉其余合格值。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct FilledValue {
     pub value: String,
     pub evidence: String,
@@ -351,7 +349,6 @@ struct FillFields {
     risks: Option<serde_json::Value>,
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct FillEnvelope {
     /// 任务作业交付的 JSON 带 `mode` 与 `notes`；旧格式照常接受。
     #[serde(default)]
@@ -484,5 +481,109 @@ pub fn auto_title(
         format!("粘贴材料 {}", now.format("%m-%d %H:%M"))
     } else {
         title
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 与 pi-host `validateTaskPayload` 共享的 golden 夹具（`both/` 表示两边同判）。
+    /// 夹具清单在 Rust 侧显式列出（`include_str!` 编译期内嵌），Node 测试直接扫目录。
+    const BOTH_FIXTURES: &[(&str, &str)] = &[
+        (
+            "extract_extra_keys_ok.json",
+            include_str!("../../tests/fixtures/pi_delivery/both/extract_extra_keys_ok.json"),
+        ),
+        (
+            "fill_extra_keys_ok.json",
+            include_str!("../../tests/fixtures/pi_delivery/both/fill_extra_keys_ok.json"),
+        ),
+        (
+            "extract_items_missing_reject.json",
+            include_str!("../../tests/fixtures/pi_delivery/both/extract_items_missing_reject.json"),
+        ),
+        (
+            "extract_items_not_array_reject.json",
+            include_str!(
+                "../../tests/fixtures/pi_delivery/both/extract_items_not_array_reject.json"
+            ),
+        ),
+        (
+            "fill_fields_missing_reject.json",
+            include_str!("../../tests/fixtures/pi_delivery/both/fill_fields_missing_reject.json"),
+        ),
+        (
+            "fill_fields_not_object_reject.json",
+            include_str!(
+                "../../tests/fixtures/pi_delivery/both/fill_fields_not_object_reject.json"
+            ),
+        ),
+        (
+            "root_empty_array_reject.json",
+            include_str!("../../tests/fixtures/pi_delivery/both/root_empty_array_reject.json"),
+        ),
+        (
+            "root_string_reject.json",
+            include_str!("../../tests/fixtures/pi_delivery/both/root_string_reject.json"),
+        ),
+    ];
+
+    #[test]
+    fn 任务交付共享夹具与_host_同判且多余字段不丢数据() {
+        for (name, raw) in BOTH_FIXTURES {
+            let fixture: serde_json::Value =
+                serde_json::from_str(raw).unwrap_or_else(|e| panic!("{name} 夹具本身不合法: {e}"));
+            let payload = serde_json::to_string(&fixture["payload"]).unwrap();
+            let source = fixture["source"].as_str().unwrap_or("");
+            let today = fixture["today"].as_str().unwrap_or("2026-11-10");
+            let expect_ok = fixture["expectOk"].as_bool().unwrap();
+            let result = parse_task_delivery(&payload, source, today, &[]);
+            assert_eq!(
+                result.is_ok(),
+                expect_ok,
+                "夹具 {name} 解析结果与期望不符: {result:?}"
+            );
+            let Ok(delivery) = result else { continue };
+            if let Some(count) = fixture["expectExtractCount"].as_u64() {
+                let TaskDelivery::Extract(ref items) = delivery else {
+                    panic!("{name} 应是 extract 交付");
+                };
+                assert_eq!(items.len() as u64, count, "{name} 候选条数不符");
+            }
+            if let Some(values) = fixture["expectFillValues"].as_object() {
+                let TaskDelivery::Fill(ref fill) = delivery else {
+                    panic!("{name} 应是 fill 交付");
+                };
+                assert_eq!(fill.dropped, 0, "{name} 不应丢栏");
+                for (field, expected) in values {
+                    let actual = match field.as_str() {
+                        "name" => &fill.name,
+                        "owner" => &fill.owner,
+                        "progress" => &fill.progress,
+                        "next_step" => &fill.next_step,
+                        "deadline" => &fill.deadline,
+                        "risks" => &fill.risks,
+                        other => panic!("夹具期望了未知栏目 {other}"),
+                    };
+                    assert_eq!(
+                        actual.as_ref().map(|v| v.value.as_str()),
+                        expected.as_str(),
+                        "{name} 栏目 {field} 的值应保留"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn 旧回执裸字符串栏位兼容仍保留() {
+        // 旧回执里模型只给字符串值、不给对象：值在原文里时仍接受并用值顶替摘录。
+        let raw = r#"{"mode":"fill","fields":{"name":"编制台账"},"others":0}"#;
+        let fill = parse_fill(raw, "办公室牵头编制台账", "2026-11-10").unwrap();
+        let name = fill.name.expect("裸字符串 name 应保留");
+        assert_eq!(name.value, "编制台账");
+        assert_eq!(name.evidence, "编制台账");
+        assert_eq!(fill.dropped, 0);
     }
 }

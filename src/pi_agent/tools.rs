@@ -1764,7 +1764,9 @@ impl PiToolContext {
     }
 
     /// 只读当前表单要素：描述类给值，授权类只列只读值，任何情况下都不写表单。
-    /// 值先换成名称再给模型——身份引用（`@unit:` / `@person:`）进模型会被照抄进正文。
+    /// 纪要名单等不在 `FieldId` 里的表单字段另以只读条目补齐，避免模型看不到已填内容
+    /// 又不得把它们写进正文。值先换成名称再给模型——身份引用（`@unit:` / `@person:`）
+    /// 进模型会被照抄进正文。
     fn doc_elements(&self) -> Value {
         let readable = crate::units::identity::readable(&self.draft, &self.config.vocabulary);
         let mut description = Vec::new();
@@ -1790,6 +1792,38 @@ impl PiToolContext {
                 authorized.push(json!({"field": label, "value": value}));
             }
         }
+        // 机关代字不在 FieldId 里，放进已有的只读 authorized 组。
+        if (readable.kind.has_document_number() || readable.kind.has_minutes_number())
+            && !profile.department_code.trim().is_empty()
+            && !authorized.iter().any(|item| item["field"] == "机关代字")
+        {
+            authorized.push(json!({"field": "机关代字", "value": profile.department_code.trim()}));
+        }
+        {
+            // 这些描述类字段由表单维护、程序排版，模型只读不写；补 readonly 与说明键，
+            // 不改变原有 FieldId 条目的结构。
+            let mut push_readonly = |label: &str, value: &str, required: bool| {
+                let value = value.trim();
+                if value.is_empty() || description.iter().any(|item| item["field"] == label) {
+                    return;
+                }
+                description.push(json!({
+                    "field": label,
+                    "value": value,
+                    "required": required,
+                    "readonly": true,
+                    "note": "由表单维护、程序排版；只读，不要写进正文。",
+                }));
+            };
+            if readable.kind == TemplateKind::MeetingMinutes {
+                push_readonly("纪要标志", &readable.minutes.heading, false);
+                push_readonly("出席", &readable.attendees, true);
+                push_readonly("列席", &readable.minutes.nonvoting, false);
+                push_readonly("请假", &readable.minutes.absent, false);
+                push_readonly("分送", &readable.minutes.distribute, false);
+                push_readonly("抄送单位", &profile.copies_to, false);
+            }
+        }
         if !self.draft.date.trim().is_empty() {
             authorized.push(json!({"field": "成文日期", "value": self.draft.date}));
         }
@@ -1804,7 +1838,7 @@ impl PiToolContext {
             "title": self.draft.title_hint,
             "description": description,
             "authorized": authorized,
-            "note": "表单已填的值可以直接使用；描述类空字段不要编造，可以问用户。授权类只读：不要编造、不要建议、不要出题、不要写入正文。",
+            "note": "表单已填的值可以直接使用；描述类空字段不要编造，可以问用户。授权类只读：不要编造、不要建议、不要出题、不要写入正文。带 readonly=true 的附加字段同样只读，由表单维护、程序排版，不要写进正文。",
         })
     }
 }
@@ -2923,6 +2957,57 @@ mod tests {
         let note = value["note"].as_str().unwrap();
         assert!(note.contains("只读"));
         assert!(note.contains("不要出题"));
+    }
+
+    #[test]
+    fn doc_elements_exposes_read_only_minutes_rosters_and_codes_without_duplicates() {
+        let mut draft = DraftInput {
+            kind: TemplateKind::MeetingMinutes,
+            profile: crate::models::TemplateProfile::for_kind(TemplateKind::MeetingMinutes),
+            ..Default::default()
+        };
+        draft.profile.department_code = "某纪".into();
+        draft.profile.copies_to = "办公室、人事处".into();
+        draft.minutes.heading = "专题会议纪要".into();
+        draft.attendees = "张三、李四".into();
+        draft.minutes.nonvoting = "王五".into();
+        draft.minutes.absent = "赵六".into();
+
+        let mut ctx = context("x");
+        ctx.draft = draft;
+        let value = ctx.call("doc_elements", &json!({})).unwrap();
+        let description = value["description"].as_array().unwrap();
+        let authorized = value["authorized"].as_array().unwrap();
+        let find_description = |label: &str| {
+            description
+                .iter()
+                .find(|item| item["field"] == label)
+                .unwrap_or_else(|| panic!("缺少字段 {label}: {value}"))
+        };
+        for (label, expected) in [
+            ("纪要标志", "专题会议纪要"),
+            ("出席", "张三、李四"),
+            ("列席", "王五"),
+            ("请假", "赵六"),
+        ] {
+            let item = find_description(label);
+            assert_eq!(item["value"], expected);
+            assert_eq!(item["readonly"], true);
+        }
+        assert!(
+            authorized
+                .iter()
+                .any(|item| { item["field"] == "机关代字" && item["value"] == "某纪" })
+        );
+        let copy_count = description
+            .iter()
+            .filter(|item| item["field"] == "抄送单位")
+            .count()
+            + authorized
+                .iter()
+                .filter(|item| item["field"] == "抄送单位")
+                .count();
+        assert_eq!(copy_count, 1);
     }
 
     #[test]

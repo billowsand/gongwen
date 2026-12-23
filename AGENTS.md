@@ -362,13 +362,14 @@ Markdown 标准的正文变成合规的正文」，所以按钮只有规范方�
   `docs/security-lock-design.md`（第八节是一期交接、第九节是二期交接与真机验收清单）；
   动密钥句柄、迁移、开库路径或密封写路径前先读第九节「二期踩过的坑」。
   代码在 `src/vault.rs`、`src/app/gate.rs`、`src/app/vault_settings.rs`、
-  `src/storage.rs::apply_db_key`（六个开库点调用）、`src/data_backup.rs`、
+  `src/storage.rs::apply_db_key`（各业务库开库点统一调用）、`src/data_backup.rs`、
   `src/ai_services/persistence.rs`。本机构建 vendored OpenSSL 需便携 Strawberry Perl，
   cargo 命令前 `export PERL="C:/Users/lisiy/perl/perl/bin/perl.exe"`。
   **2026-11-06 第三期细化**：资源全生命周期方案见 `docs/encrypted-resource-lifecycle.md`，
   覆盖导入/历史引用/稿件包/全量备份恢复/中间文件/Pi；Mermaid 缓存也需保护。
-  首先接入加密模式的单次输出风险确认（`src/app/output_guard.rs`）；资源加密与
-  迁移尚未完成，勿把确认框当作第三期已完成。实施状态与验证记录见该文末节。
+  明文输出确认原由 `src/app/output_guard.rs` 承接；自 2026-12-23 统一导出 1–5 期落地后，
+  `output_guard.rs` 与 `DocumentGuard` 已删除，统一由 `ExportSession` 与
+  `src/export/pipeline/policy.rs` 的 `PolicyEngine` / `PlaintextPermit` 承接（见下文统一导出口径）。
   **2026-11-06 C 阶段前置（已实现、待真机验收）**：PDF 附件改为内存预览；
   研究报告 Markdown/文献/插图/Mermaid 使用内存快照，mdx 与 Typst 均禁止磁盘回落；
   Word PDF 插图进程内渲染，取消 Poppler 临时图。尚未开放图片密文写入/迁移，
@@ -574,7 +575,7 @@ Markdown 标准的正文变成合规的正文」，所以按钮只有规范方�
 
 用户确认加密工作区采用文件原生加密：设置页「导出格式」提供可选“加密导出文档”（默认开启），并独立设置导出密码，不复用或派生登录密码。选择加密后不弹风险提示，未设密码则阻止加密导出；选择明文后每次导出先明确确认安全风险（普通工作区文档导出也确认）。关闭开关保留密码供旧加密 PDF 预览，打印/剪贴板等单独风险确认继续保留。Word 为 Office Agile AES-256，PDF 为 AES-256 打开密码，Markdown/Typst 源码包和份号清单为内容/包内文件名加密的 7z。主文、随行单据、花脸稿、送批材料及 PDF 另存全部先在内存加密再落盘；直接打印与预览继续内存处理。普通模式和其他出口边界不变。独立导出密码单独以槽位 GWA2 密文保存，登录者仍可能读取此保存值，设置页也能点「查看」显示 30 秒；加密文档导出直接使用保存的密码，不再逐次输入（2026-11-21 用户确认）。停用应用锁清除该文件。实现和验收见 `docs/encrypted-export-design.md`，它取代旧文档中上述成品默认明文输出的口径。
 
-**2026-12-06 密级闸门**：加密工作区按稿件密级决定文档出口是否加密——密级为「内部」、公开或未标密时不加密、不需要导出密码（每次仍确认一次明文风险）；秘密、机密、绝密以及认不出的非空写法必须用导出密码，缺密码不降级；多件合成的成品（送批材料、销毁审批表、发文登记簿）任一件涉密就整份加密，密级无从判断的出口按涉密处理。稿件包、批量 PDF 集合、全量备份与无密级概念的辅助文件照旧。实现是 `src/export/protection.rs` 的 `marking_requires_password` / `PlaintextGrant` / `DocumentGuard` 与 `output_guard::request_document_output_for`，见该文末节。**2026-12-17 修复**：研究报告的密级在 `research.security`（默认「公开」），不是隐藏的通用 `profile.security_level`；所有文档出口统一经 `DraftInput::security_marking()` 取密级，公开/内部不再被要求设置导出密码。
+**2026-12-06 密级闸门（2026-12-23 统一导出后按现行代码核对）**：策略矩阵统一在 `src/export/pipeline/policy.rs` 的 `PolicyEngine`（`Sensitivity` / `PlaintextPermit` / `RiskFlags`），界面会话在 `src/app/export_flow.rs`（`ExportSession`），封装在 `src/export/pipeline/{seal,sink}.rs`，底层密级判断与明文凭据在 `src/export/protection.rs`（`marking_requires_password` / `PlaintextGrant`）；旧 `output_guard.rs` 与 `DocumentGuard` 已删除。现行规则：①持有解锁密钥的工作区，本机导出时「秘密/机密/绝密及认不出的非空密级」（`Classified`）不允许明文、必须用导出密码，公开/内部/未标密按 `allow_plaintext_local` 允许明文并默认明文、确认一次风险；介质导出默认加密，明文介质受 `allow_plaintext_media` 开关与介质权限控制。②无锁普通工作区（D4）本机明文受 `allow_plaintext_local` 控制（非备份类默认明文并确认一次），介质不允许明文。③全量备份（`DisasterBackup`）永不提供明文，用独立备份密码 + 内层 DEK 密文；`.gwx` 稿件包恒加密，刻介质只刻加密容器本身。多件合成的成品（送批材料、销毁审批表、发文登记簿、批量 PDF）敏感性由源稿件密级集合计算。所有文档出口统一经 `DraftInput::security_marking()` 取密级（研究报告读 `research.security`，不是隐藏的通用 `profile.security_level`），见 `docs/unified-export-design.md` 与 `docs/encrypted-export-design.md`。
 
 ## 约定
 

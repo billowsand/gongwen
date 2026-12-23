@@ -94,6 +94,12 @@ pub(crate) fn number_display_parts(input: &DraftInput) -> (String, String, Strin
     )
 }
 
+/// 序号与「号」之间是否留一个空格：公函留一个空格（PDF 用不断行空格），
+/// 红头呈批件序号紧挨「号」。预览、Word 与 PDF 共用这条口径。
+pub(crate) fn number_space_before_hao(kind: TemplateKind) -> bool {
+    matches!(kind, TemplateKind::OfficialLetter)
+}
+
 /// 落款单位的纸面显示值，每行一个单位：白头件 / 红头呈批件多单位自上而下分行，
 /// 其余文种一行。行的显示按文种取全称或简称（规格 §2.5 / §3.1）；联合发文模式 1
 /// 只剩 1 个发文单位时回落右侧单列，单位取该唯一发文单位。
@@ -151,4 +157,15 @@ pub(crate) fn security_parts(input: &DraftInput) -> (&str, &str) {
         input.profile.security_level.trim(),
         input.profile.security_period.trim(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn number_space_matches_template_kind() {
+        assert!(number_space_before_hao(TemplateKind::OfficialLetter));
+        assert!(!number_space_before_hao(TemplateKind::RedHeadApproval));
+    }
 }

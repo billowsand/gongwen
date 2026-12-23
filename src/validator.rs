@@ -491,11 +491,11 @@ pub fn validate(
             if input.date.trim().is_empty() {
                 warnings.push("会议纪要缺少印发日期".into());
             }
-            if text.lines().any(|line| {
-                let s = line.trim_start();
-                s.starts_with("- ") || s.starts_with("* ")
-            }) {
-                warnings.push("会议纪要正文不宜使用项目符号，应改为“一是、二是……”".into());
+            if body_has_markdown_list(text) {
+                warnings.push(
+                    "会议纪要正文不宜使用 Markdown 列表（含项目符号与编号列表），应改为“一是、二是……”"
+                        .into(),
+                );
             }
         }
         TemplateKind::WhitePaper => {
@@ -515,11 +515,11 @@ pub fn validate(
                     );
                 }
             }
-            if text.lines().any(|line| {
-                let s = line.trim_start();
-                s.starts_with("- ") || s.starts_with("* ")
-            }) {
-                warnings.push("白头件正文不宜使用项目符号，应改为“一是、二是……”".into());
+            if body_has_markdown_list(text) {
+                warnings.push(
+                    "白头件正文不宜使用 Markdown 列表（含项目符号与编号列表），应改为“一是、二是……”"
+                        .into(),
+                );
             }
         }
         TemplateKind::RedHeadApproval => {
@@ -554,11 +554,11 @@ pub fn validate(
                     );
                 }
             }
-            if text.lines().any(|line| {
-                let s = line.trim_start();
-                s.starts_with("- ") || s.starts_with("* ")
-            }) {
-                warnings.push("红头呈批件正文不宜使用项目符号，应改为“一是、二是……”".into());
+            if body_has_markdown_list(text) {
+                warnings.push(
+                    "红头呈批件正文不宜使用 Markdown 列表（含项目符号与编号列表），应改为“一是、二是……”"
+                        .into(),
+                );
             }
         }
         TemplateKind::ResearchReport => {}
@@ -599,6 +599,34 @@ fn is_advisory(message: &str) -> bool {
     ["疑似", "建议", "不宜", "请确认", "未单独填写"]
         .iter()
         .any(|marker| message.contains(marker))
+}
+
+/// 正文区段是否出现 Markdown 列表项（`- `、`* ` 或 `1. `）。附件区段允许列表；
+/// 代码围栏与表格行不算列表，遇到 `<!-- [正文] -->` 切回正文区段。
+fn body_has_markdown_list(text: &str) -> bool {
+    let mut in_body = true;
+    let mut in_fence = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(section) = export::parse_section_marker(line) {
+            in_body = section == MarkdownSection::Body;
+            continue;
+        }
+        if !in_body || export::is_table_row(line) {
+            continue;
+        }
+        if export::parse_list_item(line.trim_start()).is_some() {
+            return true;
+        }
+    }
+    false
 }
 
 /// 正文标题末尾自称的法定文种。呈批模板只是版式，不能替代实际文种；用它区分
@@ -2454,5 +2482,47 @@ mod tests {
             &rules(),
         );
         assert!(blockers.iter().all(|message| !message.contains("建议")));
+    }
+
+    #[test]
+    fn restricted_kinds_flag_body_lists_but_allow_attachment_lists() {
+        let list_warning = |warnings: &[String]| {
+            warnings
+                .iter()
+                .any(|w| w.contains("正文不宜使用 Markdown 列表"))
+        };
+        for kind in [
+            TemplateKind::MeetingMinutes,
+            TemplateKind::WhitePaper,
+            TemplateKind::RedHeadApproval,
+        ] {
+            let input = DraftInput {
+                kind,
+                profile: crate::models::TemplateProfile::for_kind(kind),
+                ..Default::default()
+            };
+            for item in ["1. 压实责任", "- 压实责任", "* 压实责任"] {
+                let body = format!("# 标题\n\n{item}\n");
+                assert!(
+                    list_warning(&validate(&input, &body, &[], &rules())),
+                    "{kind:?} 正文列表应报警告：{item}"
+                );
+            }
+
+            // 附件区段允许列表；围栏与表格里的行不误报。
+            let attachment_only = "# 标题\n\n正文。\n\n<!-- [附件] -->\n\n# 清单\n\n- 附件项\n1. 附件项\n\n```\n- 代码示例\n1. 代码示例\n```\n\n| 列 |\n| --- |\n";
+            assert!(
+                !list_warning(&validate(&input, attachment_only, &[], &rules())),
+                "{kind:?} 附件区段列表不应报警告"
+            );
+
+            // 再回到正文区段后仍要查。
+            let resumed =
+                "# 标题\n\n<!-- [附件] -->\n\n# 清单\n\n- 附件项\n\n<!-- [正文] -->\n\n1. 正文项\n";
+            assert!(
+                list_warning(&validate(&input, resumed, &[], &rules())),
+                "{kind:?} 切回正文后的列表应报警告"
+            );
+        }
     }
 }

@@ -59,6 +59,28 @@ fn json_export_request(
     .with_memory_job(move |_input, _progress| Ok(vec![(file_name.to_owned(), bytes)])))
 }
 
+/// 词表 7z 导入预算：单条目上限与明文词表 `MAX_TEXT_BYTES`（64 MiB）一致，
+/// 保证 33MB 这类明文能导、压缩成 7z 后也能导回。
+/// 包内除主码表 txt 外，公文四码词表导出还可能带一份「重码报告」txt
+/// （见 `lexicon_jobs::export_flypy_table`），总解压预算按两份 64 MiB 覆盖。
+fn word_table_7z_limits() -> InboundLimits {
+    InboundLimits {
+        max_entry_bytes: crate::file_limits::MAX_TEXT_BYTES,
+        max_total_bytes: crate::file_limits::MAX_TEXT_BYTES * 2,
+        ..InboundLimits::default()
+    }
+}
+
+/// 个人备份 7z 导出端只写一份 `词表输入法-个人备份.json`
+/// （见下方 `ExportPersonalBackup`），大小上限与明文备份读取一致。
+fn personal_backup_7z_limits() -> InboundLimits {
+    InboundLimits {
+        max_entry_bytes: crate::file_limits::MAX_TEXT_BYTES,
+        max_total_bytes: crate::file_limits::MAX_TEXT_BYTES,
+        ..InboundLimits::default()
+    }
+}
+
 /// 从个人备份 7z 条目里挑出唯一的 `.json` 备份文件。
 fn pick_json_backup_from_entries(entries: BTreeMap<String, Vec<u8>>) -> anyhow::Result<Vec<u8>> {
     let mut matches: Vec<Vec<u8>> = entries
@@ -109,7 +131,7 @@ impl GongwenApp {
                                         let entries = read_7z_entries(
                                             bytes,
                                             password,
-                                            &InboundLimits::default(),
+                                            &word_table_7z_limits(),
                                         )?;
                                         pick_main_table_from_entries(entries)
                                     },
@@ -176,7 +198,7 @@ impl GongwenApp {
                                         let entries = read_7z_entries(
                                             bytes,
                                             password,
-                                            &InboundLimits::default(),
+                                            &personal_backup_7z_limits(),
                                         )?;
                                         pick_json_backup_from_entries(entries)
                                     });
@@ -270,5 +292,29 @@ mod tests {
         );
         entries.insert("副本.json".into(), b"{}".to_vec());
         assert!(pick_json_backup_from_entries(entries).is_err());
+    }
+
+    #[test]
+    fn ime_7z_limits_cover_plain_text_limit_and_companion_report() {
+        let word = word_table_7z_limits();
+        assert_eq!(word.max_entry_bytes, crate::file_limits::MAX_TEXT_BYTES);
+        assert_eq!(word.max_total_bytes, crate::file_limits::MAX_TEXT_BYTES * 2);
+        // 主码表 + 重码报告两份条目都能在同包内通过预算。
+        let entries = BTreeMap::from([
+            ("主码表.txt".to_owned(), "code=词\n".as_bytes().to_vec()),
+            ("重码报告.txt".to_owned(), "code,1=词\n".as_bytes().to_vec()),
+        ]);
+        // 用小包验证预算结构可直接交给 read_7z_entries 使用。
+        let archive = crate::export::pipeline::archive7z::encode_archive_memory(
+            entries.into_iter().collect(),
+            "pw-123456",
+        )
+        .unwrap();
+        let map = read_7z_entries(&archive, "pw-123456", &word).expect("两份条目在预算内");
+        assert_eq!(map.len(), 2);
+
+        let backup = personal_backup_7z_limits();
+        assert_eq!(backup.max_entry_bytes, crate::file_limits::MAX_TEXT_BYTES);
+        assert_eq!(backup.max_total_bytes, crate::file_limits::MAX_TEXT_BYTES);
     }
 }

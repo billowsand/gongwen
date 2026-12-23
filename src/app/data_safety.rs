@@ -688,11 +688,18 @@ impl GongwenApp {
                 Err(error) => (None, Some(format!("维基库打开失败：{error:#}"))),
             };
             self.wiki = crate::wiki_ui::WikiUiState::default();
+            // 先置取消标志再丢 handle：只 drop 不会置位 worker 的 Arc<AtomicBool>，
+            // 旧 Pi 进程会带着旧 DEK 继续跑。
+            if let Some(job) = self.wiki_frame_job.take() {
+                job.stop();
+            }
+            if let Some(job) = self.wiki_write_job.take() {
+                job.stop();
+            }
+            self.styles_page.cancel_learning();
             // 恢复失败后重置会话状态：晚到的作业结果不能写进重置后的审核台。
             self.wiki_frame_rx = None;
-            self.wiki_frame_job = None;
             self.wiki_write_rx = None;
-            self.wiki_write_job = None;
             self.wiki_doc_status.clear();
             self.wiki_seen_doc_ids = None;
             self.wiki_new_doc_tip = None;
@@ -1119,6 +1126,34 @@ mod tests {
             assert_eq!(app.config.vocabulary.len(), 1);
             assert!(app.content_clear_confirm, "忙碌时应保留确认框供稍后重试");
             assert!(app.status.contains("有其他任务正在运行"));
+        });
+    }
+
+    #[test]
+    #[cfg(feature = "ai-workbench")]
+    fn reopen_local_stores_stops_wiki_jobs_before_dropping_handles() {
+        with_app(|app, _| {
+            let (frame_job, _frame_progress, frame_cancel) =
+                crate::app::task_assistant::TaskJobUi::start();
+            let (write_job, _write_progress, write_cancel) =
+                crate::app::task_assistant::TaskJobUi::start();
+            app.wiki_frame_job = Some(frame_job);
+            app.wiki_write_job = Some(write_job);
+
+            app.reopen_local_stores();
+
+            assert!(
+                frame_cancel.load(std::sync::atomic::Ordering::Relaxed),
+                "维基框架作业的取消标志必须置位"
+            );
+            assert!(
+                write_cancel.load(std::sync::atomic::Ordering::Relaxed),
+                "维基页面作业的取消标志必须置位"
+            );
+            assert!(app.wiki_frame_job.is_none());
+            assert!(app.wiki_write_job.is_none());
+            assert!(app.wiki_frame_rx.is_none());
+            assert!(app.wiki_write_rx.is_none());
         });
     }
 

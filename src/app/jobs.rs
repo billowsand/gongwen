@@ -47,7 +47,7 @@ pub(crate) enum WorkerResult {
     /// 发文登记簿从稿件库重建自动行的结果（同步篇数）。
     IssueLedgerSynced(Result<usize, String>),
     /// 文件汇编：编译合并后的内存 PDF。
-    CompilationMerged(Result<Vec<u8>, String>),
+    CompilationMerged(Result<(Vec<u8>, crate::export::pipeline::policy::Sensitivity), String>),
     /// 风格档案密码 7z 后台解密与文本读取结果（Err 为字符串错误描述，password_retryable 表示可换密码重试）。
     #[cfg(feature = "ai-workbench")]
     StyleImportDecoded {
@@ -626,11 +626,12 @@ impl GongwenApp {
                     Err(error) => self.status = format!("正文索引补建失败：{error}"),
                 },
                 WorkerResult::CompilationMerged(result) => match result {
-                    Ok(bytes) => {
+                    Ok((bytes, sensitivity)) => {
                         self.open_pdf_memory(
                             -(self.next_pdf_key as i64) - 1,
                             "文件汇编".into(),
                             bytes,
+                            sensitivity,
                         );
                     }
                     Err(error) => self.status = format!("合并失败：{error}"),
@@ -2195,6 +2196,12 @@ impl GongwenApp {
             DocJob::MemoryPrintPdf(result) => match result {
                 Ok(bytes) => {
                     let numbered = self.docs[index].draft.profile.number_copies;
+                    let sensitivity =
+                        crate::export::pipeline::policy::Sensitivity::from_markings([self.docs
+                            [index]
+                            .draft
+                            .security_marking()
+                            .0]);
                     self.status = if numbered {
                         format!(
                             "{prefix}打印 PDF 已在内存中排版（含逐份编号多份：打印份数请保持 1、页码选全部）。"
@@ -2202,7 +2209,12 @@ impl GongwenApp {
                     } else {
                         format!("{prefix}打印 PDF 已在内存中排版。")
                     };
-                    self.open_pdf_memory(-(self.next_pdf_key as i64) - 1, "打印预览".into(), bytes);
+                    self.open_pdf_memory(
+                        -(self.next_pdf_key as i64) - 1,
+                        "打印预览".into(),
+                        bytes,
+                        sensitivity,
+                    );
                     if let Some(pdf) = self.pdfs.last_mut() {
                         pdf.set_print_hints(crate::print::PrintHints {
                             duplex_typeset: self.docs[index].draft.profile.duplex_printing,
@@ -2215,11 +2227,17 @@ impl GongwenApp {
                 Err(error) => self.status = format!("{prefix}打印排版失败：{error}"),
             },
             DocJob::RedlinePrintPreview(Ok(bytes)) => {
+                let sensitivity =
+                    crate::export::pipeline::policy::Sensitivity::from_markings([self.docs[index]
+                        .draft
+                        .security_marking()
+                        .0]);
                 self.status = format!("{prefix}花脸稿打印预览已生成（仅在内存中）。");
                 self.open_pdf_memory(
                     -(self.next_pdf_key as i64) - 1,
                     "花脸稿打印预览".into(),
                     bytes,
+                    sensitivity,
                 );
             }
             DocJob::RedlinePrintPreview(Err(error)) => {

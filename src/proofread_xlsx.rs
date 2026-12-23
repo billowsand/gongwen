@@ -29,6 +29,8 @@ use std::path::Path;
 mod dependency_contracts;
 
 const SHEET: &str = "校对词表";
+/// xlsx 内 ZIP 条目数上限（普通词表只有几张 xml，留足富余但挡住海量条目）。
+const MAX_ZIP_ENTRIES: usize = 1024;
 const HEADERS: &[&str] = &[
     "条目编号",
     "错误写法",
@@ -115,14 +117,30 @@ fn build_xlsx(config: &ProofreadConfig) -> Result<Workbook> {
 /// 读 xlsx，解析成规则行。格式问题逐行记进 warnings，不中断整份导入。
 #[cfg(test)]
 pub fn parse(path: &Path) -> Result<(Vec<ProofreadRule>, Vec<String>)> {
+    crate::file_limits::check_file_size(
+        path,
+        crate::vocabulary_xlsx::MAX_WORKBOOK_BYTES,
+        "校对词表",
+    )?;
     let file = File::open(path).with_context(|| format!("无法打开 {}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    crate::export::pipeline::inbound::ensure_zip_entry_budget(
+        &mut reader,
+        MAX_ZIP_ENTRIES,
+        crate::vocabulary_xlsx::MAX_WORKBOOK_BYTES,
+    )?;
     let workbook: Xlsx<BufReader<File>> =
-        Xlsx::new(BufReader::new(file)).context("这不是一个可读的 xlsx 文件")?;
+        Xlsx::new(reader).context("这不是一个可读的 xlsx 文件")?;
     parse_workbook(workbook)
 }
 
 /// 直接从内存字节解析 xlsx（解密 Office 或从 7z 解出后无需落盘）。
 pub(crate) fn parse_bytes(bytes: &[u8]) -> Result<(Vec<ProofreadRule>, Vec<String>)> {
+    crate::export::pipeline::inbound::ensure_zip_entry_budget(
+        Cursor::new(bytes),
+        MAX_ZIP_ENTRIES,
+        crate::vocabulary_xlsx::MAX_WORKBOOK_BYTES,
+    )?;
     let workbook: Xlsx<Cursor<&[u8]>> =
         Xlsx::new(Cursor::new(bytes)).context("这不是一个可读的 xlsx 文件")?;
     parse_workbook(workbook)
@@ -267,6 +285,33 @@ mod tests {
         let dir = tempfile::tempdir().expect("临时目录");
         let path = dir.path().join(name);
         (dir, path)
+    }
+
+    #[test]
+    fn parse_bytes_rejects_zip_bomb_before_opening_xlsx() {
+        use std::io::Write as _;
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            zip.start_file(
+                "xl/worksheets/sheet1.xml",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .expect("写入测试条目");
+            let chunk = vec![0u8; 1024 * 1024];
+            for _ in 0..33 {
+                zip.write_all(&chunk).expect("写入零字节块");
+            }
+            zip.finish().expect("完成 zip");
+        }
+        let bytes = cursor.into_inner();
+        assert!(
+            bytes.len() < 1024 * 1024,
+            "测试包应是高压缩比的炸弹形态：{}",
+            bytes.len()
+        );
+        let err = parse_bytes(&bytes).expect_err("超过 32 MiB 解压预算必须拒绝");
+        assert!(format!("{err:#}").contains("解压后超过"), "{err:#}");
     }
 
     #[test]

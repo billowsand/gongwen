@@ -10,8 +10,8 @@
 //!   标签被切在两个分片之间也能认出来。
 
 use super::{
-    ChatError, ChatResponse, THINKING_SWITCH_REJECTED, chat_payload, context, empty_content_error,
-    within_window,
+    ChatError, ChatResponse, chat_payload, context, empty_content_error, reject_thinking_switch,
+    thinking_switch_rejected, within_window,
 };
 use crate::models::LmStudioConfig;
 use anyhow::{Context, anyhow};
@@ -66,14 +66,14 @@ pub fn generate_stream(
     cancel: &AtomicBool,
     mut on_delta: impl FnMut(StreamDelta<'_>),
 ) -> anyhow::Result<StreamOutcome> {
-    let with_switch = options.disable_thinking && !THINKING_SWITCH_REJECTED.load(Ordering::Relaxed);
+    let with_switch = options.disable_thinking && !thinking_switch_rejected(config);
     let input = context::estimate_tokens(system) + context::estimate_tokens(user);
     let format = options
         .json_schema
         .as_ref()
         .map(|(name, schema)| super::response_format(name, schema));
     within_window(config, input, max_tokens, |limit| {
-        let with_switch = with_switch && !THINKING_SWITCH_REJECTED.load(Ordering::Relaxed);
+        let with_switch = with_switch && !thinking_switch_rejected(config);
         let mut request = StreamRequest {
             config,
             system,
@@ -104,7 +104,7 @@ pub fn generate_stream(
         };
         match first {
             Err(ChatError::Rejected(error)) if with_switch => {
-                THINKING_SWITCH_REJECTED.store(true, Ordering::Relaxed);
+                reject_thinking_switch(config);
                 stream_once(&request, false, cancel, &mut on_delta)
                     .map_err(|second| second.switch_retried(&error))
             }

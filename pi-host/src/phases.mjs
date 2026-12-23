@@ -7,7 +7,7 @@
 import { chunkChars } from "./budget.mjs";
 import { MAX_QUOTE_CHARS, ProgressError } from "./progress.mjs";
 import { isStyleTask } from "./style.mjs";
-import { isTaskTask, taskMode } from "./task.mjs";
+import { isTaskTask, taskMode, wikiDelivery } from "./task.mjs";
 import { writingContextBlock } from "./prompt.mjs";
 
 export const RECORD_TOOL_NAME = "record_progress";
@@ -142,9 +142,10 @@ export function buildPlan({ config, decision, guard }) {
   if (chunks.length + studies.length > 0) {
     phases.push({ id: "distill", title: "提炼材料", units: [...chunks, ...studies] });
   }
-  // 任务作业：有材料时先提炼，最后只交整理结果；没有提纲 / 逐节 / 合稿阶段。
-  // 交付阶段不是 report：宿主会要求先登记 final（work/task.json）再 submit_task。
-  if (isTaskTask(task)) {
+  // JSON 作业（任务助手 / 维基）：正常有材料时先提炼，最后只交 JSON；没有提纲 / 逐节 / 合稿阶段。
+  // 维基作业在 budget.mjs 已被拦在分阶段之外，这里只是防御性兜底，确保万一走到也不套正文或清单交付。
+  // 交付阶段不是 report：宿主会要求先登记 final（work/task.json 或维基约定的 JSON 路径）再 submit_task。
+  if (isTaskTask(task) || wikiDelivery(task)) {
     phases.push({ id: "deliver", title: "交付整理结果", final: true });
     return { phases, sections: chunks, materials };
   }
@@ -385,23 +386,28 @@ outline 与全部章节单元会由宿主自动登记为依赖，通常不填 us
 不要调用 submit_document。${correction}${retry}`;
   }
 
-  if (isTaskTask(task)) {
+  const wiki = wikiDelivery(task);
+  if (isTaskTask(task) || wiki) {
+    const deliverFile = wiki?.file ?? "work/task.json";
     const notes = registry.active()
       .filter((record) => record.kind === "distill" || record.kind === "study")
       .map((record) => record.path);
     const mode = taskMode(task);
+    const rule = wiki
+      ? "严格按本轮维基技能要求的 JSON 结构写入（页面包 pages、框架包 themes，结构不符会被 submit_task 打回）。"
+      : mode === "fill"
+        ? "只填 name / owner / progress / next_step / risks / deadline 六栏，每栏 null 或 {value,evidence}；原文没有的栏目写 null。"
+        : "每条候选都要带原文连续摘录 evidence；原文没有的字段写 null，不编造人员、日期、数字、结论。";
     return `${commonBlock(decision)}
 
 ## 最后一步：交付整理结果
 ${header}
 
 读取已登记的材料摘记：${notes.join("、") || "input/materials 下的本轮材料"}，按用户要求合并成一份结果。
-${mode === "fill"
-  ? "只填 name / owner / progress / next_step / risks / deadline 六栏，每栏 null 或 {value,evidence}；原文没有的栏目写 null。"
-  : "每条候选都要带原文连续摘录 evidence；原文没有的字段写 null，不编造人员、日期、数字、结论。"}
-把结果写入 work/task.json，先登记 final：
-  record_progress({ phase: "review", unit: "final", path: "work/task.json", summary: "整理完成" })
-再调用 submit_task({ path: "work/task.json", summary: "一句话说明整理了什么" })。
+${rule}
+把结果写入 ${deliverFile}，先登记 final：
+  record_progress({ phase: "review", unit: "final", path: "${deliverFile}", summary: "整理完成" })
+再调用 submit_task({ path: "${deliverFile}", summary: "一句话说明整理了什么" })。
 不要调用 submit_document / finish_report，不要在聊天里贴 JSON 或声称已经修改任务。${correction}${retry}`;
   }
 

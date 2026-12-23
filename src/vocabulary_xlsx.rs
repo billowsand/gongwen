@@ -9,7 +9,7 @@
 use crate::models::{VocabularyCategory, VocabularyEntry};
 use crate::platform::doc::PersonContact;
 use crate::units;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use calamine::{Data, Reader, Xlsx};
 use rust_xlsxwriter::{DataValidation, Format, FormatAlign, FormatBorder, Workbook, Worksheet};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -131,19 +131,11 @@ pub(crate) fn parse_bytes(
     existing_unit_codes: &[String],
 ) -> Result<ImportReport, ImportError> {
     let report = (|| -> anyhow::Result<ImportReport> {
-        let mut archive =
-            zip::ZipArchive::new(std::io::Cursor::new(bytes)).context("工作簿 ZIP 无效")?;
-        let limit = MAX_WORKBOOK_BYTES;
-        let mut total = 0u64;
-        for index in 0..archive.len() {
-            let entry = archive.by_index_raw(index)?;
-            total = total.saturating_add(entry.size());
-            anyhow::ensure!(
-                total <= limit,
-                "工作簿解压后超过 {} MiB 上限",
-                limit / 1024 / 1024
-            );
-        }
+        crate::export::pipeline::inbound::ensure_zip_entry_budget(
+            std::io::Cursor::new(bytes),
+            1024,
+            MAX_WORKBOOK_BYTES,
+        )?;
         parse_reader(std::io::Cursor::new(bytes))
     })();
     validate_workbook(report, existing_unit_codes)

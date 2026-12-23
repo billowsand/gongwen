@@ -1,0 +1,33 @@
+{
+  "case": "fill 顶层多键、field 对象带 reason：两边都收下且栏值不丢",
+  "skill": "gongwen-task-fill",
+  "source": "办公室牵头编制台账，责任人李四。",
+  "today": "2026-11-10",
+  "expectOk": true,
+  "payload": {
+    "mode": "fill",
+    "summary": "填写名称与负责人",
+    "extra_note": "补充说明字段",
+    "notes": [
+      "已核对原文"
+    ],
+    "fields": {
+      "name": {
+        "value": "编制台账",
+        "evidence": "编制台账",
+        "reason": "取原文工作名称"
+      },
+      "owner": {
+        "value": "李四",
+        "evidence": "责任人李四",
+        "confidence": 1
+      },
+      "progress": null
+    },
+    "others": 0
+  },
+  "expectFillValues": {
+    "name": "编制台账",
+    "owner": "李四"
+  }
+}

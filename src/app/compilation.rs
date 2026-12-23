@@ -50,7 +50,7 @@ fn build_compilation(
     vocabulary: &[crate::models::VocabularyEntry],
     fonts: &crate::models::FontConfig,
     numbering: crate::models::NumberingConfig,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, crate::export::pipeline::policy::Sensitivity)> {
     if ids.len() < 2 {
         bail!("至少需要两篇稿件");
     }
@@ -58,10 +58,12 @@ fn build_compilation(
     let display = UnitDisplay::new(vocabulary);
     let (fonts, _warnings) = crate::system_fonts::resolve(fonts);
     let mut parts = Vec::with_capacity(ids.len());
+    let mut markings = Vec::with_capacity(ids.len());
     for id in ids {
         let record = store
             .get_for_editor(*id)?
             .with_context(|| format!("稿件 {id} 不存在"))?;
+        markings.push(record.snapshot.security_marking().0.to_owned());
         let outcome = crate::export::compile_pdf(
             &record.snapshot,
             &record.content_markdown,
@@ -73,5 +75,11 @@ fn build_compilation(
         .with_context(|| format!("《{}》编译失败", record.title))?;
         parts.push(outcome.pdf);
     }
-    Ok(crate::manuscript_io::send_package::merge_pdfs(&parts)?.bytes)
+    let sensitivity = crate::export::pipeline::policy::Sensitivity::from_markings(
+        markings.iter().map(String::as_str),
+    );
+    Ok((
+        crate::manuscript_io::send_package::merge_pdfs(&parts)?.bytes,
+        sensitivity,
+    ))
 }

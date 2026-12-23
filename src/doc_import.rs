@@ -307,7 +307,7 @@ fn convert_with_images(path: &Path) -> Result<embedded::Rendered> {
     let format = anydoc::Format::from_bytes(&bytes).or_else(|| anydoc::Format::from_path(path));
     if format == Some(anydoc::Format::Pdf) {
         return Ok(embedded::Rendered {
-            markdown: convert_pdf(path)?,
+            markdown: convert_pdf_bytes(path, &bytes)?,
             images: embedded::ImageReport::default(),
             stored_images: Vec::new(),
         });
@@ -349,6 +349,12 @@ fn extension_of(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// 在调用解析器之前按上限读入文件字节：超限直接拒绝，不交给 anydoc 内部裸读。
+fn read_document_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    crate::file_limits::read_bytes(path, max_bytes, "导入的文件")
+        .with_context(|| format!("读取 {} 失败", file_label(path)))
+}
+
 /// 非 PDF 格式的转换：纯文本直读，其余走 `anydoc`。
 fn convert(path: &Path) -> Result<String> {
     let extension = extension_of(path);
@@ -356,7 +362,9 @@ fn convert(path: &Path) -> Result<String> {
         crate::text_file::read_to_string(path)
             .with_context(|| format!("读取 {} 失败", file_label(path)))?
     } else if CONVERTED.contains(&extension.as_str()) {
-        anydoc::to_markdown(path)
+        let bytes = read_document_bytes(path, crate::file_limits::MAX_DOCUMENT_BYTES)?;
+        let format = anydoc::Format::from_bytes(&bytes).or_else(|| anydoc::Format::from_path(path));
+        anydoc::to_markdown_bytes(&bytes, format)
             .map_err(describe_convert_error)
             .with_context(|| format!("解析 {} 失败", file_label(path)))?
     } else {
@@ -371,7 +379,13 @@ fn convert(path: &Path) -> Result<String> {
 /// 电子版 PDF 的转换。扫描页（哪怕只有一页）整份拒收：缺了那几页的内容
 /// 进了知识库，检索时会被当成"原文里没有"，比不收更误导。
 fn convert_pdf(path: &Path) -> Result<String> {
-    let markdown = anydoc::to_markdown(path)
+    let bytes = read_document_bytes(path, crate::file_limits::MAX_DOCUMENT_BYTES)?;
+    convert_pdf_bytes(path, &bytes)
+}
+
+fn convert_pdf_bytes(path: &Path, bytes: &[u8]) -> Result<String> {
+    let format = anydoc::Format::from_bytes(bytes).or_else(|| anydoc::Format::from_path(path));
+    let markdown = anydoc::to_markdown_bytes(bytes, format)
         .map_err(|error| match error {
             anydoc::ConvertError::NeedsOcr { pages, page_count } => {
                 anyhow!(needs_ocr_message(&pages, page_count))
@@ -1010,6 +1024,19 @@ mod tests {
                 markdown,
             )
             .unwrap();
+        }
+    }
+
+    #[test]
+    fn read_document_bytes_rejects_oversize_before_parser() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        for name in ["超限.pdf", "超限.docx"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"12345").expect("写入小文件");
+            // 上限 5 字节放行，4 字节在解析器介入前拒绝。
+            assert_eq!(read_document_bytes(&path, 5).unwrap(), b"12345");
+            let err = read_document_bytes(&path, 4).unwrap_err();
+            assert!(format!("{err:#}").contains("上限"), "{name}: {err:#}");
         }
     }
 

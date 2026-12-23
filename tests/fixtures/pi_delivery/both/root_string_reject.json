@@ -1,0 +1,8 @@
+{
+  "case": "根节点不是 JSON 对象：两边都拒",
+  "skill": "gongwen-task-fill",
+  "source": "办公室牵头编制台账。",
+  "today": "2026-11-10",
+  "expectOk": false,
+  "payload": "只是字符串"
+}

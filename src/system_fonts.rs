@@ -60,7 +60,8 @@ pub fn read_font(path: &Path) -> Option<SystemFont> {
     if !has_supported_extension(path) {
         return None;
     }
-    let data = std::fs::read(path).ok()?;
+    let data = crate::file_limits::read_bytes(path, crate::file_limits::MAX_FONT_BYTES, "字体文件")
+        .ok()?;
     parse_font(&data, path).map(|(font, _)| font)
 }
 
@@ -337,5 +338,16 @@ mod tests {
         let font = read_font(&bundled).expect("内置字体应能解析出家族名");
         assert!(!font.family.is_empty());
         assert_eq!(font.path, bundled);
+    }
+
+    #[test]
+    fn read_font_rejects_files_over_font_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("超大字体.ttf");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(crate::file_limits::MAX_FONT_BYTES + 1)
+            .unwrap();
+        drop(file);
+        assert!(read_font(&path).is_none());
     }
 }

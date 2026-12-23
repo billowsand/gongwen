@@ -318,9 +318,10 @@ export function createSubmitTaskTool({ guard, limits, state, onSubmitted, emit, 
           "phase_premature_submit",
         );
       }
+      const expectedFile = wikiDelivery(phase?.task)?.file ?? "work/task.json";
       if (phase?.phased && !phase.registry?.has("final")) {
         throw new AgentError(
-          "整理结果还没有登记：请先把结果写入 work/task.json，调用 record_progress 登记 final，再提交。",
+          `整理结果还没有登记：请先把结果写入 ${expectedFile}，调用 record_progress 登记 final（unit: "final"），再提交。`,
           "phase_incomplete",
         );
       }
@@ -345,7 +346,7 @@ export function createSubmitTaskTool({ guard, limits, state, onSubmitted, emit, 
         const final = phase.registry.get("final");
         if (!final || final.path !== relative || final.sha256 !== sha256(text)) {
           throw new AgentError(
-            "提交文件与已登记整理结果不一致：请对最终的 work/task.json 重新调用 record_progress 登记 final，再提交。",
+            `提交文件与已登记整理结果不一致：请对最终的 ${final?.path ?? expectedFile} 重新调用 record_progress 登记 final（unit: "final"），再提交。`,
             "phase_incomplete",
           );
         }
@@ -547,9 +548,9 @@ function createRecordTool({ guard, limits, phase, registry, emit, onFatal }) {
       if (!phase?.phased) {
         throw new AgentError("本轮是常规策略，不需要分阶段登记；请直接写完整成品并提交。", "progress_unused");
       }
-      // 任务计划的交付阶段没有 review 单元；恢复时 phase.spec 可能只剩交付阶段本身，
+      // JSON 任务计划的交付阶段没有 review 单元；恢复时 phase.spec 可能只剩交付阶段本身，
       // 也要照常接受 final 登记，否则交付阶段无法补登记。
-      const accepted = isTaskTask(phase.task) && phase.id === "deliver"
+      const accepted = isJsonTask(phase.task) && phase.id === "deliver"
         ? { phase: "review", units: [TASK_FINAL_UNIT], allUnits: [TASK_FINAL_UNIT] }
         : phase.spec ?? (phase.id === "deliver" && !phase.report
           ? phase.plan.phases.find((item) => item.id === "review")
@@ -590,7 +591,12 @@ function createRecordTool({ guard, limits, phase, registry, emit, onFatal }) {
         );
       } catch (error) {
         const failure = toAgentError(error);
-        let hint = `本步文件路径应是 work/ 下的文件（建议：${spec.kind === "outline" ? "work/outline.md" : spec.kind === "section" ? `work/sections/${String(spec.index).padStart(2, "0")}.md` : spec.kind === "final" ? (isTaskTask(phase.task) ? "work/task.json" : "work/final.md") : "work/notes/本步编号.md"}）。当前可用阶段编号：${(accepted?.units ?? []).map((item) => item.id).join("、") || "（无）"}。`;
+        const finalFile = wikiDelivery(phase.task)?.file ?? "work/task.json";
+        const suggestedPath = spec.kind === "outline" ? "work/outline.md"
+          : spec.kind === "section" ? `work/sections/${String(spec.index).padStart(2, "0")}.md`
+          : spec.kind === "final" ? (isJsonTask(phase.task) ? finalFile : "work/final.md")
+          : "work/notes/本步编号.md";
+        let hint = `本步文件路径应是 work/ 下的文件（建议：${suggestedPath}）。当前可用阶段编号：${(accepted?.units ?? []).map((item) => item.id).join("、") || "（无）"}。`;
         if (Number.isInteger(spec.sourceLine) && spec.file) {
           hint = `本单元已有原文行号。请直接将 sources 改为 [{path:${JSON.stringify(spec.file)},fromLine:${spec.sourceLine},toLine:${spec.sourceLine}}]，并删除 quote；不要自行重打原句。宿主会从该原文件行提取原文，仍会检查材料范围、来源角色和哈希。`;
         } else if (spec.kind === "distill" && spec.file) {
@@ -1330,6 +1336,9 @@ export async function runAgentJob({ config, models, model, emit, onCancel, onBri
         // 只有材料能拆块时才值得转：没有材料的空转不是窗口不足，也不该靠阶段
         // 把同一件事再问一遍（否则「无成果」会被阶段循环掩盖）。
         estimate.materialTokens > 0 &&
+        // 维基交付不走分阶段（见 budget.mjs 的 insufficient 分支与 task.mjs 的文件约定），
+        // 常规交付失败必须直接报回原错误，不能转进不注册 submit_task 目标结构的阶段计划。
+        !wikiDelivery(config.task) &&
         !state.snapshot &&
         !state.report;
       if (!convertible) throw agentError;

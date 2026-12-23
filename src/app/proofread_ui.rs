@@ -320,6 +320,8 @@ impl GongwenApp {
                     return;
                 };
                 let sender = app.sender.clone();
+                let slot = crate::storage::current_slot();
+                let unlock = crate::vault::key_handle();
                 app.status = "正在读取校对词表…".into();
                 std::thread::spawn(move || {
                     let bytes = match crate::file_limits::read_bytes(
@@ -351,7 +353,11 @@ impl GongwenApp {
                             },
                         );
                         let on_done = std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(
-                            |app: &mut GongwenApp, xlsx_bytes: Vec<u8>| {
+                            move |app: &mut GongwenApp, xlsx_bytes: Vec<u8>| {
+                                if !proofread_import_same_workspace(slot, &unlock) {
+                                    app.status = "工作区已变化，已取消校对词表导入。".into();
+                                    return;
+                                }
                                 let result = crate::proofread_xlsx::parse_bytes(&xlsx_bytes);
                                 app.apply_proofread_xlsx_result(result);
                             },
@@ -369,6 +375,10 @@ impl GongwenApp {
                     } else {
                         let result = crate::proofread_xlsx::parse_bytes(&bytes);
                         deliver_main(&sender, &ctx, move |app| {
+                            if !proofread_import_same_workspace(slot, &unlock) {
+                                app.status = "工作区已变化，已取消校对词表导入。".into();
+                                return;
+                            }
                             app.apply_proofread_xlsx_result(result);
                         });
                     }
@@ -383,8 +393,17 @@ impl GongwenApp {
     ) {
         match result {
             Ok((rules, warnings)) => {
-                let report = crate::proofread_xlsx::merge(&mut self.config.proofread, rules);
-                self.persist();
+                // 先克隆配置在暂存副本上合并并落盘，写盘成功后再替换内存配置，
+                // 避免保存失败时内存词表已变、界面却报「已导入」。
+                let mut staged = self.config.clone();
+                let report = crate::proofread_xlsx::merge(&mut staged.proofread, rules);
+                if let Err(error) = crate::storage::save(&staged) {
+                    self.status =
+                        format!("导入校对词表失败：配置保存未成功，词表保持原样（{error:#}）");
+                    return;
+                }
+                self.config = staged;
+                self.note_config_persisted();
                 // 坏行数量要说出来。只报"导入成功"，用户不会知道有几条被丢了。
                 self.status = if warnings.is_empty() {
                     format!("校对词表已导入：{}。", report.summary())
@@ -1044,6 +1063,18 @@ fn level_color(level: Level) -> egui::Color32 {
     }
 }
 
+fn proofread_import_same_workspace(
+    slot: crate::storage::DataSlot,
+    unlock: &Option<crate::vault::KeyHandle>,
+) -> bool {
+    let same_unlock = match (unlock, crate::vault::key_handle()) {
+        (Some(expected), Some(current)) => expected.same_unlock(&current),
+        (None, None) => true,
+        _ => false,
+    };
+    same_unlock && slot == crate::storage::current_slot() && !crate::storage::writes_blocked()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1066,5 +1097,60 @@ mod tests {
         assert_eq!(visible[0].id, "USR-002");
         assert_eq!(visible[1].id, "USR-001");
         assert!(visible[2].is_builtin());
+    }
+
+    struct TestDirGuard;
+    impl Drop for TestDirGuard {
+        fn drop(&mut self) {
+            crate::storage::set_test_config_dir(None);
+        }
+    }
+
+    fn rule_with_wrong(wrong: &str) -> ProofreadRule {
+        ProofreadRule {
+            id: format!("USR-IMP-{wrong}"),
+            wrong: wrong.into(),
+            suggestion: "正确写法".into(),
+            level: "必须改".into(),
+            condition: "总是".into(),
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn proofread_import_only_replaces_config_after_disk_save_succeeds() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        crate::storage::set_test_config_dir(Some(dir.path().to_path_buf()));
+        let _guard = TestDirGuard;
+
+        let mut app = crate::app::management_samples::fixture();
+        let before = app.config.proofread.clone();
+        // 把配置目录指向一个普通文件，storage::save 必然失败。
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"not a dir").unwrap();
+        crate::storage::set_test_config_dir(Some(blocker));
+
+        app.apply_proofread_xlsx_result(Ok((vec![rule_with_wrong("导入甲")], Vec::new())));
+        assert_eq!(
+            serde_json::to_value(&app.config.proofread).unwrap(),
+            serde_json::to_value(&before).unwrap(),
+            "落盘失败时内存词表不得改变"
+        );
+        assert!(app.status.contains("保存未成功"), "{}", app.status);
+        assert!(!app.status.contains("校对词表已导入"), "{}", app.status);
+
+        // 恢复正常目录后落盘成功，内存配置才更新并给出成功提示。
+        crate::storage::set_test_config_dir(Some(dir.path().to_path_buf()));
+        app.apply_proofread_xlsx_result(Ok((vec![rule_with_wrong("导入甲")], Vec::new())));
+        assert!(
+            app.config
+                .proofread
+                .custom
+                .iter()
+                .any(|r| r.wrong == "导入甲"),
+            "落盘成功后内存词表应包含新规则"
+        );
+        assert!(app.status.contains("校对词表已导入"), "{}", app.status);
     }
 }

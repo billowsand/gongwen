@@ -451,16 +451,18 @@ def classify_text(kind: str, clean: str, raw: str, case: dict) -> list[tuple[str
             found.append(("header-footer-elements", f"文末手写日期：{line}"))
             break
 
-    # 相对日期
+    # 相对日期：电话记录照录原话、研究报告引用语境不改，与 validator 一致豁免
     for number, line in nonblank:
         cleaned = _strip_quoted(line)
-        if kind not in {"research-report"} and RELATIVE_DATE_RE.search(cleaned):
+        if kind not in {"research-report", "phone-record"} and RELATIVE_DATE_RE.search(cleaned):
             found.append(("relative-date", f"第{number}行：{line[:50]}"))
             break
 
-    # 呈批件列表
+    body_nonblank = _body_nonblank(nonblank)
+
+    # 呈批件正文列表（附件区段允许列表）
     if kind in {"white-paper", "red-head-approval"}:
-        for number, line in nonblank:
+        for number, line in body_nonblank:
             if LIST_ITEM_RE.match(line):
                 found.append(("list-in-approval", f"第{number}行：{line[:50]}"))
                 break
@@ -468,15 +470,15 @@ def classify_text(kind: str, clean: str, raw: str, case: dict) -> list[tuple[str
     # 手写编号：本该用 # 的地方写成了段落编号（会议议程的“一、”是唯一例外）
     if kind != "meeting-agenda":
         in_attachment = False
-        in_table = False
         for number, line in nonblank:
-            if line.startswith("<!--") and re.search(r"附件|附录|attachment|appendix", line):
-                in_attachment = True
-            if line.startswith("|"):
-                in_table = True
+            if line.startswith("<!--"):
+                if ATTACHMENT_MARKER_RE.search(line):
+                    in_attachment = True
+                elif BODY_MARKER_RE.search(line):
+                    in_attachment = False
                 continue
-            in_table = False
-            if in_attachment or in_table or _is_heading(line) or line.startswith("<!--"):
+            # 表格行整行跳过，不用进入后再读的 in_table 标志。
+            if in_attachment or _is_table_row(line) or _is_heading(line):
                 continue
             # “一是……”“二是……”是正文枚举，不算手写标题编号
             if re.match(r"^[一二三四五六七八九十]+是", line):
@@ -485,9 +487,8 @@ def classify_text(kind: str, clean: str, raw: str, case: dict) -> list[tuple[str
                 found.append(("manual-numbering", f"第{number}行：{line[:50]}"))
                 break
 
-    # 附件：要求写附件却整段缺失 / 白头件带了附件区段 / 写了“附件1”式假标题
-    if kind == "white-paper" and ATTACHMENT_MARKER_RE.search(clean):
-        found.append(("attachment-marker", "白头件出现附件区段标记"))
+    # 附件：要求写附件却整段缺失 / 写了“附件1”式假标题。
+    # 2026-12-22 起八种公文均允许附件区段，白头件不再因附件标记判失败。
     if case.get("expect_attachments") and not ATTACHMENT_MARKER_RE.search(clean):
         found.append(("attachment-marker", "素材要求带附件，正文没有 <!-- [附件] --> 区段"))
     for number, line in nonblank:
@@ -544,13 +545,13 @@ def classify_text(kind: str, clean: str, raw: str, case: dict) -> list[tuple[str
         if missing:
             found.append(("research-marker-anchor", "缺少区段标记：" + "、".join(missing)))
 
-    # 会议纪要：名单与版记由程序排，正文不用列表
+    # 会议纪要：名单与版记由程序排，正文不用列表（附件区段不受此限）
     if kind == "meeting-minutes":
-        for number, line in nonblank:
+        for number, line in body_nonblank:
             if re.match(r"^(?:出席|列席|请假|分送)[：:]", line) or line.endswith("印发"):
                 found.append(("header-footer-elements", f"第{number}行：{line[:50]}"))
                 break
-        for number, line in nonblank:
+        for number, line in body_nonblank:
             if LIST_ITEM_RE.match(line):
                 found.append(("list-in-approval", f"第{number}行：{line[:50]}"))
                 break
@@ -566,6 +567,22 @@ def classify_text(kind: str, clean: str, raw: str, case: dict) -> list[tuple[str
                 break
 
     return found
+
+
+def _body_nonblank(nonblank: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """只取正文区段的非空行：附件/附录标记后暂停，正文标记后恢复。"""
+    body: list[tuple[int, str]] = []
+    in_body = True
+    for number, line in nonblank:
+        if line.startswith("<!--"):
+            if ATTACHMENT_MARKER_RE.search(line):
+                in_body = False
+            elif BODY_MARKER_RE.search(line):
+                in_body = True
+            continue
+        if in_body:
+            body.append((number, line))
+    return body
 
 
 def _table_cells(line: str) -> int:

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import {
   createModels,
   fauxAssistantMessage,
@@ -15,10 +16,10 @@ import { createSubmitTaskTool, runAgentJob } from "../src/agent.mjs";
 import { PROTOCOL_VERSION, validateInit } from "../src/protocol.mjs";
 import { readReceipt, receiptEvents, writeDocumentReceipt, writeTaskReceipt } from "../src/delivery.mjs";
 import { createDomainTools } from "../src/bridge.mjs";
-import { buildPlan } from "../src/phases.mjs";
+import { buildPlan, phasePrompt } from "../src/phases.mjs";
 import { decideStrategy } from "../src/budget.mjs";
 import { systemPrompt, userPrompt } from "../src/prompt.mjs";
-import { TASK_MAX_BYTES, isTaskTask, taskMode, validateTaskPayload } from "../src/task.mjs";
+import { TASK_MAX_BYTES, isTaskTask, taskMode, validateTaskPayload, wikiDelivery } from "../src/task.mjs";
 import { WorkspaceGuard } from "../src/paths.mjs";
 import { plaintextFiles } from "../src/encrypted-files.mjs";
 
@@ -494,5 +495,127 @@ test("任务助手经宿主桥调用维基只读工具后交付", { timeout: 20_
     assert.equal(result.snapshot.receipt.kind, "task");
   } finally {
     fs.rmSync(space.base, { recursive: true, force: true });
+  }
+});
+
+test("gongwen-wiki-update 常规交付 not_submitted 不自动转分阶段", { timeout: 30_000 }, async () => {
+  const space = fixture();
+  try {
+    const config = makeConfig(space, {
+      skill: "gongwen-wiki-update",
+      contextWindow: 262_144,
+      preference: "auto",
+    });
+    const decision = decideStrategy(config);
+    // 前提：偏好 auto、材料 token > 0、策略为常规（wikiDelivery 在大材料下本就判 insufficient）。
+    assert.equal(config.strategy.preference, "auto");
+    assert.ok(decision.estimate.materialTokens > 0, "材料 token 必须大于 0");
+    assert.equal(decision.mode, "regular");
+    const { faux, models, model } = backend();
+    // 给足回复：一旦误转分阶段，distill 阶段会继续消耗回复并发出「转为分阶段」事件。
+    faux.setResponses(Array.from({ length: 30 }, () => fauxAssistantMessage([fauxText("我只在聊天里说明，不调用工具。")])));
+    const events = [];
+    await assert.rejects(
+      () => runAgentJob({ config, models, model, emit: (event) => events.push(event) }),
+      (error) => error.code === "not_submitted",
+    );
+    assert.equal(
+      events.some((event) => event.type === "progress" && event.message.includes("转为分阶段")),
+      false,
+      "维基更新常规失败不得转入分阶段",
+    );
+    assert.equal(fs.existsSync(path.join(space.run, "receipt.json")), false);
+  } finally {
+    fs.rmSync(space.base, { recursive: true, force: true });
+  }
+});
+
+test("任务与维基 JSON 作业 deliver 提示只让模型用 submit_task 与实际文件路径", () => {
+  const space = fixture();
+  try {
+    const guard = new WorkspaceGuard(space.root, plaintextFiles);
+    const registry = { active: () => [], answers: [], evidence: [] };
+    for (const skill of [
+      "gongwen-task-extract",
+      "gongwen-task-fill",
+      "gongwen-wiki-frame",
+      "gongwen-wiki-write",
+      "gongwen-wiki-update",
+    ]) {
+      const config = makeConfig(space, { skill, preference: "phased", contextWindow: 65_536 });
+      const decision = {
+        ...decideStrategy(config),
+        mode: "phased",
+        materialsBudget: 20_000,
+      };
+      const plan = buildPlan({ config, decision, guard });
+      const deliver = plan.phases.at(-1);
+      assert.equal(deliver.id, "deliver", `${skill} 最后一步应是 deliver`);
+      const prompt = phasePrompt({ config, decision, phase: deliver, registry, plan });
+      const file = wikiDelivery({ skill })?.file ?? "work/task.json";
+      assert.match(prompt, /submit_task\(\{ path: "/);
+      assert.ok(prompt.includes(`record_progress({ phase: "review", unit: "final", path: "${file}"`), `${skill} 登记路径应为 ${file}`);
+      assert.ok(prompt.includes(`submit_task({ path: "${file}"`), `${skill} 提交路径应为 ${file}`);
+      assert.ok(!prompt.includes("work/final.md"), `${skill} 不应出现 work/final.md`);
+      assert.ok(!prompt.includes("finish_report({"), `${skill} 不应指示调用 finish_report`);
+      assert.ok(!prompt.includes("submit_document({"), `${skill} 不应指示调用 submit_document`);
+    }
+  } finally {
+    fs.rmSync(space.base, { recursive: true, force: true });
+  }
+});
+
+test("submit_task 分阶段未登记 final 的报错路径与技能约定一致", async () => {
+  const space = fixture();
+  try {
+    const guard = new WorkspaceGuard(space.root, plaintextFiles);
+    for (const [skill, file] of [
+      ["gongwen-task-extract", "work/task.json"],
+      ["gongwen-wiki-update", "work/pages.json"],
+    ]) {
+      const tool = createSubmitTaskTool({
+        guard,
+        limits: { maxFileBytes: 8 * 1024 * 1024 },
+        state: {},
+        emit: () => {},
+        deliveryDir: space.run,
+        runId: "task-run",
+        requestId: "task-input",
+        phase: {
+          id: "deliver",
+          task: { skill },
+          phased: true,
+          registry: { has: () => false },
+        },
+        files: plaintextFiles,
+      });
+      await assert.rejects(
+        () => tool.execute({ path: file, summary: "未登记" }),
+        (error) => error.code === "phase_incomplete" && error.message.includes(file) && !error.message.includes("work/final.md"),
+      );
+    }
+  } finally {
+    fs.rmSync(space.base, { recursive: true, force: true });
+  }
+});
+
+test("任务交付共享 golden 夹具（both/）与 Rust 同判", () => {
+  const dir = fileURLToPath(new URL("../../tests/fixtures/pi_delivery/both", import.meta.url));
+  const files = fs.readdirSync(dir).filter((name) => name.endsWith(".json")).sort();
+  assert.ok(files.length >= 8, "至少应有 8 个共享夹具");
+  for (const name of files) {
+    const fixture = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"));
+    const text = JSON.stringify(fixture.payload);
+    if (fixture.expectOk) {
+      const parsed = validateTaskPayload(text, fixture.skill);
+      for (const [field, expected] of Object.entries(fixture.expectFillValues ?? {})) {
+        assert.equal(parsed.fields[field]?.value, expected, `${name} 的 ${field} 值应保留`);
+      }
+      if (fixture.expectExtractCount !== undefined) {
+        assert.equal(parsed.items.length, fixture.expectExtractCount, `${name} 候选条数应一致`);
+      }
+    } else {
+      assert.throws(() => validateTaskPayload(text, fixture.skill), undefined, `${name} 应被拒绝`);
+    }
   }
 });

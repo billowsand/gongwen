@@ -1302,8 +1302,13 @@ pub(crate) fn paint_red_approval_overlay(
     }
 
     let number_changed = elements.number().iter().any(|part| part.changed());
+    let gap = if crate::export::element_display::number_space_before_hao(input.kind) {
+        " "
+    } else {
+        ""
+    };
     let number = if number_changed {
-        elements.number_marked_line(" ")
+        elements.number_marked_line(gap)
     } else {
         document_number(input)
     };

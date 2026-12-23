@@ -327,12 +327,14 @@ pub fn generate_retrying(
     }
 }
 
-/// 本进程内是否已确认「这个服务端不认关思考的开关」。
+/// 本进程内确认过「不认关思考开关」的「端点 + 模型」集合。
 ///
 /// 各家 OpenAI 兼容服务对未知字段的态度不一样：多数忽略，少数直接 400。
-/// 被拒过一次就不再带，否则每句话都要白花一个来回。
-static THINKING_SWITCH_REJECTED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// 同一个端点 + 模型被拒过一次就不再带，否则每句话都要白花一个来回；
+/// 但只按 `(base_url, model)` 记，不能因一个模型拒收就连累其它模型（如文字复核）。
+static THINKING_SWITCH_REJECTED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// 一次补全的可选开关。
 #[derive(Debug, Clone, Default)]
@@ -379,6 +381,20 @@ fn reject_field(config: &LmStudioConfig, field: &'static str) {
     }
 }
 
+/// 这个端点 + 模型拒收过关思考开关没有。
+pub(crate) fn thinking_switch_rejected(config: &LmStudioConfig) -> bool {
+    THINKING_SWITCH_REJECTED
+        .lock()
+        .map(|set| set.contains(&format_key(config)))
+        .unwrap_or(false)
+}
+
+fn reject_thinking_switch(config: &LmStudioConfig) {
+    if let Ok(mut set) = THINKING_SWITCH_REJECTED.lock() {
+        set.insert(format_key(config));
+    }
+}
+
 /// `response_format` 的请求体写法（OpenAI 兼容的 json_schema）。
 fn response_format(name: &str, schema: &serde_json::Value) -> serde_json::Value {
     json!({"type": "json_schema", "json_schema": {"name": name, "schema": schema}})
@@ -418,14 +434,13 @@ pub fn generate_with_options(
     max_tokens: u32,
     options: ChatOptions,
 ) -> Result<String> {
-    use std::sync::atomic::Ordering::Relaxed;
-    let with_switch = options.disable_thinking && !THINKING_SWITCH_REJECTED.load(Relaxed);
+    let with_switch = options.disable_thinking && !thinking_switch_rejected(config);
     let input = context::estimate_tokens(system) + context::estimate_tokens(user);
     within_window(config, input, max_tokens, |limit| {
         match complete_once(config, system, user, temperature, limit, with_switch) {
             Err(ChatError::Rejected(error)) if with_switch => {
                 // 只可能是那几个多出来的字段惹的祸：不带它们再发一次。
-                THINKING_SWITCH_REJECTED.store(true, Relaxed);
+                reject_thinking_switch(config);
                 complete_once(config, system, user, temperature, limit, false)
                     .map_err(|second| second.switch_retried(&error))
             }
@@ -710,6 +725,39 @@ mod session_tests {
         .build()
         .unwrap();
         assert!(!request.headers().contains_key("x-opencode-session"));
+    }
+
+    #[test]
+    fn thinking_switch_rejection_is_scoped_to_endpoint_and_model() {
+        let suffix = uuid::Uuid::new_v4();
+        let mut model_a = LmStudioConfig {
+            base_url: format!("http://127.0.0.1:8001/v1/{suffix}"),
+            model: format!("thinking-switch-test-a-{suffix}"),
+            ..Default::default()
+        };
+        let mut model_b = LmStudioConfig {
+            base_url: format!("http://127.0.0.1:8002/v1/{suffix}"),
+            model: format!("thinking-switch-test-b-{suffix}"),
+            ..model_a.clone()
+        };
+
+        assert!(!thinking_switch_rejected(&model_a));
+        assert!(!thinking_switch_rejected(&model_b));
+        reject_thinking_switch(&model_a);
+        assert!(thinking_switch_rejected(&model_a), "模型 A 自身应记录被拒");
+        assert!(
+            !thinking_switch_rejected(&model_b),
+            "模型 B 不应受模型 A 影响"
+        );
+
+        // 同名模型换另一个端点也不受影响。
+        model_b.model = model_a.model.clone();
+        assert!(!thinking_switch_rejected(&model_b));
+        model_a.base_url = format!("http://127.0.0.1:9002/v1/{suffix}");
+        assert!(
+            !thinking_switch_rejected(&model_a),
+            "换端点后应重新尝试关思考开关"
+        );
     }
 
     #[test]

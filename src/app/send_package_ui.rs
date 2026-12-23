@@ -1696,6 +1696,7 @@ impl GongwenApp {
                                 numbered_copies_pdf: false,
                             },
                             "send-package",
+                            sensitivity,
                         );
                     }
                 }

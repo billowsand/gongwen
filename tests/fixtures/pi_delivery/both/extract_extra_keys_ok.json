@@ -1,0 +1,28 @@
+{
+  "case": "extract 顶层带 summary/notes、items 元素带额外说明键：两边都收下",
+  "skill": "gongwen-task-extract",
+  "source": "办公室牵头编制台账，责任人李四。",
+  "today": "2026-11-10",
+  "expectOk": true,
+  "payload": {
+    "mode": "extract",
+    "summary": "整理了编制台账一项",
+    "notes": [
+      "按原文整理"
+    ],
+    "items": [
+      {
+        "kind": "new_task",
+        "task_id": null,
+        "name": "编制台账",
+        "next_step": null,
+        "deadline": null,
+        "owner": "李四",
+        "evidence": "办公室牵头编制台账",
+        "reason": "原文明确提出编制任务",
+        "confidence": 0.95
+      }
+    ]
+  },
+  "expectExtractCount": 1
+}

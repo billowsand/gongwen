@@ -254,6 +254,9 @@ pub(crate) struct PdfSession {
     pub(crate) key: PdfKey,
     path: PathBuf,
     memory: Option<Arc<Vec<u8>>>,
+    /// 内存预览 PDF 另存导出时的敏感性。由创建方按所属稿件/草稿显式写入，
+    /// 不再从虚拟路径或当前详情面板反推；磁盘文件另存不读此项。
+    export_sensitivity: crate::export::pipeline::policy::Sensitivity,
     title: String,
     /// 结果通道，交给渲染线程用。
     results: Sender<WorkerResult>,
@@ -321,6 +324,7 @@ impl PdfSession {
             key,
             path,
             memory: None,
+            export_sensitivity: crate::export::pipeline::policy::Sensitivity::Classified,
             title: title
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or(fallback),

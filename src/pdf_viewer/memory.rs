@@ -22,6 +22,17 @@ impl PdfSession {
         self.memory.is_some()
     }
 
+    pub(crate) fn export_sensitivity(&self) -> crate::export::pipeline::policy::Sensitivity {
+        self.export_sensitivity
+    }
+
+    pub(crate) fn set_export_sensitivity(
+        &mut self,
+        sensitivity: crate::export::pipeline::policy::Sensitivity,
+    ) {
+        self.export_sensitivity = sensitivity;
+    }
+
     pub(super) fn print_action(&self) -> PdfAction {
         PdfAction::Print(self.print_request())
     }
@@ -31,7 +42,38 @@ impl PdfSession {
 mod tests {
     use super::super::tests::{drain, minimal_pdf};
     use super::*;
+    use crate::export::pipeline::policy::Sensitivity;
     use std::sync::mpsc;
+
+    #[test]
+    fn memory_session_keeps_explicit_sensitivity_without_path_inference() {
+        let (tx, _rx) = mpsc::channel();
+        // 虚拟路径故意伪装成附件名，导出敏感性仍只认来源显式写入的值。
+        let mut session = PdfSession::from_memory(
+            9,
+            "attachment--3".into(),
+            "花脸稿".into(),
+            b"%PDF-1.4\n".to_vec(),
+            tx,
+        );
+        assert_eq!(session.export_sensitivity(), Sensitivity::Classified);
+        session.set_export_sensitivity(Sensitivity::Unclassified { internal: false });
+        assert_eq!(
+            session.export_sensitivity(),
+            Sensitivity::Unclassified { internal: false }
+        );
+        assert_eq!(
+            PdfSession::from_memory(
+                10,
+                "send-package-10".into(),
+                "送批".into(),
+                vec![],
+                mpsc::channel().0,
+            )
+            .export_sensitivity(),
+            Sensitivity::Classified
+        );
+    }
 
     #[test]
     fn memory_attachment_renders_without_a_file_and_releases_only_by_explicit_action() {

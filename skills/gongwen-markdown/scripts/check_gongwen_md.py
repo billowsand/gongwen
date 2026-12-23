@@ -52,8 +52,9 @@ ALIASES = {
 }
 
 # 与程序 export::headings::clean_heading_number 同一组手写编号前缀：逐条照抄
-# src/export/headings.rs:16-27 的 PATTERNS（程序按这个顺序反复剥，这里取并集判断
-# 「会不会被剥」）。注意 `\s*` 不能写成 `\s`：`第三部分部署` 中间没有空格，程序照样剥。
+# src/export/headings.rs 的 PATTERNS。多级点号编号（第 8 条）在程序里还要排除小数带
+# 单位/百分号的情况，这里也单独判（见 has_manual_number）。注意 `\s*` 不能写成 `\s`：
+# `第三部分部署` 中间没有空格，程序照样剥。
 MANUAL_NUMBER_PATTERNS = (
     r"^附录\s*[A-Za-z0-9]+(?:[.\-][A-Za-z0-9]+)*\s*[、.．:：]?\s*",
     r"^(?i:appendix)\s*[A-Za-z0-9]+(?:[.\-][A-Za-z0-9]+)*\s*[、.．:：]?\s*",
@@ -66,7 +67,11 @@ MANUAL_NUMBER_PATTERNS = (
     r"^\d+[.．、]\s+",
     r"^\d{1,3}\s+",
 )
-MANUAL_NUMBER = re.compile("(?:" + "|".join(pattern[1:] for pattern in MANUAL_NUMBER_PATTERNS) + ")")
+DOTTED_MANUAL_NUMBER = re.compile(MANUAL_NUMBER_PATTERNS[7])
+MANUAL_NUMBER = re.compile(
+    "(?:" + "|".join(pattern[1:] for i, pattern in enumerate(MANUAL_NUMBER_PATTERNS) if i != 7) + ")"
+)
+DECIMAL_TAILS = ("个百分点", "百分点", "千分点", "个基点", "亿元", "万元", "元", "倍")
 COMMENT = re.compile(r"^<!--\s*(.+?)\s*-->$")
 BRACKETED = re.compile(r"^[\[【]\s*([^\]】]+?)\s*[\]】]$")
 OFFICIAL_MARKERS = {
@@ -108,6 +113,18 @@ class Report:
         warns = len(self.items) - errors
         print(f"\n共 {errors} 个错误、{warns} 个提醒。", file=sys.stderr)
         return 1 if errors else 0
+
+
+def has_manual_number(text: str) -> bool:
+    if MANUAL_NUMBER.match(text):
+        return True
+    match = DOTTED_MANUAL_NUMBER.match(text)
+    if not match:
+        return False
+    rest = text[match.end() :].lstrip()
+    if rest and (rest[0] in "0123456789%％‰"):
+        return False
+    return not rest.startswith(DECIMAL_TAILS)
 
 
 def marker_name(line: str) -> str | None:
@@ -205,6 +222,10 @@ def check(text: str, kind: str) -> Report:
                 expecting_title = True
                 attachment_count += 1
                 last_level = 1
+            if name in {"正文", "body"}:
+                in_attachment = False
+                expecting_title = True
+                last_level = 1
             if name in {"部分", "part"}:
                 in_part = True
             if name in {
@@ -236,7 +257,7 @@ def check(text: str, kind: str) -> Report:
             else:
                 if level > 5:
                     report.error(number, f"{level} 级标题不编号，最多用到 #####")
-                if MANUAL_NUMBER.match(content):
+                if has_manual_number(content):
                     report.error(number, f"标题手写了编号「{content[:8]}…」，程序会剥掉重编，请删去")
                 if level > last_level + 1 and last_level >= 1 and level > 2:
                     report.warn(number, f"标题跳级：上一个标题是 {last_level} 级 `#`，这里直接用了 {level} 级")
@@ -277,7 +298,7 @@ def check(text: str, kind: str) -> Report:
         date_line = re.sub(r"[“‘「『][^”’」』]*[”’」』]", "", line)
         if kind not in {"research-report", "phone-record"} and not in_attachment and not line.startswith(">") and RELATIVE_DATE.search(date_line):
             report.warn(number, "有相对日期（今天、下周等），请核对材料基准日期后明确日程或期限，不直接按导出当天换算")
-        if re.search(r"(?:上午|下午|晚上)\s*\d{1,2}[:：]\d{2}", line):
+        if re.search(r"(?:上午|下午|晚上)\s*(?:1[3-9]|2[0-3])(?:(?::|：)\d{2}|时)", line):
             report.warn(number, "24 小时制时间前不加“上午/下午”")
 
 
@@ -581,6 +602,21 @@ def selftest() -> int:
             None,
         ),
         (
+            "meeting-minutes",
+            "# 会议纪要\n\n<!-- [附件] -->\n\n# 任务清单\n\n- 附件清单\n\n<!-- [正文] -->\n\n会议认为，基础扎实。\n\n- 正文列表\n",
+            "会议纪要不用列表",
+        ),
+        (
+            "official-letter",
+            "# 关于××××的函\n\n## 3.2个百分点\n\n内容。\n",
+            None,
+        ),
+        (
+            "official-letter",
+            "# 关于××××的函\n\n## 3.2 增长情况\n\n内容。\n",
+            "手写了编号",
+        ),
+        (
             "research-report",
             "# 报告题名\n\n<!-- [正文] -->\n\n## 章标题\n\n正文*楷体强调*与_下划线强调_。\n",
             None,
@@ -597,6 +633,27 @@ def selftest() -> int:
             failed += 1
             print(f"用例 {number}（{kind}）：应报「{expected}」，实际报 {errors}")
     total = len(cases)
+    # 时间混用属于 WARN，不进上面的 ERROR 断言，单独核对。
+    warn_cases = [
+        (
+            "# 关于××××的函\n\n上午 8:30 开会。\n",
+            False,
+        ),
+        (
+            "# 关于××××的函\n\n下午 15:30 开会。\n",
+            True,
+        ),
+    ]
+    for text, should_warn in warn_cases:
+        total += 1
+        warns = [
+            message
+            for level, _, message in check(text, "official-letter").items
+            if level == "WARN" and "时间" in message
+        ]
+        if bool(warns) != should_warn:
+            failed += 1
+            print(f"时间混用自查失败：{text!r} 期望警告={should_warn}，实际 {warns}")
     print(f"自查 {total - failed}/{total} 条通过。", file=sys.stderr)
     return 1 if failed else 0
 

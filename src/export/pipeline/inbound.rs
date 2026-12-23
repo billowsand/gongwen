@@ -134,9 +134,11 @@ pub(crate) fn read_7z_entries(
     }
     let mut out = BTreeMap::new();
     for name in names.keys() {
+        // 走到这里 7z 文件头已经用该密码成功解开，密码已确认正确；
+        // 条目读取再失败是数据块损坏 / CRC 不符等，不再让人重输密码。
         let content = reader
             .read_file(name)
-            .map_err(|error| password_err(format!("读取压缩包内文件失败（{name}：{error:#}）")))?;
+            .with_context(|| format!("读取压缩包内文件数据失败（{name}）"))?;
         ensure!(
             content.len() as u64 <= limits.max_entry_bytes,
             "包内文件解压后过大：{name}"
@@ -148,6 +150,33 @@ pub(crate) fn read_7z_entries(
 
 pub(crate) fn decrypt_office_bytes(bytes: &[u8], password: &str) -> Result<Zeroizing<Vec<u8>>> {
     decrypt_office(bytes, password)
+}
+
+/// 在 `Xlsx::new` 之前核对 ZIP 条目数与总解压字节预算，防 ZIP 炸弹。
+///
+/// 外层文件大小应已由调用方用 `file_limits::read_bytes` 卡过，避免中央目录本身过大；
+/// 这里用 `by_index_raw` 只读中央目录声明的解压尺寸做累加，不解压任何数据。
+pub(crate) fn ensure_zip_entry_budget<R: std::io::Read + std::io::Seek>(
+    reader: R,
+    max_entries: usize,
+    max_total_uncompressed: u64,
+) -> Result<()> {
+    let mut archive = zip::ZipArchive::new(reader).context("工作簿 ZIP 无效")?;
+    ensure!(
+        archive.len() <= max_entries,
+        "工作簿 ZIP 条目过多（上限 {max_entries} 个）"
+    );
+    let mut total = 0u64;
+    for index in 0..archive.len() {
+        let entry = archive.by_index_raw(index)?;
+        total = total.saturating_add(entry.size());
+        ensure!(
+            total <= max_total_uncompressed,
+            "工作簿解压后超过 {} MiB 上限",
+            max_total_uncompressed / 1024 / 1024
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -228,5 +257,83 @@ mod tests {
                 "路径非法不应判为密码错误：{err:#}"
             );
         }
+    }
+
+    #[test]
+    fn over_limit_entry_is_not_password_error() {
+        let bytes = super::super::archive7z::encode_archive_memory(
+            vec![("a.txt".to_owned(), b"0123456789abcdef".to_vec())],
+            "Jade!River7Cloud",
+        )
+        .unwrap();
+        let limits = InboundLimits {
+            max_entry_bytes: 8,
+            ..InboundLimits::default()
+        };
+        let err = read_7z_entries(&bytes, "Jade!River7Cloud", &limits).unwrap_err();
+        assert!(!is_password_error(&err), "单条目超限不是密码错：{err:#}");
+        let total_limits = InboundLimits {
+            max_total_bytes: 10,
+            ..InboundLimits::default()
+        };
+        let err = read_7z_entries(&bytes, "Jade!River7Cloud", &total_limits).unwrap_err();
+        assert!(!is_password_error(&err), "总解压超限不是密码错：{err:#}");
+    }
+
+    #[test]
+    fn corrupt_packed_data_with_valid_header_is_not_password_error() {
+        use crate::export::pipeline::archive7z::{finish_writer, init_writer, push_entry};
+        use sevenz_rust2::{ArchiveWriter, Password};
+
+        let password = Password::from("Jade!River7Cloud");
+        let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        init_writer(&mut writer, &password).unwrap();
+        // 不压缩写入，数据块位置紧随 32 字节签名头之后，便于精准破坏数据区而不碰文件头。
+        let payload = vec![0x5Au8; 32 * 1024];
+        push_entry(&mut writer, &password, "data.bin", &payload, false).unwrap();
+        let mut bytes = finish_writer(writer, &password).unwrap().into_inner();
+
+        // 破坏第 64 字节附近的数据块密文：文件头在后段且独立加密，不受影响。
+        for byte in &mut bytes[64..96] {
+            *byte ^= 0xFF;
+        }
+        assert!(
+            ArchiveReader::new_with_memory_limit(
+                Cursor::new(bytes.clone()),
+                password.clone(),
+                64 * 1024
+            )
+            .is_ok(),
+            "测试构造应只破坏数据块、保留可解密的文件头"
+        );
+        let err =
+            read_7z_entries(&bytes, "Jade!River7Cloud", &InboundLimits::default()).unwrap_err();
+        assert!(
+            !is_password_error(&err),
+            "密码正确但数据块损坏不应判为密码错：{err:#}"
+        );
+    }
+
+    #[test]
+    fn zip_entry_budget_rejects_too_many_or_too_large() {
+        use std::io::Write as _;
+        use zip::write::SimpleFileOptions;
+
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            for index in 0..3 {
+                zip.start_file(format!("{index}.txt"), SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(&[b'x'; 1024]).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let bytes = cursor.into_inner();
+        assert!(ensure_zip_entry_budget(Cursor::new(&bytes), 3, 3 * 1024).is_ok());
+        let err = ensure_zip_entry_budget(Cursor::new(&bytes), 2, 3 * 1024).unwrap_err();
+        assert!(format!("{err:#}").contains("条目过多"), "{err:#}");
+        let err = ensure_zip_entry_budget(Cursor::new(&bytes), 3, 2 * 1024).unwrap_err();
+        assert!(format!("{err:#}").contains("解压后超过"), "{err:#}");
     }
 }

@@ -1305,8 +1305,19 @@ impl GongwenApp {
     }
 
     pub(crate) fn open_pdf_attachment(&mut self, id: i64) {
+        let sensitivity = self
+            .manuscript_detail
+            .as_ref()
+            .filter(|detail| detail.pdfs.iter().any(|attachment| attachment.id == id))
+            .map(|detail| {
+                crate::export::pipeline::policy::Sensitivity::from_markings([detail
+                    .snapshot
+                    .security_marking()
+                    .0])
+            })
+            .unwrap_or(crate::export::pipeline::policy::Sensitivity::Classified);
         if let Some((title, bytes)) = self.read_detail_pdf(id) {
-            self.open_pdf_memory(id, title, bytes);
+            self.open_pdf_memory(id, title, bytes, sensitivity);
         }
     }
 

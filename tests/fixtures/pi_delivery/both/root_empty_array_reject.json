@@ -1,0 +1,8 @@
+{
+  "case": "根节点是空数组：两边都拒",
+  "skill": "gongwen-task-extract",
+  "source": "办公室牵头编制台账。",
+  "today": "2026-11-10",
+  "expectOk": false,
+  "payload": []
+}

@@ -166,6 +166,7 @@ pub(crate) fn wipe_slot_files(slot: DataSlot) {
                 let name = name.to_string_lossy();
                 if slot_relative_name(&name, slot).is_some_and(|name| {
                     name.starts_with("config.json.")
+                        || name == "apis.json.bak"
                         // 数据库迁移中断留下的旧库/临时库（`manuscripts.db.迁移-*`）：
                         // 旧 DEK 的密文残留同样会让停用残留检查失败。
                         || name.contains(".迁移-")
@@ -1001,38 +1002,68 @@ pub fn save(config: &AppConfig) -> Result<()> {
     outcome
 }
 
+/// 判断文件名是否是 `tempfile::NamedTempFile` 生成的原子写临时名（`.tmp` 后接随机字母数字）。
+/// 与 `keep.tmp` 这类用户或宿主命名的文件区分开。
+pub(crate) fn is_atomic_write_temp_name(name: &str) -> bool {
+    name.strip_prefix(".tmp").is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_alphanumeric())
+    })
+}
+
 /// 清掉崩溃时留下的原子写临时文件（`tempfile` 默认名 `.tmpXXXXXX`）。
 ///
 /// 为什么必须清：明文模式下保存 `config.json` / 密钥文件时进程被强杀，会留下
 /// 一份**明文**临时副本；之后启用应用锁的迁移扫描只认已知文件名，不会碰它，
 /// 于是永久明文，并让「全量备份内部只许密文」的检查永久失败。
 ///
-/// 只删配置目录顶层、名字以 `.tmp` 开头、且超过一小时没有修改的普通文件：
+/// 扫描配置目录及其下级子目录（最多下钻 3 层，带条目上限，不跟随符号链接），
+/// 只删名字符合 `.tmp` + 随机字母数字、且超过一小时没有修改的普通文件：
 /// 一小时足够避开任何在途写入，也不会碰用户自己的数据。
 pub(crate) fn remove_stale_write_temp_files(dir: &std::path::Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
     let stale_before = std::time::SystemTime::now()
         .checked_sub(std::time::Duration::from_secs(3600))
         .unwrap_or(std::time::UNIX_EPOCH);
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if !name.to_string_lossy().starts_with(".tmp") {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
+    let mut pending = vec![(dir.to_path_buf(), 0usize)];
+    let mut visited = 0usize;
+    while let Some((current, depth)) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
             continue;
         };
-        if !meta.is_file() {
-            continue;
-        }
-        let old = meta
-            .modified()
-            .map(|modified| modified < stale_before)
-            .unwrap_or(false);
-        if old {
-            let _ = fs::remove_file(entry.path());
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > 50_000 {
+                return;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if file_type.is_dir() {
+                if depth < 3 {
+                    pending.push((path, depth + 1));
+                }
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            if !is_atomic_write_temp_name(&name.to_string_lossy()) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let old = meta
+                .modified()
+                .map(|modified| modified < stale_before)
+                .unwrap_or(false);
+            if old {
+                let _ = fs::remove_file(path);
+            }
         }
     }
 }
@@ -1710,18 +1741,27 @@ mod tests {
         let stale = dir.path().join(".tmpAbCdEf");
         let fresh = dir.path().join(".tmpFresh1");
         let user = dir.path().join("keep.tmp");
+        fs::create_dir_all(dir.path().join("apis")).unwrap();
+        let stale_sub = dir.path().join("apis/.tmpSub123");
+        let keep_sub_tmp = dir.path().join("apis/keep.tmp");
+        fs::write(&stale_sub, b"plaintext api json").unwrap();
+        fs::write(&keep_sub_tmp, b"user sub file").unwrap();
         fs::write(&stale, b"plaintext config").unwrap();
         fs::write(&fresh, b"in flight").unwrap();
         fs::write(&user, b"user file").unwrap();
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
-        fs::File::options()
-            .write(true)
-            .open(&stale)
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
+        for path in [&stale, &stale_sub] {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
         remove_stale_write_temp_files(dir.path());
         assert!(!stale.exists(), "旧临时文件应清掉");
+        assert!(!stale_sub.exists(), "子目录里的旧原子写临时文件也应清掉");
+        assert!(keep_sub_tmp.exists(), "子目录里的用户 .tmp 后缀文件不动");
         assert!(fresh.exists(), "在途写入不能删");
         assert!(user.exists(), "只清 `.tmp` 前缀的原子写临时名");
     }
@@ -1735,16 +1775,20 @@ mod tests {
         fs::create_dir_all(dir.path().join("alt-logs")).unwrap();
         fs::write(dir.path().join("alt-logs/crash-1.log"), b"sealed").unwrap();
         fs::write(dir.path().join("alt-apis.json"), b"legacy").unwrap();
+        fs::write(dir.path().join("alt-apis.json.bak"), b"sealed-bak").unwrap();
         fs::write(dir.path().join("alt-config.json"), b"sealed").unwrap();
         wipe_slot_files(DataSlot::Decoy);
         assert!(!dir.path().join("alt-logs").exists());
         assert!(!dir.path().join("alt-apis.json").exists());
+        assert!(!dir.path().join("alt-apis.json.bak").exists());
         assert!(!dir.path().join("alt-config.json").exists());
         // 真实槽的同名文件不受影响。
         fs::write(dir.path().join("apis.json"), b"real").unwrap();
+        fs::write(dir.path().join("apis.json.bak"), b"real-bak").unwrap();
         fs::write(dir.path().join("config.json"), b"real").unwrap();
         wipe_slot_files(DataSlot::Decoy);
         assert!(dir.path().join("apis.json").exists());
+        assert!(dir.path().join("apis.json.bak").exists());
         assert!(dir.path().join("config.json").exists());
         set_test_config_dir(None);
     }

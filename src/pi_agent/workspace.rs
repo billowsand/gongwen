@@ -89,7 +89,10 @@ pub(crate) fn workspace_usage() -> Result<(u64, usize), String> {
 }
 
 /// 清理旧工作区：每个 `doc-*` 下保留最新 `keep_per_doc` 个运行目录，其余只删
-/// mtime 超过 `min_age` 的已接受写作轮次、已结束的任务助手作业和孤儿目录。
+/// mtime 超过 `min_age` 的已接受写作轮次、已结束的任务助手/维基作业、非 Running 的
+/// 风格学习轮次和孤儿目录。
+/// 风格学习轮次若其工作区标签（`pi/workspaces/doc-…/run-…`，或记录里的 `workspace`）
+/// 在 `protected` 中，说明仍被已保存风格档案的 `learning_workspace` 引用，跳过不删。
 /// 孤儿目录额外要求超过 1 小时；仍可续写的稿件轮次与持有 `rust-owner.lock` 的目录保留。
 ///
 /// 清理前同样先纠正「Running 但没有活动宿主」的旧状态；纠正失败直接返回错误，
@@ -99,8 +102,15 @@ pub(crate) fn workspace_usage() -> Result<(u64, usize), String> {
 pub(crate) fn prune_workspaces(
     keep_per_doc: usize,
     min_age: std::time::Duration,
+    protected: &std::collections::BTreeSet<String>,
 ) -> Result<(usize, u64), String> {
     super::recovery::reconcile_interrupted_runs()?;
+    // 统一去掉首尾空白与末尾斜杠，兼容调用方传入的标签写法。
+    let protected: std::collections::BTreeSet<String> = protected
+        .iter()
+        .map(|label| label.trim().trim_end_matches('/').to_string())
+        .filter(|label| !label.is_empty())
+        .collect();
     let base = base_dir()?;
     let now = std::time::SystemTime::now();
     let mut pruned = 0usize;
@@ -132,10 +142,12 @@ pub(crate) fn prune_workspaces(
             }
         }
         run_dirs.sort_by(|left, right| right.0.cmp(&left.0));
-        for (index, (_name, run_dir)) in run_dirs.into_iter().enumerate() {
+        let doc_name = entry.file_name().to_string_lossy().into_owned();
+        for (index, (run_name, run_dir)) in run_dirs.into_iter().enumerate() {
             if index < keep_per_doc {
                 continue;
             }
+            let relative_label = format!("pi/workspaces/{doc_name}/{run_name}");
             let Ok(metadata) = std::fs::metadata(&run_dir) else {
                 continue;
             };
@@ -150,10 +162,20 @@ pub(crate) fn prune_workspaces(
                 Ok(record) if record.status == super::recovery::PiRunStatus::Accepted => {}
                 Ok(record)
                     if record.status != super::recovery::PiRunStatus::Running
-                        && record
+                        && (record
                             .skill
                             .as_deref()
-                            .is_some_and(super::pi_skills::is_job_skill) => {}
+                            .is_some_and(super::pi_skills::is_job_skill)
+                            || record.skill.as_deref() == Some(super::pi_skills::STYLE_SKILL)) =>
+                {
+                    // 仍被风格档案引用的上传样稿快照不能删，重学/续传还要读它。
+                    let label = relative_label.trim_end_matches('/');
+                    if protected.contains(label)
+                        || protected.contains(record.workspace.trim().trim_end_matches('/'))
+                    {
+                        continue;
+                    }
+                }
                 // 保留其余有记录的轮次，写作可以从中恢复。
                 Ok(_) => continue,
                 // 只有确认 run.json 不存在才算孤儿。损坏、权限错误等不等于没有记录，
@@ -536,7 +558,12 @@ mod tests {
         );
 
         // keep_per_doc = 1：每个稿件只保留最新一轮（0107 / 0103）。
-        let (count, freed) = prune_workspaces(1, std::time::Duration::ZERO).unwrap();
+        let (count, freed) = prune_workspaces(
+            1,
+            std::time::Duration::ZERO,
+            &std::collections::BTreeSet::new(),
+        )
+        .unwrap();
         assert_eq!(count, 6, "doc-1 删 4 个、doc-2 删 2 个");
         assert!(freed >= 42, "要回报释放的字节数：{freed}");
         assert!(!hosted.exists(), "host-owner.lock 留着不表示正在跑，应删除");
@@ -551,7 +578,12 @@ mod tests {
         assert!(other_newest.exists(), "每个稿件保留最新一轮");
 
         // min_age 没到：即使不再保留也先不删。
-        let (count, freed) = prune_workspaces(0, std::time::Duration::from_secs(3600)).unwrap();
+        let (count, freed) = prune_workspaces(
+            0,
+            std::time::Duration::from_secs(3600),
+            &std::collections::BTreeSet::new(),
+        )
+        .unwrap();
         assert_eq!((count, freed), (0, 0));
         assert!(other_newest.exists());
         drop(held_lock);
@@ -582,9 +614,95 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(prune_workspaces(1, std::time::Duration::ZERO).unwrap().0, 1);
+        assert_eq!(
+            prune_workspaces(
+                1,
+                std::time::Duration::ZERO,
+                &std::collections::BTreeSet::new()
+            )
+            .unwrap()
+            .0,
+            1
+        );
         assert!(!task.exists());
         assert!(writing.exists());
+    }
+
+    /// 造一个风格学习轮次，并把记录里的工作区标签写成真实的 `doc-0` 相对位置。
+    fn fake_style_run(
+        doc_dir: &FsPath,
+        name: &str,
+        status: super::super::recovery::PiRunStatus,
+    ) -> PathBuf {
+        let run_dir = fake_run(doc_dir, name, status);
+        let label = format!(
+            "pi/workspaces/{}/{}",
+            doc_dir.file_name().unwrap().to_string_lossy(),
+            name
+        );
+        let mut record = super::super::recovery::PiRunRecord::read_from(&run_dir).unwrap();
+        record.kind = "风格档案".into();
+        record.skill = Some(super::super::pi_skills::STYLE_SKILL.into());
+        record.workspace = label.clone();
+        record
+            .write(&PiWorkspace {
+                root: run_dir.join("workspace"),
+                state: run_dir.join("pi/session"),
+                run: run_dir.clone(),
+                label,
+            })
+            .unwrap();
+        run_dir
+    }
+
+    #[test]
+    fn prune_removes_unreferenced_style_runs_but_keeps_referenced_and_running() {
+        use super::super::recovery::PiRunStatus;
+        let (_config, _reset) = isolated_config_dir();
+        let doc = base_dir().unwrap().join("doc-0");
+        let newest = fake_style_run(&doc, "run-20260107-000000-00000007", PiRunStatus::Delivered);
+        let running = fake_style_run(&doc, "run-20260106-000000-00000006", PiRunStatus::Running);
+        // 正在运行的轮次由本进程持着 rust-owner.lock，状态纠正不会把它改成 Interrupted。
+        let held_lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(running.join("rust-owner.lock"))
+            .unwrap();
+        held_lock.try_lock().unwrap();
+        let unreferenced =
+            fake_style_run(&doc, "run-20260105-000000-00000005", PiRunStatus::Delivered);
+        let referenced =
+            fake_style_run(&doc, "run-20260104-000000-00000004", PiRunStatus::Delivered);
+        let referenced_record = fake_style_run(
+            &doc,
+            "run-20260103-000000-00000003",
+            PiRunStatus::Interrupted,
+        );
+        let failed = fake_style_run(&doc, "run-20260102-000000-00000002", PiRunStatus::Failed);
+
+        let mut protected = std::collections::BTreeSet::new();
+        protected.insert("pi/workspaces/doc-0/run-20260104-000000-00000004".to_string());
+        protected.insert("pi/workspaces/doc-0/run-20260103-000000-00000003/".to_string());
+
+        let (count, _) = prune_workspaces(1, std::time::Duration::ZERO, &protected).unwrap();
+        assert_eq!(count, 2, "只删两个未被引用的已结束风格学习轮次");
+        assert!(!unreferenced.exists());
+        assert!(!failed.exists());
+        assert!(newest.exists(), "最新一轮仍在保留额度内");
+        assert!(running.exists(), "Running 的风格学习不能删");
+        assert!(referenced.exists(), "相对目录标签被引用的不能删");
+        assert!(
+            referenced_record.exists(),
+            "run.json 内 workspace 标签被引用的不能删"
+        );
+
+        // 清理年龄未到：即使 keep_per_doc = 0 也不删受保护之外的剩余轮次。
+        let (count, _) =
+            prune_workspaces(0, std::time::Duration::from_secs(3600), &Default::default()).unwrap();
+        assert_eq!(count, 0);
+        assert!(newest.exists());
+        assert!(referenced.exists());
     }
 
     #[test]
@@ -612,7 +730,12 @@ mod tests {
             }
             options.open(dir).unwrap().set_modified(old).unwrap();
         }
-        let (count, _) = prune_workspaces(0, std::time::Duration::ZERO).unwrap();
+        let (count, _) = prune_workspaces(
+            0,
+            std::time::Duration::ZERO,
+            &std::collections::BTreeSet::new(),
+        )
+        .unwrap();
         assert_eq!(count, 1);
         assert!(corrupt.join("final.md").exists());
         assert!(!orphan.exists());
@@ -630,7 +753,12 @@ mod tests {
         std::fs::create_dir_all(orphan.join("workspace")).unwrap();
         std::fs::write(orphan.join("rust-owner.lock"), b"").unwrap();
         std::fs::write(orphan.join("broken.json"), b"{").unwrap();
-        let (count, _) = prune_workspaces(0, std::time::Duration::ZERO).unwrap();
+        let (count, _) = prune_workspaces(
+            0,
+            std::time::Duration::ZERO,
+            &std::collections::BTreeSet::new(),
+        )
+        .unwrap();
         assert_eq!(count, 0);
         assert!(orphan.exists(), "读不出记录但还很新：可能正在准备，不能删");
     }

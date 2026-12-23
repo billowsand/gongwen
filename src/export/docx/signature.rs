@@ -21,7 +21,7 @@ use docx_rs::*;
 ///
 /// `gap` 对齐 TeX 的两种写法：函稿版头是 `\DocumentNumber{}~号`（序号与“号”之间
 /// 有一个西文空格，预览端同样留空格），红头呈批件首页是 `\DocumentNumber{}号`
-/// （紧挨着，不留空）。
+/// （紧挨着，不留空）。机关代字留空时仍保留「〔年份〕序号号」，不能只输出裸序号。
 pub(crate) fn official_document_number(input: &DraftInput, gap: &str) -> Option<String> {
     let (code, year, serial) = number_display_parts(input);
     if is_preview_version(input) {
@@ -30,11 +30,7 @@ pub(crate) fn official_document_number(input: &DraftInput, gap: &str) -> Option<
     if serial.is_empty() {
         return None;
     }
-    if code.is_empty() {
-        Some(serial)
-    } else {
-        Some(format!("{code}〔{year}〕{serial}{gap}号"))
-    }
+    Some(format!("{code}〔{year}〕{serial}{gap}号"))
 }
 
 pub(crate) fn official_signature_date(input: &DraftInput) -> String {
@@ -345,5 +341,46 @@ pub(crate) fn joint_closing_row(input: &DraftInput, elements: &ElementMarks) -> 
                 .grid_span(2),
         ])
         .cant_split(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::LetterVersion;
+
+    #[test]
+    fn document_number_keeps_year_and_hao_when_code_is_empty() {
+        let mut input = DraftInput {
+            kind: TemplateKind::RedHeadApproval,
+            ..Default::default()
+        };
+        input.profile.document_year = "2025".into();
+        input.profile.document_number = "6".into();
+        assert_eq!(
+            official_document_number(&input, "").as_deref(),
+            Some("〔2025〕6号")
+        );
+
+        input.kind = TemplateKind::OfficialLetter;
+        assert_eq!(
+            official_document_number(&input, " ").as_deref(),
+            Some("〔2025〕6 号")
+        );
+
+        input.profile.department_code = "某呈".into();
+        assert_eq!(
+            official_document_number(&input, " ").as_deref(),
+            Some("某呈〔2025〕6 号")
+        );
+
+        input.profile.document_number.clear();
+        assert_eq!(official_document_number(&input, " "), None);
+
+        input.profile.letter_version = LetterVersion::Preview;
+        assert_eq!(
+            official_document_number(&input, " ").unwrap(),
+            format!("某呈〔2025〕{PREVIEW_PLACEHOLDER} 号")
+        );
     }
 }

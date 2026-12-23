@@ -253,30 +253,36 @@ impl GongwenApp {
         self.activate_tab(self.tabs.len() - 1);
     }
 
-    /// 稿件附件直接从 SQLCipher 解密后的字节预览，不写临时文件。
-    pub(crate) fn open_pdf_memory(&mut self, id: i64, title: String, bytes: Vec<u8>) {
+    /// 内存 PDF 预览（附件、汇编、打印预览等），不写临时文件；`sensitivity` 由业务来源显式给出，
+    /// 供查看器「另存并系统打开」走统一导出策略使用。
+    pub(crate) fn open_pdf_memory(
+        &mut self,
+        id: i64,
+        title: String,
+        bytes: Vec<u8>,
+        sensitivity: Sensitivity,
+    ) {
         let identity = PathBuf::from(format!("attachment-{id}"));
         if let Some(pdf) = self
             .pdfs
-            .iter()
+            .iter_mut()
             .find(|pdf| pdf.is_memory() && pdf.path() == identity)
-            && let Some(tab) = self
+        {
+            pdf.set_export_sensitivity(sensitivity);
+            if let Some(tab) = self
                 .tabs
                 .iter()
                 .position(|tab| *tab == TabRef::Pdf(pdf.key))
-        {
-            self.activate_tab(tab);
-            return;
+            {
+                self.activate_tab(tab);
+                return;
+            }
         }
         let key = self.next_pdf_key;
         self.next_pdf_key += 1;
-        self.pdfs.push(PdfSession::from_memory(
-            key,
-            identity,
-            title,
-            bytes,
-            self.sender.clone(),
-        ));
+        let mut session = PdfSession::from_memory(key, identity, title, bytes, self.sender.clone());
+        session.set_export_sensitivity(sensitivity);
+        self.pdfs.push(session);
         self.tabs.push(TabRef::Pdf(key));
         self.activate_tab(self.tabs.len() - 1);
     }
@@ -289,12 +295,14 @@ impl GongwenApp {
         bytes: Vec<u8>,
         hints: crate::print::PrintHints,
         identity_tag: &str,
+        sensitivity: Sensitivity,
     ) {
         let key = self.next_pdf_key;
         self.next_pdf_key += 1;
         let identity = PathBuf::from(format!("{identity_tag}-{key}"));
         let mut session = PdfSession::from_memory(key, identity, title, bytes, self.sender.clone());
         session.set_print_hints(hints);
+        session.set_export_sensitivity(sensitivity);
         self.pdfs.push(session);
         self.tabs.push(TabRef::Pdf(key));
         self.activate_tab(self.tabs.len() - 1);
@@ -362,11 +370,13 @@ impl GongwenApp {
                     } else {
                         format!("{name}.pdf")
                     };
-                    // 附件跟着所属稿件的密级走；认不出所属稿件时按涉密处理。
-                    let marking = memory_pdf_marking(self, request.pdf_key);
-                    let sensitivity = marking
-                        .as_deref()
-                        .map_or(Sensitivity::Classified, |m| Sensitivity::from_markings([m]));
+                    // 密级由打开预览的业务来源写入 PdfSession；找不到标签时保守按涉密处理。
+                    let sensitivity = self
+                        .pdfs
+                        .iter()
+                        .find(|pdf| Some(pdf.key) == request.pdf_key && pdf.is_memory())
+                        .map(PdfSession::export_sensitivity)
+                        .unwrap_or(Sensitivity::Classified);
                     let default_mode = if sensitivity.is_classified() {
                         SealMode::NativeFile
                     } else {
@@ -1036,7 +1046,7 @@ impl GongwenApp {
                 if let Some(bytes) = pdf_bytes {
                     app.status = outcome.message.clone();
                     let pdf_key = -(app.next_pdf_key as i64) - 1;
-                    app.open_pdf_memory(pdf_key, "花脸稿".into(), bytes);
+                    app.open_pdf_memory(pdf_key, "花脸稿".into(), bytes, sensitivity);
                     app.status = format!("{} 已在应用内打开花脸稿 PDF。", outcome.message);
                 } else if let Some(first) = outcome.files.first() {
                     app.status = format!(
@@ -1222,8 +1232,10 @@ fn open_draft_kind_after_export(
     match kind {
         ExportKind::Pdf => {
             if let Some(bytes) = pdf_bytes {
+                let sensitivity =
+                    Sensitivity::from_markings([app.docs[index].draft.security_marking().0]);
                 let id = -(app.next_pdf_key as i64) - 1;
-                app.open_pdf_memory(id, title, bytes);
+                app.open_pdf_memory(id, title, bytes, sensitivity);
                 app.status.push_str(" 已在应用内打开 PDF 预览。");
             } else {
                 let hints = crate::print::PrintHints {
@@ -1270,28 +1282,6 @@ fn open_draft_kind_after_export(
             }
         }
     }
-}
-
-/// 内存 PDF 会话所属稿件的密级；认不出（外来 PDF、详情已切到别的稿件）时返回
-/// `None`，调用方按涉密处理。
-fn memory_pdf_marking(app: &GongwenApp, key: Option<PdfKey>) -> Option<String> {
-    let pdf = app
-        .pdfs
-        .iter()
-        .find(|pdf| Some(pdf.key) == key && pdf.is_memory())?;
-    let id: i64 = pdf
-        .path()
-        .file_name()?
-        .to_str()?
-        .strip_prefix("attachment-")?
-        .parse()
-        .ok()?;
-    let detail = app.manuscript_detail.as_ref()?;
-    detail
-        .pdfs
-        .iter()
-        .any(|attachment| attachment.id == id)
-        .then(|| detail.snapshot.security_marking().0.to_owned())
 }
 
 impl GongwenApp {
