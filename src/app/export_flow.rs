@@ -252,9 +252,7 @@ impl ExportSession {
     }
 
     fn local_single_target(&self) -> bool {
-        self.request.expected_single
-            || self.mode == SealMode::Archive7z
-            || self.request.job.stream_file.is_some()
+        self.request.expected_single || self.mode == SealMode::Archive7z
     }
 
     fn default_local_file_name(&self) -> String {
@@ -335,6 +333,17 @@ fn static_ext(ext: &str) -> &'static str {
         "md" => "md",
         _ => "txt",
     }
+}
+
+type InboundSubmitFn = Box<dyn FnOnce(&mut GongwenApp, String) + 'static>;
+
+pub(crate) struct InboundPasswordPrompt {
+    title: String,
+    subtitle: String,
+    password: Zeroizing<String>,
+    show: bool,
+    notice: Option<String>,
+    on_submit: InboundSubmitFn,
 }
 
 pub(crate) struct QuickRiskConfirm {
@@ -470,6 +479,81 @@ impl GongwenApp {
     pub(crate) fn export_windows_ui(&mut self, ctx: &egui::Context) {
         self.export_session_window(ctx);
         self.export_quick_risk_window(ctx);
+        self.inbound_password_window(ctx);
+    }
+
+    /// 统一导入密码框：当导入本软件导出的加密 7z / 加密 Office 词表时需要密码时调用。
+    /// 回调在输入非空密码点确认时于主线程运行；若密码不对，业务侧可重新调用本方法重试。
+    pub(crate) fn request_inbound_password(
+        &mut self,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        initial_password: &str,
+        on_submit: impl FnOnce(&mut GongwenApp, String) + 'static,
+    ) {
+        self.inbound_password = Some(InboundPasswordPrompt {
+            title: title.into(),
+            subtitle: subtitle.into(),
+            password: Zeroizing::new(initial_password.to_owned()),
+            show: false,
+            notice: None,
+            on_submit: Box::new(on_submit) as InboundSubmitFn,
+        });
+    }
+
+    /// 密码校验失败后保留原标题与回调重开（调用方重新提供回调）。
+    pub(crate) fn inbound_password_window(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.inbound_password.as_mut() else {
+            return;
+        };
+        let mut ok = false;
+        let mut cancel = false;
+        let title = pending.title.clone();
+        let response = modal::dialog(
+            ctx,
+            egui::Id::unique("inbound_password_prompt"),
+            title.as_str(),
+            480.0,
+            Dismiss::EscOrBackdrop,
+            |ui| {
+                ui.label(&pending.subtitle);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("密码");
+                    crate::ime::exempt(
+                        ui.add(
+                            egui::TextEdit::singleline(&mut *pending.password)
+                                .password(!pending.show)
+                                .desired_width(260.0),
+                        ),
+                    );
+                    ui.checkbox(&mut pending.show, "显示");
+                });
+                if let Some(notice) = &pending.notice {
+                    ui.colored_label(crate::theme::danger(), notice);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ok = ui
+                        .add_enabled(!pending.password.is_empty(), egui::Button::new("确认"))
+                        .clicked();
+                    cancel = ui.button("取消").clicked();
+                });
+            },
+        );
+        if cancel || response.dismissed {
+            self.inbound_password = None;
+            self.status = "已取消导入。".into();
+            return;
+        }
+        if ok && let Some(pending) = self.inbound_password.take() {
+            if pending.password.is_empty() {
+                self.inbound_password = Some(pending);
+                return;
+            }
+            let password = pending.password.to_string();
+            (pending.on_submit)(self, password);
+        }
     }
 
     fn export_quick_risk_window(&mut self, ctx: &egui::Context) {
@@ -1131,6 +1215,7 @@ impl GongwenApp {
     pub(crate) fn cancel_export_session_on_lock(&mut self) {
         self.export_session = None;
         self.export_quick_risk = None;
+        self.inbound_password = None;
     }
 
     pub(crate) fn export_flow_busy(&self) -> bool {

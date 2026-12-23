@@ -249,6 +249,7 @@ pub struct GongwenApp {
     media_export: Option<media_export::Chooser>,
     pub(crate) export_session: Option<export_flow::ExportSession>,
     pub(crate) export_quick_risk: Option<export_flow::QuickRiskConfirm>,
+    pub(crate) inbound_password: Option<export_flow::InboundPasswordPrompt>,
     clipboard: clipboard::Clipboard,
     /// 送批材料面板；None 表示未打开。
     send_package: Option<SendPackagePanel>,
@@ -864,6 +865,7 @@ impl GongwenApp {
             media_export: None,
             export_session: None,
             export_quick_risk: None,
+            inbound_password: None,
             clipboard: clipboard::Clipboard::default(),
             send_package: None,
             send_package_export: None,
