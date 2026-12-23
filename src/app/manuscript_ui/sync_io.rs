@@ -8,9 +8,11 @@ use crate::app::manuscript_ui::{
     ImportPreparation, ImportPreview, ManuscriptImportJob, PendingMergeDialog, ZipPasswordDialog,
     ZipPasswordPurpose,
 };
+use crate::app::media_export::{BurnMode, DeliveryOptions, Medium, require_workspace};
 use crate::app::{GongwenApp, NavPage, WorkerResult};
 use crate::doc_import;
 use crate::draft_page::DraftSession;
+use crate::export::protection::Protection;
 use crate::manuscript::{ManuscriptFilter, ManuscriptStore, ManuscriptUpdate};
 use crate::manuscript_io;
 use crate::modal::{self, Dismiss};
@@ -20,7 +22,8 @@ use crate::storage;
 use crate::theme;
 use crate::vocabulary_xlsx;
 use anyhow::Context;
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::thread;
 
 /// 导出源在打开密码框时冻结：后续改筛选/勾选不影响这一次导出。
@@ -397,6 +400,153 @@ impl GongwenApp {
                 app.update_remembered_zip_password(remember.then_some(password));
             },
         );
+    }
+
+    /// 稿件管理「导出到光盘 / IS903…」：复用起草页的交付方式窗口，
+    /// 本机文件仍走加密 7z；刻录默认用导出密码加密每份 PDF，也可勾选不加密。
+    pub(crate) fn start_manuscript_media_delivery(
+        &mut self,
+        ctx: &egui::Context,
+        options: manuscript_io::PdfExportOptions,
+        ids: Vec<i64>,
+    ) {
+        if ids.is_empty() {
+            self.status = "请先勾选要导出的稿件。".into();
+            return;
+        }
+        if !options.stamped && !options.compiled {
+            self.status = "请至少选择盖章件或非盖章件。".into();
+            return;
+        }
+        if self.manuscript_store.is_none() {
+            self.status = "稿件库不可用，无法导出。".into();
+            return;
+        }
+        if crate::vault::key_handle().is_none() {
+            self.status =
+                "光盘 / IS903 交付需在已解锁的加密工作区中使用（与起草页介质导出一致）。".into();
+            return;
+        }
+        let file_ids = ids.clone();
+        let file = Box::new(move |app: &mut Self| {
+            app.open_zip_password_dialog(ZipPasswordPurpose::PdfExport(options, file_ids));
+        });
+        let operation = format!("导出 {} 篇稿件的 PDF", ids.len());
+        self.choose_document_delivery(
+            ctx,
+            None,
+            operation,
+            file,
+            move |app, medium, key, encrypt, ctx| {
+                app.start_manuscript_media_pdf_export(&ctx, options, ids, medium, key, encrypt);
+            },
+            DeliveryOptions {
+                file_label: "导出加密 7z 包…",
+                burn_mode: BurnMode::OptionalEncryption,
+                file_manages_own_password: true,
+            },
+        );
+    }
+
+    /// 后台在内存中生成所选 PDF；`encrypt` 为真时逐份用导出密码加密，否则保留明文，
+    /// 最后交给起草页同一个 `Medium::burn_files` 写入介质并回读校验。
+    fn start_manuscript_media_pdf_export(
+        &mut self,
+        ctx: &egui::Context,
+        options: manuscript_io::PdfExportOptions,
+        ids: Vec<i64>,
+        medium: Medium,
+        workspace: crate::vault::KeyHandle,
+        encrypt: bool,
+    ) {
+        if self.manuscript_pdf_export_busy
+            || ids.is_empty()
+            || (!options.stamped && !options.compiled)
+        {
+            self.status = "当前已有 PDF 导出任务，或导出范围无效。".into();
+            return;
+        }
+        // 加密刻录的回调由导出密码门禁运行，这里立即取出本次凭据再交给后台线程。
+        let credential = encrypt.then(|| self.export_credential());
+        let medium_label = medium.label();
+        let Ok(db_path) = storage::manuscript_db_path() else {
+            self.status = "稿件库路径不可用，无法导出 PDF。".into();
+            return;
+        };
+        let vocabulary = self.config.vocabulary.clone();
+        let fonts = self.config.fonts.clone();
+        let numbering = self.config.numbering;
+        self.manuscript_pdf_export_busy = true;
+        self.status = format!(
+            "正在生成{} PDF 并刻录到 {}…",
+            if encrypt { "加密" } else { "明文" },
+            medium_label
+        );
+        let tx = self.sender.clone();
+        let wake = ctx.clone();
+        thread::spawn(move || {
+            #[cfg(test)]
+            if let Some(handle) = crate::vault::key_handle() {
+                crate::vault::set_key_handle_for_slot(
+                    *handle.dek(),
+                    handle.db_active(),
+                    handle.slot(),
+                );
+            }
+            let result = (|| -> anyhow::Result<String> {
+                require_workspace(&workspace)?;
+                let protection = match credential.as_ref() {
+                    Some(credential) => Some(
+                        credential
+                            .protection()?
+                            .context("未设置导出密码，已取消加密刻录")?,
+                    ),
+                    None => None,
+                };
+                let mut store = ManuscriptStore::open(&db_path)
+                    .with_context(|| format!("无法打开稿件库 {}", db_path.display()))?;
+                let mut files = BTreeMap::new();
+                let summary = manuscript_io::for_each_selected_pdf(
+                    &mut store,
+                    &ids,
+                    &options,
+                    &vocabulary,
+                    &fonts,
+                    &numbering,
+                    |_| {},
+                    |name, bytes| {
+                        files.insert(name.to_owned(), bytes.to_vec());
+                        Ok(())
+                    },
+                )?;
+                if files.is_empty() {
+                    let detail = pdf_failure_details(&summary.failed);
+                    anyhow::bail!("没有成功生成任何 PDF。{detail}");
+                }
+                let files = encode_media_pdf_files(files, protection.as_ref())?;
+                require_workspace(&workspace)?;
+                let report = medium.burn_files(&workspace, files)?;
+                let mut message = format!(
+                    "已刻录到 {}：{} 个 PDF（{} 篇稿件，{}刻录），已回读校验{}。",
+                    medium_label,
+                    report.file_count,
+                    summary.records,
+                    if encrypt {
+                        "导出密码加密后"
+                    } else {
+                        "明文"
+                    },
+                    report.renamed_note()
+                );
+                if !summary.failed.is_empty() {
+                    message.push_str(&pdf_failure_details(&summary.failed));
+                }
+                Ok(message)
+            })()
+            .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(WorkerResult::ManuscriptMediaPdfExported(result));
+            wake.request_repaint();
+        });
     }
 
     pub(crate) fn start_import_manuscript(&mut self) {
@@ -1249,6 +1399,58 @@ impl GongwenApp {
     }
 }
 
+fn pdf_failure_details(failed: &[(String, String)]) -> String {
+    if failed.is_empty() {
+        return String::new();
+    }
+    let mut text = String::from("\n以下稿件未完整导出：\n");
+    text.push_str(
+        &failed
+            .iter()
+            .take(5)
+            .map(|(title, reason)| format!("{title}：{reason}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let more = failed.len().saturating_sub(5);
+    if more > 0 {
+        text.push_str(&format!("\n另有 {more} 篇原因略。"));
+    }
+    text
+}
+
+/// 刻录前的内存编码：不加密时原样返回；加密时逐份用导出密码编码成打开密码 PDF，
+/// 不落临时文件。盖章附件本身已带打开密码的不再重复加密，仍按 .pdf 文件名写入。
+fn encode_media_pdf_files(
+    files: BTreeMap<String, Vec<u8>>,
+    protection: Option<&Protection>,
+) -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
+    let Some(protection) = protection else {
+        return Ok(files);
+    };
+    let mut encoded = BTreeMap::new();
+    for (name, bytes) in files {
+        let already_encrypted =
+            lopdf::Document::load_metadata_mem(&bytes).is_ok_and(|meta| meta.encrypted);
+        let (path, data) = if already_encrypted {
+            (PathBuf::from(&name), bytes)
+        } else {
+            protection.encode(Path::new(&name), &bytes)?
+        };
+        let target_name = path
+            .file_name()
+            .and_then(|part| part.to_str())
+            .context("加密 PDF 文件名无效")?
+            .to_owned();
+        anyhow::ensure!(
+            !encoded.contains_key(&target_name),
+            "加密 PDF 文件名冲突：{target_name}"
+        );
+        encoded.insert(target_name, data);
+    }
+    Ok(encoded)
+}
+
 /// 清掉旧版崩溃/强杀残留的 PDF 预览副本；新版内存预览不再生成这些文件。
 /// 只删缓存目录 `pdf-preview/` 下自己的 `manuscript_<id>_<id>.pdf` 命名，
 /// 不碰用户的任何文件。
@@ -1710,5 +1912,105 @@ mod document_drop_tests {
         assert_eq!(app.docs.len(), before);
         assert!(!app.document_import_busy);
         assert!(app.status.contains("从文件新建文档失败（坏文件.docx）"));
+    }
+}
+
+#[cfg(test)]
+mod media_pdf_tests {
+    use super::*;
+    use crate::export::protection::{ExportPolicy, SavedExportPassword};
+
+    const PASSWORD: &str = "Jade!River7Cloud";
+
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::vault::clear_key_handle();
+            storage::set_test_config_dir(None);
+        }
+    }
+
+    fn test_pdf() -> Vec<u8> {
+        use lopdf::{Object, Stream, dictionary};
+        let mut doc = lopdf::Document::with_version("1.7");
+        let pages = doc.new_object_id();
+        let stream = doc.add_object(Stream::new(
+            dictionary! {},
+            b"BT (manuscript-media-pdf) Tj ET".to_vec(),
+        ));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 300.into()],
+            "Contents" => stream,
+        });
+        doc.objects.insert(
+            pages,
+            dictionary! {"Type" => "Pages", "Kids" => vec![Object::Reference(page)], "Count" => 1}
+                .into(),
+        );
+        let root = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages});
+        doc.trailer.set("Root", root);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn media_pdf_files_stay_plain_or_use_export_password_by_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        storage::set_test_config_dir(Some(dir.path().to_path_buf()));
+        crate::vault::set_key_handle([43; 32], true);
+        let _reset = Reset;
+        ExportPolicy {
+            enabled: true,
+            password: PASSWORD.into(),
+        }
+        .save(&crate::vault::key_handle().unwrap())
+        .unwrap();
+        let protection = match crate::export::protection::Protection::saved_state() {
+            SavedExportPassword::Ready(protection) => protection,
+            _ => panic!("应能读取已保存的导出密码"),
+        };
+
+        let name = "关于开展检查的通知（盖章）.pdf".to_owned();
+        let plain = test_pdf();
+        let plain_map =
+            encode_media_pdf_files(BTreeMap::from([(name.clone(), plain.clone())]), None).unwrap();
+        assert_eq!(
+            plain_map.get(&name).unwrap(),
+            &plain,
+            "不加密时 PDF 字节原样刻录"
+        );
+
+        let encrypted_map = encode_media_pdf_files(
+            BTreeMap::from([(name.clone(), plain.clone())]),
+            Some(&protection),
+        )
+        .unwrap();
+        let encrypted = encrypted_map.get(&name).unwrap();
+        assert!(
+            lopdf::Document::load_metadata_mem(encrypted)
+                .unwrap()
+                .encrypted,
+            "加密刻录后仍是带打开密码的 PDF"
+        );
+        assert!(
+            lopdf::Document::load_mem_with_options(
+                encrypted,
+                lopdf::LoadOptions::with_password(PASSWORD),
+            )
+            .is_ok()
+        );
+        assert!(
+            lopdf::Document::load_mem_with_options(
+                encrypted,
+                lopdf::LoadOptions::with_password("wrong-password"),
+            )
+            .is_err()
+        );
+
+        // 已带打开密码的盖章附件不能因二次加密失败而整批中断。
+        let already = encode_media_pdf_files(encrypted_map.clone(), Some(&protection)).unwrap();
+        assert_eq!(already.get(&name).unwrap(), encrypted);
     }
 }

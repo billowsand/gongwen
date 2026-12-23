@@ -1520,19 +1520,23 @@ impl GongwenApp {
         let file = Box::new(move |app: &mut Self| app.choose_send_package_file(file_confirm, wake));
         // 任一件涉密就整份加密；全是「内部」或未标密时按明文导出。
         let markings = send_package_markings(&confirm.plan);
+        let file_label = super::media_export::delivery_file_label(markings.as_deref());
         if crate::export::protection::encryption_enabled() {
             self.choose_document_delivery(
                 ctx,
-                super::media_export::delivery_file_label(markings.as_deref()),
                 markings.map(|markings| (markings, false)),
                 operation,
                 file,
-                move |app, medium, key, wake| {
+                move |app, medium, key, _encrypt, wake| {
                     app.run_confirmed_send_package_export(
                         confirm,
                         Destination::Medium(medium, key),
                         wake,
                     );
+                },
+                super::media_export::DeliveryOptions {
+                    file_label,
+                    ..super::media_export::DeliveryOptions::default()
                 },
             );
         } else {

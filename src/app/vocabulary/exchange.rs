@@ -1,7 +1,7 @@
 //! 标准词库 Excel 的文件、介质交付与回导。
 use crate::app::file_dialog::FileDialogSpec;
 use crate::app::jobs::WorkerResult;
-use crate::app::media_export::{Medium, require_workspace};
+use crate::app::media_export::{DeliveryOptions, Medium, require_workspace};
 use crate::app::{GongwenApp, warn};
 use crate::export::protection::{self, Protection, office};
 use crate::modal::{self, Dismiss};
@@ -278,11 +278,10 @@ impl GongwenApp {
         if protection::encryption_enabled() {
             self.choose_document_delivery(
                 ctx,
-                "导出密码加密 Excel…",
                 None,
                 operation.into(),
                 save,
-                move |app, medium, key, ctx| {
+                move |app, medium, key, _encrypt, ctx| {
                     app.start_vocabulary_workbook_export(
                         ctx,
                         vocabulary,
@@ -290,6 +289,10 @@ impl GongwenApp {
                         blank,
                         WorkbookDestination::Disc(medium, key),
                     );
+                },
+                DeliveryOptions {
+                    file_label: "导出密码加密 Excel…",
+                    ..DeliveryOptions::default()
                 },
             );
         } else {

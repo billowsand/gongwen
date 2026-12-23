@@ -469,15 +469,9 @@ pub fn export_selected_pdfs(
     numbering: &NumberingConfig,
     zip_path: &Path,
     password: &str,
-    mut progress: impl FnMut(&str),
+    progress: impl FnMut(&str),
 ) -> Result<PdfExportSummary> {
     validate_export_password(password)?;
-    if ids.is_empty() {
-        bail!("没有选中要导出的稿件");
-    }
-    if !options.stamped && !options.compiled {
-        bail!("请至少选择盖章件或非盖章件");
-    }
     // 先写临时文件，成功后再原子改名到目标路径：中途失败（磁盘满、DB 错误等）
     // 不会留下损坏的 zip，也不会截断用户已有的旧压缩包。
     let parent = zip_path
@@ -487,57 +481,17 @@ pub fn export_selected_pdfs(
     let temporary = tempfile::NamedTempFile::new_in(parent)?;
     {
         let mut archive = PackageWriter::new(temporary.reopen()?, password)?;
-        let mut used_names = std::collections::HashSet::new();
-        let mut summary = PdfExportSummary::default();
-        let display = UnitDisplay::new(vocabulary);
-        let (fonts, _warnings) = crate::system_fonts::resolve(fonts);
-        let total = ids.len();
-        for &id in ids {
-            summary.records += 1;
-            let Some(record) = store.get(id)? else {
-                summary
-                    .failed
-                    .push((format!("（稿件 id={id}）"), "记录不存在，已跳过".into()));
-                progress(&format!("已完成 {}/{} 篇", summary.records, total));
-                continue;
-            };
-            let title = crate::export::document_title(&record.snapshot, &record.content_markdown);
-            let stem = crate::export::document_stem_prefix(&record.snapshot, &title);
-            let label = record.title.clone();
-            let missing_stamp = options.stamped && record.pdfs.is_empty();
-            let mut wrote = 0usize;
-            if options.stamped {
-                for (idx, pdf) in record.pdfs.iter().enumerate() {
-                    let name = if idx == 0 {
-                        format!("{stem}（盖章）")
-                    } else {
-                        format!("{stem}（盖章{}）", idx + 1)
-                    };
-                    let entry = unique_zip_name(&mut used_names, &name, "pdf");
-                    archive.write(&entry, &pdf.bytes, false)?;
-                    wrote += 1;
-                }
-            }
-            if options.compiled {
-                match compile_record_pdf(&record, &display, &fonts, numbering) {
-                    Ok(pdf_bytes) => {
-                        let entry = unique_zip_name(&mut used_names, &stem, "pdf");
-                        archive.write(&entry, &pdf_bytes, false)?;
-                        wrote += 1;
-                    }
-                    Err(error) => summary.failed.push((label.clone(), format!("{error:#}"))),
-                }
-            }
-            // 整篇一个 PDF 都没导出时才报「没有盖章附件」；若编译件成功，
-            // 该篇已部分导出，不误报为整篇失败。
-            if missing_stamp && wrote == 0 {
-                summary
-                    .failed
-                    .push((label, "没有盖章附件，已跳过盖章件".into()));
-            }
-            summary.pdfs += wrote;
-            progress(&format!("已完成 {}/{} 篇", summary.records, total));
-        }
+        // 逐份直接流入 7z，不为整批额外常驻一份内存副本。
+        let summary = for_each_selected_pdf(
+            store,
+            ids,
+            options,
+            vocabulary,
+            fonts,
+            numbering,
+            progress,
+            |entry, bytes| archive.write(entry, bytes, false),
+        )?;
         let file = archive.finish()?;
         file.sync_all()?;
         drop(file);
@@ -547,6 +501,80 @@ pub fn export_selected_pdfs(
             .with_context(|| format!("无法写入导出文件 {}", zip_path.display()))?;
         Ok(summary)
     }
+}
+
+/// 按盖章件 / 非盖章件选项逐份生成 PDF，经 `write` 交给调用方：文件导出直接写进
+/// 7z 流，光盘 / IS903 刻录则收进内存映射后交给 `Medium::burn_files`，不落地临时文件。
+/// 条目名沿用稿件导出主干与 `（盖章）` 规则并自动去重，逐篇失败记入汇总不中断整批。
+#[allow(clippy::too_many_arguments)] // 与 export_selected_pdfs 同一组数据源与排版参数，外加写出回调。
+pub(crate) fn for_each_selected_pdf(
+    store: &mut ManuscriptStore,
+    ids: &[i64],
+    options: &PdfExportOptions,
+    vocabulary: &[VocabularyEntry],
+    fonts: &FontConfig,
+    numbering: &NumberingConfig,
+    mut progress: impl FnMut(&str),
+    mut write: impl FnMut(&str, &[u8]) -> Result<()>,
+) -> Result<PdfExportSummary> {
+    if ids.is_empty() {
+        bail!("没有选中要导出的稿件");
+    }
+    if !options.stamped && !options.compiled {
+        bail!("请至少选择盖章件或非盖章件");
+    }
+    let mut used_names = std::collections::HashSet::new();
+    let mut summary = PdfExportSummary::default();
+    let display = UnitDisplay::new(vocabulary);
+    let (fonts, _warnings) = crate::system_fonts::resolve(fonts);
+    let total = ids.len();
+    for &id in ids {
+        summary.records += 1;
+        let Some(record) = store.get(id)? else {
+            summary
+                .failed
+                .push((format!("（稿件 id={id}）"), "记录不存在，已跳过".into()));
+            progress(&format!("已完成 {}/{} 篇", summary.records, total));
+            continue;
+        };
+        let title = crate::export::document_title(&record.snapshot, &record.content_markdown);
+        let stem = crate::export::document_stem_prefix(&record.snapshot, &title);
+        let label = record.title.clone();
+        let missing_stamp = options.stamped && record.pdfs.is_empty();
+        let mut wrote = 0usize;
+        if options.stamped {
+            for (idx, pdf) in record.pdfs.iter().enumerate() {
+                let name = if idx == 0 {
+                    format!("{stem}（盖章）")
+                } else {
+                    format!("{stem}（盖章{}）", idx + 1)
+                };
+                let entry = unique_zip_name(&mut used_names, &name, "pdf");
+                write(&entry, &pdf.bytes)?;
+                wrote += 1;
+            }
+        }
+        if options.compiled {
+            match compile_record_pdf(&record, &display, &fonts, numbering) {
+                Ok(pdf_bytes) => {
+                    let entry = unique_zip_name(&mut used_names, &stem, "pdf");
+                    write(&entry, &pdf_bytes)?;
+                    wrote += 1;
+                }
+                Err(error) => summary.failed.push((label.clone(), format!("{error:#}"))),
+            }
+        }
+        // 整篇一个 PDF 都没导出时才报「没有盖章附件」；若编译件成功，
+        // 该篇已部分导出，不误报为整篇失败。
+        if missing_stamp && wrote == 0 {
+            summary
+                .failed
+                .push((label, "没有盖章附件，已跳过盖章件".into()));
+        }
+        summary.pdfs += wrote;
+        progress(&format!("已完成 {}/{} 篇", summary.records, total));
+    }
+    Ok(summary)
 }
 
 /// 在内存中编译单篇稿件，直接返回 PDF 字节。

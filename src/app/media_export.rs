@@ -92,7 +92,33 @@ struct MediaScan {
     notices: Vec<String>,
 }
 
-type BurnAction = Box<dyn FnOnce(&mut GongwenApp, Medium, KeyHandle, egui::Context)>;
+/// 刻录是否允许在介质上保留密码加密：起草页既有口径是刻录明文；
+/// 稿件管理 PDF 刻录允许默认加密、也可勾选不加密。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BurnMode {
+    PlaintextOnly,
+    OptionalEncryption,
+}
+
+pub(super) struct DeliveryOptions {
+    pub file_label: &'static str,
+    pub burn_mode: BurnMode,
+    /// 文件出口自行弹密码框（如稿件批量 PDF 的 7z），不再走导出密码门禁。
+    pub file_manages_own_password: bool,
+}
+
+impl Default for DeliveryOptions {
+    fn default() -> Self {
+        Self {
+            file_label: "导出密码加密文件…",
+            burn_mode: BurnMode::PlaintextOnly,
+            file_manages_own_password: false,
+        }
+    }
+}
+
+/// 刻录回调的 `bool` 参数为 `true` 表示先用导出密码加密成品再刻录，`false` 表示明文刻录。
+type BurnAction = Box<dyn FnOnce(&mut GongwenApp, Medium, KeyHandle, bool, egui::Context)>;
 
 pub(super) struct Chooser {
     key: KeyHandle,
@@ -104,6 +130,10 @@ pub(super) struct Chooser {
     plaintext_external_open: bool,
     file: OutputAction,
     burn: BurnAction,
+    burn_mode: BurnMode,
+    /// `BurnMode::OptionalEncryption` 下用户勾选「不加密」的状态，默认加密。
+    burn_plaintext: bool,
+    file_manages_own_password: bool,
     chosen: Option<Medium>,
     scan: Option<Receiver<MediaScan>>,
     media: MediaScan,
@@ -148,6 +178,13 @@ pub(super) fn delivery_file_label(markings: Option<&[String]>) -> &'static str {
         "明文导出文件…"
     } else {
         "导出密码加密文件…"
+    }
+}
+
+impl Chooser {
+    /// 本次「确认刻录」是否先按导出密码加密成品；明文专用模式恒为 false。
+    fn burn_encrypts(&self) -> bool {
+        matches!(self.burn_mode, BurnMode::OptionalEncryption) && !self.burn_plaintext
     }
 }
 
@@ -197,17 +234,20 @@ impl GongwenApp {
         let file_label = delivery_file_label(markings.as_deref());
         self.choose_document_delivery(
             ctx,
-            file_label,
             markings.map(|markings| (markings, plaintext_external_open)),
             operation.into(),
             file,
-            move |app, medium, key, ctx| {
+            move |app, medium, key, _encrypt, ctx| {
                 let Some(index) = app.doc_index_of_key(document) else {
                     app.status = "稿件已关闭，已取消刻录。".into();
                     return;
                 };
                 app.draft_page_at(index)
                     .start_media_export(selection, medium, key, ctx);
+            },
+            DeliveryOptions {
+                file_label,
+                ..DeliveryOptions::default()
             },
         );
     }
@@ -217,11 +257,11 @@ impl GongwenApp {
     pub(super) fn choose_document_delivery(
         &mut self,
         ctx: &egui::Context,
-        file_label: &'static str,
         markings: Option<(Vec<String>, bool)>,
         operation: String,
         file: OutputAction,
-        burn: impl FnOnce(&mut Self, Medium, KeyHandle, egui::Context) + 'static,
+        burn: impl FnOnce(&mut Self, Medium, KeyHandle, bool, egui::Context) + 'static,
+        options: DeliveryOptions,
     ) {
         if self.media_export.is_some()
             || self.pending_output.is_some()
@@ -242,11 +282,14 @@ impl GongwenApp {
             scan: Some(start_scan(ctx, crate::vault::key_handle())),
             key,
             operation,
-            file_label,
+            file_label: options.file_label,
             markings,
             plaintext_external_open,
             file,
             burn: Box::new(burn),
+            burn_mode: options.burn_mode,
+            burn_plaintext: false,
+            file_manages_own_password: options.file_manages_own_password,
             chosen: None,
             media: MediaScan::default(),
         });
@@ -287,8 +330,24 @@ impl GongwenApp {
                 ui.label(&chooser.operation);
                 encrypted = ui.button(chooser.file_label).clicked();
                 ui.separator();
-                ui.strong("刻录明文");
-                ui.weak("获得介质的人可以读取并复制其内容。写入 IS903 会覆盖原光盘内容；实体光盘会自动识别已有数据为 ISO 9660 / Joliet 或 UDF 并继续追加（UDF 追加目前支持 Windows），同名新文件自动重命名，支持的刻录机写入后保持可追加状态。刻录完成前请保持所选介质插入。");
+                match chooser.burn_mode {
+                    BurnMode::PlaintextOnly => {
+                        ui.strong("刻录明文");
+                        ui.weak("获得介质的人可以读取并复制其内容。写入 IS903 会覆盖原光盘内容；实体光盘会自动识别已有数据为 ISO 9660 / Joliet 或 UDF 并继续追加（UDF 追加目前支持 Windows），同名新文件自动重命名，支持的刻录机写入后保持可追加状态。刻录完成前请保持所选介质插入。");
+                    }
+                    BurnMode::OptionalEncryption => {
+                        ui.strong("刻录到光盘 / IS903");
+                        ui.checkbox(
+                            &mut chooser.burn_plaintext,
+                            "不加密（介质上保存可直接打开的明文 PDF）",
+                        );
+                        if chooser.burn_plaintext {
+                            ui.weak("明文刻录：获得介质的人无需密码即可读取并复制全部 PDF。写入 IS903 会覆盖原光盘内容；实体光盘支持继续追加（UDF 追加目前支持 Windows），同名新文件自动重命名。刻录完成前请保持所选介质插入。");
+                        } else {
+                            ui.weak("加密刻录：先用导出密码加密每份 PDF（保留 .pdf 后缀，阅读时输入导出密码）再写入介质。写入 IS903 会覆盖原光盘内容；实体光盘支持继续追加（UDF 追加目前支持 Windows），同名新文件自动重命名。刻录完成前请保持所选介质插入。");
+                        }
+                    }
+                }
                 ui.horizontal(|ui| {
                     if chooser.scan.is_some() {
                         ui.spinner();
@@ -311,8 +370,13 @@ impl GongwenApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     cancel = ui.button("取消").clicked();
+                    let burn_label = match chooser.burn_mode {
+                        BurnMode::PlaintextOnly => "确认刻录",
+                        BurnMode::OptionalEncryption if chooser.burn_plaintext => "明文刻录",
+                        BurnMode::OptionalEncryption => "加密刻录",
+                    };
                     confirmed = ui
-                        .add_enabled(chooser.chosen.is_some(), egui::Button::new("确认刻录"))
+                        .add_enabled(chooser.chosen.is_some(), egui::Button::new(burn_label))
                         .clicked();
                 });
             },
@@ -324,29 +388,234 @@ impl GongwenApp {
             let Some(chooser) = self.media_export.take() else {
                 return;
             };
+            let burn_encrypts = chooser.burn_encrypts();
             if encrypted {
-                let plaintext_external_open = chooser.plaintext_external_open;
-                match chooser.markings.as_deref() {
-                    Some(markings) if plaintext_external_open => self
-                        .request_document_output_for_external_open(
+                if chooser.file_manages_own_password {
+                    (chooser.file)(self);
+                } else {
+                    let plaintext_external_open = chooser.plaintext_external_open;
+                    match chooser.markings.as_deref() {
+                        Some(markings) if plaintext_external_open => self
+                            .request_document_output_for_external_open(
+                                markings.iter().map(String::as_str),
+                                chooser.operation,
+                                chooser.file,
+                            ),
+                        Some(markings) => self.request_document_output_for(
                             markings.iter().map(String::as_str),
                             chooser.operation,
                             chooser.file,
                         ),
-                    Some(markings) => self.request_document_output_for(
-                        markings.iter().map(String::as_str),
-                        chooser.operation,
-                        chooser.file,
-                    ),
-                    None => self.request_document_output(chooser.operation, chooser.file),
+                        None => self.request_document_output(chooser.operation, chooser.file),
+                    }
                 }
             } else if let Some(target) = chooser.chosen {
                 if self.any_busy() {
                     self.status = "请等待当前任务结束后再刻录。".into();
                     return;
                 }
-                (chooser.burn)(self, target, chooser.key, ctx.clone());
+                if burn_encrypts {
+                    // 加密刻录必须经过导出密码门禁：已保存直接用，缺密码先补设；
+                    // 一次性密码在回调里通过 app.export_credential() 读取。
+                    let wake = ctx.clone();
+                    self.request_document_output(chooser.operation, move |app| {
+                        (chooser.burn)(app, target, chooser.key, true, wake);
+                    });
+                } else {
+                    (chooser.burn)(self, target, chooser.key, false, ctx.clone());
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::export::protection::ExportPolicy;
+    use crate::storage;
+    use crate::test_support::harness_ui_state;
+    use egui_kittest::kittest::Queryable;
+
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::vault::clear_key_handle();
+            storage::set_test_config_dir(None);
+        }
+    }
+
+    fn encrypted_app(with_password: bool) -> (GongwenApp, tempfile::TempDir, Reset) {
+        let dir = tempfile::tempdir().unwrap();
+        storage::set_test_config_dir(Some(dir.path().to_path_buf()));
+        crate::vault::set_key_handle([29; 32], true);
+        if with_password {
+            ExportPolicy {
+                enabled: true,
+                password: "Jade!River7Cloud".into(),
+            }
+            .save(&crate::vault::key_handle().unwrap())
+            .unwrap();
+        }
+        (crate::app::management_samples::fixture(), dir, Reset)
+    }
+
+    #[test]
+    fn optional_encryption_defaults_to_encrypted_and_checkbox_opts_out() {
+        let (mut app, _dir, _reset) = encrypted_app(true);
+        let ctx = egui::Context::default();
+        app.choose_document_delivery(
+            &ctx,
+            None,
+            "测试刻录".into(),
+            Box::new(|_| {}),
+            |_, _, _, _, _| {},
+            DeliveryOptions {
+                file_label: "导出加密 7z 包…",
+                burn_mode: BurnMode::OptionalEncryption,
+                file_manages_own_password: true,
+            },
+        );
+        // 关掉后台介质扫描接收器，避免进度环让固定步数的测试不稳定。
+        app.media_export.as_mut().unwrap().scan = None;
+        assert!(app.media_export.as_ref().unwrap().burn_encrypts());
+
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.media_export_window(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(2);
+            harness
+                .get_by_label("不加密（介质上保存可直接打开的明文 PDF）")
+                .click();
+            harness.run_steps(2);
+        }
+        assert!(app.media_export.as_ref().unwrap().burn_plaintext);
+        assert!(!app.media_export.as_ref().unwrap().burn_encrypts());
+        assert!(app.media_export.is_some());
+        app.media_export = None;
+    }
+
+    #[test]
+    fn own_password_file_button_skips_export_password_prompt() {
+        let (mut app, _dir, _reset) = encrypted_app(false);
+        let ctx = egui::Context::default();
+        app.choose_document_delivery(
+            &ctx,
+            None,
+            "测试导出".into(),
+            Box::new(|app| app.status = "已打开 7z 密码框".into()),
+            |_, _, _, _, _| {},
+            DeliveryOptions {
+                file_label: "导出加密 7z 包…",
+                burn_mode: BurnMode::OptionalEncryption,
+                file_manages_own_password: true,
+            },
+        );
+        app.media_export.as_mut().unwrap().scan = None;
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.media_export_window(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(2);
+            harness.get_by_label("导出加密 7z 包…").click();
+            harness.run_steps(2);
+        }
+        assert_eq!(app.status, "已打开 7z 密码框");
+        assert!(app.pending_export_password.is_none());
+        assert!(app.pending_output.is_none());
+        assert!(app.media_export.is_none());
+    }
+
+    #[test]
+    fn plaintext_only_mode_keeps_draft_delivery_labels_and_never_encrypts() {
+        let (mut app, _dir, _reset) = encrypted_app(true);
+        let ctx = egui::Context::default();
+        app.choose_document_delivery(
+            &ctx,
+            None,
+            "测试起草页刻录".into(),
+            Box::new(|_| {}),
+            |_, _, _, _, _| {},
+            DeliveryOptions::default(),
+        );
+        {
+            let chooser = app.media_export.as_mut().unwrap();
+            chooser.scan = None;
+            chooser.burn_plaintext = true;
+            assert!(!chooser.burn_encrypts(), "明文专用模式不得加密刻录");
+        }
+        let mut harness = harness_ui_state(
+            |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.media_export_window(ui.ctx()),
+            &mut app,
+        );
+        harness.run_steps(2);
+        assert!(harness.query_by_label("刻录明文").is_some());
+        assert!(harness.query_by_label("确认刻录").is_some());
+        drop(harness);
+        app.media_export = None;
+    }
+
+    #[test]
+    #[ignore = "渲染介质交付弹窗样张到 tmp/，供人工目视检查"]
+    fn optional_encryption_delivery_snapshot() {
+        let (mut app, _dir, _reset) = encrypted_app(true);
+        let size = egui::vec2(720.0, 520.0);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        for (name, plaintext) in [
+            ("media-delivery-encrypted", false),
+            ("media-delivery-plaintext", true),
+        ] {
+            app.media_export = None;
+            let ctx = egui::Context::default();
+            crate::theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+            crate::theme::configure_icons(&ctx);
+            crate::theme::configure_style(&ctx);
+            ctx.set_pixels_per_point(1.0);
+            app.choose_document_delivery(
+                &ctx,
+                None,
+                "导出 3 篇稿件的 PDF".into(),
+                Box::new(|_| {}),
+                |_, _, _, _, _| {},
+                DeliveryOptions {
+                    file_label: "导出加密 7z 包…",
+                    burn_mode: BurnMode::OptionalEncryption,
+                    file_manages_own_password: true,
+                },
+            );
+            {
+                let chooser = app.media_export.as_mut().unwrap();
+                chooser.scan = None;
+                chooser.burn_plaintext = plaintext;
+                chooser.media.notices = vec![
+                    "未检测到已认证的 IS903。请在「设置 → 导出」认证设备。".into(),
+                    "未检测到可刻录的空白或可追加光盘。".into(),
+                ];
+            }
+            let mut canvas = crate::ui_snapshot::Canvas::default();
+            for _ in 0..30 {
+                let mut output = ctx.run_ui(raw.clone(), |ui| {
+                    ui.heading("稿件管理");
+                    app.media_export_window(ui.ctx());
+                });
+                canvas.absorb(&mut output.textures_delta);
+            }
+            let mut output = ctx.run_ui(raw.clone(), |ui| {
+                ui.heading("稿件管理");
+                app.media_export_window(ui.ctx());
+            });
+            canvas.absorb(&mut output.textures_delta);
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tmp")
+                .join(format!("{name}.png"));
+            canvas.render(&ctx, output, size, crate::theme::canvas(), &path);
+        }
+        app.media_export = None;
     }
 }
