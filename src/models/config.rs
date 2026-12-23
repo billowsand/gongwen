@@ -23,6 +23,10 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    /// 统一导出框架的明文权限开关（设计 docs/unified-export-design.md §6.2）。
+    /// 旧配置没有该字段时默认允许明文导出与未加密刻录（由风险确认与密级硬规则约束）。
+    #[serde(default)]
+    pub export_policy: ExportPolicySettings,
     #[cfg(feature = "ai-workbench")]
     pub lm_studio: LmStudioConfig,
     /// 模型服务提供商清单：地址与密钥的唯一存放处（「AI 管理 → 模型服务商管理」）。
@@ -149,9 +153,27 @@ pub struct AppConfig {
     pub ime: ImeConfig,
 }
 
+/// 「设置 → 导出与交付」里的明文权限开关；锁定/切槽与密级硬规则不在其中。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExportPolicySettings {
+    pub allow_plaintext_local: bool,
+    pub allow_plaintext_media: bool,
+}
+
+impl Default for ExportPolicySettings {
+    fn default() -> Self {
+        Self {
+            allow_plaintext_local: true,
+            allow_plaintext_media: true,
+        }
+    }
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            export_policy: ExportPolicySettings::default(),
             #[cfg(feature = "ai-workbench")]
             lm_studio: LmStudioConfig::default(),
             #[cfg(feature = "ai-workbench")]

@@ -38,11 +38,21 @@ impl BurnReport {
 }
 
 impl Medium {
-    pub(super) fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         match self {
             Self::Is903(target) => format!("IS903 虚拟光盘 · {} · {}", target.serial, target.disk),
             Self::Optical(drive) => format!("实体光盘 · {}", drive.label()),
         }
+    }
+
+    /// 统一导出会话专用：只接受经 `seal_batch` 封装或许可校验过的批次。
+    pub(crate) fn burn_sealed(
+        &self,
+        key: &KeyHandle,
+        batch: crate::export::pipeline::seal::SealedBatch,
+    ) -> Result<BurnReport> {
+        require_workspace(key)?;
+        self.burn_files(key, batch.into_files())
     }
 
     pub(crate) fn burn_files(
@@ -87,9 +97,9 @@ pub(crate) fn require_workspace(key: &KeyHandle) -> Result<()> {
 }
 
 #[derive(Default)]
-struct MediaScan {
-    devices: Vec<Medium>,
-    notices: Vec<String>,
+pub(crate) struct MediaScan {
+    pub(crate) devices: Vec<Medium>,
+    pub(crate) notices: Vec<String>,
 }
 
 /// 刻录是否允许在介质上保留密码加密：起草页既有口径是刻录明文；
@@ -139,7 +149,7 @@ pub(super) struct Chooser {
     media: MediaScan,
 }
 
-fn start_scan(ctx: &egui::Context, key: Option<KeyHandle>) -> Receiver<MediaScan> {
+pub(crate) fn start_scan(ctx: &egui::Context, key: Option<KeyHandle>) -> Receiver<MediaScan> {
     let ctx = ctx.clone();
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {

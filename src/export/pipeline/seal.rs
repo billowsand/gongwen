@@ -4,10 +4,14 @@
 //! 文件命名和密码格式；第 3 期接入统一向导后再由显式 `SealMode` 驱动，
 //! 本函数届时作为 `SealMode` 已解析完成后的执行器使用。
 
+use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+
+use super::credential::ExportKey;
+use super::policy::PlaintextPermit;
 
 use super::archive7z::encode_archive_memory;
 use crate::export::protection::{encrypt_office, encrypt_pdf};
@@ -76,6 +80,136 @@ fn single_file_archive(path: &Path, bytes: &[u8], password: &str) -> Result<Vec<
         .to_string_lossy()
         .into_owned();
     encode_archive_memory(vec![(name, bytes.to_vec())], password)
+}
+
+/// 保护封装方式（用户显式选择或由权限矩阵决定默认）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SealMode {
+    /// 原生文件加密（PDF 密码 / Office Agile；OFD 与源码包按规则转 7z）。
+    NativeFile,
+    /// 整批打成一个 7z 密码包（文件名与内容均加密）。
+    Archive7z,
+    /// 明文：必须同时提供有效的 `PlaintextPermit`。
+    Plaintext,
+}
+
+/// 已完成封装（或经许可明文）的交付批次：字段私有，外部无法伪造或篡改明文内容。
+/// 本地写出接口与介质刻录接口只接受这个类型。
+pub(crate) struct SealedBatch {
+    files: BTreeMap<String, Vec<u8>>,
+    permit: Option<PlaintextPermit>,
+    pre_encrypted: Vec<String>,
+}
+
+impl SealedBatch {
+    pub(crate) fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    pub(crate) fn is_encrypted(&self) -> bool {
+        self.permit.is_none()
+    }
+
+    /// 可直接显示的中文补充说明（例如盖章附件沿用了原密码）。
+    pub(crate) fn extra_note(&self) -> String {
+        if self.pre_encrypted.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "其中 {} 份 PDF 附件原已带密码，保留原密码未二次加密（{}）。",
+                self.pre_encrypted.len(),
+                self.pre_encrypted.join("、")
+            )
+        }
+    }
+
+    pub(crate) fn into_files(self) -> BTreeMap<String, Vec<u8>> {
+        self.files
+    }
+
+    pub(crate) fn into_sink_parts(self) -> (BTreeMap<String, Vec<u8>>, Option<PlaintextPermit>) {
+        (self.files, self.permit)
+    }
+}
+
+/// 后台批量封装：先做作用域与凭据校验，再在内存里完成全部加密（或凭许可确认明文），
+/// 任一条目失败都不产生部分密文结果。调用方随后把 `SealedBatch` 交给 Sink 写出。
+pub(crate) fn seal_batch(
+    entries: Vec<(String, Vec<u8>)>,
+    mode: SealMode,
+    archive_name: &str,
+    key: Option<&ExportKey>,
+    permit: Option<PlaintextPermit>,
+) -> Result<SealedBatch> {
+    ensure!(!entries.is_empty(), "没有可导出的文件内容");
+    match mode {
+        SealMode::Plaintext => {
+            let permit = permit.context("明文导出缺少有效的明文风险确认许可")?;
+            permit.verify()?;
+            let mut files = BTreeMap::new();
+            for (name, bytes) in entries {
+                ensure!(!name.is_empty(), "导出文件名不能为空");
+                ensure!(
+                    files.insert(name.clone(), bytes).is_none(),
+                    "导出文件名重复：{name}"
+                );
+            }
+            Ok(SealedBatch {
+                files,
+                permit: Some(permit),
+                pre_encrypted: Vec::new(),
+            })
+        }
+        SealMode::Archive7z => {
+            let key = key.context("加密导出缺少导出密码凭据")?;
+            key.check_scope()?;
+            let bytes = encode_archive_memory(entries, key.password_text())?;
+            key.check_scope()?;
+            let mut files = BTreeMap::new();
+            let name = format!("{}.7z", archive_name.trim_end_matches(".7z"));
+            files.insert(name, bytes);
+            Ok(SealedBatch {
+                files,
+                permit: None,
+                pre_encrypted: Vec::new(),
+            })
+        }
+        SealMode::NativeFile => {
+            let protection = key
+                .and_then(ExportKey::protection)
+                .context("原生文件加密需要导出密码凭据")?;
+            protection.check_slot()?;
+            let mut files = BTreeMap::new();
+            let mut pre_encrypted = Vec::new();
+            for (name, bytes) in entries {
+                let path = Path::new(&name);
+                let ext_is_pdf = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+                let already_encrypted = ext_is_pdf
+                    && lopdf::Document::load_metadata_mem(&bytes).is_ok_and(|meta| meta.encrypted);
+                let (target, encoded) = if already_encrypted {
+                    pre_encrypted.push(name.clone());
+                    (path.to_path_buf(), bytes)
+                } else {
+                    encode_entry(path, &bytes, protection.password_text())?
+                };
+                let key = target.to_string_lossy().replace('\\', "/");
+                ensure!(!key.is_empty(), "导出文件名不能为空");
+                ensure!(
+                    files.insert(key.clone(), encoded).is_none(),
+                    "导出文件名冲突：{key}"
+                );
+            }
+            protection.check_slot()?;
+            Ok(SealedBatch {
+                files,
+                permit: None,
+                pre_encrypted,
+            })
+        }
+    }
 }
 
 #[cfg(test)]

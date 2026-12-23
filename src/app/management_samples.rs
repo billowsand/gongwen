@@ -48,6 +48,8 @@ pub(crate) fn fixture() -> GongwenApp {
         pending_export_password: None,
         active_export_credential: None,
         media_export: None,
+        export_session: None,
+        export_quick_risk: None,
         clipboard: super::clipboard::Clipboard::default(),
         send_package: None,
         send_package_export: None,

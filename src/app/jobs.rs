@@ -172,6 +172,15 @@ pub(crate) enum WorkerResult {
     },
     /// 稿件管理刻录 PDF 到光盘 / IS903 的结果（成功消息或失败原因）。
     ManuscriptMediaPdfExported(Result<String, String>),
+    /// 统一导出会话的进度文本与完成结果。
+    ExportFlowProgress {
+        session_id: u64,
+        message: String,
+    },
+    ExportFlowFinished {
+        session_id: u64,
+        result: Result<crate::app::export_flow::FlowOutcome, String>,
+    },
     DisposalFormsPrepared(Result<crate::manuscript::disposal::DisposalBatch, String>),
     DisposalFormsExported(Result<PathBuf, (crate::app::manuscript_ui::DisposalReview, String)>),
     /// PDF 渲染线程的消息：打开完成、某一页光栅化完成或失败。
@@ -965,6 +974,15 @@ impl GongwenApp {
                         // 写入介质中途失败时盘内可能已有部分数据，沿用「未完成」口径。
                         Err(error) => format!("刻录未完成：{error}"),
                     };
+                }
+                WorkerResult::ExportFlowProgress {
+                    session_id,
+                    message,
+                } => {
+                    self.handle_export_flow_progress(session_id, message);
+                }
+                WorkerResult::ExportFlowFinished { session_id, result } => {
+                    self.handle_export_flow_finished(session_id, result);
                 }
                 WorkerResult::DisposalFormsPrepared(result) => {
                     self.disposal_forms_prepared(result);

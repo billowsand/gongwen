@@ -1,0 +1,1448 @@
+//! 统一导出会话：一个状态机窗口覆盖内容选择、本机/介质目的地、保护封装、
+//! 密码门禁与明文风险确认，再由统一后台执行器完成内存封装、原子写盘或介质刻录。
+//!
+//! 产品口径见 `docs/unified-export-design.md`（D1–D5 已确认）。
+// 临时：并行迁移期间允许部分入口尚未接入，收口阶段删除本行。
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+
+use anyhow::Context;
+use eframe::egui;
+use zeroize::Zeroizing;
+
+use crate::app::file_dialog::FileDialogSpec;
+use crate::app::media_export::{MediaScan, Medium, start_scan};
+use crate::app::{GongwenApp, WorkerResult};
+use crate::export::pipeline::credential::ExportKey;
+use crate::export::pipeline::policy::{
+    PlaintextPermit, PolicyEngine, RiskFlags, Sensitivity, WorkspaceScope,
+};
+use crate::export::pipeline::seal::{SealMode, seal_batch};
+use crate::export::pipeline::sink::{LocalTarget, write_local};
+use crate::export::protection::{
+    SavedExportPassword, prepare_unsaved_password_validated, save_validated_password,
+};
+use crate::manuscript_io;
+use crate::modal::{self, Dismiss};
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) type ProgressCallback<'a> = dyn FnMut(&str) + 'a;
+
+pub(crate) struct ProduceInput {
+    pub pdf_options: manuscript_io::PdfExportOptions,
+    pub include_send_package: bool,
+}
+
+pub(crate) type MemoryProduceFn = Box<
+    dyn FnOnce(&ProduceInput, &mut ProgressCallback<'_>) -> anyhow::Result<Vec<(String, Vec<u8>)>>
+        + Send,
+>;
+
+/// 流式写出已加密的单文件（内部原子落盘），返回 `(实际路径, 完成摘要)`。
+/// 参数依次为：目标路径、密码、可选项、进度回调。
+pub(crate) type StreamFileProduceFn = Box<
+    dyn FnOnce(
+            &Path,
+            &str,
+            &ProduceInput,
+            &mut ProgressCallback<'_>,
+        ) -> anyhow::Result<(PathBuf, String)>
+        + Send,
+>;
+
+#[derive(Default)]
+pub(crate) struct ExportJob {
+    pub memory: Option<MemoryProduceFn>,
+    pub stream_file: Option<StreamFileProduceFn>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SealOffer {
+    Choose {
+        default: SealMode,
+        allow_native: bool,
+        allow_archive7z: bool,
+    },
+    ArchiveOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DestinationOffer {
+    Local,
+    LocalAndMedium,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PasswordOffer {
+    Export,
+    Backup,
+}
+
+pub(crate) struct FlowOutcome {
+    pub message: String,
+    pub files: Vec<PathBuf>,
+    pub is_medium: bool,
+    pub is_encrypted: bool,
+}
+
+pub(crate) type BeforeRunFn = Box<dyn FnOnce(&mut GongwenApp) -> anyhow::Result<()> + Send>;
+pub(crate) type OnFlowDoneFn = Box<dyn FnOnce(&mut GongwenApp, &FlowOutcome) + Send>;
+pub(crate) type OnFlowErrorFn = Box<dyn FnOnce(&mut GongwenApp, &str) + Send>;
+type QuickRiskActionFn = Box<dyn FnOnce(&mut GongwenApp, PlaintextPermit) + 'static>;
+
+pub(crate) struct ExportRequest {
+    pub title: String,
+    pub operation: String,
+    pub sensitivity: Sensitivity,
+    pub archive_stem: String,
+    pub file_stem: String,
+    pub native_ext: &'static str,
+    pub expected_single: bool,
+    pub seal_offer: SealOffer,
+    pub destination_offer: DestinationOffer,
+    pub password_offer: PasswordOffer,
+    pub default_dir: Option<PathBuf>,
+    pub prefer_default_dir: bool,
+    pub pdf_options: Option<manuscript_io::PdfExportOptions>,
+    pub package_send_option: bool,
+    pub external_open_after: bool,
+    pub busy_doc: Option<crate::draft_page::DocKey>,
+    pub before_run: Option<BeforeRunFn>,
+    pub on_done: Option<OnFlowDoneFn>,
+    pub on_error: Option<OnFlowErrorFn>,
+    pub job: ExportJob,
+}
+
+impl ExportRequest {
+    pub(crate) fn new(
+        title: impl Into<String>,
+        operation: impl Into<String>,
+        sensitivity: Sensitivity,
+        file_stem: impl Into<String>,
+    ) -> Self {
+        let file_stem = file_stem.into();
+        Self {
+            title: title.into(),
+            operation: operation.into(),
+            sensitivity,
+            archive_stem: file_stem.clone(),
+            file_stem,
+            native_ext: "pdf",
+            expected_single: true,
+            seal_offer: SealOffer::Choose {
+                default: SealMode::NativeFile,
+                allow_native: true,
+                allow_archive7z: true,
+            },
+            destination_offer: DestinationOffer::Local,
+            password_offer: PasswordOffer::Export,
+            default_dir: None,
+            prefer_default_dir: false,
+            pdf_options: None,
+            package_send_option: false,
+            external_open_after: false,
+            busy_doc: None,
+            before_run: None,
+            on_done: None,
+            on_error: None,
+            job: ExportJob::default(),
+        }
+    }
+
+    pub(crate) fn with_memory_job(
+        mut self,
+        f: impl FnOnce(
+            &ProduceInput,
+            &mut ProgressCallback<'_>,
+        ) -> anyhow::Result<Vec<(String, Vec<u8>)>>
+        + Send
+        + 'static,
+    ) -> Self {
+        self.job.memory = Some(Box::new(f));
+        self
+    }
+
+    pub(crate) fn with_stream_file_job(
+        mut self,
+        f: impl FnOnce(
+            &Path,
+            &str,
+            &ProduceInput,
+            &mut ProgressCallback<'_>,
+        ) -> anyhow::Result<(PathBuf, String)>
+        + Send
+        + 'static,
+    ) -> Self {
+        self.job.stream_file = Some(Box::new(f));
+        self
+    }
+}
+
+pub(crate) enum DeliveryDest {
+    Local(LocalTarget),
+    Medium(Medium, crate::vault::KeyHandle),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Configure,
+    Risk,
+    Running,
+}
+
+#[derive(Clone, Copy)]
+enum PwCheckKind {
+    ExportRules,
+    BackupRules,
+}
+
+struct PasswordEditor {
+    password: Zeroizing<String>,
+    confirm: Zeroizing<String>,
+    show: bool,
+    save_to_settings: bool,
+    notice: String,
+    checking: Option<mpsc::Receiver<anyhow::Result<()>>>,
+}
+
+impl Default for PasswordEditor {
+    fn default() -> Self {
+        Self {
+            password: Zeroizing::new(String::new()),
+            confirm: Zeroizing::new(String::new()),
+            show: false,
+            save_to_settings: true,
+            notice: String::new(),
+            checking: None,
+        }
+    }
+}
+
+pub(crate) struct ExportSession {
+    id: u64,
+    scope: WorkspaceScope,
+    step: Step,
+    running: bool,
+    request: ExportRequest,
+    mode: SealMode,
+    target_medium: bool,
+    use_default_dir: bool,
+    use_saved_password: bool,
+    permit: Option<PlaintextPermit>,
+    key: Option<ExportKey>,
+    medium_scan: Option<MediaScan>,
+    scan_rx: Option<mpsc::Receiver<MediaScan>>,
+    selected_device: usize,
+    pdf_stamped: bool,
+    pdf_compiled: bool,
+    include_send_package: bool,
+    picking_path: bool,
+    progress: String,
+    notice: Option<String>,
+    pw: PasswordEditor,
+}
+
+impl ExportSession {
+    pub(crate) fn is_running(&self) -> bool {
+        self.running
+    }
+
+    fn local_single_target(&self) -> bool {
+        self.request.expected_single
+            || self.mode == SealMode::Archive7z
+            || self.request.job.stream_file.is_some()
+    }
+
+    fn default_local_file_name(&self) -> String {
+        match (self.mode, self.request.native_ext) {
+            (SealMode::Archive7z, "gwx") => format!("{}.gwx", self.request.file_stem),
+            (SealMode::Archive7z, _) => format!("{}.7z", self.request.archive_stem),
+            (SealMode::Plaintext, ext) => format!("{}.{}", self.request.file_stem, ext),
+            (_, "pdf" | "docx" | "xlsx" | "wps") => {
+                format!("{}.{}", self.request.file_stem, self.request.native_ext)
+            }
+            (_, "ofd") => format!("{}.ofd.7z", self.request.file_stem),
+            (_, _) => format!("{}.7z", self.request.file_stem),
+        }
+    }
+
+    fn local_file_spec(&self) -> FileDialogSpec {
+        let file_name = self.default_local_file_name();
+        match (self.mode, self.request.native_ext) {
+            (SealMode::Archive7z, "gwx") => FileDialogSpec::save_file()
+                .filter("公文稿件包", &["gwx"])
+                .file_name(file_name),
+            (SealMode::Archive7z, _) => FileDialogSpec::save_file()
+                .filter("加密 7z", &["7z"])
+                .file_name(file_name),
+            (SealMode::Plaintext, ext) => FileDialogSpec::save_file()
+                .filter("明文文件", &[static_ext(ext)])
+                .file_name(file_name),
+            (_, "pdf") => FileDialogSpec::save_file()
+                .filter("PDF", &["pdf"])
+                .file_name(file_name),
+            (_, "docx") => FileDialogSpec::save_file()
+                .filter("Word", &["docx"])
+                .file_name(file_name),
+            (_, "wps") => FileDialogSpec::save_file()
+                .filter("WPS", &["wps"])
+                .file_name(file_name),
+            (_, "xlsx") => FileDialogSpec::save_file()
+                .filter("Excel", &["xlsx"])
+                .file_name(file_name),
+            _ => FileDialogSpec::save_file()
+                .filter("加密 7z", &["7z"])
+                .file_name(file_name),
+        }
+    }
+
+    fn with_default_directory(mut self, spec: FileDialogSpec) -> FileDialogSpec {
+        if let Some(dir) = self.request.default_dir.take() {
+            spec.directory(dir)
+        } else {
+            spec
+        }
+    }
+
+    fn plaintext_risks_for_display(&self) -> RiskFlags {
+        let mut flags = if self.target_medium {
+            RiskFlags::PLAINTEXT_MEDIA
+        } else {
+            RiskFlags::PLAINTEXT_FILE
+        };
+        if matches!(self.request.sensitivity, Sensitivity::AuxiliarySensitive) {
+            flags |= RiskFlags::PII_CONTENT;
+        }
+        if self.request.external_open_after {
+            flags |= RiskFlags::EXTERNAL_OPEN;
+        }
+        flags
+    }
+}
+
+fn static_ext(ext: &str) -> &'static str {
+    match ext {
+        "pdf" => "pdf",
+        "docx" => "docx",
+        "wps" => "wps",
+        "xlsx" => "xlsx",
+        "zip" => "zip",
+        "txt" => "txt",
+        "md" => "md",
+        _ => "txt",
+    }
+}
+
+pub(crate) struct QuickRiskConfirm {
+    operation: String,
+    risks: RiskFlags,
+    scope: WorkspaceScope,
+    action: QuickRiskActionFn,
+}
+
+enum SessionUiAction {
+    None,
+    Close,
+    Primary,
+    ConfirmRisk,
+    BackFromRisk,
+    Rescan,
+}
+
+impl GongwenApp {
+    /// 打开统一导出向导。若已有导出会话或处于锁定过渡态则拒绝并说明。
+    pub(crate) fn open_export_session(
+        &mut self,
+        ctx: &egui::Context,
+        request: ExportRequest,
+    ) -> bool {
+        if self.export_session.is_some() || self.export_quick_risk.is_some() {
+            self.status = "请先处理当前的导出窗口。".into();
+            return false;
+        }
+        let scope = WorkspaceScope::capture();
+        if scope.verify().is_err() || self.vault_locked {
+            self.status = "当前工作区未解锁或正在锁定，已取消导出。".into();
+            return false;
+        }
+        let (pdf_stamped, pdf_compiled) = match request.pdf_options {
+            Some(options) => (options.stamped, options.compiled),
+            None => (true, true),
+        };
+        let policy = PolicyEngine::new(
+            request.sensitivity,
+            self.config.export_policy,
+            scope.unlock.is_some(),
+            self.vault_locked,
+        );
+        if !policy.workspace_writable() {
+            self.status = "当前工作区未解锁，已取消导出。".into();
+            return false;
+        }
+        let default_mode = match request.seal_offer {
+            SealOffer::ArchiveOnly => SealMode::Archive7z,
+            SealOffer::Choose {
+                default,
+                allow_native,
+                allow_archive7z,
+            } => {
+                if default == SealMode::Plaintext && !policy.allow_plaintext(false) {
+                    if allow_native {
+                        SealMode::NativeFile
+                    } else {
+                        SealMode::Archive7z
+                    }
+                } else if default == SealMode::NativeFile && !allow_native {
+                    SealMode::Archive7z
+                } else if default == SealMode::Archive7z && !allow_archive7z {
+                    SealMode::NativeFile
+                } else {
+                    default
+                }
+            }
+        };
+        let default_dir_ok = request.default_dir.is_some();
+        let use_default_dir = default_dir_ok && request.prefer_default_dir;
+        let use_saved_password = request.password_offer == PasswordOffer::Export;
+        let mut archive_stem = request.archive_stem.clone();
+        archive_stem = archive_stem.trim_end_matches(".7z").to_owned();
+        let mut request = request;
+        request.archive_stem = archive_stem;
+        let mut session = ExportSession {
+            id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
+            scope,
+            step: Step::Configure,
+            running: false,
+            request,
+            mode: default_mode,
+            target_medium: false,
+            use_default_dir,
+            use_saved_password,
+            permit: None,
+            key: None,
+            medium_scan: None,
+            scan_rx: None,
+            selected_device: 0,
+            pdf_stamped,
+            pdf_compiled,
+            include_send_package: true,
+            picking_path: false,
+            progress: String::new(),
+            notice: None,
+            pw: PasswordEditor {
+                save_to_settings: true,
+                ..PasswordEditor::default()
+            },
+        };
+        self.start_medium_scan_for(&mut session, ctx, true);
+        self.export_session = Some(session);
+        true
+    }
+
+    fn start_medium_scan_for(&self, session: &mut ExportSession, ctx: &egui::Context, force: bool) {
+        if !force && (session.medium_scan.is_some() || session.scan_rx.is_some()) {
+            return;
+        }
+        session.medium_scan = None;
+        session.selected_device = 0;
+        session.scan_rx = Some(start_scan(ctx, crate::vault::key_handle()));
+    }
+
+    /// 快速风险确认（打印、剪贴板、已存在成品外部打开等无需选 SealMode 的出口）。
+    pub(crate) fn open_export_risk_confirm(
+        &mut self,
+        operation: impl Into<String>,
+        risks: RiskFlags,
+        action: impl FnOnce(&mut GongwenApp, PlaintextPermit) + 'static,
+    ) {
+        self.export_quick_risk = Some(QuickRiskConfirm {
+            operation: operation.into(),
+            risks,
+            scope: WorkspaceScope::capture(),
+            action: Box::new(action),
+        });
+    }
+
+    pub(crate) fn export_windows_ui(&mut self, ctx: &egui::Context) {
+        self.export_session_window(ctx);
+        self.export_quick_risk_window(ctx);
+    }
+
+    fn export_quick_risk_window(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.export_quick_risk.as_ref() else {
+            return;
+        };
+        if pending.scope.verify().is_err() {
+            self.export_quick_risk = None;
+            self.status = "加密状态已变化，本次操作已取消。".into();
+            return;
+        }
+        let mut ok = false;
+        let mut cancel = false;
+        let response = modal::dialog(
+            ctx,
+            egui::Id::unique("export_quick_risk"),
+            "确认操作风险",
+            500.0,
+            Dismiss::EscOrBackdrop,
+            |ui| {
+                ui.label(egui::RichText::new(&pending.operation).strong());
+                ui.add_space(6.0);
+                for text in pending.risks.descriptions() {
+                    ui.label(format!("• {text}"));
+                    ui.add_space(2.0);
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ok = ui.button("确认并继续").clicked();
+                    cancel = ui.button("取消").clicked();
+                });
+            },
+        );
+        if cancel || response.dismissed {
+            self.export_quick_risk = None;
+            self.status = "已取消操作。".into();
+            return;
+        }
+        if ok && let Some(pending) = self.export_quick_risk.take() {
+            if pending.scope.verify().is_err() {
+                self.status = "工作区状态已变化，本次操作已取消。".into();
+            } else {
+                let risks = pending.risks;
+                let action = pending.action;
+                match PlaintextPermit::issue(risks) {
+                    Ok(permit) => action(self, permit),
+                    Err(error) => self.status = format!("已取消操作：{error:#}"),
+                }
+            }
+        }
+    }
+
+    fn export_session_window(&mut self, ctx: &egui::Context) {
+        let mut password_result: Option<anyhow::Result<()>> = None;
+        if let Some(session) = self.export_session.as_mut() {
+            if let Some(rx) = session.scan_rx.as_ref()
+                && let Ok(scan) = rx.try_recv()
+            {
+                session.medium_scan = Some(scan);
+                session.scan_rx = None;
+            }
+            if let Some(rx) = session.pw.checking.as_ref()
+                && let Ok(result) = rx.try_recv()
+            {
+                session.pw.checking = None;
+                password_result = Some(result);
+            }
+        }
+        if let Some(result) = password_result {
+            if let Some(mut session) = self.export_session.take() {
+                match result {
+                    Ok(()) => match self.finish_session_password(&mut session) {
+                        Ok(()) => self.continue_session_after_gates(session, ctx),
+                        Err(error) => {
+                            session.pw.notice = format!("{error:#}");
+                            self.export_session = Some(session);
+                        }
+                    },
+                    Err(error) => {
+                        session.pw.notice = format!("{error:#}");
+                        self.export_session = Some(session);
+                    }
+                }
+            }
+            return;
+        }
+        if self
+            .export_session
+            .as_ref()
+            .is_some_and(|session| session.step != Step::Running && session.scope.verify().is_err())
+        {
+            self.export_session = None;
+            self.status = "工作区状态已变化，本次导出已取消。".into();
+            return;
+        }
+
+        let Some(mut session) = self.export_session.take() else {
+            return;
+        };
+        let policy = PolicyEngine::new(
+            session.request.sensitivity,
+            self.config.export_policy,
+            session.scope.unlock.is_some(),
+            self.vault_locked,
+        );
+        normalize_choices(&mut session, &policy);
+        let default_dir = session.request.default_dir.clone();
+        let checking = session.pw.checking.is_some();
+        let action = match session.step {
+            Step::Configure => render_configure(
+                ctx,
+                &mut session,
+                &policy,
+                default_dir.as_deref(),
+                self.config.export_policy,
+            ),
+            Step::Risk => render_risk(ctx, &mut session),
+            Step::Running => {
+                modal::dialog(
+                    ctx,
+                    egui::Id::unique("unified_export_running"),
+                    &session.request.title,
+                    460.0,
+                    Dismiss::EscOnly,
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(&session.progress);
+                        });
+                        ui.add_space(6.0);
+                        ui.weak("正在后台处理，锁定应用会取消尚未完成的写出。请稍候…");
+                    },
+                );
+                SessionUiAction::None
+            }
+        };
+        self.export_session = Some(session);
+
+        match action {
+            SessionUiAction::None => {}
+            SessionUiAction::Close => {
+                if !checking {
+                    self.export_session = None;
+                    self.status = "已取消导出，未生成文件。".into();
+                }
+            }
+            SessionUiAction::Rescan => {
+                if let Some(mut session) = self.export_session.take() {
+                    self.start_medium_scan_for(&mut session, ctx, true);
+                    self.export_session = Some(session);
+                }
+            }
+            SessionUiAction::ConfirmRisk => self.confirm_session_risk(ctx),
+            SessionUiAction::BackFromRisk => {
+                if let Some(session) = self.export_session.as_mut() {
+                    session.step = Step::Configure;
+                    session.permit = None;
+                }
+            }
+            SessionUiAction::Primary => self.start_session_from_configure(ctx),
+        }
+    }
+
+    fn finish_session_password(&mut self, session: &mut ExportSession) -> anyhow::Result<()> {
+        match session.request.password_offer {
+            PasswordOffer::Backup => {
+                session.key = Some(ExportKey::backup(
+                    Zeroizing::new(session.pw.password.to_string()),
+                    session.scope.clone(),
+                ));
+            }
+            PasswordOffer::Export if !session.use_saved_password => {
+                if let Some(handle) = crate::vault::key_handle() {
+                    let protection =
+                        prepare_unsaved_password_validated(&session.pw.password, &handle)?;
+                    session.key = Some(ExportKey::from_protection(protection));
+                } else {
+                    session.key = Some(ExportKey::custom_archive(
+                        Zeroizing::new(session.pw.password.to_string()),
+                        session.scope.clone(),
+                    ));
+                }
+            }
+            PasswordOffer::Export => {
+                let handle = crate::vault::key_handle()
+                    .ok_or_else(|| anyhow::anyhow!("工作区未解锁，无法保存导出密码"))?;
+                if session.pw.save_to_settings {
+                    save_validated_password(&session.pw.password, &handle)?;
+                }
+                let protection = prepare_unsaved_password_validated(&session.pw.password, &handle)?;
+                session.key = Some(ExportKey::from_protection(protection));
+            }
+        }
+        session.pw.notice.clear();
+        Ok(())
+    }
+
+    fn confirm_session_risk(&mut self, ctx: &egui::Context) {
+        let Some(mut session) = self.export_session.take() else {
+            return;
+        };
+        let risks = session.plaintext_risks_for_display();
+        match PlaintextPermit::issue(risks) {
+            Ok(permit) => {
+                session.permit = Some(permit);
+                self.continue_session_after_gates(session, ctx);
+            }
+            Err(error) => {
+                session.notice = Some(format!("无法确认明文权限：{error:#}"));
+                self.export_session = Some(session);
+            }
+        }
+    }
+
+    fn start_session_from_configure(&mut self, ctx: &egui::Context) {
+        let Some(mut session) = self.export_session.take() else {
+            return;
+        };
+        session.notice = None;
+        if session.pw.checking.is_some() {
+            self.export_session = Some(session);
+            return;
+        }
+        if session.request.pdf_options.is_some() && !session.pdf_stamped && !session.pdf_compiled {
+            session.notice = Some("请至少选择盖章件或非盖章件。".into());
+            self.export_session = Some(session);
+            return;
+        }
+        if session.scope.verify().is_err() {
+            self.status = "工作区状态已变化，本次导出已取消。".into();
+            return;
+        }
+        let policy = PolicyEngine::new(
+            session.request.sensitivity,
+            self.config.export_policy,
+            session.scope.unlock.is_some(),
+            self.vault_locked,
+        );
+        if session.target_medium {
+            if session.mode == SealMode::Plaintext && !policy.allow_plaintext(true) {
+                session.notice = Some("当前设置或密级策略不允许明文刻录，请选择加密刻录。".into());
+                self.export_session = Some(session);
+                return;
+            }
+            let count = session
+                .medium_scan
+                .as_ref()
+                .map(|scan| scan.devices.len())
+                .unwrap_or(0);
+            if count == 0 {
+                session.notice =
+                    Some("请先选择检测到的光盘或已认证 IS903 设备（或点击「重新检测」）。".into());
+                self.export_session = Some(session);
+                return;
+            }
+            if session.selected_device >= count {
+                session.selected_device = 0;
+            }
+        }
+
+        if session.mode != SealMode::Plaintext {
+            let saved_missing = matches!(
+                crate::export::protection::Protection::saved_state(),
+                SavedExportPassword::Missing
+            );
+            let needs_editor = session.request.password_offer == PasswordOffer::Backup
+                || !session.use_saved_password
+                || saved_missing;
+            if needs_editor {
+                if session.pw.password.is_empty() || session.pw.password != session.pw.confirm {
+                    session.pw.notice = if session.pw.password.is_empty() {
+                        "请输入密码。".into()
+                    } else {
+                        "两次输入的密码不一致。".into()
+                    };
+                    self.export_session = Some(session);
+                    return;
+                }
+                let kind = if session.request.password_offer == PasswordOffer::Backup {
+                    PwCheckKind::BackupRules
+                } else {
+                    PwCheckKind::ExportRules
+                };
+                self.launch_password_check(&mut session, kind);
+                self.export_session = Some(session);
+                return;
+            }
+            match crate::export::protection::Protection::saved_state() {
+                SavedExportPassword::Ready(protection) => {
+                    session.key = Some(ExportKey::from_protection(protection));
+                }
+                SavedExportPassword::Missing => {
+                    session.pw.notice.clear();
+                    self.export_session = Some(session);
+                    return;
+                }
+                SavedExportPassword::Unavailable(error) => {
+                    session.notice = Some(format!("导出密码设置不可用：{error:#}"));
+                    self.export_session = Some(session);
+                    return;
+                }
+            }
+        }
+        self.continue_session_after_gates(session, ctx);
+    }
+
+    fn launch_password_check(&mut self, session: &mut ExportSession, kind: PwCheckKind) {
+        let password = Zeroizing::new(session.pw.password.to_string());
+        let (tx, rx) = mpsc::channel();
+        session.pw.checking = Some(rx);
+        session.pw.notice = "正在校验密码…".into();
+        std::thread::spawn(move || {
+            let result = (|| -> anyhow::Result<()> {
+                let vault = crate::vault::Vault::load()?;
+                match kind {
+                    PwCheckKind::ExportRules => {
+                        crate::export::protection::validate_password_with_vault(&password, &vault)
+                    }
+                    PwCheckKind::BackupRules => {
+                        crate::password_policy::validate_export(&password)?;
+                        anyhow::ensure!(
+                            !vault.accepts_password(&password),
+                            "备份密码不能与登录密码相同，请另设一个密码"
+                        );
+                        Ok(())
+                    }
+                }
+            })();
+            let _ = tx.send(result);
+        });
+    }
+
+    fn continue_session_after_gates(&mut self, session: ExportSession, ctx: &egui::Context) {
+        self.continue_session_after_gates_inner(session, ctx);
+    }
+
+    fn continue_session_after_gates_inner(
+        &mut self,
+        mut session: ExportSession,
+        ctx: &egui::Context,
+    ) {
+        if session.mode == SealMode::Plaintext {
+            let policy = PolicyEngine::new(
+                session.request.sensitivity,
+                self.config.export_policy,
+                session.scope.unlock.is_some(),
+                self.vault_locked,
+            );
+            if !policy.allow_plaintext(session.target_medium) {
+                session.mode = SealMode::NativeFile;
+            } else if session.permit.is_none() {
+                session.step = Step::Risk;
+                self.export_session = Some(session);
+                return;
+            }
+        }
+        if session.target_medium {
+            let Some(medium) = session
+                .medium_scan
+                .as_ref()
+                .and_then(|scan| scan.devices.get(session.selected_device))
+                .cloned()
+            else {
+                session.notice = Some("请选择一个可用的刻录介质。".into());
+                self.export_session = Some(session);
+                return;
+            };
+            let Some(key) = crate::vault::key_handle() else {
+                session.notice = Some("工作区未解锁，无法刻录介质。".into());
+                self.export_session = Some(session);
+                return;
+            };
+            self.launch_session_job(session, DeliveryDest::Medium(medium, key), ctx.clone());
+            return;
+        }
+
+        if session.use_default_dir
+            && let Some(dir) = session.request.default_dir.clone()
+        {
+            let target = if session.local_single_target() {
+                LocalTarget::SingleFile(dir.join(session.default_local_file_name()))
+            } else {
+                LocalTarget::Directory(dir)
+            };
+            self.launch_session_job(session, DeliveryDest::Local(target), ctx.clone());
+            return;
+        }
+
+        let mut spec = if session.local_single_target() {
+            session.local_file_spec()
+        } else {
+            FileDialogSpec::pick_folder()
+        };
+        if let Some(dir) = session.request.default_dir.clone() {
+            spec = spec.directory(dir);
+        }
+        session.picking_path = true;
+        let session_id = session.id;
+        self.export_session = Some(session);
+        self.request_file_with_context(spec, move |app, path, wake| {
+            let valid = app
+                .export_session
+                .as_ref()
+                .is_some_and(|s| s.id == session_id && s.picking_path);
+            if !valid {
+                return;
+            }
+            let mut session = app.export_session.take().expect("已校验存在");
+            session.picking_path = false;
+            let Some(path) = path else {
+                session.permit = None;
+                session.notice = None;
+                app.status = "已取消选择位置，返回导出设置。".into();
+                app.export_session = Some(session);
+                return;
+            };
+            let target = if session.local_single_target() {
+                LocalTarget::SingleFile(path)
+            } else {
+                LocalTarget::Directory(path)
+            };
+            app.launch_session_job(session, DeliveryDest::Local(target), wake);
+        });
+    }
+
+    fn launch_session_job(
+        &mut self,
+        mut session: ExportSession,
+        dest: DeliveryDest,
+        ctx: egui::Context,
+    ) {
+        if let Some(before) = session.request.before_run.take()
+            && let Err(error) = before(self)
+        {
+            let message = format!("导出准备失败：{error:#}");
+            self.status = message.clone();
+            if let Some(on_error) = session.request.on_error.take() {
+                on_error(self, &message);
+            }
+            return;
+        }
+        let is_local_single = matches!(dest, DeliveryDest::Local(LocalTarget::SingleFile(_)));
+        let use_stream = session.request.password_offer == PasswordOffer::Backup
+            || (is_local_single
+                && session.mode == SealMode::Archive7z
+                && session.request.job.stream_file.is_some());
+        let use_stream = use_stream && session.request.job.stream_file.is_some();
+
+        let options = ProduceInput {
+            pdf_options: manuscript_io::PdfExportOptions {
+                stamped: session.pdf_stamped,
+                compiled: session.pdf_compiled,
+            },
+            include_send_package: session.include_send_package,
+        };
+        let mode = session.mode;
+        let archive_stem = session.request.archive_stem.clone();
+        let key = session.key.take();
+        let permit = session.permit.take();
+        let scope = session.scope.clone();
+        let memory_fn = session.request.job.memory.take();
+        let stream_fn = session.request.job.stream_file.take();
+
+        let (local_target, medium_target) = match dest {
+            DeliveryDest::Local(target) => (Some(target), None),
+            DeliveryDest::Medium(medium, workspace) => (None, Some((medium, workspace))),
+        };
+        let is_medium = medium_target.is_some();
+
+        if use_stream && is_medium {
+            self.status = "流式容器导出只能保存到本机文件。".into();
+            return;
+        }
+        if !use_stream && memory_fn.is_none() {
+            self.status = "当前导出组合不支持生成所选格式的文件。".into();
+            return;
+        }
+
+        session.step = Step::Running;
+        session.running = true;
+        session.progress = "正在准备导出…".into();
+        let session_id = session.id;
+        if let Some(doc_key) = session.request.busy_doc
+            && let Some(index) = self.doc_index_of_key(doc_key)
+        {
+            self.docs[index].busy = true;
+        }
+        self.status = session.progress.clone();
+        self.export_session = Some(session);
+
+        let tx = self.sender.clone();
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            #[cfg(test)]
+            if let Some(handle) = scope.unlock.as_ref() {
+                crate::vault::set_key_handle_for_slot(
+                    *handle.dek(),
+                    handle.db_active(),
+                    handle.slot(),
+                );
+            }
+            let progress_tx = tx.clone();
+            let progress_wake = wake.clone();
+            let mut progress = move |message: &str| {
+                let _ = progress_tx.send(WorkerResult::ExportFlowProgress {
+                    session_id,
+                    message: message.to_owned(),
+                });
+                progress_wake.request_repaint();
+            };
+            let result: anyhow::Result<FlowOutcome> = (|| {
+                scope.verify()?;
+                if use_stream {
+                    let target_path = match &local_target {
+                        Some(LocalTarget::SingleFile(path)) => path.clone(),
+                        _ => anyhow::bail!("流式导出缺少单文件目标路径"),
+                    };
+                    let key = key.as_ref().context("导出缺少密码凭据")?;
+                    key.check_scope()?;
+                    let stream_fn = stream_fn.expect("use_stream 已检查存在");
+                    let (written, summary) =
+                        stream_fn(&target_path, key.password_text(), &options, &mut progress)?;
+                    scope.verify()?;
+                    return Ok(FlowOutcome {
+                        message: summary,
+                        files: vec![written],
+                        is_medium: false,
+                        is_encrypted: true,
+                    });
+                }
+                let memory_fn = memory_fn.expect("已检查 memory_fn 存在");
+                let entries = memory_fn(&options, &mut progress)?;
+                if mode != SealMode::Plaintext {
+                    progress("正在加密导出文件…");
+                }
+                let batch = seal_batch(entries, mode, &archive_stem, key.as_ref(), permit)?;
+                let extra_note = batch.extra_note();
+                let is_encrypted = batch.is_encrypted();
+                if let Some((medium, medium_key)) = medium_target {
+                    if let Some(k) = key.as_ref() {
+                        k.check_scope()?;
+                    }
+                    progress("正在读取光盘并刻录校验…");
+                    let report = medium.burn_sealed(&medium_key, batch)?;
+                    let message = format!(
+                        "已刻录到 {}：{} 个文件{}，已回读校验。{}{}",
+                        medium.label(),
+                        report.file_count,
+                        report.renamed_note(),
+                        if is_encrypted {
+                            "已加密。"
+                        } else {
+                            "明文刻录。"
+                        },
+                        extra_note
+                    );
+                    return Ok(FlowOutcome {
+                        message,
+                        files: Vec::new(),
+                        is_medium: true,
+                        is_encrypted,
+                    });
+                }
+                let target = local_target.context("缺少本机导出位置")?;
+                let files = write_local(batch, target)?;
+                let message = if files.len() == 1 {
+                    format!(
+                        "已导出到 {}。{}{}",
+                        files[0].display(),
+                        if is_encrypted {
+                            ""
+                        } else {
+                            "（明文文件）"
+                        },
+                        extra_note
+                    )
+                } else {
+                    let dir = files
+                        .first()
+                        .and_then(|p| p.parent())
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    format!(
+                        "已导出 {} 个文件到 {}。{}{}",
+                        files.len(),
+                        dir,
+                        if is_encrypted {
+                            ""
+                        } else {
+                            "（明文文件）"
+                        },
+                        extra_note
+                    )
+                };
+                Ok(FlowOutcome {
+                    message,
+                    files,
+                    is_medium: false,
+                    is_encrypted,
+                })
+            })();
+            let result = result.map_err(|error| {
+                if is_medium {
+                    format!("刻录未完成：{error:#}")
+                } else {
+                    format!("导出未完成：{error:#}")
+                }
+            });
+            let _ = tx.send(WorkerResult::ExportFlowFinished { session_id, result });
+            wake.request_repaint();
+        });
+    }
+
+    pub(crate) fn handle_export_flow_progress(&mut self, session_id: u64, message: String) {
+        if let Some(session) = self.export_session.as_mut()
+            && session.id == session_id
+            && session.step == Step::Running
+        {
+            session.progress = message.clone();
+            self.status = message;
+        }
+    }
+
+    pub(crate) fn handle_export_flow_finished(
+        &mut self,
+        session_id: u64,
+        result: Result<FlowOutcome, String>,
+    ) {
+        let matches = self
+            .export_session
+            .as_ref()
+            .is_some_and(|session| session.id == session_id);
+        if !matches {
+            return;
+        }
+        let mut session = self.export_session.take().expect("已校验存在");
+        session.running = false;
+        if let Some(doc_key) = session.request.busy_doc
+            && let Some(index) = self.doc_index_of_key(doc_key)
+        {
+            self.docs[index].busy = false;
+        }
+        match result {
+            Ok(outcome) => {
+                self.status = outcome.message.clone();
+                if let Some(on_done) = session.request.on_done.take() {
+                    on_done(self, &outcome);
+                }
+            }
+            Err(error) => {
+                self.status = error.clone();
+                if let Some(on_error) = session.request.on_error.take() {
+                    on_error(self, &error);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn cancel_export_session_on_lock(&mut self) {
+        self.export_session = None;
+        self.export_quick_risk = None;
+    }
+
+    pub(crate) fn export_flow_busy(&self) -> bool {
+        self.export_session
+            .as_ref()
+            .is_some_and(ExportSession::is_running)
+    }
+}
+
+fn normalize_choices(session: &mut ExportSession, policy: &PolicyEngine) {
+    match session.request.seal_offer {
+        SealOffer::ArchiveOnly => session.mode = SealMode::Archive7z,
+        SealOffer::Choose {
+            allow_native,
+            allow_archive7z,
+            ..
+        } => {
+            if session.mode == SealMode::Plaintext && !policy.allow_plaintext(session.target_medium)
+            {
+                session.mode = if allow_native {
+                    SealMode::NativeFile
+                } else {
+                    SealMode::Archive7z
+                };
+            }
+            if session.mode == SealMode::NativeFile && !allow_native {
+                session.mode = SealMode::Archive7z;
+            }
+            if session.mode == SealMode::Archive7z && !allow_archive7z {
+                session.mode = SealMode::NativeFile;
+            }
+        }
+    }
+}
+
+fn render_configure(
+    ctx: &egui::Context,
+    session: &mut ExportSession,
+    policy: &PolicyEngine,
+    default_dir: Option<&Path>,
+    _settings: crate::models::ExportPolicySettings,
+) -> SessionUiAction {
+    let mut action = SessionUiAction::None;
+    let title = session.request.title.clone();
+    modal::dialog(
+        ctx,
+        egui::Id::unique("unified_export_configure"),
+        &title,
+        580.0,
+        Dismiss::EscOnly,
+        |ui| {
+            let checking = session.pw.checking.is_some();
+            ui.label(egui::RichText::new(&session.request.operation).strong());
+            ui.add_space(6.0);
+
+            if session.request.pdf_options.is_some() {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut session.pdf_stamped, "导出盖章件（取附件 PDF）");
+                    ui.checkbox(&mut session.pdf_compiled, "导出非盖章件（编译 PDF）");
+                });
+            }
+            if session.request.package_send_option {
+                ui.checkbox(
+                    &mut session.include_send_package,
+                    "连同呈批件的送批材料一起打包",
+                );
+            }
+
+            ui.separator();
+            ui.strong("交付位置");
+            if session.request.destination_offer == DestinationOffer::LocalAndMedium {
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut session.target_medium, false, "本机文件");
+                    ui.radio_value(&mut session.target_medium, true, "光盘 / IS903 设备");
+                });
+            }
+            if session.target_medium {
+                render_media_picker(ui, session, &mut action);
+            } else if let Some(dir) = default_dir {
+                let dir_text = dir.display().to_string();
+                ui.radio_value(
+                    &mut session.use_default_dir,
+                    true,
+                    format!("默认位置：{dir_text}"),
+                );
+                ui.radio_value(&mut session.use_default_dir, false, "自选保存位置…");
+            }
+
+            ui.separator();
+            ui.strong("加密与封装方式");
+            match session.request.seal_offer {
+                SealOffer::ArchiveOnly => {
+                    session.mode = SealMode::Archive7z;
+                    ui.weak("密码 7z 容器（内容与文件名均加密，后缀按容器约定）。");
+                }
+                SealOffer::Choose {
+                    allow_native,
+                    allow_archive7z,
+                    ..
+                } => {
+                    if allow_native {
+                        ui.radio_value(
+                            &mut session.mode,
+                            SealMode::NativeFile,
+                            "文件本身加密（PDF/Office 保留扩展名）",
+                        );
+                    }
+                    if allow_archive7z {
+                        ui.radio_value(
+                            &mut session.mode,
+                            SealMode::Archive7z,
+                            "整批打成密码 7z 包（文件名也加密）",
+                        );
+                    }
+                    let allow_pw = policy.allow_plaintext(session.target_medium);
+                    let label = if session.target_medium {
+                        "不加密刻录（介质上为明文文件）"
+                    } else {
+                        "不加密（明文文件）"
+                    };
+                    let response = ui.add_enabled(
+                        allow_pw,
+                        egui::RadioButton::new(session.mode == SealMode::Plaintext, label),
+                    );
+                    if response.clicked() {
+                        session.mode = SealMode::Plaintext;
+                    }
+                    if !allow_pw {
+                        let reason =
+                            if matches!(session.request.sensitivity, Sensitivity::DisasterBackup) {
+                                "全量备份始终加密，不提供明文选项"
+                            } else if matches!(session.request.sensitivity, Sensitivity::Classified)
+                                && !session.target_medium
+                            {
+                                "秘密、机密、绝密及未知密级文件必须加密导出"
+                            } else {
+                                "已在「设置 → 导出」中关闭明文导出"
+                            };
+                        response.on_disabled_hover_text(reason);
+                    }
+                }
+            }
+
+            if session.mode != SealMode::Plaintext {
+                ui.separator();
+                ui.strong("密码方式");
+                if session.request.password_offer == PasswordOffer::Backup {
+                    ui.weak("全量备份使用独立密码，不保存到本机；恢复还需备份当时的应用锁密码。");
+                    render_password_fields(ui, session, true, false);
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.radio_value(
+                            &mut session.use_saved_password,
+                            true,
+                            "使用导出密码（默认）",
+                        );
+                        ui.radio_value(&mut session.use_saved_password, false, "本次使用其他密码");
+                    });
+                    let missing_saved = session.use_saved_password
+                        && matches!(
+                            crate::export::protection::Protection::saved_state(),
+                            SavedExportPassword::Missing
+                        );
+                    if missing_saved {
+                        ui.weak("尚未设置导出密码，请设置本次使用的密码；可选择同时保存到设置。");
+                        render_password_fields(ui, session, false, true);
+                    } else if !session.use_saved_password {
+                        render_password_fields(ui, session, false, false);
+                    }
+                }
+            }
+
+            if let Some(notice) = session.notice.as_deref().filter(|s| !s.is_empty()) {
+                ui.add_space(4.0);
+                ui.colored_label(crate::app::warn(), notice);
+            }
+            if !session.pw.notice.is_empty() && !checking {
+                ui.colored_label(crate::theme::danger(), &session.pw.notice);
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let primary_label = match (session.mode, session.target_medium) {
+                    (SealMode::Plaintext, true) => "下一步：确认明文刻录",
+                    (SealMode::Plaintext, false) => "下一步：确认明文导出",
+                    (_, true) => "下一步：加密刻录",
+                    (_, false) => "下一步：加密导出",
+                };
+                if ui
+                    .add_enabled(!checking, egui::Button::new(primary_label))
+                    .clicked()
+                {
+                    action = SessionUiAction::Primary;
+                }
+                if ui.button("取消").clicked() {
+                    action = SessionUiAction::Close;
+                }
+            });
+            if checking {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.weak("正在后台校验密码…");
+                });
+            }
+        },
+    );
+    action
+}
+
+fn render_media_picker(
+    ui: &mut egui::Ui,
+    session: &mut ExportSession,
+    action: &mut SessionUiAction,
+) {
+    if session.medium_scan.is_none() && session.scan_rx.is_some() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.weak("正在检测光盘与 IS903 设备…");
+        });
+    }
+    if let Some(scan) = session.medium_scan.as_ref() {
+        if scan.devices.is_empty() {
+            ui.weak("未检测到可用的刻录介质。IS903 需先在「设置 → 导出」完成设备认证；实体光盘需有可刻录盘片。");
+        } else {
+            for (index, medium) in scan.devices.iter().enumerate() {
+                ui.radio_value(&mut session.selected_device, index, medium.label());
+            }
+        }
+        for notice in &scan.notices {
+            ui.weak(notice);
+        }
+    }
+    if ui.button("重新检测介质").clicked() {
+        *action = SessionUiAction::Rescan;
+    }
+}
+
+fn render_password_fields(
+    ui: &mut egui::Ui,
+    session: &mut ExportSession,
+    backup: bool,
+    allow_save: bool,
+) {
+    let checking = session.pw.checking.is_some();
+    ui.add_enabled_ui(!checking, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(if backup { "备份密码" } else { "新密码" });
+            crate::ime::exempt(
+                ui.add(
+                    egui::TextEdit::singleline(&mut *session.pw.password)
+                        .password(!session.pw.show)
+                        .desired_width(220.0),
+                ),
+            );
+            if ui.button("随机生成").clicked() {
+                session.pw.password =
+                    Zeroizing::new(crate::export::protection::generated_password());
+                session.pw.confirm = Zeroizing::new(session.pw.password.to_string());
+                session.pw.show = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("确认密码");
+            crate::ime::exempt(
+                ui.add(
+                    egui::TextEdit::singleline(&mut *session.pw.confirm)
+                        .password(!session.pw.show)
+                        .desired_width(220.0),
+                ),
+            );
+            ui.checkbox(&mut session.pw.show, "显示密码");
+        });
+        ui.weak(crate::password_policy::EXPORT_HINT);
+        if allow_save {
+            ui.checkbox(
+                &mut session.pw.save_to_settings,
+                "同时保存到导出设置（以后导出直接使用）",
+            );
+        }
+    });
+}
+
+fn render_risk(ctx: &egui::Context, session: &mut ExportSession) -> SessionUiAction {
+    let mut action = SessionUiAction::None;
+    let flags = session.plaintext_risks_for_display();
+    modal::dialog(
+        ctx,
+        egui::Id::unique("unified_export_risk"),
+        "确认明文导出风险",
+        540.0,
+        Dismiss::EscOnly,
+        |ui| {
+            ui.label(
+                egui::RichText::new(format!("{}（明文）", session.request.operation)).strong(),
+            );
+            ui.add_space(6.0);
+            for text in flags.descriptions() {
+                ui.label(format!("• {text}"));
+                ui.add_space(3.0);
+            }
+            ui.add_space(8.0);
+            ui.weak("本次确认只对当前这次导出有效；取消不会创建目录、打开文件框或写任何文件。");
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("确认风险并继续").clicked() {
+                    action = SessionUiAction::ConfirmRisk;
+                }
+                if ui.button("返回修改").clicked() {
+                    action = SessionUiAction::BackFromRisk;
+                }
+            });
+        },
+    );
+    action
+}

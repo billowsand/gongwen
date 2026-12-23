@@ -496,6 +496,9 @@ impl GongwenApp {
 
     /// 全局任务或任意一篇稿件的任务在跑。
     pub(crate) fn any_busy(&self) -> bool {
+        if self.export_flow_busy() {
+            return true;
+        }
         #[cfg(feature = "ai-workbench")]
         let ai_busy = {
             self.busy

@@ -47,6 +47,7 @@ mod data_safety;
 mod draft_pdf;
 mod environment_settings;
 mod export_devices;
+pub(crate) mod export_flow;
 mod export_password;
 pub(crate) mod file_dialog;
 pub(crate) mod gate;
@@ -246,6 +247,8 @@ pub struct GongwenApp {
     /// 正在执行的导出动作所使用的导出密码凭据；只在输出闸门调用动作期间存在。
     active_export_credential: Option<crate::export::protection::ExportCredential>,
     media_export: Option<media_export::Chooser>,
+    pub(crate) export_session: Option<export_flow::ExportSession>,
+    pub(crate) export_quick_risk: Option<export_flow::QuickRiskConfirm>,
     clipboard: clipboard::Clipboard,
     /// 送批材料面板；None 表示未打开。
     send_package: Option<SendPackagePanel>,
@@ -859,6 +862,8 @@ impl GongwenApp {
             pending_export_password: None,
             active_export_credential: None,
             media_export: None,
+            export_session: None,
+            export_quick_risk: None,
             clipboard: clipboard::Clipboard::default(),
             send_package: None,
             send_package_export: None,
@@ -1671,6 +1676,7 @@ impl GongwenApp {
         self.media_export_window(&ctx);
         self.output_risk_window(&ctx);
         self.output_password_window(&ctx);
+        self.export_windows_ui(&ctx);
         self.vocabulary_import_window(&ctx);
         // 缩放边框放在最后：它要盖在所有浮窗之上，贴边那几像素归窗口缩放。
         self.window_resize_borders(&ctx);

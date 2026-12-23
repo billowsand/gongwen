@@ -23,6 +23,7 @@ pub(crate) use ai::ProofreadRule;
 pub(crate) use config::AUTO_SAVE_INTERVAL_MAX_SECS;
 pub(crate) use config::AUTO_SAVE_INTERVAL_MIN_SECS;
 pub(crate) use config::AppConfig;
+pub(crate) use config::ExportPolicySettings;
 #[cfg(feature = "ai-workbench")]
 pub(crate) use config::PiOptions;
 pub(crate) use config::TransmitDefaults;

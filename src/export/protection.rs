@@ -132,6 +132,11 @@ impl ExportCredential {
 }
 
 impl Protection {
+    /// 供统一 7z 编码器取出口令字符串（仅限内存使用，绝不写日志）。
+    pub(crate) fn password_text(&self) -> &str {
+        &self.password
+    }
+
     pub(crate) fn current() -> Result<Option<Self>> {
         if !encryption_enabled() {
             ensure!(
@@ -176,7 +181,7 @@ impl Protection {
         }
     }
 
-    fn check_slot(&self) -> Result<()> {
+    pub(in crate::export) fn check_slot(&self) -> Result<()> {
         ensure!(
             crate::storage::current_slot() == self.handle.slot(),
             "工作区已变化，已取消导出"
@@ -318,7 +323,7 @@ pub(crate) struct PlaintextGrant {
 }
 
 impl PlaintextGrant {
-    fn new() -> Result<Self> {
+    pub(in crate::export) fn new() -> Result<Self> {
         let handle = crate::vault::key_handle();
         if handle.is_none() {
             ensure!(
@@ -332,7 +337,7 @@ impl PlaintextGrant {
         })
     }
 
-    fn check(&self) -> Result<()> {
+    pub(in crate::export) fn check(&self) -> Result<()> {
         ensure!(
             crate::storage::current_slot() == self.slot,
             "工作区已变化，已取消导出"
