@@ -236,8 +236,9 @@ fn space_between(left: char, right: char) -> bool {
 /// `$...$`、反斜杠转义。
 pub(crate) fn normalize_punctuation(text: &str) -> String {
     let text = unify_newlines(text);
-    // 用全篇跨行扫描出的公式区间保护多行 `$…$`；区间外的文本片段仍按原顺序
-    // 调 convert_punctuation，行内代码、注释与 URL 保护规则不变。
+    // 用全篇跨行扫描出的公式区间标出公式字符；整行仍只调一次 convert_punctuation，
+    // 括号配对与中文语境判断才看得到公式两侧的完整上下文（`中文($x$)` 仍成对转全角）。
+    // 行内代码、注释与 URL 的保护规则不变。
     let math = math_ranges(&text);
     let mut lines: Vec<String> = Vec::new();
     let mut in_fence = false;
@@ -257,32 +258,21 @@ pub(crate) fn normalize_punctuation(text: &str) -> String {
             line_start = line_end + 1;
             continue;
         }
-        let mut row = String::with_capacity(line.len());
-        let mut cursor = line_start;
-        for range in math
-            .iter()
-            .filter(|range| range.start < line_end && line_start < range.end)
-        {
-            let seg_start = range.start.max(line_start);
-            let seg_end = range.end.min(line_end);
-            if cursor < seg_start {
-                let piece: Vec<char> = text[cursor..seg_start].chars().collect();
-                row.push_str(&convert_punctuation(&piece, &mut in_comment));
-            }
-            row.push_str(&text[seg_start..seg_end]);
-            cursor = seg_end;
-        }
-        if cursor < line_end {
-            let piece: Vec<char> = text[cursor..line_end].chars().collect();
-            row.push_str(&convert_punctuation(&piece, &mut in_comment));
-        }
-        lines.push(row);
+        let protected: Vec<bool> = line
+            .char_indices()
+            .map(|(offset, _)| {
+                let at = line_start + offset;
+                math.iter().any(|range| range.start <= at && at < range.end)
+            })
+            .collect();
+        let chars: Vec<char> = line.chars().collect();
+        lines.push(convert_punctuation(&chars, &mut in_comment, &protected));
         line_start = line_end + 1;
     }
     lines.join("\n")
 }
 
-fn convert_punctuation(chars: &[char], in_comment: &mut bool) -> String {
+fn convert_punctuation(chars: &[char], in_comment: &mut bool, protected: &[bool]) -> String {
     let mut out = String::with_capacity(chars.len());
     let mut index = 0;
     while index < chars.len() {
@@ -302,6 +292,13 @@ fn convert_punctuation(chars: &[char], in_comment: &mut bool) -> String {
             continue;
         }
         let ch = chars[index];
+        if protected.get(index).copied().unwrap_or(false) {
+            // 公式源码原样保留（含引号、空格、半角括号），但它仍写进 out，
+            // 让公式后紧跟的标点看得到左侧已有内容。
+            out.push(ch);
+            index += 1;
+            continue;
+        }
         // 反斜杠转义：整对跳过。
         if ch == '\\' {
             out.push(ch);
@@ -387,6 +384,7 @@ fn convert_punctuation(chars: &[char], in_comment: &mut bool) -> String {
                 out.push_str(&convert_punctuation(
                     &chars[index + 1..close],
                     &mut inner_comment,
+                    &protected[index + 1..close],
                 ));
                 out.push('）');
                 index = close + 1;
@@ -968,80 +966,62 @@ fn strip_link_markup(text: &str) -> String {
     merge_adjacent_emphasis(&stripped)
 }
 
-/// 两段同种强调紧贴时接缝会拼出 `*甲**乙*`（或加粗 `**甲****乙**`）。两段样式相同，
-/// 合成一段 `*甲乙*` / `**甲乙**` 后可见文字完全不变、强调不中断，也不会留下夹在中间的 **。
-/// 只合并同段内非跨行、内部不跨代码/公式的简单片段，且不在更长星号串内部误切。
+/// 相邻的同种强调接缝在链接文字被剥掉后会变成 `*甲**乙*` / `**甲****乙**`。
+/// 两段同一样式合成一段可少一层定界符。只在导出解析器**确认过**的顶层强调区间里
+/// 合并，且替换前后纯文本必须逐字相同——普通乘号星号（`10*20**30*`）、行内代码、
+/// 公式、转义字面都不在强调区间里，绝不能被正则误删。
 pub(crate) fn merge_adjacent_emphasis(text: &str) -> String {
     let mut current = text.to_string();
     for _ in 0..16 {
-        let next = merge_bold_seams_once(&current);
-        let next = merge_star_seams_once(&next);
-        if next == current {
+        let spans = crate::export::emphasis_spans(&current);
+        // 只取顶层（最外层）强调区间：嵌套的内层区间随外层文字自然保留。
+        let mut top: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+        let mut covered_until = 0usize;
+        for (range, bold) in spans {
+            if range.start < covered_until {
+                continue;
+            }
+            covered_until = range.end;
+            top.push((range, bold));
+        }
+        let mut out = String::with_capacity(current.len());
+        let mut cursor = 0usize;
+        let mut index = 0usize;
+        while index < top.len() {
+            let (start, bold) = (top[index].0.clone(), top[index].1);
+            let width = if bold { 2 } else { 1 };
+            let mut end = start.end;
+            let mut interiors = current[start.start + width..start.end - width].to_string();
+            let mut next = index + 1;
+            while next < top.len() && top[next].1 == bold && top[next].0.start == end {
+                let range = &top[next].0;
+                interiors.push_str(&current[range.start + width..range.end - width]);
+                end = range.end;
+                next += 1;
+            }
+            if next > index + 1 {
+                out.push_str(&current[cursor..start.start]);
+                let delimiter = if bold { "**" } else { "*" };
+                out.push_str(delimiter);
+                out.push_str(&interiors);
+                out.push_str(delimiter);
+                cursor = end;
+            }
+            index = next;
+        }
+        if cursor == 0 {
             return current;
         }
-        current = next;
+        out.push_str(&current[cursor..]);
+        if crate::export::plain_text(&out) != crate::export::plain_text(&current) {
+            return current;
+        }
+        if out == current {
+            return current;
+        }
+        current = out;
     }
     current
-}
-
-fn merge_bold_seams_once(text: &str) -> String {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"\*\*([^*\n]+)\*\*\*\*([^*\n]+)\*\*").expect("加粗接缝正则必须合法")
-    });
-    merge_seams_with_re(text, re, true)
-}
-
-fn merge_star_seams_once(text: &str) -> String {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re =
-        RE.get_or_init(|| Regex::new(r"\*([^*\n]+)\*\*([^*\n]+)\*").expect("强调接缝正则必须合法"));
-    merge_seams_with_re(text, re, false)
-}
-
-fn merge_seams_with_re(text: &str, re: &Regex, bold: bool) -> String {
-    let math = crate::export::inline_math_spans(text);
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0usize;
-    for caps in re.captures_iter(text) {
-        let whole = caps.get(0).expect("整体捕获必有");
-        let (start, end) = (whole.start(), whole.end());
-        let g1 = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-        let g2 = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-        let touches_longer_run =
-            (start > 0 && bytes[start - 1] == b'*') || (end < bytes.len() && bytes[end] == b'*');
-        let inner_edges_clean = [g1, g2].iter().all(|piece| {
-            piece.chars().next().is_some_and(|ch| !ch.is_whitespace())
-                && piece
-                    .chars()
-                    .next_back()
-                    .is_some_and(|ch| !ch.is_whitespace())
-                && !piece.contains('`')
-        });
-        let in_math = math
-            .iter()
-            .any(|range| range.start < end && start < range.end);
-        if touches_longer_run || !inner_edges_clean || in_math {
-            continue;
-        }
-        out.push_str(&text[cursor..start]);
-        if bold {
-            out.push_str("**");
-        } else {
-            out.push('*');
-        }
-        out.push_str(g1);
-        out.push_str(g2);
-        if bold {
-            out.push_str("**");
-        } else {
-            out.push('*');
-        }
-        cursor = end;
-    }
-    out.push_str(&text[cursor..]);
-    out
 }
 
 /// 收集脚注定义（`[^id]: 内容`，缩进续行并入内容），并标出要整行删掉的下标。
@@ -1592,5 +1572,35 @@ mod tests {
         );
         let fenced = "```\n$$ 不在代码里配对\n```\n\n$$a=b$$\n正文 \"引号\"";
         assert_eq!(math_ranges(fenced).len(), 1);
+    }
+
+    #[test]
+    fn 合并相邻强调不删普通乘号星号也不改代码() {
+        for source in ["10*20**30*", "`*a**b*`", "*甲**_*", "*公式 $a**b*$ 尾"] {
+            assert_eq!(
+                merge_adjacent_emphasis(source),
+                source,
+                "{source}：不是解析器确认的两段同种强调时不能动"
+            );
+        }
+        // 确实是两段同种强调的接缝仍合并，可见文字不变。
+        assert_eq!(merge_adjacent_emphasis("*甲**乙*"), "*甲乙*");
+        assert_eq!(merge_adjacent_emphasis("**甲****乙**"), "**甲乙**");
+        assert_eq!(merge_adjacent_emphasis("*甲**乙*后文"), "*甲乙*后文");
+    }
+
+    #[test]
+    fn 公式切分不再丢括号配对上下文() {
+        assert_eq!(normalize_punctuation("中文($x$)"), "中文（$x$）");
+        assert_eq!(
+            normalize_punctuation("中文(说明 $x$ 结束)"),
+            "中文（说明 $x$ 结束）"
+        );
+        assert_eq!(normalize_punctuation("前文($x$)后文"), "前文（$x$）后文");
+        // 公式内半角引号与括号保持源码原样。
+        assert_eq!(
+            normalize_punctuation("中文(公式 $\\text{\"速度\"}$ 结束)"),
+            "中文（公式 $\\text{\"速度\"}$ 结束）"
+        );
     }
 }

@@ -566,9 +566,14 @@ pub(crate) fn diff_editor_id() -> egui::Id {
 }
 
 const EDITOR_OWNER_KEY: &str = "gw_editor_owner_doc_key";
+const DIFF_EDITOR_OWNER_KEY: &str = "gw_diff_editor_owner_doc_key";
 
 fn doc_editor_state_id(key: crate::draft_page::DocKey) -> egui::Id {
     egui::Id::unique(("gw_doc_editor_state", key))
+}
+
+fn doc_diff_editor_state_id(key: crate::draft_page::DocKey) -> egui::Id {
+    egui::Id::unique(("gw_doc_diff_editor_state", key))
 }
 
 /// 当前源码编辑框状态绑定的稿件 DocKey（未绑定过则为 None）。
@@ -598,6 +603,38 @@ pub(crate) fn bind_editor(ctx: &egui::Context, key: crate::draft_page::DocKey) {
         ctx.data(|data| data.get_temp::<egui::text_edit::TextEditState>(doc_editor_state_id(key)))
     {
         saved.store(ctx, editor_id());
+    }
+    ctx.data_mut(|data| data.insert_temp(owner_id, key));
+}
+
+/// 把版本对照 diff 编辑框的状态（光标、选区、撤销器）也按稿件 DocKey 隔离。
+///
+/// diff 编辑框有独立 widget Id，不复用源码编辑框；但同样不能一篇稿一个全局
+/// 撤销器——切稿后按 Ctrl+Z 会把上一篇留在 Undoer 里的正文恢复到当前稿。
+/// 每篇稿件有自己的存档；没打开过版本对照的稿件从空状态开始，绝不继承别的稿。
+pub(crate) fn bind_diff_editor(ctx: &egui::Context, key: crate::draft_page::DocKey) {
+    let owner_id = egui::Id::unique(DIFF_EDITOR_OWNER_KEY);
+    let previous = ctx.data(|data| data.get_temp::<u64>(owner_id));
+    if previous == Some(key) {
+        return;
+    }
+    if let Some(prev_key) = previous {
+        if let Some(state) = egui::TextEdit::load_state(ctx, diff_editor_id()) {
+            ctx.data_mut(|data| data.insert_temp(doc_diff_editor_state_id(prev_key), state));
+        }
+        let restored = ctx
+            .data(|data| {
+                data.get_temp::<egui::text_edit::TextEditState>(doc_diff_editor_state_id(key))
+            })
+            .unwrap_or_default();
+        restored.store(ctx, diff_editor_id());
+    } else if let Some(saved) = ctx
+        .data(|data| data.get_temp::<egui::text_edit::TextEditState>(doc_diff_editor_state_id(key)))
+    {
+        saved.store(ctx, diff_editor_id());
+    } else {
+        // 首次打开 diff 编辑框：清掉可能残留的全局状态，以空撤销器起步。
+        egui::text_edit::TextEditState::default().store(ctx, diff_editor_id());
     }
     ctx.data_mut(|data| data.insert_temp(owner_id, key));
 }

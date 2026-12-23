@@ -316,6 +316,50 @@ fn history_entries_caps_at_limit_and_history_count_reports_total() {
 }
 
 #[test]
+fn editing_cancelled_task_records_newly_typed_cancel_reason() {
+    let mut store = Store::open(":memory:").unwrap();
+    let mut t = task("已取消后补理由");
+    t.status = Status::InProgress;
+    store.save(&t, "创建", "").unwrap();
+    let mut current = latest(&store, &t.id);
+    current.status = Status::Cancelled;
+    store.save_edit(&current, "原取消理由").unwrap();
+    let before = store.history_entries(&t.id).unwrap().len();
+
+    // 状态还是「已取消」、进展也没变，只补/改填了取消理由：不能把它丢掉。
+    current = latest(&store, &t.id);
+    current.next_step = "归档前再确认".into();
+    store.save_edit(&current, "补充的取消理由").unwrap();
+    let entries = store.history_entries(&t.id).unwrap();
+    assert_eq!(entries.len(), before + 1, "新填的取消理由必须有历史可查");
+    assert!(
+        entries[0].detail.contains("补充的取消理由"),
+        "{}",
+        entries[0].detail
+    );
+    assert!(store.source_hits("补充的取消理由").unwrap().contains(&t.id));
+}
+
+#[test]
+fn renaming_category_to_same_or_existing_name_is_a_friendly_noop_or_error() {
+    let store = Store::open(":memory:").unwrap();
+    store.add_category("甲类").unwrap();
+    store.add_category("乙类").unwrap();
+    // 不改字直接保存：成功且不产生重复分类。
+    store.rename_category("甲类", "甲类").unwrap();
+    assert!(store.categories().unwrap().contains(&"甲类".to_owned()));
+    // 改成已存在的分类：明确提示，而不是把 SQLite UNIQUE 错误甩给用户。
+    let error = store
+        .rename_category("甲类", "乙类")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("已存在"), "{error}");
+    assert!(!error.contains("UNIQUE"), "{error}");
+    let categories = store.categories().unwrap();
+    assert!(categories.contains(&"甲类".to_owned()) && categories.contains(&"乙类".to_owned()));
+}
+
+#[test]
 fn category_crud_shared_by_sidebar_and_dialog_enforces_rules() {
     let mut store = Store::open(":memory:").unwrap();
     assert!(store.add_category("  ").is_err());

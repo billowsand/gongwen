@@ -227,6 +227,8 @@ pub(crate) struct DraftImport {
     pub(crate) markdown: String,
     /// 文档里内嵌图片的入库情况（只有走 anydoc 的格式才有），界面据此补一句提示。
     pub(crate) images: embedded::ImageReport,
+    /// 本次导入实际新入库的图片逻辑引用；正文最终没插入时需要回滚。
+    pub(crate) created_images: Vec<String>,
 }
 
 /// 起草页导入用的转换：在 [`to_markdown`] 之上先做文本清洗（见 [`clean`]），
@@ -238,20 +240,32 @@ pub(crate) struct DraftImport {
 /// 「一行一段」读。
 pub(crate) fn to_draft_markdown(path: &Path, detect_title: bool) -> Result<DraftImport> {
     let extension = extension_of(path);
-    let mut images = embedded::ImageReport::default();
-    let markdown = if CONVERTED.contains(&extension.as_str()) {
+    let (markdown, images, mut created_images) = if CONVERTED.contains(&extension.as_str()) {
         let rendered = convert_with_images(path)?;
-        images = rendered.images;
-        rendered.markdown
+        (rendered.markdown, rendered.images, rendered.stored_images)
     } else {
-        to_markdown(path)?
+        (
+            to_markdown(path)?,
+            embedded::ImageReport::default(),
+            Vec::new(),
+        )
     };
-    let markdown = draft_structure(path, &extension, markdown, detect_title);
-    Ok(DraftImport { markdown, images })
+    let (markdown, rewritten_images) = draft_structure(path, &extension, markdown, detect_title);
+    created_images.extend(rewritten_images);
+    Ok(DraftImport {
+        markdown,
+        images,
+        created_images,
+    })
 }
 
 /// [`to_draft_markdown`] 拿到转换结果后的结构还原。
-fn draft_structure(path: &Path, extension: &str, markdown: String, detect_title: bool) -> String {
+fn draft_structure(
+    path: &Path,
+    extension: &str,
+    markdown: String,
+    detect_title: bool,
+) -> (String, Vec<String>) {
     if matches!(extension, "md" | "markdown") {
         // 正文引用的本地图片复制进应用资源库并改写引用。缺图、格式不支持、路径
         // 越界都只跳过，不能因为一张图让整份稿子导不进来。
@@ -259,9 +273,15 @@ fn draft_structure(path: &Path, extension: &str, markdown: String, detect_title:
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        return match crate::images::import_referenced_from(&markdown, base) {
-            Ok((rewritten, _skipped)) if !rewritten.trim().is_empty() => rewritten,
-            _ => markdown,
+        return match crate::images::import_referenced_from_tracked(&markdown, base) {
+            Ok((rewritten, _skipped, created)) if !rewritten.trim().is_empty() => {
+                (rewritten, created)
+            }
+            Ok((rewritten, _skipped, created)) => {
+                crate::images::discard_refs(&created);
+                (rewritten, Vec::new())
+            }
+            _ => (markdown, Vec::new()),
         };
     }
     let cleaned = clean::clean_before_structure(&markdown);
@@ -270,7 +290,10 @@ fn draft_structure(path: &Path, extension: &str, markdown: String, detect_title:
     let lines_are_paragraphs = extension == "txt" && !cleaned.contains("\n\n");
     let mut options = structure::Options::import(detect_title, lines_are_paragraphs);
     options.repair_merged_paragraphs = extension == "pdf";
-    normalize(&structure::restructure(&cleaned, &options))
+    (
+        normalize(&structure::restructure(&cleaned, &options)),
+        Vec::new(),
+    )
 }
 
 /// 走 anydoc 的格式先解析成文档模型，内嵌图片入库后再渲染（见 [`embedded`]）。
@@ -286,6 +309,7 @@ fn convert_with_images(path: &Path) -> Result<embedded::Rendered> {
         return Ok(embedded::Rendered {
             markdown: convert_pdf(path)?,
             images: embedded::ImageReport::default(),
+            stored_images: Vec::new(),
         });
     }
     let document = format
@@ -297,8 +321,16 @@ fn convert_with_images(path: &Path) -> Result<embedded::Rendered> {
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut rendered = embedded::render(document, &stem, crate::images::import_bytes);
-    rendered.markdown = finish(path, &rendered.markdown)?;
-    Ok(rendered)
+    match finish(path, &rendered.markdown) {
+        Ok(markdown) => {
+            rendered.markdown = markdown;
+            Ok(rendered)
+        }
+        Err(error) => {
+            crate::images::discard_refs(&rendered.stored_images);
+            Err(error)
+        }
+    }
 }
 
 /// PDF 提取结果需要人工核对；其它格式沿用现有导入提示。

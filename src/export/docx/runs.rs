@@ -101,14 +101,11 @@ pub(super) fn apply_redline(run: Run, kind: RedlineKind) -> Run {
 /// 加粗都在 `base` 里）。没有哨兵时输出与从前单个 run 相同。视觉 diff
 /// 引擎在解析后注入哨兵，标题、附件标题的改动因此也就地标注。
 pub(crate) fn marked_runs(text: &str, base: impl Fn(&str) -> Run) -> Vec<Run> {
-    let chunks = redline_chunks(text);
-    if chunks.len() == 1 && chunks[0].kind == RedlineKind::Same {
-        return vec![base(&plain_text(&chunks[0].text))];
-    }
-    chunks
-        .iter()
-        .map(|chunk| apply_redline(base(&plain_text(&chunk.text)), chunk.kind))
-        .collect()
+    // 先整段剥掉行内标记并保留花脸稿哨兵，再按哨兵切块：若先切块再逐块剥标记，
+    // 强调恰好跨过一个哨兵时（`*<新增>重点</新增>*`）两边都只剩半对星号，会按
+    // 字面印出，与预览不一致。
+    let plain = crate::export::table::plain_keep_marks(text);
+    plain_marked_runs(&plain, base)
 }
 
 /// 输入已是剥掉行内标记的纯文本（只带花脸稿哨兵）：不再过 plain_text，

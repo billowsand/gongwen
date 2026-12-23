@@ -1459,9 +1459,14 @@ fn task_assistant_history_over_limit_does_not_promise_all() {
     let mut h = bench(state, store);
     let expand_label = "展开显示（最近 100 条，上限 100 条）".to_owned();
     assert!(
-        h.query_by_label(&format!("共 {total} 条，显示最近 100 条"))
+        h.query_by_label(&format!("共 {total} 条，显示最近 5 条"))
             .is_some()
     );
+    assert!(
+        h.query_by_label_contains("仅显示最近 5 条").is_some(),
+        "折叠时只能声称显示了实际画出的最近 5 条"
+    );
+    assert!(h.query_by_label_contains("仅显示最近 100 条").is_none());
     assert!(h.query_by_label("展开全部（100 条）").is_none());
     assert!(h.query_by_label(&expand_label).is_some());
     h.get_by_label(&expand_label).scroll_to_me();

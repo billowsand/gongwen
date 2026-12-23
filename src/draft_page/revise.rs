@@ -149,14 +149,17 @@ impl DraftPage<'_> {
         self.doc.revisions = revisions;
         if markdown != original_markdown {
             // 整批采纳只占一个撤销步骤，Ctrl+Z 一次退回采纳前。
+            crate::draft_page::editor::bind_editor(ctx, self.doc.key);
             let cursor = crate::draft_page::editor_cursor(ctx, &original_markdown)
                 .unwrap_or(0)
                 .min(markdown.len());
-            crate::draft_page::diff_editor::replace_with_undo(
+            crate::draft_page::diff_editor::replace_with_undo_for_key(
                 ctx,
+                self.doc.key,
+                true,
                 &mut self.doc.generated_markdown,
                 markdown,
-                cursor,
+                cursor..cursor,
             );
         }
         *self.status = if done == total {

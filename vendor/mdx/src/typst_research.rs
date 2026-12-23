@@ -1236,6 +1236,12 @@ fn container_runs(inlines: &[Inline]) -> Vec<Run> {
 }
 
 fn runs_mode(inlines: &[Inline], kai_container: bool) -> Vec<Run> {
+    runs_mode_context(inlines, kai_container, false)
+}
+
+/// `bold` 为真表示已经在加粗片段内：这时行内强调不再另套 I/HK 字面（Word 的
+/// push_styled 也是 bold 优先：bold 的叶子用外层正文/容器字体加粗，不换强调字体）。
+fn runs_mode_context(inlines: &[Inline], kai_container: bool, bold: bool) -> Vec<Run> {
     let mut out = Vec::with_capacity(inlines.len());
     for ip in inlines {
         if let Inline::Text(text) = ip {
@@ -1261,19 +1267,22 @@ fn runs_mode(inlines: &[Inline], kai_container: bool) -> Vec<Run> {
         }
         out.push(match ip {
             Inline::Text(t) => Run::S { v: t.clone() },
-            Inline::Bold(children) => Run::B {
-                c: runs_mode(children, kai_container),
-            },
-            Inline::Italic(children) => {
-                if kai_container {
-                    Run::HK {
-                        c: runs_mode(children, true),
-                    }
-                } else {
-                    Run::I {
-                        c: runs_mode(children, false),
-                    }
+            Inline::Bold(children) => {
+                if bold {
+                    out.extend(runs_mode_context(children, kai_container, true));
+                    continue;
                 }
+                Run::B {
+                    c: runs_mode_context(children, kai_container, true),
+                }
+            }
+            Inline::Italic(children) => {
+                if bold {
+                    out.extend(runs_mode_context(children, kai_container, true));
+                    continue;
+                }
+                out.extend(emphasis_runs(children, kai_container));
+                continue;
             }
             Inline::Code(t) => Run::Code { v: t.clone() },
             Inline::Link { text, url } => Run::Link {
@@ -1309,6 +1318,49 @@ fn runs_mode(inlines: &[Inline], kai_container: bool) -> Vec<Run> {
     out
 }
 
+/// 把强调字面只套在同字体的非粗体片段上：强调内部的加粗子段要回到外层字体加粗，
+/// 不能被外层 I/HK 的 `text(font: ...)` 罩住继承强调字体（Word/预览均如此）。
+fn emphasis_runs(inlines: &[Inline], kai_container: bool) -> Vec<Run> {
+    let mut out = Vec::new();
+    let mut group: Vec<Run> = Vec::new();
+    let flush = |group: &mut Vec<Run>, out: &mut Vec<Run>| {
+        if group.is_empty() {
+            return;
+        }
+        let children = std::mem::take(group);
+        out.push(if kai_container {
+            Run::HK { c: children }
+        } else {
+            Run::I { c: children }
+        });
+    };
+    for ip in inlines {
+        match ip {
+            Inline::Bold(_) => {
+                flush(&mut group, &mut out);
+                out.extend(runs_mode_context(
+                    std::slice::from_ref(ip),
+                    kai_container,
+                    false,
+                ));
+            }
+            Inline::Italic(children) => {
+                // 嵌套强调字体相同；其内部若还有加粗，继续交 emphasis_runs 外提。
+                out.extend(emphasis_runs(children, kai_container));
+            }
+            _ => {
+                group.extend(runs_mode_context(
+                    std::slice::from_ref(ip),
+                    kai_container,
+                    false,
+                ));
+            }
+        }
+    }
+    flush(&mut group, &mut out);
+    out
+}
+
 /// 表格单元格：脚注降为全角括注，行内图片降为替代文字、链接只留文字。
 fn cell_runs(inlines: &[Inline]) -> Vec<Run> {
     cell_runs_mode(inlines, false)
@@ -1320,30 +1372,74 @@ fn box_item_runs(inlines: &[Inline]) -> Vec<Run> {
 }
 
 fn cell_runs_mode(inlines: &[Inline], kai_container: bool) -> Vec<Run> {
+    cell_runs_mode_context(inlines, kai_container, false)
+}
+
+fn cell_runs_mode_context(inlines: &[Inline], kai_container: bool, bold: bool) -> Vec<Run> {
     inlines
         .iter()
-        .map(|ip| match ip {
-            Inline::Footnote(t) => Run::S {
+        .flat_map(|ip| match ip {
+            Inline::Footnote(t) => vec![Run::S {
                 v: format!("（{t}）"),
-            },
-            Inline::Bold(children) => Run::B {
-                c: cell_runs_mode(children, kai_container),
-            },
-            Inline::Italic(children) => {
-                if kai_container {
-                    Run::HK {
-                        c: cell_runs_mode(children, true),
-                    }
+            }],
+            Inline::Bold(children) => {
+                if bold {
+                    cell_runs_mode_context(children, kai_container, true)
                 } else {
-                    Run::I {
-                        c: cell_runs_mode(children, false),
-                    }
+                    vec![Run::B {
+                        c: cell_runs_mode_context(children, kai_container, true),
+                    }]
                 }
             }
-            Inline::Image { alt, .. } => Run::S { v: alt.clone() },
-            other => runs_mode(std::slice::from_ref(other), kai_container).remove(0),
+            Inline::Italic(children) => {
+                if bold {
+                    cell_runs_mode_context(children, kai_container, true)
+                } else {
+                    cell_emphasis_runs(children, kai_container)
+                }
+            }
+            Inline::Image { alt, .. } => vec![Run::S { v: alt.clone() }],
+            other => runs_mode_context(std::slice::from_ref(other), kai_container, bold),
         })
         .collect()
+}
+
+fn cell_emphasis_runs(inlines: &[Inline], kai_container: bool) -> Vec<Run> {
+    let mut out = Vec::new();
+    let mut group: Vec<Run> = Vec::new();
+    let flush = |group: &mut Vec<Run>, out: &mut Vec<Run>| {
+        if group.is_empty() {
+            return;
+        }
+        let children = std::mem::take(group);
+        out.push(if kai_container {
+            Run::HK { c: children }
+        } else {
+            Run::I { c: children }
+        });
+    };
+    for ip in inlines {
+        match ip {
+            Inline::Bold(_) => {
+                flush(&mut group, &mut out);
+                out.extend(cell_runs_mode_context(
+                    std::slice::from_ref(ip),
+                    kai_container,
+                    false,
+                ));
+            }
+            Inline::Italic(children) => out.extend(cell_emphasis_runs(children, kai_container)),
+            _ => {
+                group.extend(cell_runs_mode_context(
+                    std::slice::from_ref(ip),
+                    kai_container,
+                    false,
+                ));
+            }
+        }
+    }
+    flush(&mut group, &mut out);
+    out
 }
 
 fn push_plain_s(out: &mut Vec<Run>, text: &str) {
@@ -1575,5 +1671,34 @@ mod research_run_consistency_tests {
             panic!("box par")
         };
         assert!(has_hk(bc) && !has_i(bc));
+    }
+
+    #[test]
+    fn bold_inside_emphasis_uses_outer_font_not_emphasis_font() {
+        let body = runs(&crate::common::inline::parse("*斜 **粗** 尾*"));
+        assert!(matches!(body.first(), Some(Run::I { .. })), "{body:?}");
+        assert!(matches!(body.get(1), Some(Run::B { .. })), "{body:?}");
+        assert!(matches!(body.last(), Some(Run::I { .. })), "{body:?}");
+        assert!(
+            body.iter()
+                .filter(|run| matches!(run, Run::I { .. }))
+                .count()
+                == 2,
+            "粗体必须被外提到 I 之外，不能继承楷体字面：{body:?}"
+        );
+
+        let cell = cell_runs_mode(&crate::common::inline::parse("*斜 **粗** 尾*"), true);
+        assert!(matches!(cell.first(), Some(Run::HK { .. })), "{cell:?}");
+        assert!(matches!(cell.get(1), Some(Run::B { .. })), "{cell:?}");
+        assert!(matches!(cell.last(), Some(Run::HK { .. })), "{cell:?}");
+        assert!(
+            cell.iter()
+                .find_map(|run| match run {
+                    Run::B { c } => Some(c),
+                    _ => None,
+                })
+                .is_some_and(|c| !has_hk(c)),
+            "容器内粗体也不能被 HK 罩住：{cell:?}"
+        );
     }
 }

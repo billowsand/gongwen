@@ -1689,6 +1689,7 @@ mod document_drop_tests {
             Ok(doc_import::DraftImport {
                 markdown: "# 通知\n\n正文内容".into(),
                 images: doc_import::embedded::ImageReport::default(),
+                created_images: Vec::new(),
             }),
         );
         assert_eq!(app.docs.len(), before + 1);

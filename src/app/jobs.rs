@@ -70,13 +70,13 @@ pub(crate) enum WorkerResult {
         key: crate::draft_page::DocKey,
         path: PathBuf,
         /// 发起转换时记录的目标稿光标字节锚点（不用完成时的前台光标）。
-        anchor: usize,
+        anchor: crate::draft_page::InsertionAnchor,
         result: Result<crate::doc_import::DraftImport, String>,
     },
     /// 起草页「插入图片」后台按图注/页码入库完成：返回待插入的图片 Markdown 行。
     DraftImagesInsertFinished {
         key: crate::draft_page::DocKey,
-        anchor: usize,
+        anchor: crate::draft_page::InsertionAnchor,
         result: Result<Vec<String>, String>,
     },
     /// 探测一家提供商：连接结果与已加载模型清单。
@@ -715,13 +715,20 @@ impl GongwenApp {
                                 let active_now =
                                     self.tabs.get(self.active_tab) == Some(&TabRef::Doc(key));
                                 self.draft_page_at(index).finish_background_doc_insert(
-                                    ctx, active_now, anchor, &path, imported,
+                                    ctx, active_now, &anchor, &path, imported,
                                 );
                             }
                             Err(error) => {
                                 self.status = format!("导入文档失败：{error}");
                             }
                         }
+                    } else if let Ok(imported) = result {
+                        // 目标标签已关闭：后台已入库的内嵌图片没有正文引用，回滚。
+                        crate::images::discard_refs(&imported.created_images);
+                        self.status = format!(
+                            "已从 {} 导入的文档未插入（目标稿件标签已关闭），本次导入的图片已清理。",
+                            crate::doc_import::file_label(&path)
+                        );
                     }
                 }
                 WorkerResult::DraftImagesInsertFinished {
@@ -735,13 +742,17 @@ impl GongwenApp {
                                 let active_now =
                                     self.tabs.get(self.active_tab) == Some(&TabRef::Doc(key));
                                 self.draft_page_at(index).finish_background_images_insert(
-                                    ctx, active_now, anchor, &markdowns,
+                                    ctx, active_now, &anchor, &markdowns,
                                 );
                             }
                             Err(error) => {
                                 self.status = format!("插入图片失败：{error}");
                             }
                         }
+                    } else if let Ok(markdowns) = result {
+                        crate::images::discard_markdown_refs(&markdowns);
+                        self.status =
+                            "目标稿件标签已关闭，未插入图片，本次导入的图片已清理。".into();
                     }
                 }
                 WorkerResult::SmartPasteDone { key } => {

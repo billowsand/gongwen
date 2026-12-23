@@ -36,7 +36,7 @@ fn inline_matcher() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"`[^`]+`|!?\[[^\]]*\]\([^)]+\)|\*\*\*[^*]+\*\*\*|___[^_]+___|\*\*(?:[^*]|\*[^*])*\*\*|__(?:[^_]|_[^_])*__|\*(?:\*\*[^*]+\*\*|[^*])+\*|_(?:__[^_]+__|[^_])+_|\{@[A-Za-z][\w:.-]*\}|\[(?:@[^\s@;,\[\]{}\\]+)(?:\s*;\s*@[^\s@;,\[\]{}\\]+)*\]|\$(?:\\\$|[^$\n])+\$|@[A-Za-z_][A-Za-z0-9_]*(?:[:./-][A-Za-z0-9_]+)*",
+            r"`[^`]+`|!?\[[^\]]*\]\([^)]+\)|\{@[A-Za-z][\w:.-]*\}|\[(?:@[^\s@;,\[\]{}\\]+)(?:\s*;\s*@[^\s@;,\[\]{}\\]+)*\]|\$(?:\\\$|[^$\n])+\$|@[A-Za-z_][A-Za-z0-9_]*(?:[:./-][A-Za-z0-9_]+)*",
         )
         .expect("invalid inline regex")
     })
@@ -121,9 +121,62 @@ fn parse_inline(text: &str) -> Vec<Inline> {
         return Vec::new();
     }
 
+    // 强调单独用与公文侧同口径的「连续标记段」算法配对（相邻闭开接缝、三重标记、
+    // 保护区、不对称写法字面保留），其余构造仍由正则按最左非重叠匹配。
+    let pairs = super::emphasis::paired(text);
+    let mut top: Vec<super::emphasis::EmphasisPair> = Vec::new();
+    let mut covered_until = 0usize;
+    for pair in &pairs {
+        let span = pair.span();
+        // pairs 已按起点升序、同起点外层在前；落在已选外层里的都是嵌套对。
+        if span.start < covered_until {
+            continue;
+        }
+        covered_until = span.end;
+        top.push(*pair);
+    }
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    for pair in top {
+        let span = pair.span();
+        if span.start < pos {
+            continue;
+        }
+        parse_inline_special(&text[pos..span.start], &mut out);
+        let content = pair.content();
+        // `***文字***` 公文口径以加粗优先：外层加粗恰好包住同一段楷体强调时，
+        // 不再叠排楷体，只保留加粗（与旧 mdx 行为和技能文档一致）。
+        let mut inner_start = content.start;
+        let mut inner_end = content.end;
+        if pair.bold
+            && pairs.iter().any(|inner| {
+                !inner.bold
+                    && inner.span().start == content.start
+                    && inner.span().end == content.end
+            })
+        {
+            inner_start += 1;
+            inner_end -= 1;
+        }
+        let children = parse_inline(&text[inner_start..inner_end]);
+        if pair.bold {
+            out.push(Inline::Bold(children));
+        } else {
+            out.push(Inline::Italic(children));
+        }
+        pos = span.end;
+    }
+    parse_inline_special(&text[pos..], &mut out);
+    out
+}
+
+/// 不含强调的其它行内构造（代码、链接、公式、引用……）按正则最左匹配解析。
+fn parse_inline_special(text: &str, out: &mut Vec<Inline>) {
+    if text.is_empty() {
+        return;
+    }
     let re = inline_matcher();
     let protected = delimiter_protected_ranges(text);
-    let mut out = Vec::new();
     let mut pos = 0;
 
     while let Some(m) = re.find_at(text, pos) {
@@ -131,32 +184,15 @@ fn parse_inline(text: &str) -> Vec<Inline> {
         if !delimiters_are_live(text, m.start(), m.end(), &protected) {
             // 起始定界符是字面字符：连同前面的文字一起收成文本，从下一个字符起重找。
             let next = m.start() + part.chars().next().map_or(1, char::len_utf8);
-            push_text(&mut out, &text[pos..next]);
+            push_text(out, &text[pos..next]);
             pos = next;
             continue;
         }
-        push_text(&mut out, &text[pos..m.start()]);
+        push_text(out, &text[pos..m.start()]);
         pos = m.end();
         match part.as_bytes()[0] {
             // 行内代码：内容原样。
             b'`' => out.push(Inline::Code(part[1..part.len() - 1].to_string())),
-            // 强调：内部递归解析，允许再嵌代码 / 链接 / 交叉引用 / 引用。
-            // 三重标记按公文规则以加粗优先（不再叠排楷体强调）。
-            b'*' | b'_' => {
-                // 与 delimiters_are_live 共用同一份宽度判定，杜绝非对称三重/双重标记
-                // 切进汉字内部或把定界符以外的字吞进强调。
-                if let Some(width) = emphasis_width(text, m.start(), m.end()) {
-                    let inner = &part[width..part.len() - width];
-                    if width == 1 {
-                        out.push(Inline::Italic(parse(inner)));
-                    } else {
-                        // 三重标记按公文规则以加粗优先（不再叠排楷体强调）。
-                        out.push(Inline::Bold(parse(inner)));
-                    }
-                } else {
-                    push_text(&mut out, part);
-                }
-            }
             // 交叉引用 `{@id}`：剥掉 `{@` 与 `}`。
             b'{' => out.push(Inline::CrossRef(part[2..part.len() - 1].to_string())),
             // 行内公式 `$...$`：剥掉 `$` 定界符，公式源码原样保留（不转义、不解析内部）。
@@ -192,13 +228,11 @@ fn parse_inline(text: &str) -> Vec<Inline> {
                     out.push(Inline::Citation(keys));
                 }
             }
-            _ => push_text(&mut out, part),
+            _ => push_text(out, part),
         }
     }
 
-    push_text(&mut out, &text[pos..]);
-
-    out
+    push_text(out, &text[pos..]);
 }
 
 /// `index` 处的字符前面是否紧跟奇数个反斜杠——是的话它被转义成了字面字符。
@@ -1101,10 +1135,17 @@ mod tests {
     }
 
     #[test]
-    fn adjacent_kai_seam_in_mdx_stays_literal_without_swallowing_words() {
+    fn adjacent_kai_seam_in_mdx_matches_gongwen_parser() {
         let source = "*第一**第二*";
         let parsed = parse(source);
-        assert_eq!(flatten(&parsed), source);
+        assert_eq!(flatten(&parsed), "第一第二");
+        assert_eq!(
+            parsed,
+            vec![Inline::Italic(vec![Inline::Text("第一".into())])]
+                .into_iter()
+                .chain(vec![Inline::Italic(vec![Inline::Text("第二".into())])])
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -1131,5 +1172,54 @@ mod tests {
             _ => false,
         });
         assert!(has_bold_in_italic, "{quote:?}");
+    }
+
+    #[test]
+    fn mixed_width_seams_bold_inside_emphasis_and_paths_match_gongwen_rules() {
+        let mixed = parse("**重点***强调*");
+        assert_eq!(
+            mixed,
+            vec![
+                Inline::Bold(vec![Inline::Text("重点".into())]),
+                Inline::Italic(vec![Inline::Text("强调".into())]),
+            ]
+        );
+        let reverse = parse("*强调***加粗**");
+        assert_eq!(
+            reverse,
+            vec![
+                Inline::Italic(vec![Inline::Text("强调".into())]),
+                Inline::Bold(vec![Inline::Text("加粗".into())]),
+            ]
+        );
+        assert_eq!(flatten(&parse("**甲*****乙***")), "甲乙");
+        assert_eq!(
+            parse("**甲****乙**"),
+            vec![
+                Inline::Bold(vec![Inline::Text("甲".into())]),
+                Inline::Bold(vec![Inline::Text("乙".into())]),
+            ]
+        );
+
+        // 宽 2 的加粗不套 intraword 限制；单标记乘号仍字面。
+        assert_eq!(
+            parse("a**b**c 与 **bold**text"),
+            vec![
+                Inline::Text("a".into()),
+                Inline::Bold(vec![Inline::Text("b".into())]),
+                Inline::Text("c 与 ".into()),
+                Inline::Bold(vec![Inline::Text("bold".into())]),
+                Inline::Text("text".into()),
+            ]
+        );
+        assert_eq!(flatten(&parse("10*20*30")), "10*20*30");
+        assert_eq!(
+            flatten(&parse("详见报告_重点_.docx")),
+            "详见报告_重点_.docx"
+        );
+        assert_eq!(
+            flatten(&parse(r"D:\材料_重点_\报告.docx")),
+            r"D:\材料_重点_\报告.docx"
+        );
     }
 }

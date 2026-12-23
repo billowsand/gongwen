@@ -1070,6 +1070,16 @@ impl MainEmitter {
     }
 
     fn emit(&mut self, mut docx: Docx, b: &Block) -> Docx {
+        // 区段标记后的重复标题只在「紧随其后」时才抑制：中间夹了普通正文/表格等
+        // 内容后，再出现的同名标题是用户正文的一部分，不能再吞掉。
+        if self.suppress_next_heading.is_some()
+            && !matches!(
+                b,
+                Block::Marker(_) | Block::Heading { .. } | Block::Empty | Block::Toc
+            )
+        {
+            self.suppress_next_heading = None;
+        }
         // 公文格式：正文（目录之后）先排密级行与方正小标宋二号主标题，再排摘要/正文。
         if official() && !self.official_title_emitted && !matches!(b, Block::Toc | Block::Empty) {
             self.official_title_emitted = true;
@@ -1108,14 +1118,13 @@ impl MainEmitter {
             }
             Block::Heading { level, text } => {
                 self.list.reset();
-                // 先看 as_ref()：只有紧随区段标记的手写重复标题（去行内标记后文字相同，
-                // 不限于 level 1）才消费标记并跳过，不把后面的正常标题误吞。
-                if self
+                // 无论这个标题是否匹配都先消费掉期望：只允许紧随区段标记的第一条
+                // 同名手写标题被跳过，不能让一个普通标题错过之后又把更晚的标题误吞。
+                let suppressed = self
                     .suppress_next_heading
-                    .as_ref()
-                    .is_some_and(|expected| heading_plain_text(text).trim() == *expected)
-                {
-                    self.suppress_next_heading = None;
+                    .take()
+                    .is_some_and(|expected| heading_plain_text(text).trim() == expected);
+                if suppressed {
                     return docx;
                 }
                 self.emit_heading(docx, *level, text)

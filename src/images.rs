@@ -427,12 +427,25 @@ pub(crate) fn write_image_file(path: &Path, bytes: &[u8]) -> Result<()> {
 /// 取消正文插入时回滚刚入库的图片引用：删逻辑别名并回收不再被任何别名引用的对象。
 /// 仅供「后台已入库但正文最终未插入」的取消路径调用，不会删别的稿件仍引用的共享内容。
 pub(crate) fn discard_markdown_refs(markdowns: &[String]) {
+    let mut refs = Vec::new();
     for line in markdowns {
         for src in image_refs(line) {
             let (base, _) = split_page_anchor(&src);
             if base.starts_with("images/") {
-                discard_stored(base);
+                refs.push(base.to_string());
             }
+        }
+    }
+    discard_refs(&refs);
+}
+
+/// 丢弃一批确实是本次导入新建立的逻辑引用（不做引用扫描，只给调用方明确知道
+/// 是刚创建、且最终没有写进正文的 refs 用；已有稿件/历史共享的对象不能走这里）。
+pub(crate) fn discard_refs(refs: &[String]) {
+    for logical in refs {
+        let (base, _) = split_page_anchor(logical);
+        if base.starts_with("images/") {
+            discard_stored(base);
         }
     }
 }
@@ -810,6 +823,15 @@ pub(crate) fn migrate_legacy_files() -> Result<MigrateReport> {
 /// ——引用原样保留，由调用方汇报。一份几十个图的稿子里少一张图，不该让整次导入
 /// 失败后连正文都拿不到。
 pub(crate) fn import_referenced_from(markdown: &str, base: &Path) -> Result<(String, Vec<String>)> {
+    let (rewritten, skipped, _created) = import_referenced_from_tracked(markdown, base)?;
+    Ok((rewritten, skipped))
+}
+
+/// 与 [`import_referenced_from`] 相同，另返回本次新入库的逻辑引用（供导入被取消时回滚）。
+pub(crate) fn import_referenced_from_tracked(
+    markdown: &str,
+    base: &Path,
+) -> Result<(String, Vec<String>, Vec<String>)> {
     let mut sources = Vec::new();
     let mut source_refs = Vec::new();
     let mut skipped = Vec::new();
@@ -833,12 +855,18 @@ pub(crate) fn import_referenced_from(markdown: &str, base: &Path) -> Result<(Str
         source_refs.push(src);
     }
     if sources.is_empty() {
-        return Ok((markdown.to_string(), skipped));
+        return Ok((markdown.to_string(), skipped, Vec::new()));
     }
     let imported = import(&sources)?;
     if imported.len() != source_refs.len() {
+        let created: Vec<String> = imported.into_iter().map(|image| image.rel_path).collect();
+        discard_refs(&created);
         bail!("部分 Markdown 图片未能导入，请检查文件名和扩展名");
     }
+    let created: Vec<String> = imported
+        .iter()
+        .map(|image| image.rel_path.clone())
+        .collect();
     let replacements = source_refs
         .into_iter()
         .zip(imported)
@@ -856,7 +884,7 @@ pub(crate) fn import_referenced_from(markdown: &str, base: &Path) -> Result<(Str
                 .unwrap_or_else(|| original.to_string())
         })
         .into_owned();
-    Ok((rewritten, skipped))
+    Ok((rewritten, skipped, created))
 }
 
 /// 净化原文件名（只作展示用，不再落盘）：剔路径分隔符、控制字符与 markdown 特殊字符。

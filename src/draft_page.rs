@@ -68,7 +68,8 @@ mod versions;
 #[cfg(feature = "ai-workbench")]
 pub(crate) mod writing;
 
-pub(crate) use diff_editor::replace_with_undo;
+#[allow(unused_imports)]
+pub(crate) use diff_editor::{replace_with_undo, replace_with_undo_for_key};
 pub(crate) use editor::{PreviewAnchor, editor_id};
 pub(crate) use find::{
     DraftDiffState, FileAction, LoadedVersion, MarkdownFindState, blank_line_padding,
@@ -493,6 +494,71 @@ impl KindSwitchUndo {
             && doc.manual_fields == self.switched_manual_fields
             && doc.draft.research.security == self.switched_research_security
             && doc.draft.research.security_years == self.switched_research_security_years
+    }
+}
+
+/// 后台导入发起时记录的插入锚点：字节位置 + 两侧一小段原文指纹。
+///
+/// 转换文档可能要几秒，期间用户仍可在正文里打字、粘贴或删除；完成时若只拿旧的
+/// 字节偏移直接插进新正文，位置可能落到别的词句中间甚至表格结构里。`resolve`
+/// 用原来光标两侧的上下文在当前正文里重新定位；上下文已变动或出现歧义时不猜，
+/// 返回 None 由调用方保守地追加到文末。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InsertionAnchor {
+    pub(crate) byte: usize,
+    pub(crate) before: String,
+    pub(crate) after: String,
+}
+
+impl InsertionAnchor {
+    const CONTEXT_CHARS: usize = 24;
+
+    pub(crate) fn capture(text: &str, byte: usize) -> Self {
+        let mut pos = byte.min(text.len());
+        while pos > 0 && !text.is_char_boundary(pos) {
+            pos -= 1;
+        }
+        let before_start = text[..pos]
+            .char_indices()
+            .rev()
+            .nth(Self::CONTEXT_CHARS - 1)
+            .map_or(0, |(index, _)| index);
+        let after_end = text[pos..]
+            .char_indices()
+            .nth(Self::CONTEXT_CHARS)
+            .map_or(text.len(), |(offset, _)| pos + offset);
+        Self {
+            byte: pos,
+            before: text[before_start..pos].to_string(),
+            after: text[pos..after_end].to_string(),
+        }
+    }
+
+    /// 当前正文里的锚点。上下文唯一出现则返回其中间位置；没出现（被改掉/删掉）
+    /// 或出现多次无法判断哪一处是原来那个光标时返回 None。
+    pub(crate) fn resolve(&self, current: &str) -> Option<usize> {
+        if self.before.is_empty() && self.after.is_empty() {
+            return Some(0);
+        }
+        let needle = format!("{}{}", self.before, self.after);
+        let mut found = None;
+        let mut occurrences = 0usize;
+        for (offset, _) in current.match_indices(&needle) {
+            occurrences += 1;
+            found = Some(offset + self.before.len());
+        }
+        if occurrences == 1 {
+            return found;
+        }
+        if occurrences == 0 {
+            return None;
+        }
+        // 上下文重复出现：只有原字节位置仍然正落在同一上下文里才认它。
+        (self.byte <= current.len()
+            && current.is_char_boundary(self.byte)
+            && current[..self.byte].ends_with(&self.before)
+            && current[self.byte..].starts_with(&self.after))
+        .then_some(self.byte)
     }
 }
 

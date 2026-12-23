@@ -78,6 +78,8 @@ impl ImageReport {
 pub(crate) struct Rendered {
     pub(crate) markdown: String,
     pub(crate) images: ImageReport,
+    /// 本次渲染实际新入库的图片逻辑引用（导入最终被取消时要回滚）。
+    pub(crate) stored_images: Vec<String>,
 }
 
 /// 把解析好的文档渲染成 Markdown，内嵌图片按模块说明入库。
@@ -165,6 +167,7 @@ pub(crate) fn render(
     Rendered {
         markdown,
         images: report,
+        stored_images: paths,
     }
 }
 

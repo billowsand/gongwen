@@ -116,6 +116,9 @@ pub(super) fn show(
 
 /// 是否已有未保存改动：「从文字填写」里已粘贴未保存的原文也算；已有任务与库中版本比较，新任务看是否填了任何内容。
 pub(super) fn is_dirty(d: &Task, state: &State, data: &Snapshot) -> bool {
+    if !state.cancel_reason.trim().is_empty() {
+        return true;
+    }
     #[cfg(feature = "ai-workbench")]
     if !state.fill_text.trim().is_empty() {
         return true;

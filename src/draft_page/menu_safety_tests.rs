@@ -300,10 +300,11 @@ fn background_import_insert_is_undoable_and_guarded() {
     let ctx = h.ctx.clone();
 
     let anchor0 = h.doc.generated_markdown.len();
+    let anchor0 = crate::draft_page::InsertionAnchor::capture(&h.doc.generated_markdown, anchor0);
     h.page().finish_background_images_insert(
         &ctx,
         true,
-        anchor0,
+        &anchor0,
         &["![](images/a)".to_string(), "![](images/b)".to_string()],
     );
     assert!(
@@ -316,8 +317,13 @@ fn background_import_insert_is_undoable_and_guarded() {
     h.doc.manuscript_id = Some(99);
     h.doc.record_status = ManuscriptStatus::Published;
     let readonly_before = h.doc.generated_markdown.clone();
-    h.page()
-        .finish_background_images_insert(&ctx, true, 0, &["![](images/c)".to_string()]);
+    let readonly_anchor = crate::draft_page::InsertionAnchor::capture(&h.doc.generated_markdown, 0);
+    h.page().finish_background_images_insert(
+        &ctx,
+        true,
+        &readonly_anchor,
+        &["![](images/c)".to_string()],
+    );
     assert_eq!(h.doc.generated_markdown, readonly_before);
 
     // 普通草稿后台文档转换插入
@@ -329,8 +335,9 @@ fn background_import_insert_is_undoable_and_guarded() {
     let imported = crate::doc_import::to_draft_markdown(&txt, false).unwrap();
     let ctx2 = h2.ctx.clone();
     let anchor2 = h2.doc.generated_markdown.len();
+    let anchor2 = crate::draft_page::InsertionAnchor::capture(&h2.doc.generated_markdown, anchor2);
     h2.page()
-        .finish_background_doc_insert(&ctx2, true, anchor2, &txt, imported);
+        .finish_background_doc_insert(&ctx2, true, &anchor2, &txt, imported);
     assert!(h2.doc.generated_markdown.contains("已有。"), "原有正文保留");
     assert!(
         h2.doc.generated_markdown.contains("第一段导入文字"),
@@ -389,6 +396,65 @@ fn cross_document_menu_undo_never_pulls_other_doc_text() {
         "B 稿撤销绝不能把 A 稿撤销栈里的正文拉进 B"
     );
     assert_eq!(doc_a.generated_markdown, a_before);
+}
+
+#[test]
+fn diff_editor_undo_state_is_isolated_per_manuscript() {
+    let ctx = egui::Context::default();
+    crate::draft_page::editor::bind_diff_editor(&ctx, 1);
+    let mut a = "A原稿".to_string();
+    crate::draft_page::diff_editor::replace_with_undo_in_editor(
+        &ctx,
+        crate::draft_page::editor::diff_editor_id(),
+        &mut a,
+        "A改稿".to_string(),
+        0..0,
+    );
+    assert_eq!(a, "A改稿");
+
+    // 切到另一篇从未打开过版本对照的稿件：它不能用 A 留在全局 Id 里的撤销器。
+    crate::draft_page::editor::bind_diff_editor(&ctx, 2);
+    let state = egui::TextEdit::load_state(&ctx, crate::draft_page::editor::diff_editor_id())
+        .unwrap_or_default();
+    let cursor = state
+        .cursor
+        .char_range()
+        .unwrap_or_else(|| egui::text::CCursorRange::one(egui::text::CCursor::new(0)));
+    let next = state
+        .undoer()
+        .undo(&(cursor, "B原稿".to_string()))
+        .map(|(_, text)| text.clone());
+    assert!(
+        next.is_none(),
+        "B 稿的版本对照撤销不能弹出 A 稿的正文：{next:?}"
+    );
+
+    // 切回 A：A 自己的撤销记录仍完整，一次撤销回到 A 原稿而不是别的稿。
+    crate::draft_page::editor::bind_diff_editor(&ctx, 1);
+    let state =
+        egui::TextEdit::load_state(&ctx, crate::draft_page::editor::diff_editor_id()).unwrap();
+    let cursor = state
+        .cursor
+        .char_range()
+        .unwrap_or_else(|| egui::text::CCursorRange::one(egui::text::CCursor::new(0)));
+    let next = state
+        .undoer()
+        .undo(&(cursor, "A改稿".to_string()))
+        .map(|(_, text)| text.clone());
+    assert_eq!(next.as_deref(), Some("A原稿"));
+}
+
+#[test]
+fn background_import_anchor_rebases_or_falls_back_to_end_when_context_changes() {
+    let original = "开头甲乙丙丁，光标在这里：后面紧接着正文。结尾。";
+    let at = original.find("后面").unwrap();
+    let anchor = crate::draft_page::InsertionAnchor::capture(original, at);
+    // 光标前插入文字：同一段上下文被顶到新位置，锚点跟着平移。
+    let shifted = format!("新插入的文字。{original}");
+    assert_eq!(anchor.resolve(&shifted), Some(at + "新插入的文字。".len()));
+    // 光标处附近的上下文被改写：不猜旧偏移，返回 None（调用方追加到文末）。
+    let edited = original.replace("后面紧接着正文", "这里已被用户改写");
+    assert_eq!(anchor.resolve(&edited), None);
 }
 
 #[test]

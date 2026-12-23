@@ -3,7 +3,7 @@
 //! 由 src/draft_page.rs 拆分而来：本文件是模块 `draft_page::markdown`，与其它子模块共享
 //! `draft_page` 根模块的私有可见性（结构体与根模块类型/常量仍在根文件中）。
 
-use crate::draft_page::{DraftPage, blank_line_padding, editor_id};
+use crate::draft_page::{DraftPage, PreviewMode, blank_line_padding, editor_id};
 use crate::export;
 use eframe::egui;
 use std::ops::Range;
@@ -275,9 +275,6 @@ pub(crate) fn toggle_emphasis(text: &str, range: &Range<usize>) -> (String, Rang
             return false;
         };
         if m != b'*' && m != b'_' || close_pos <= open_pos + 1 || bytes.get(close_pos) != Some(&m) {
-            return false;
-        }
-        if open_pos > 0 && bytes[open_pos - 1] == m || bytes.get(close_pos + 1) == Some(&m) {
             return false;
         }
         let spans = export::inline_char_spans(text);
@@ -838,14 +835,27 @@ impl DraftPage<'_> {
         }
         let start = floor_boundary(&replacement, selection.start);
         let end = floor_boundary(&replacement, selection.end.max(start)).max(start);
-        crate::draft_page::diff_editor::replace_with_undo_for_key(
-            ctx,
-            self.doc.key,
-            true,
-            &mut self.doc.generated_markdown,
-            replacement,
-            start..end,
-        );
+        if self.doc.preview_mode == PreviewMode::VersionDiff {
+            // 版本对照里可见的是 diff 编辑框：程序写回与它的 Ctrl+Z 必须共用
+            // 同一个撤销器，否则一次撤销会把「打字 + 替换」一起退回。
+            crate::draft_page::editor::bind_diff_editor(ctx, self.doc.key);
+            crate::draft_page::diff_editor::replace_with_undo_in_editor(
+                ctx,
+                crate::draft_page::editor::diff_editor_id(),
+                &mut self.doc.generated_markdown,
+                replacement,
+                start..end,
+            );
+        } else {
+            crate::draft_page::diff_editor::replace_with_undo_for_key(
+                ctx,
+                self.doc.key,
+                true,
+                &mut self.doc.generated_markdown,
+                replacement,
+                start..end,
+            );
+        }
         if start == end {
             self.doc.pending_source_selection = None;
             self.doc.pending_source_jump = Some(start);
@@ -879,14 +889,25 @@ impl DraftPage<'_> {
         }
         let start = floor_boundary(&replacement, selection.start);
         let end = floor_boundary(&replacement, selection.end.max(start)).max(start);
-        crate::draft_page::diff_editor::replace_with_undo_for_key(
-            ctx,
-            self.doc.key,
-            active_now,
-            &mut self.doc.generated_markdown,
-            replacement,
-            start..end,
-        );
+        if active_now && self.doc.preview_mode == PreviewMode::VersionDiff {
+            crate::draft_page::editor::bind_diff_editor(ctx, self.doc.key);
+            crate::draft_page::diff_editor::replace_with_undo_in_editor(
+                ctx,
+                crate::draft_page::editor::diff_editor_id(),
+                &mut self.doc.generated_markdown,
+                replacement,
+                start..end,
+            );
+        } else {
+            crate::draft_page::diff_editor::replace_with_undo_for_key(
+                ctx,
+                self.doc.key,
+                active_now,
+                &mut self.doc.generated_markdown,
+                replacement,
+                start..end,
+            );
+        }
         self.doc.pending_source_jump = None;
         self.doc.pending_source_selection = None;
         if active_now {
@@ -1398,7 +1419,8 @@ impl DraftPage<'_> {
         let doc_key = self.doc.key;
         let text_ref = &mut self.doc.generated_markdown;
         let mut changed = false;
-        crate::draft_page::editor::with_doc_editor_state(ctx, doc_key, true, |state| {
+        let in_diff = self.doc.preview_mode == PreviewMode::VersionDiff;
+        let mut run_undo = |state: &mut egui::text_edit::TextEditState| {
             let before_text = text_ref.clone();
             let cursor_range = state
                 .cursor
@@ -1418,7 +1440,17 @@ impl DraftPage<'_> {
                 state.cursor.set_char_range(Some(next_cc));
                 changed = true;
             }
-        });
+        };
+        if in_diff {
+            crate::draft_page::editor::bind_diff_editor(ctx, doc_key);
+            let mut state =
+                egui::TextEdit::load_state(ctx, crate::draft_page::editor::diff_editor_id())
+                    .unwrap_or_default();
+            run_undo(&mut state);
+            state.store(ctx, crate::draft_page::editor::diff_editor_id());
+        } else {
+            crate::draft_page::editor::with_doc_editor_state(ctx, doc_key, true, &mut run_undo);
+        }
 
         if !changed {
             *self.status = if is_undo {
@@ -1437,7 +1469,12 @@ impl DraftPage<'_> {
         ) {
             self.doc.pending_source_reveal = true;
         }
-        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let focus_id = if in_diff {
+            crate::draft_page::editor::diff_editor_id()
+        } else {
+            editor_id()
+        };
+        ctx.memory_mut(|memory| memory.request_focus(focus_id));
         *self.status = if is_undo {
             "已撤销上一处修改。".into()
         } else {

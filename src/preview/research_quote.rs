@@ -171,7 +171,8 @@ pub(super) fn boxed(
         scroll_to_anchor,
         clicked,
         |ui| {
-            if math_flow::has_math(&heading) {
+            let clean_heading = mdx::visible_inline_text(&heading);
+            if math_flow::has_math(&clean_heading) {
                 let style = math_flow::FlowStyle::heading(
                     metrics,
                     theme::FONT_HEITI,
@@ -180,10 +181,9 @@ pub(super) fn boxed(
                     Align::Center,
                     "",
                 );
-                math_flow::flow(ui, metrics, &heading, &style);
+                math_flow::flow(ui, metrics, &clean_heading, &style);
                 return;
             }
-            let clean_heading = export::table::plain_keep_marks(&heading);
             line_block_runs_spaced(
                 ui,
                 metrics,

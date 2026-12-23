@@ -601,7 +601,7 @@ fn history(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &Task) {
     };
     section(ui, "历史", SectionTone::Normal, |ui| {
         if total > count {
-            theme::caption(ui, &format!("共 {total} 条，显示最近 {count} 条"));
+            theme::caption(ui, &format!("共 {total} 条，显示最近 {shown} 条"));
         } else if count > 0 {
             theme::caption(ui, &format!("{count} 条，新的在前"));
         }
@@ -696,7 +696,7 @@ fn history(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &Task) {
     if total > count {
         theme::caption(
             ui,
-            &format!("仅显示最近 {count} 条（上限 {HISTORY_LIMIT} 条），共 {total} 条历史。"),
+            &format!("仅显示最近 {shown} 条（最近最多取 {HISTORY_LIMIT} 条），共 {total} 条历史。"),
         );
     }
 }

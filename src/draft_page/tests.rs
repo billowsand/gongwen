@@ -706,6 +706,17 @@ fn toggle_emphasis_wraps_and_unwraps() {
     let (inserted, caret) = toggle_emphasis("abc", &(1..1));
     assert_eq!(inserted, "a**bc");
     assert_eq!(caret, 2..2);
+
+    // 相邻两段楷体强调（`*甲**乙*`）：选中前一段内容再点楷体应只解包前一段，
+    // 不能因定界符紧邻别的星号就错误地再包一层导致全部变字面。
+    let seam = "*甲**乙*";
+    let start = seam.find("甲").unwrap();
+    let inner = start..start + "甲".len();
+    let (unwrapped, selection) = toggle_emphasis(seam, &inner);
+    assert_eq!(unwrapped, "甲*乙*");
+    assert_eq!(&unwrapped[selection.clone()], "甲");
+    let (rewrapped, _) = toggle_emphasis(&unwrapped, &selection);
+    assert_eq!(rewrapped, seam);
 }
 
 /// 清理空行：连续空行压成一行，行尾空格去掉，文末只留一个换行。

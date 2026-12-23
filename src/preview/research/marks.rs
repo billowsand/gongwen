@@ -393,7 +393,7 @@ pub(crate) fn outline_for(
                 ResearchTemplate::Terminal => crate::theme::FONT_RESEARCH_TERMINAL,
                 ResearchTemplate::Classic => crate::theme::FONT_RESEARCH_HEI,
             };
-            let clean_text = export::strip_redline(&export::table::plain_keep_marks(&text));
+            let clean_text = export::strip_redline(&mdx::visible_inline_text(&text));
             entries.push(OutlineEntry {
                 level,
                 number,

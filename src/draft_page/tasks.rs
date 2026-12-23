@@ -799,17 +799,24 @@ impl DraftPage<'_> {
         &mut self,
         ctx: &egui::Context,
         active_now: bool,
-        anchor: usize,
+        anchor: &crate::draft_page::InsertionAnchor,
         path: &Path,
         imported: crate::doc_import::DraftImport,
     ) {
         if !self.doc.can_edit_body() {
+            crate::images::discard_refs(&imported.created_images);
             *self.status = "稿件已变为只读或正在查看 AI 工作区，已取消导入插入。".into();
             return;
         }
-        let (updated, position) = self.block_insertion_at(Some(anchor), &imported.markdown);
+        let (anchor_byte, relocated) = match anchor.resolve(&self.doc.generated_markdown) {
+            Some(at) => (at, false),
+            None => (self.doc.generated_markdown.len(), true),
+        };
+        let (updated, position) = self.block_insertion_at(Some(anchor_byte), &imported.markdown);
         let caret = (position + imported.markdown.len()).min(updated.len());
         if !self.write_markdown_with_undo_for_key(ctx, active_now, updated, caret..caret) {
+            crate::images::discard_refs(&imported.created_images);
+            *self.status = "导入结果未写入正文，已回滚本次导入的图片资源（正文未改动）。".into();
             return;
         }
         self.revalidate();
@@ -820,6 +827,10 @@ impl DraftPage<'_> {
         );
         self.status.push_str(&imported.images.notice());
         self.status.push_str(doc_import::import_notice(path));
+        if relocated {
+            self.status
+                .push_str(" 原插入点的上下文已变动，已改插到文末，请核对位置。");
+        }
         if !self.doc.warnings.is_empty() || !self.doc.revisions.is_empty() {
             self.open_result_drawer();
         }
@@ -830,7 +841,7 @@ impl DraftPage<'_> {
         &mut self,
         ctx: &egui::Context,
         active_now: bool,
-        anchor: usize,
+        anchor: &crate::draft_page::InsertionAnchor,
         markdowns: &[String],
     ) {
         if markdowns.is_empty() {
@@ -845,7 +856,11 @@ impl DraftPage<'_> {
             return;
         }
         let joined = markdowns.join("\n");
-        let (updated, position) = self.block_insertion_at(Some(anchor), &joined);
+        let (anchor_byte, relocated) = match anchor.resolve(&self.doc.generated_markdown) {
+            Some(at) => (at, false),
+            None => (self.doc.generated_markdown.len(), true),
+        };
+        let (updated, position) = self.block_insertion_at(Some(anchor_byte), &joined);
         let caret = (position + joined.len()).min(updated.len());
         if !self.write_markdown_with_undo_for_key(ctx, active_now, updated, caret..caret) {
             crate::images::discard_markdown_refs(markdowns);
@@ -857,6 +872,10 @@ impl DraftPage<'_> {
             "已插入 {} 张图片（图注按确认内容写入，可按 Ctrl+Z 撤销）。",
             markdowns.len()
         );
+        if relocated {
+            self.status
+                .push_str(" 原插入点的上下文已变动，已改插到文末，请核对位置。");
+        }
     }
 }
 

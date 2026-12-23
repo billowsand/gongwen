@@ -1792,11 +1792,6 @@ pub(crate) fn measure_table(
     for (row_index, row) in rows.iter().enumerate() {
         let header = row_index < header_rows;
         let font = table_cell_font(metrics, header, false);
-        let bold_font = if metrics.dedicated_bold {
-            metrics.font(theme::FONT_BOLD, metrics.table_pt)
-        } else {
-            font.clone()
-        };
         // 分组行的楷体：字号跟表格正文一致，只换字面。
         let group_font = table_cell_font(metrics, false, true);
         for column in 0..widths.len() {
@@ -1815,6 +1810,14 @@ pub(crate) fn measure_table(
             );
             let cell_font = if group {
                 group_font.clone()
+            } else {
+                font.clone()
+            };
+            // 加粗只改字重/合成粗，不抢分组行已经确定的楷体字面；普通格才用专门粗体。
+            let bold_font = if group {
+                cell_font.clone()
+            } else if metrics.dedicated_bold {
+                metrics.font(theme::FONT_BOLD, metrics.table_pt)
             } else {
                 font.clone()
             };

@@ -91,7 +91,7 @@ pub(super) fn structure_for(
                 }
                 _ => return,
             };
-            let text = export::strip_redline(&export::table::plain_keep_marks(&text));
+            let text = export::strip_redline(&mdx::visible_inline_text(&text));
             entries.push(Entry {
                 kind,
                 level,
@@ -612,7 +612,7 @@ pub(super) fn cover(ui: &mut egui::Ui, metrics: &Metrics, input: &DraftInput, ma
         text(40.0, &meta.ident, 12.0, theme::paper::ink_muted());
         let title = export::research::cover_title(input, markdown)
             .unwrap_or_else(|| "【待核实：文件名称】".into());
-        let clean_title = export::strip_redline(&export::table::plain_keep_marks(&title));
+        let clean_title = export::strip_redline(&mdx::visible_inline_text(&title));
         let title = export::title::cover_title_lines(&clean_title).join("\n");
         let title_bottom = if math_flow::has_math(&title) {
             let font = metrics.font(theme::FONT_HEITI, 28.0);

@@ -267,6 +267,8 @@ impl CitationIndex {
 
 impl DraftPage<'_> {
     pub(crate) fn open_reference_picker(&mut self, ctx: &egui::Context) {
+        // 读选区前先绑定到本篇稿件：源编辑框是共用的，可能还留着另一篇的状态。
+        crate::draft_page::editor::bind_editor(ctx, self.doc.key);
         let baseline = self.doc.generated_markdown.clone();
         let selection = editor_selection(ctx, &baseline).unwrap_or(baseline.len()..baseline.len());
         let own = self.doc.manuscript_id;
@@ -344,7 +346,14 @@ impl DraftPage<'_> {
         let mut updated = picker.baseline.clone();
         updated.replace_range(picker.selection.clone(), text);
         let cursor = picker.selection.start + text.len();
-        diff_editor::replace_with_undo(ctx, &mut self.doc.generated_markdown, updated, cursor);
+        diff_editor::replace_with_undo_for_key(
+            ctx,
+            self.doc.key,
+            true,
+            &mut self.doc.generated_markdown,
+            updated,
+            cursor..cursor,
+        );
         self.doc.pending_source_jump = Some(cursor);
         *self.status = "已插入公文引用，可按 Ctrl+Z 撤销。".into();
         Ok(())
@@ -377,11 +386,13 @@ impl DraftPage<'_> {
         let move_by = |at: usize| at.saturating_add_signed(shift).min(updated.len());
         picker.selection = move_by(picker.selection.start)..move_by(picker.selection.end);
         let cursor = edits.last().map_or(0, |(range, _)| range.start);
-        diff_editor::replace_with_undo(
+        diff_editor::replace_with_undo_for_key(
             ctx,
+            self.doc.key,
+            true,
             &mut self.doc.generated_markdown,
             updated.clone(),
-            cursor,
+            cursor..cursor,
         );
         picker.baseline = updated;
         Ok(edits.len())

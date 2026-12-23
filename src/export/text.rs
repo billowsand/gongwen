@@ -7,7 +7,7 @@ use super::docx;
 use super::table;
 use crate::export::{ColumnAlign, MarkdownBlock, MarkdownSection, TableSpan};
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -449,10 +449,52 @@ fn delimiter_protection(text: &str) -> DelimiterProtection {
     let mut soft = inline_code_ranges(text);
     soft.extend(inline_math_spans(text));
     soft.extend(url_email_ranges(text));
+    // 标点/转义规则认定的文件名、磁盘路径、文号等也必须躲开强调配对：否则
+    // `详见报告_重点_.docx`、`D:\材料_重点_\报告.docx` 的下划线会被当定界符吃掉。
+    soft.extend(file_path_ranges(text));
     DelimiterProtection {
         soft: merge_ranges(soft),
         hard: merge_ranges(footnote_ranges(text)),
     }
+}
+
+/// 磁盘路径与带扩展名的文件名（不包含纯数字小数/百分号，如 `**1.5**`、`**3.5%**`）。
+/// 与标点规则共用“路径/文件名内不规整”的思路，但只保护真正带标记风险的字面 token。
+fn file_path_ranges(text: &str) -> Vec<Range<usize>> {
+    static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
+    let patterns = PATTERNS.get_or_init(|| {
+        [
+            r"(?i)[A-Z]:[\\/][^，。；：！？、\n]*",
+            r"\\\\[^\\\s，。；：！？、\n]+\\[^，。；：！？、\n]*",
+            r"(?i)[^\s，。；：！？、]+\.[A-Za-z][A-Za-z0-9]{0,7}\b",
+            r"[^\s，。；：！？、]+\.(?:中国|公司|网络|文档|表格|演示|图片|压缩包)",
+        ]
+        .into_iter()
+        .map(|pattern| Regex::new(pattern).expect("路径/文件名正则必须合法"))
+        .collect()
+    });
+    let mut ranges = Vec::new();
+    for pattern in patterns {
+        ranges.extend(pattern.find_iter(text).map(|found| found.range()));
+    }
+    // 文件名正则会把紧贴的 `*` / `_` 一并吞进来（如 `**报告**.docx`），两端这些字符
+    // 本来就是强调定界符候选，先剥掉，保护区只保留 token 本身。
+    let mut out = Vec::new();
+    for range in ranges {
+        let mut start = range.start;
+        let mut end = range.end;
+        while start < end && matches!(text.as_bytes()[start], b'*' | b'_') {
+            start += 1;
+        }
+        while end > start && matches!(text.as_bytes()[end - 1], b'*' | b'_') {
+            end -= 1;
+        }
+        // `.docx` 结尾的普通词若只含一个分隔点则是真正的文件名；数字小数已被正则第一字母约束排除。
+        if start < end {
+            out.push(start..end);
+        }
+    }
+    merge_ranges(out)
 }
 /// 展开后的行内脚注 `〔注：…〕` 区间（含两侧括号），未闭合的不保护。
 fn footnote_ranges(text: &str) -> Vec<Range<usize>> {
@@ -538,12 +580,6 @@ fn position_protected(protection: &DelimiterProtection, index: usize) -> bool {
     in_ranges(&protection.soft, index) || in_ranges(&protection.hard, index)
 }
 
-/// 两个区间是否严格交叉（一个区间的内侧端点落在另一个区间内部）。
-fn spans_cross(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
-    (a_start < b_start && b_start < a_end && a_end < b_end)
-        || (b_start < a_start && a_start < b_end && b_end < a_end)
-}
-
 /// 强调内容里至少有一个非空白、非 `*`/`_` 的实字，避免把标记本身当内容配成空对。
 fn inner_has_content(inner: &str) -> bool {
     inner
@@ -600,17 +636,188 @@ fn inner_nonspace(inner: &str) -> bool {
             .is_none_or(|ch| !ch.is_whitespace())
 }
 
-/// 全段只算一次的行内配对：先配双标记加粗（成段同宽配对，奇数尾先收一颗楷体、
-/// 其余两颗一组加粗，严格内外嵌套），再配单标记。所有入表区间构成不交叉的
-/// 嵌套/相邻族，inline_atoms 的开关切换因此永远不会错乱。
+/// 一种标记的连续活字节段。相邻的多个同种标记要当作一整段来配对：
+/// 闭段可以先用掉左边几颗闭合前一个强调，再把右边剩下的开给后一个强调
+/// （`**重点***强调*`、`**甲****乙**`、`*第一**第二*` 都是这种接缝）。
+struct MarkerRun {
+    lo: usize,
+    hi: usize,
+    can_open: bool,
+    can_close: bool,
+    /// 单个 `*` / `_` 夹在 ASCII 字母数字之间：乘号或变量名的一部分。它既不作
+    /// 定界符，也要截断此前同种的开标记（`这是_snake_case_变量` 整段字面）。
+    intraword: bool,
+}
+
+fn marker_runs(text: &str, protection: &DelimiterProtection, marker: u8) -> Vec<MarkerRun> {
+    let bytes = text.as_bytes();
+    let mchar = marker as char;
+    let mut runs = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != marker {
+            index += 1;
+            continue;
+        }
+        let lo = index;
+        while index < bytes.len() && bytes[index] == marker {
+            index += 1;
+        }
+        let hi = index;
+        // 一段连着的同种标记只要有一颗被转义，整段都不是活的强调定界符
+        //（`\**不加粗\**` 不能只拿没转义的那一颗去配另一颗）。
+        if (lo..hi).any(|at| escaped_at(text, at) || position_protected(protection, at)) {
+            continue;
+        }
+        let mut intraword = false;
+        // 单个 `*` / `_` 夹在 ASCII 字母数字之间是乘号或变量名的一部分；成对写出的
+        // `a**b**c` / `__重点__` 仍是正常的加粗，不受这一条限制。
+        if hi - lo == 1 {
+            let before = text[..lo].chars().next_back();
+            let after = text[hi..].chars().next();
+            intraword = before.is_some_and(|ch| ch.is_ascii_alphanumeric())
+                && after.is_some_and(|ch| ch.is_ascii_alphanumeric());
+        }
+        let before = text[..lo].chars().next_back();
+        let after = text[hi..].chars().next();
+        let can_open = !intraword && after.is_some_and(|ch| !ch.is_whitespace() && ch != mchar);
+        let can_close = !intraword && before.is_some_and(|ch| !ch.is_whitespace() && ch != mchar);
+        runs.push(MarkerRun {
+            lo,
+            hi,
+            can_open,
+            can_close,
+            intraword,
+        });
+    }
+    runs
+}
+
+/// 同一种标记的配对结果。开标记栈保证同种标记的区间互不交叉；返回 None 表示
+/// 出现「闭合段吃不完 / 开标记被半吃」的不对称写法（如 `***要点**`、`*重点**`），
+/// 此时整种标记都按字面印出，不做局部拆配。
+fn resolve_marker_pairs(
+    text: &str,
+    protection: &DelimiterProtection,
+    marker: u8,
+    bold_kind: InlineMarker,
+    kai_kind: InlineMarker,
+) -> Option<Vec<PairedDelimiter>> {
+    let runs = marker_runs(text, protection, marker);
+    // (剩余开标记右边界, 是否已经参与过配对；纯开未关的整段标记不算不对称)
+    let mut stack: Vec<(usize, usize, bool)> = Vec::new();
+    let mut pairs: Vec<PairedDelimiter> = Vec::new();
+    let mut invalid = false;
+    for run in runs {
+        if run.intraword {
+            // 乘号/变量名内的孤立标记不参与配对，同时截断跨它的同种开标记。
+            stack.clear();
+            continue;
+        }
+        let mut remaining = run.hi - run.lo;
+        let mut remaining_lo = run.lo;
+        let mut consumed_any = false;
+        if run.can_close && remaining > 0 {
+            while remaining > 0 {
+                let Some(&(o_lo, o_hi, o_partial)) = stack.last() else {
+                    break;
+                };
+                let o_rem = o_hi - o_lo;
+                if o_rem == 0 {
+                    stack.pop();
+                    continue;
+                }
+                // 三段以上同种标记先收里面那颗（三重得到外层加粗 + 内层楷体），
+                // 偶数段一次收两颗；开闭都可为奇可偶，不能再要求两边同奇偶。
+                let width = if o_rem % 2 == 1 && remaining % 2 == 1 {
+                    1
+                } else if o_rem >= 2 && remaining >= 2 {
+                    2
+                } else {
+                    1
+                };
+                let open_pos = o_hi - width;
+                let close_pos = remaining_lo;
+                let inner = &text[o_hi..close_pos];
+                let span_start = open_pos;
+                let span_end = close_pos + width;
+                let ok = close_pos > o_hi
+                    && inner_has_content(inner)
+                    && inner_nonspace(inner)
+                    && !pair_crosses_protected(text, protection, span_start, span_end, width);
+                if !ok {
+                    break;
+                }
+                pairs.push(PairedDelimiter {
+                    open: open_pos,
+                    close: close_pos,
+                    width,
+                    kind: if width == 2 { bold_kind } else { kai_kind },
+                });
+                if let Some(last) = stack.last_mut() {
+                    last.1 -= width;
+                    if last.1 > last.0 {
+                        last.2 = true;
+                    } else {
+                        let _ = o_partial;
+                        stack.pop();
+                    }
+                }
+                remaining -= width;
+                remaining_lo += width;
+                consumed_any = true;
+            }
+        }
+        if remaining > 0 {
+            if run.can_open {
+                // 闭段用剩的右侧标记才是新开标记；纯开标记整段压栈。
+                stack.push((remaining_lo, run.hi, consumed_any));
+            } else if consumed_any {
+                // 闭段多出无法再开的标记（如 `*重点**` 最后多出的一颗），整组字面。
+                invalid = true;
+            }
+        }
+    }
+    if invalid || stack.iter().any(|&(_, _, partial)| partial) {
+        return None;
+    }
+    Some(pairs)
+}
+
+/// 两组区间（各自内部已不交叉）之间是否存在严格交叉。用最小堆扫一遍：
+/// 对按起点升序处理的区间，只要仍在活动的更早区间中「最小终点」严格小于
+/// 当前终点，就出现 start₁ < start₂ < end₁ < end₂。
+fn ranges_cross_each_other(a: &[PairedDelimiter], b: &[PairedDelimiter]) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let mut intervals: Vec<(usize, usize)> = a
+        .iter()
+        .chain(b.iter())
+        .map(|pair| (pair.open, pair.close + pair.width))
+        .collect();
+    intervals.sort_unstable_by(|x, y| x.0.cmp(&y.0).then(y.1.cmp(&x.1)));
+    let mut active: std::collections::BinaryHeap<std::cmp::Reverse<usize>> =
+        std::collections::BinaryHeap::new();
+    for (start, end) in intervals {
+        while active
+            .peek()
+            .is_some_and(|&std::cmp::Reverse(e)| e <= start)
+        {
+            active.pop();
+        }
+        if active.peek().is_some_and(|&std::cmp::Reverse(e)| e < end) {
+            return true;
+        }
+        active.push(std::cmp::Reverse(end));
+    }
+    false
+}
+
 fn paired_delimiters(text: &str, protection: &DelimiterProtection) -> Vec<PairedDelimiter> {
     let mut out: Vec<PairedDelimiter> = Vec::new();
-    let mut consumed: HashSet<usize> = HashSet::new();
-    let mut accepted: Vec<(usize, usize)> = Vec::new();
-    let bytes = text.as_bytes();
-
-    // 第一阶段：双标记加粗。只把长度 >=2 的成段标记放上栈，且开闭剩余段长必须
-    // 相等才整段配对；非对称段（如 ***要点**）也不会被拆出半颗星当加粗。
+    // 星号先配、下划线后配。两者交叉（如 `*a _b* c_`）时保留先配的星号，
+    // 不再让后一种把前面已经成形的区间劈开。
     for (marker, bold_kind, kai_kind) in [
         (b'*', InlineMarker::BoldStar, InlineMarker::KaiStar),
         (
@@ -619,217 +826,35 @@ fn paired_delimiters(text: &str, protection: &DelimiterProtection) -> Vec<Paired
             InlineMarker::KaiUnderscore,
         ),
     ] {
-        let mchar = marker as char;
-        let mut runs: Vec<(usize, usize)> = Vec::new();
-        let mut run_start: Option<usize> = None;
-        for index in 0..=bytes.len() {
-            let live = index < bytes.len()
-                && bytes[index] == marker
-                && !escaped_at(text, index)
-                && !position_protected(protection, index);
-            if live {
-                if run_start.is_none() {
-                    run_start = Some(index);
-                }
-            } else if let Some(lo) = run_start.take() {
-                runs.push((lo, index));
-            }
-        }
-
-        let mut open_stack: Vec<(usize, usize)> = Vec::new();
-        for (lo, hi) in runs {
-            let before = text[..lo].chars().next_back();
-            let after = text[hi..].chars().next();
-            let can_open = after.is_some_and(|ch| !ch.is_whitespace() && ch != mchar);
-            let can_close = before.is_some_and(|ch| !ch.is_whitespace() && ch != mchar);
-
-            // 内缘配对：同奇偶才整批配对（偶段每次收两颗加粗，两个奇数段先各收一颗
-            // 楷体凑成偶数），绝不留下落单的一颗半段星号。相邻两个加粗接缝
-            // `**甲****乙**` 的中间 **** 左两颗闭前段、右两颗开后段，因此闭段只
-            // 消费左半、剩余右半继续作为开段入栈。
-            let mut remaining_lo = lo;
-            if can_close && hi - lo >= 2 && !open_stack.is_empty() {
-                let mut sim_stack = open_stack.clone();
-                let mut sim_cl = lo;
-                let mut batch: Vec<PairedDelimiter> = Vec::new();
-                while hi - sim_cl >= 2 && !sim_stack.is_empty() {
-                    let Some(&(o_lo, o_hi)) = sim_stack.last() else {
-                        break;
-                    };
-                    let o_rem = o_hi - o_lo;
-                    let c_rem = hi - sim_cl;
-                    let width = if o_rem % 2 == 1 && c_rem % 2 == 1 {
-                        1
-                    } else if o_rem % 2 == 0 && c_rem % 2 == 0 && o_rem >= 2 {
-                        2
-                    } else {
-                        break;
-                    };
-                    let open_pos = o_hi - width;
-                    let close_pos = sim_cl;
-                    let inner = &text[o_hi..sim_cl];
-                    let span_start = open_pos;
-                    let span_end = close_pos + width;
-                    let crosses = accepted
-                        .iter()
-                        .any(|&(s, e)| spans_cross(span_start, span_end, s, e))
-                        || batch
-                            .iter()
-                            .any(|p| spans_cross(span_start, span_end, p.open, p.close + p.width));
-                    if sim_cl <= o_hi
-                        || !inner_has_content(inner)
-                        || !inner_nonspace(inner)
-                        || crosses
-                        || pair_crosses_protected(text, protection, span_start, span_end, width)
-                    {
-                        break;
-                    }
-                    batch.push(PairedDelimiter {
-                        open: open_pos,
-                        close: close_pos,
-                        width,
-                        kind: if width == 2 { bold_kind } else { kai_kind },
-                    });
-                    if let Some(last) = sim_stack.last_mut() {
-                        last.1 -= width;
-                    }
-                    sim_cl += width;
-                    if sim_stack
-                        .last()
-                        .is_some_and(|&(s_lo, s_hi)| s_hi - s_lo < 2)
-                    {
-                        sim_stack.pop();
-                    }
-                }
-                if !batch.is_empty() {
-                    for pair in &batch {
-                        for byte in pair.open..pair.open + pair.width {
-                            consumed.insert(byte);
-                        }
-                        for byte in pair.close..pair.close + pair.width {
-                            consumed.insert(byte);
-                        }
-                        accepted.push((pair.open, pair.close + pair.width));
-                    }
-                    out.extend(batch);
-                    open_stack = sim_stack;
-                    remaining_lo = sim_cl;
-                }
-            }
-
-            // 当前闭段尚未消费的右侧剩余字节若仍可开且至少两颗，作为新栈顶留给后段。
-            if can_open && hi - remaining_lo >= 2 && !consumed.contains(&remaining_lo) {
-                open_stack.push((remaining_lo, hi));
-            }
-        }
-    }
-    // 预计算后方候选闭单标记数量后缀表，用于判断 `*第一**第二*` 中间 ** 的
-    // 左颗可否先闭前一段（后面确实存在右半段的开闭星号），而 `*重点**` 不拆尾 **。
-    let mut star_close_suffix = vec![0usize; bytes.len() + 1];
-    let mut under_close_suffix = vec![0usize; bytes.len() + 1];
-    for index in (0..bytes.len()).rev() {
-        star_close_suffix[index] = star_close_suffix[index + 1];
-        under_close_suffix[index] = under_close_suffix[index + 1];
-        if matches!(bytes[index], b'*' | b'_')
-            && !escaped_at(text, index)
-            && !position_protected(protection, index)
-        {
-            let before = text[..index].chars().next_back();
-            if before.is_some_and(|ch| !ch.is_whitespace() && !matches!(ch, '*' | '_')) {
-                if bytes[index] == b'*' {
-                    star_close_suffix[index] += 1;
-                } else {
-                    under_close_suffix[index] += 1;
-                }
-            }
-        }
-    }
-
-    // 第二阶段：单标记（`*` 与 `_` 共用一个开标记栈，保证全局不交叉）。
-    let mut open_stack: Vec<(u8, usize)> = Vec::new();
-    for (index, &byte) in bytes.iter().enumerate() {
-        if !matches!(byte, b'*' | b'_')
-            || consumed.contains(&index)
-            || escaped_at(text, index)
-            || position_protected(protection, index)
-        {
+        let Some(found) = resolve_marker_pairs(text, protection, marker, bold_kind, kai_kind)
+        else {
             continue;
-        }
-        let mchar = byte as char;
-        let previous = text[..index].chars().next_back();
-        let next = text[index + 1..].chars().next();
-        let intraword = previous.is_some_and(|ch| ch.is_ascii_alphanumeric())
-            && next.is_some_and(|ch| ch.is_ascii_alphanumeric());
-        if intraword {
-            // ASCII 字母数字之间的标记是乘号或变量名的一部分；同时截断跨它的
-            // 同种开标记，免得「这是_snake_case_变量」把两头下划线配成强调。
-            open_stack.retain(|(open_marker, _)| *open_marker != byte);
-            continue;
-        }
-        let prev_unconsumed_marker = index > 0
-            && bytes[index - 1] == byte
-            && !escaped_at(text, index - 1)
-            && !consumed.contains(&(index - 1))
-            && !position_protected(protection, index - 1);
-        let next_unconsumed_marker = next == Some(mchar)
-            && !consumed.contains(&(index + 1))
-            && !position_protected(protection, index + 1);
-
-        let can_open =
-            next.is_some_and(|ch| !ch.is_whitespace() && ch != mchar) && !prev_unconsumed_marker;
-        let suffix_close = if byte == b'*' {
-            star_close_suffix[(index + 2).min(bytes.len())]
-        } else {
-            under_close_suffix[(index + 2).min(bytes.len())]
         };
-        let can_close = previous.is_some_and(|ch| !ch.is_whitespace() && ch != mchar)
-            && (!next_unconsumed_marker || suffix_close > 0);
-
-        let mut closed = false;
-        if can_close
-            && let Some(stack_index) = open_stack
-                .iter()
-                .rposition(|(open_marker, _)| *open_marker == byte)
-        {
-            let open_pos = open_stack[stack_index].1;
-            let inner = &text[open_pos + 1..index];
-            let span_end = index + 1;
-            let crosses = accepted
-                .iter()
-                .any(|&(s, e)| spans_cross(open_pos, span_end, s, e));
-            if inner_has_content(inner)
-                && !crosses
-                && !pair_crosses_protected(text, protection, open_pos, span_end, 1)
-            {
-                open_stack.truncate(stack_index);
-                consumed.insert(open_pos);
-                consumed.insert(index);
-                accepted.push((open_pos, span_end));
-                out.push(PairedDelimiter {
-                    open: open_pos,
-                    close: index,
-                    width: 1,
-                    kind: if byte == b'*' {
-                        InlineMarker::KaiStar
-                    } else {
-                        InlineMarker::KaiUnderscore
-                    },
-                });
-                closed = true;
-            }
+        if ranges_cross_each_other(&out, &found) {
+            continue;
         }
-        if !closed {
-            if can_open {
-                open_stack.push((byte, index));
-            } else if !can_close {
-                // 两侧空格或紧贴标记的普通字面星号不作为跨段桥接，截断同种开栈。
-                open_stack.retain(|(open_marker, _)| *open_marker != byte);
-            }
-        }
+        out.extend(found);
     }
-
     out.sort_by_key(|pair| pair.open);
     out
+}
+
+/// 生效的强调区间（含定界符的字节范围）及是否加粗。供清洗合并相邻同种强调
+/// 只在解析器确认过的真实强调段里动手，不靠正则猜星号。
+pub(crate) fn emphasis_spans(text: &str) -> Vec<(Range<usize>, bool)> {
+    let protection = delimiter_protection(text);
+    paired_delimiters(text, &protection)
+        .into_iter()
+        .map(|pair| {
+            (
+                pair.open..pair.close + pair.width,
+                matches!(
+                    pair.kind,
+                    InlineMarker::BoldStar | InlineMarker::BoldUnderscore
+                ),
+            )
+        })
+        .collect()
 }
 
 fn inline_protected_ranges(text: &str) -> Vec<Range<usize>> {
@@ -854,13 +879,23 @@ fn inline_atoms(text: &str) -> Vec<InlineAtom> {
             }
         }
     }
-    // 直接按「可见字符是否落在某对定界符内容区间内」计算样式，而不是布尔翻转：
-    // 这样同种标记嵌套（如四星号拆出的两层加粗）也不会把加粗翻转两次抵消掉。
-    let in_any = |ranges: &[Range<usize>], pos: usize| {
-        ranges
-            .iter()
-            .any(|range| range.start <= pos && pos < range.end)
-    };
+    // 按内容区间起止事件累计覆盖面：同种标记嵌套（如四星号拆出的两层加粗）不会
+    // 翻转两次抵消，也不用给每个可见字线性扫全部区间（长段多强调时是 O(N²)）。
+    fn events(ranges: &[Range<usize>]) -> Vec<(usize, i32)> {
+        let mut out = Vec::with_capacity(ranges.len() * 2);
+        for range in ranges {
+            out.push((range.start, 1));
+            out.push((range.end, -1));
+        }
+        out.sort_unstable_by_key(|&(at, _)| at);
+        out
+    }
+    let bold_events = events(&bold_ranges);
+    let kai_events = events(&kai_ranges);
+    let mut bold_next = 0usize;
+    let mut kai_next = 0usize;
+    let mut bold_depth = 0i32;
+    let mut kai_depth = 0i32;
     let protected_ranges = inline_protected_ranges(text);
     let mut atoms = Vec::new();
     let mut index = 0usize;
@@ -881,8 +916,16 @@ fn inline_atoms(text: &str) -> Vec<InlineAtom> {
             index += ch.len_utf8();
             continue;
         }
-        let bold = in_any(&bold_ranges, index);
-        let kai = in_any(&kai_ranges, index);
+        while bold_next < bold_events.len() && bold_events[bold_next].0 <= index {
+            bold_depth += bold_events[bold_next].1;
+            bold_next += 1;
+        }
+        while kai_next < kai_events.len() && kai_events[kai_next].0 <= index {
+            kai_depth += kai_events[kai_next].1;
+            kai_next += 1;
+        }
+        let bold = bold_depth > 0;
+        let kai = kai_depth > 0;
         if ch == '\\'
             && let Some(next) = text[index + ch.len_utf8()..].chars().next()
             && next.is_ascii_punctuation()
@@ -1421,14 +1464,113 @@ mod source_mapping_tests {
             "https://example.com/_a_",
             "https://example.com/**粗**",
             "`*代码*`",
+            "**重点***强调*",
+            "*强调***加粗**",
+            "**甲*****乙***",
+            "*第一**第二*",
+            "a**b**c 与 **bold**text",
+            "*公式 $x_{i}$ 结束*",
+            "*前文 `a_b` 后文*",
+            "详见报告_重点_.docx",
         ] {
             let ours = plain_text(source);
-            let theirs = mdx::typst_research::visible_body_text(source);
+            let theirs = mdx::visible_inline_text(source);
             assert_eq!(
                 ours,
                 theirs.trim(),
                 "公文 plain_text 与 mdx 可见文本应一致：{source}"
             );
         }
+    }
+
+    #[test]
+    fn mixed_width_adjacent_emphasis_seams_pair_without_literal_stars() {
+        for (source, expected, styles) in [
+            (
+                "**重点***强调*",
+                "重点强调",
+                vec![
+                    ("重点".to_string(), true, false),
+                    ("强调".to_string(), false, true),
+                ],
+            ),
+            (
+                "*强调***加粗**",
+                "强调加粗",
+                vec![
+                    ("强调".to_string(), false, true),
+                    ("加粗".to_string(), true, false),
+                ],
+            ),
+            (
+                "**甲*****乙***",
+                "甲乙",
+                vec![
+                    ("甲".to_string(), true, false),
+                    ("乙".to_string(), true, true),
+                ],
+            ),
+            (
+                "**甲****乙**",
+                "甲乙",
+                vec![("甲乙".to_string(), true, false)],
+            ),
+            (
+                "*第一**第二*",
+                "第一第二",
+                vec![("第一第二".to_string(), false, true)],
+            ),
+            (
+                "a**b**c 与 **bold**text",
+                "abc 与 boldtext",
+                vec![
+                    ("a".to_string(), false, false),
+                    ("b".to_string(), true, false),
+                    ("c 与 ".to_string(), false, false),
+                    ("bold".to_string(), true, false),
+                    ("text".to_string(), false, false),
+                ],
+            ),
+        ] {
+            assert_eq!(plain_text(source), expected, "{source}");
+            let got: Vec<_> = inline_segments(source)
+                .into_iter()
+                .map(|segment| (segment.text, segment.bold, segment.kai))
+                .collect();
+            assert_eq!(got, styles, "{source}");
+        }
+
+        // 不对称写法整种标记按字面保留；乘号星号仍不参与配对。
+        for source in ["***要点**", "**abc***", "*重点**", "10*20**30*"] {
+            assert_eq!(plain_text(source), source, "{source}");
+            assert!(
+                inline_segments(source).iter().all(|s| !s.bold && !s.kai),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn filenames_paths_and_literal_stars_stay_outside_emphasis_pairing() {
+        for source in [
+            "详见报告_重点_.docx",
+            r"D:\材料_重点_\报告.docx",
+            "详见报告_重点_.pdf 与 D:\\材料_重点_\\报告.docx",
+        ] {
+            assert_eq!(plain_text(source), source, "{source}");
+            assert!(
+                inline_segments(source).iter().all(|s| !s.bold && !s.kai),
+                "{source} 的文件名/路径不能排成强调"
+            );
+        }
+        // 紧跟的数值强调仍能配对（文件名保护区不能把 **1.5** 的定界符吞掉）。
+        assert_eq!(plain_text("**1.5**、增长率**3.5%**"), "1.5、增长率3.5%");
+        assert!(
+            inline_segments("增长率**3.5%**")
+                .iter()
+                .any(|s| s.bold && s.text == "3.5%")
+        );
+        // 双重转义后的楷体强调仍成立（UNC 路径规则不能把 `\\*斜*` 当路径罩住）。
+        assert_eq!(plain_text(r"\\*斜*"), r"\斜");
     }
 }

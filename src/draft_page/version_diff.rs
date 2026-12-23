@@ -404,6 +404,7 @@ impl DraftPage<'_> {
                                 });
                             ui.add_space(4.0);
                         }
+                        super::editor::bind_diff_editor(ui.ctx(), self.doc.key);
                         editor = diff_editor::diff_editor(
                             ui,
                             text,
@@ -1061,6 +1062,7 @@ impl DraftPage<'_> {
         );
         // 逐块还原发生在 diff 编辑框（使用独立的 diff_editor_id），撤销点写入 diff
         // 编辑框自己的撤销器，Ctrl+Z 在 diff 编辑框里一次撤回，不污染源码编辑框栈。
+        super::editor::bind_diff_editor(ctx, self.doc.key);
         diff_editor::replace_with_undo_in_editor(
             ctx,
             crate::draft_page::editor::diff_editor_id(),

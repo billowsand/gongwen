@@ -153,12 +153,17 @@ impl Store {
             .map_or((false, false), |old| {
                 (old.status != t.status, old.progress != t.progress)
             });
-        let (action, record_history) = match (status_changed, progress_changed) {
+        let (action, mut record_history) = match (status_changed, progress_changed) {
             (true, true) => ("状态与进展", true),
             (true, false) => ("状态变更", true),
             (false, true) => ("进展更新", true),
             (false, false) => ("编辑", false),
         };
+        // 已取消任务再次编辑时，表单里的「取消理由」只存在历史 detail 里（库里没有
+        // 专列）。状态没变也不能把新填的理由丢掉：有非空说明就补记一条历史。
+        if t.status == super::model::Status::Cancelled && !detail.trim().is_empty() {
+            record_history = true;
+        }
         save_task(&tx, t, action, detail, None, record_history)?;
         tx.commit()?;
         Ok(())
@@ -564,16 +569,29 @@ impl Store {
         if old == "未分类" {
             bail!("未分类不可重命名")
         }
-        if new.trim().is_empty() || new.chars().count() > 80 {
+        let new = new.trim();
+        if new.is_empty() || new.chars().count() > 80 {
             bail!("新分类名称不能为空且最多 80 字");
         }
+        if new == old {
+            return Ok(());
+        }
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute("INSERT INTO task_categories(name) VALUES(?1)", [new.trim()])?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_categories WHERE name=?1)",
+            [new],
+            |r| r.get(0),
+        )?;
+        if exists {
+            bail!("分类「{new}」已存在，请换一个名称，或改用「删除并迁移到」合并分类");
+        }
+        tx.execute("INSERT INTO task_categories(name) VALUES(?1)", [new])
+            .with_context(|| format!("新增分类「{new}」失败"))?;
         let now = crate::time_util::Local::now().to_rfc3339();
-        tx.execute("INSERT INTO task_history(task_id,happened_at,action,detail) SELECT id,?1,'分类重命名',?2 FROM tasks WHERE category=?3",params![now,format!("分类从「{old}」改为「{}」",new.trim()),old])?;
+        tx.execute("INSERT INTO task_history(task_id,happened_at,action,detail) SELECT id,?1,'分类重命名',?2 FROM tasks WHERE category=?3",params![now,format!("分类从「{old}」改为「{new}」"),old])?;
         tx.execute(
             "UPDATE tasks SET category=?1,revision=revision+1,updated_at=?2 WHERE category=?3",
-            rusqlite::params![new.trim(), now, old],
+            rusqlite::params![new, now, old],
         )?;
         tx.execute("DELETE FROM task_categories WHERE name=?1", [old])?;
         tx.commit()?;

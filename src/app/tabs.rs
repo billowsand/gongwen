@@ -852,14 +852,22 @@ impl GongwenApp {
             self.status = "当前稿件只读或正在查看 AI 工作区，不能导入文档。".into();
             return;
         }
-        let mut anchor = (crate::draft_page::editor::current_editor_owner(ctx) == Some(key))
+        let mut anchor_byte = (crate::draft_page::editor::current_editor_owner(ctx) == Some(key))
             .then(|| crate::draft_page::editor_cursor(ctx, &self.docs[index].generated_markdown))
             .flatten()
             .unwrap_or(self.docs[index].generated_markdown.len())
             .min(self.docs[index].generated_markdown.len());
-        while anchor > 0 && !self.docs[index].generated_markdown.is_char_boundary(anchor) {
-            anchor -= 1;
+        while anchor_byte > 0
+            && !self.docs[index]
+                .generated_markdown
+                .is_char_boundary(anchor_byte)
+        {
+            anchor_byte -= 1;
         }
+        let anchor = crate::draft_page::InsertionAnchor::capture(
+            &self.docs[index].generated_markdown,
+            anchor_byte,
+        );
         // 稿子里已经有 # 标题就不再从导入正文认标题，避免正文区出现两个一级标题。
         let detect_title = !self.docs[index]
             .generated_markdown
@@ -924,14 +932,22 @@ impl GongwenApp {
             self.status = "当前稿件只读或正在查看 AI 工作区，未导入图片。".into();
             return;
         }
-        let mut anchor = (crate::draft_page::editor::current_editor_owner(ctx) == Some(key))
+        let mut anchor_byte = (crate::draft_page::editor::current_editor_owner(ctx) == Some(key))
             .then(|| crate::draft_page::editor_cursor(ctx, &self.docs[index].generated_markdown))
             .flatten()
             .unwrap_or(self.docs[index].generated_markdown.len())
             .min(self.docs[index].generated_markdown.len());
-        while anchor > 0 && !self.docs[index].generated_markdown.is_char_boundary(anchor) {
-            anchor -= 1;
+        while anchor_byte > 0
+            && !self.docs[index]
+                .generated_markdown
+                .is_char_boundary(anchor_byte)
+        {
+            anchor_byte -= 1;
         }
+        let anchor = crate::draft_page::InsertionAnchor::capture(
+            &self.docs[index].generated_markdown,
+            anchor_byte,
+        );
         self.status = format!("正在后台导入 {} 个图片/PDF 文件…", items.len());
         ctx.request_repaint();
 

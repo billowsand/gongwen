@@ -26,6 +26,13 @@ pub use common::figure_size;
 /// 照同一规则认引用。
 pub use common::inline::text_citation_is_live;
 
+/// 一段行内 Markdown 的可见文字（强调/加粗/代码定界符剥掉，链接只留文字，公式拼回
+/// `$…$` 源码，花脸稿哨兵原样保留）。标题类固定字面在预览与导出之间共用，避免
+/// 一端按链接标签排、另一端把 `[文字](url)` 原样印出。
+pub fn visible_inline_text(text: &str) -> String {
+    common::inline::flatten(&common::inline::parse(text))
+}
+
 /// 转换后的目标格式。这份副本只出 Word；PDF 由公文助手的 Typst 引擎排
 /// （研究报告的排版数据见 [`typst_research`]）。
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

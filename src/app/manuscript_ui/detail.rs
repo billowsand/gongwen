@@ -1096,13 +1096,17 @@ impl GongwenApp {
                 // 保存成功后才把规范结果写回编辑器；保存失败时源码保持原样。
                 if corrected.changed() && content != raw {
                     if let Some(ctx) = ctx {
+                        let key = self.doc().key;
+                        crate::draft_page::editor::bind_editor(ctx, key);
                         let cursor =
                             crate::draft_page::editor_cursor(ctx, &raw).unwrap_or(raw.len());
-                        crate::draft_page::replace_with_undo(
+                        crate::draft_page::replace_with_undo_for_key(
                             ctx,
+                            key,
+                            true,
                             &mut self.doc_mut().generated_markdown,
                             content,
-                            cursor,
+                            cursor..cursor,
                         );
                     } else {
                         self.doc_mut().generated_markdown = content;

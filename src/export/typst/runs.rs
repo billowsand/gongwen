@@ -48,19 +48,9 @@ pub(crate) fn numbered_body_runs(text: &str, numbers: &[Range<usize>]) -> Runs {
 
 /// 要素、标题这类纯文字：剥掉 Markdown 标记，只保留花脸稿标注。
 pub(crate) fn marked_runs(text: &str) -> Runs {
-    let mut out = Vec::new();
-    for chunk in redline_chunks(text) {
-        let plain = plain_text(&chunk.text);
-        if plain.is_empty() {
-            continue;
-        }
-        out.push(Run {
-            t: Some(plain),
-            m: mark_of(chunk.kind),
-            ..Run::default()
-        });
-    }
-    with_punct_kerning(with_cjk_latin_gaps(out))
+    // 整段剥标记保留哨兵后再切块：强调跨哨兵时不会因两边各剩半对星号而露出字面量。
+    let plain = crate::export::table::plain_keep_marks(text);
+    plain_marked_runs(&plain)
 }
 
 /// 已是剥掉行内标记的纯文本（只带花脸稿哨兵）：只切块套标注，不再过 plain_text，
