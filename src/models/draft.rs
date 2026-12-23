@@ -255,8 +255,6 @@ pub struct LeaderReading {
 impl LeaderReading {
     /// 正文字号：小二。
     pub const BODY_PT: f32 = 18.0;
-    /// 括号内楷体的字号：比正文小一号，三号。
-    pub const PAREN_PT: f32 = 16.0;
     /// 固定行距（磅）。
     pub const LINE_PT: f32 = 31.85;
 }

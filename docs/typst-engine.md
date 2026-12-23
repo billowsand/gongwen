@@ -42,7 +42,7 @@ mdx 的 `md2tex.cls`、`texcompile`、随包 Tectonic 与离线 TeX bundle 都�
   `scripts/make-latin-subsets.py` 生成），排在页码字体前面（`FontFamilies::
   page_number_latin`，页码另选了本机字体时不挂）。黑体（一级标题、表头、附件标识、
   密级、份号）与小标宋（大标题、附件标题、红头）用自带字面。段内列表的编号范围来自
-  解析器的 `generated_prefixes`，编号不套括号楷体（「(1)」不排楷体四号）。
+  解析器的 `generated_prefixes`，编号不套括号楷体（「(1)」不排楷体，字号随正文）。
   DOCX 导出不嵌字体、按名引用，名字仍是收文机器上常见的中易字体名（仿宋_GB2312 等），
   不跟这套配方，与 PDF 的内嵌字面解耦。
 
@@ -210,9 +210,10 @@ mdx 的 `md2tex.cls`、`texcompile`、随包 Tectonic 与离线 TeX bundle 都�
   Word 侧横向页面设置 + 225mm 网格，预览 `Metrics::official(.., landscape)`。
 - **领导阅件**（普通公文的「领导阅件」，`doc.leader`，参数在 `models::LeaderReading`）：
   模板开头按它换 `pitch`（31.85pt，版心 20 行）、`body-size`（小二 18pt）、字身上下缘
-  `asc` / `desc`（0.85 / 0.15 em）、`paren-size`（括号楷体三号）与 `body-font`（页码那支
-  宋体）。凡是原先写死 `16pt` / `13.6pt` / `2.4pt` 的地方都改成了这几个变量，常规版式取值
-  不变。主标题 22pt、表格（`table-block` 显式设回仿宋四号）、密级、页码不变。勾了加粗时
+  `asc` / `desc`（0.85 / 0.15 em）与 `body-font`（页码那支宋体）。凡是原先写死
+  `16pt` / `13.6pt` / `2.4pt` 的地方都改成了这几个变量，常规版式取值不变；括号内楷体不再
+  另设字号，与所在正文一起随 `body-size` 变化。主标题 22pt、表格（`table-block` 显式设回
+  仿宋四号）、密级、页码不变。勾了加粗时
   `body-runs` 给正文段落、对齐行、附件说明整段描边伪粗，行内 `b` 不再另加；层级标题不加粗。
   Word 侧由 `write_docx_with_numbering` 入口挂 `LeaderScope`（线程局部），`body_size()` /
   `body_line_twips()` / `body_font()` 等取值函数按它返回，没挂时与原常量一致；预览
@@ -226,6 +227,9 @@ mdx 的 `md2tex.cls`、`texcompile`、随包 Tectonic 与离线 TeX bundle 都�
 
 - **版心与字号**：A4，内侧 28mm、外侧 26mm、上 37mm、版心高 225mm；正文 14bp，行距
   24 texpt；页首第一行基线在版心顶下 4.09mm（字身上缘取 11.59pt）。
+- **括号**：正文、对齐行与列表中的完整括号及其中文字排楷体，字号随所在正文
+  （普通研究模板 14bp、公文格式 16pt）；引文、文框、表格与标题不套用，
+  Word、PDF、预览同一条规则。
 - **页码**：「— N —」四号，页码盒按原 fancyhdr 的 `\headwidth` 偏离版心正中（奇数页以版心
   左缘、偶数页以右缘为准）。模板在每处「清空到奇数页且空白页不印页码」的地方放零高的
   `<gw-clear>`（带页码样式与起始值），页脚按标记推算：封面无页码、摘要单独编页时小写罗马、

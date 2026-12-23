@@ -1592,7 +1592,7 @@ pub(crate) fn clickable_justified_job(
     }
 }
 
-/// 行内片段按导出规则上色：括号内容楷体四号，粗体按设置沿用原字面或换专用字面。
+/// 行内片段按导出规则上色：括号内文字楷体、字号随正文，粗体按设置沿用原字面或换专用字面。
 ///
 /// 与 DOCX 的 `body_runs` 同一个切法：先按花脸稿哨兵切块，再在块内解析行内样式；
 /// 没有哨兵时只有一块 `Same`，与从前逐字一致。
@@ -1637,7 +1637,7 @@ pub(crate) fn append_numbered_inline(
         let segment = &piece.segment;
         for (part, kai) in export::minutes::kai_pieces(&segment.text, offset, &spans) {
             let font = if segment.parenthesized {
-                metrics.font(theme::FONT_KAITI, metrics.paren_pt)
+                metrics.font(theme::FONT_KAITI, metrics.body_pt)
             } else if kai || (segment.kai && !segment.bold) {
                 metrics.font(theme::FONT_KAITI, metrics.body_pt)
             } else if segment.bold && metrics.dedicated_bold {
@@ -2988,6 +2988,41 @@ mod tests {
             bold.font_id.family,
             egui::FontFamily::Name(theme::FONT_KAITI.into())
         );
+    }
+
+    #[test]
+    fn parentheses_use_kai_at_body_size_even_in_leader_reading() {
+        let plain = Metrics::new(1000.0, Some(1.0));
+        let leader = Metrics::new(1000.0, Some(1.0))
+            .with_leader_reading(Some(crate::models::LeaderReading { bold: false }));
+        for metrics in [plain, leader] {
+            let mut job = LayoutJob::default();
+            let _ = append_numbered_inline(
+                &mut job,
+                &metrics,
+                "正文（附后）。",
+                &metrics.body_font(),
+                &[],
+            );
+            assert_eq!(job.text, "正文（附后）。");
+            let range = job.text.find("（附后）").unwrap();
+            let section = job
+                .sections
+                .iter()
+                .find(|section| {
+                    section.byte_range.start.0 <= range && range < section.byte_range.end.0
+                })
+                .unwrap();
+            assert_eq!(
+                section.format.font_id.family,
+                egui::FontFamily::Name(theme::FONT_KAITI.into())
+            );
+            assert_eq!(
+                section.format.font_id.size,
+                metrics.body_font().size,
+                "括号内文字字号应与正文相同"
+            );
+        }
     }
 
     #[test]

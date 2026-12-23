@@ -1227,7 +1227,94 @@ fn sole_image(inlines: &[Inline]) -> Option<(&str, &str, Option<&str>)> {
 
 /// 正文行内片段。
 fn runs(inlines: &[Inline]) -> Vec<Run> {
-    runs_mode(inlines, false)
+    with_parenthesized_kai(runs_mode(inlines, false))
+}
+
+/// 正文、对齐行与列表共用的括号规则：完整括号内改排楷体，字号随正文。
+/// 与公文助手预览/Word 同口径：只作用于正文类段落，引文、文框、表格不套用。
+fn with_parenthesized_kai(runs: Vec<Run>) -> Vec<Run> {
+    let mut text = String::new();
+    collect_s_text(&runs, &mut text);
+    if !text.contains(['（', '(', '【']) {
+        return runs;
+    }
+    let mask = crate::common::inline::parenthesized_char_mask(&text);
+    let mut offset = 0usize;
+    rewrite_parenthesized_kai(runs, &mask, &mut offset, false)
+}
+
+fn collect_s_text(runs: &[Run], out: &mut String) {
+    for run in runs {
+        match run {
+            Run::S { v } => out.push_str(v),
+            Run::B { c } | Run::I { c } | Run::HK { c } => collect_s_text(c, out),
+            _ => {}
+        }
+    }
+}
+
+fn write_parenthesized_run(out: &mut Vec<Run>, text: String, parenthesized: bool) {
+    if text.is_empty() {
+        return;
+    }
+    if parenthesized {
+        out.push(Run::I {
+            c: vec![Run::S { v: text }],
+        });
+    } else {
+        out.push(Run::S { v: text });
+    }
+}
+
+fn rewrite_parenthesized_kai(
+    runs: Vec<Run>,
+    mask: &[bool],
+    offset: &mut usize,
+    in_kai: bool,
+) -> Vec<Run> {
+    let mut out = Vec::new();
+    for run in runs {
+        match run {
+            Run::S { v } => {
+                let count = v.chars().count();
+                let slice = &mask[*offset..*offset + count];
+                *offset += count;
+                if in_kai {
+                    out.push(Run::S { v });
+                    continue;
+                }
+                let mut piece = String::new();
+                let mut parenthesized = false;
+                let mut started = false;
+                for (ch, inside) in v.chars().zip(slice.iter().copied()) {
+                    if started && inside != parenthesized {
+                        write_parenthesized_run(
+                            &mut out,
+                            std::mem::take(&mut piece),
+                            parenthesized,
+                        );
+                    }
+                    piece.push(ch);
+                    parenthesized = inside;
+                    started = true;
+                }
+                if started {
+                    write_parenthesized_run(&mut out, piece, parenthesized);
+                }
+            }
+            Run::B { c } => out.push(Run::B {
+                c: rewrite_parenthesized_kai(c, mask, offset, in_kai),
+            }),
+            Run::I { c } => out.push(Run::I {
+                c: rewrite_parenthesized_kai(c, mask, offset, true),
+            }),
+            Run::HK { c } => out.push(Run::HK {
+                c: rewrite_parenthesized_kai(c, mask, offset, in_kai),
+            }),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// 引文（楷体容器）的行内片段：强调片段用 HK（黑体不加粗），其余同正文。
@@ -1700,5 +1787,37 @@ mod research_run_consistency_tests {
                 .is_some_and(|c| !has_hk(c)),
             "容器内粗体也不能被 HK 罩住：{cell:?}"
         );
+    }
+
+    #[test]
+    fn body_parentheses_use_kai_like_gongwen() {
+        fn all_text(runs: &[Run]) -> String {
+            runs.iter()
+                .map(|run| match run {
+                    Run::S { v } => v.clone(),
+                    Run::B { c } | Run::I { c } | Run::HK { c } => all_text(c),
+                    _ => String::new(),
+                })
+                .collect()
+        }
+        let body = runs(&crate::common::inline::parse("正文（附注）结束。"));
+        assert_eq!(all_text(&body), "正文（附注）结束。");
+        let kai: Vec<String> = body
+            .iter()
+            .filter_map(|run| match run {
+                Run::I { c } => Some(all_text(c)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kai, ["（附注）"], "{body:?}");
+
+        // 括号跨过加粗节点时仍整段标成楷体。
+        let crossed = runs(&crate::common::inline::parse("正文（**重点**内容）"));
+        assert!(has_i(&crossed), "{crossed:?}");
+        assert_eq!(all_text(&crossed), "正文（重点内容）");
+
+        // 引文（楷体容器）沿用自身版式，不套正文括号规则。
+        let container = container_runs(&crate::common::inline::parse("引（附注）"));
+        assert!(!has_i(&container), "{container:?}");
     }
 }

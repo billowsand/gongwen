@@ -7,7 +7,7 @@ use crate::export::docx::runs::apply_redline;
 use crate::export::docx::{
     BoldFont, FOOTER_EM_TWIPS, HEADER_WIDTH_TWIPS, SECURITY_FIRST_LINE_TWIPS,
     TABLE_CONTENT_WIDTH_TWIPS, apply_bold, body_line_twips, body_run, body_size, chinese_fonts,
-    header, letter_security_paragraph, marked_runs, paren_size, record_run,
+    header, letter_security_paragraph, marked_runs, record_run,
 };
 use crate::export::minutes::{
     RosterLine, enumeration_kai_spans, kai_pieces, minutes_heading, minutes_number_text, roster,
@@ -164,7 +164,7 @@ fn body_runs(text: &str, bold: BoldFont<'_>) -> Vec<Run> {
                 Run::new()
                     .add_text(text)
                     .fonts(chinese_fonts("楷体_GB2312"))
-                    .size(paren_size())
+                    .size(body_size())
             } else if kai || (segment.kai && !segment.bold) {
                 Run::new()
                     .add_text(text)
@@ -408,7 +408,7 @@ mod tests {
     #[test]
     fn enumeration_kai_runs_keep_bold_and_paren_styles() {
         let runs = body_runs("会议认为，形势向好。一是**统一**思想（附后）。二是", None);
-        // 会议认为…… / 一是 / 统一（加粗） / 思想 / （附后）（括号四号） / 。 / 二是
+        // 会议认为…… / 一是 / 统一（加粗） / 思想 / （附后）（括号楷体、字号随正文） / 。 / 二是
         assert_eq!(runs.len(), 7);
     }
 }

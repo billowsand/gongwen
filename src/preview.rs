@@ -91,7 +91,6 @@ const PT: f32 = 96.0 / 72.0;
 const BODY_PT: f32 = 15.75;
 const TITLE_PT: f32 = 22.0; // 二号
 const TABLE_PT: f32 = 14.0; // 四号
-const PAREN_PT: f32 = 14.0; // 括号内容，楷体四号
 const LINE_PT: f32 = 28.0; // 固定行距
 const TABLE_LINE_PT: f32 = 21.0; // 表格内行距（420 缇）
 const INDENT_CHARS: f32 = 2.0; // 首行缩进 2 字
@@ -179,8 +178,6 @@ pub(crate) struct Metrics {
     /// 共用的块渲染自动跟着版式走，不必为研究报告各复制一份。
     body_family: &'static str,
     body_pt: f32,
-    /// 正文里完整括号内容的楷体字号：比正文小一号。
-    paren_pt: f32,
     dedicated_bold: bool,
     /// 领导阅件勾了加粗：正文段落（含列表、对齐行、附件说明）整段合成加粗，
     /// 行内加粗不再另换字面；层级标题不受影响。
@@ -290,7 +287,6 @@ impl Metrics {
             line: LINE_PT * PT * scale,
             body_family: theme::FONT_FANGSONG,
             body_pt: BODY_PT,
-            paren_pt: PAREN_PT,
             dedicated_bold: false,
             all_bold: false,
             table_family: theme::FONT_FANGSONG,
@@ -375,7 +371,6 @@ impl Metrics {
             // PDF 同字面。
             body_family: theme::FONT_SONGTI,
             body_pt: RESEARCH_BODY_PT,
-            paren_pt: PAREN_PT,
             dedicated_bold: false,
             all_bold: false,
             table_family: theme::FONT_SONGTI,
@@ -432,7 +427,6 @@ impl Metrics {
             self.line = self.pt(LeaderReading::LINE_PT);
             self.body_family = theme::FONT_SONGTI;
             self.body_pt = LeaderReading::BODY_PT;
-            self.paren_pt = LeaderReading::PAREN_PT;
             self.all_bold = leader.bold;
         }
         self

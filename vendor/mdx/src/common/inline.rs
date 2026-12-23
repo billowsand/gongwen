@@ -14,6 +14,62 @@ use std::sync::OnceLock;
 
 use super::ast::Inline;
 
+/// 与公文助手正文同一口径的括号范围（含括号本身，按 UTF-8 字节计）：
+/// 完整配对的 `（）`、`()`、`【】` 才算，允许嵌套；未闭合或错配的不参与。
+pub(crate) fn parenthesized_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut stack: Vec<(char, usize)> = Vec::new();
+    let mut outer_start = None;
+    for (index, ch) in text.char_indices() {
+        let expected = match ch {
+            '（' => Some('）'),
+            '(' => Some(')'),
+            '【' => Some('】'),
+            _ => None,
+        };
+        if let Some(expected) = expected {
+            if stack.is_empty() {
+                outer_start = Some(index);
+            }
+            stack.push((expected, index));
+            continue;
+        }
+        if matches!(ch, '）' | ')' | '】') {
+            if stack.last().is_some_and(|(expected, _)| *expected == ch) {
+                stack.pop();
+                if stack.is_empty() {
+                    if let Some(start) = outer_start.take() {
+                        ranges.push(start..index + ch.len_utf8());
+                    }
+                }
+            } else {
+                // 错配或孤立的右括号不参与字体切换；正在解析的外层也作废。
+                stack.clear();
+                outer_start = None;
+            }
+        }
+    }
+    ranges
+}
+
+/// 按字符标记是否落在 [`parenthesized_ranges`] 的完整括号范围内。
+pub(crate) fn parenthesized_char_mask(text: &str) -> Vec<bool> {
+    let ranges = parenthesized_ranges(text);
+    let mut mask = Vec::with_capacity(text.chars().count());
+    let mut next = 0usize;
+    for (index, _) in text.char_indices() {
+        while next < ranges.len() && ranges[next].end <= index {
+            next += 1;
+        }
+        mask.push(
+            ranges
+                .get(next)
+                .is_some_and(|range| range.start <= index && index < range.end),
+        );
+    }
+    mask
+}
+
 /// 行内构造统一匹配层：代码、链接/图片、强调、交叉引用、文献引用同处一层。
 ///
 /// 关键在于它们的起始字符互不相同（`` ` `` / `[` / `!` / `*` / `{` / `$` / `@`），因此

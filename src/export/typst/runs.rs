@@ -207,15 +207,15 @@ fn is_squeezable_punct(ch: char) -> bool {
     )
 }
 
-/// 片段的字号：括号楷体四号 14pt，其余正文三号 16pt。
-fn run_size_pt(run: &Run) -> f64 {
-    if run.k { 14.0 } else { 16.0 }
+/// 片段的字号：正文一律三号 16pt（括号楷体与普通正文同字号）。
+fn run_size_pt(_run: &Run) -> f64 {
+    16.0
 }
 
 /// 相邻标点挤压（「。（」「）。」这类）。Typst 只在同一段文字内部挤，换字体、加粗、
 /// 花脸稿标注都会切成两段，跨段的一对就不挤了；TeX（xeCJK）照挤。实测 TeX 挤掉
-/// 两者中较小那个字号的半个字宽（「。」三号接「（」四号：挤 7pt），这里在跨段处补
-/// 一段等量的负间隙。
+/// 两者中较小那个字号的半个字宽（同为三号时挤 8pt），这里在跨段处补一段等量的
+/// 负间隙。
 pub(crate) fn with_punct_kerning(runs: Runs) -> Runs {
     let mut out: Runs = Vec::with_capacity(runs.len());
     for run in runs {
@@ -324,10 +324,10 @@ mod tests {
 
     #[test]
     fn adjacent_punctuation_across_runs_is_squeezed() {
-        // 括号楷体在「）」处结束，下一段正文以「。」开头：补 -7pt（较小的四号的半字）。
+        // 括号楷体在「）」处结束，下一段正文以「。」开头：字号同为三号，补 -8pt。
         let runs = body_runs("说明（附后）。");
         let gaps: Vec<_> = runs.iter().filter_map(|r| r.g).collect();
-        assert_eq!(gaps, [-7.0]);
+        assert_eq!(gaps, [-8.0]);
         // 同一段里的相邻标点由 Typst 自己挤，不另补。
         assert!(body_runs("好。」").iter().all(|r| r.g.is_none()));
     }

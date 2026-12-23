@@ -341,7 +341,7 @@ const MATH_SLOT: char = '\u{FFFC}';
 pub(crate) struct FlowStyle {
     pub(crate) normal: egui::FontId,
     pub(crate) bold: egui::FontId,
-    /// 括号内文字的字面（正文的括号楷体规则）；`None` 表示不套这条规则。
+    /// 括号内文字的字面（正文的括号楷体规则，字号随正文）；`None` 表示不套这条规则。
     pub(crate) paren: Option<egui::FontId>,
     /// 行内强调 `*…*` / `_…_` 的楷体字面；`None` 表示不套这条规则。
     pub(crate) kai: Option<egui::FontId>,
@@ -364,7 +364,7 @@ impl FlowStyle {
         Self {
             normal: metrics.body_font(),
             bold: metrics.body_bold_font(),
-            paren: Some(metrics.font(theme::FONT_KAITI, super::PAREN_PT)),
+            paren: Some(metrics.font(theme::FONT_KAITI, metrics.body_pt)),
             kai: Some(metrics.font(theme::FONT_KAITI, metrics.body_pt)),
             math_pt: metrics.body_pt,
             line: metrics.line,

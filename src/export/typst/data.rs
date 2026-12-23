@@ -13,7 +13,7 @@ pub(crate) struct Run {
     /// 加粗。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub b: bool,
-    /// 括号内容排楷体四号。
+    /// 括号内文字排楷体，字号随所在正文。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub k: bool,
     /// 花脸稿标注：`del` / `add`。

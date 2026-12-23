@@ -2100,12 +2100,22 @@ fn push_styled(ip: &Inline, bold: bool, kai: bool, out: &mut Vec<(String, bool, 
 }
 
 fn add_inlines(p: Paragraph, inlines: &[Inline], image_base_dir: &Path) -> Paragraph {
-    add_inlines_with(p, inlines, image_base_dir, body_font(), body_size(), false)
+    add_inlines_with(
+        p,
+        inlines,
+        image_base_dir,
+        body_font(),
+        body_size(),
+        false,
+        true,
+    )
 }
 
 /// 同 [`add_inlines`]，另给正文字体与字号：引文、文框用楷体，文框内文小四。
 /// kai_container 为 true 表示整段底色已是楷体：其中的纯强调改排黑体（head_font），
 /// 不加粗不斜体（终端模板随后由主题映射到终端黑体/等宽字面，口径不变）。
+/// parenthesized_kai 为 true 时完整括号内的文字改排楷体（字号随正文），
+/// 供正文段落、对齐行与列表使用；引文、文框保持自身版式，不套这条规则。
 fn add_inlines_with(
     mut p: Paragraph,
     inlines: &[Inline],
@@ -2113,7 +2123,25 @@ fn add_inlines_with(
     font: &str,
     size: usize,
     kai_container: bool,
+    parenthesized_kai: bool,
 ) -> Paragraph {
+    let paren_mask = if parenthesized_kai {
+        let mut all = String::new();
+        for ip in inlines {
+            if matches!(ip, Inline::Image { .. }) {
+                continue;
+            }
+            let mut pieces = Vec::new();
+            push_styled(ip, false, false, &mut pieces);
+            for (text, _, _) in pieces {
+                all.push_str(&text);
+            }
+        }
+        Some(crate::common::inline::parenthesized_char_mask(&all))
+    } else {
+        None
+    };
+    let mut paren_offset = 0usize;
     for ip in inlines {
         if let Inline::Image { alt, url, .. } = ip {
             match crate::common::docx_image::load(url, image_base_dir, MAX_INLINE_IMAGE_WIDTH_EMU) {
@@ -2133,24 +2161,47 @@ fn add_inlines_with(
         let mut pieces = Vec::new();
         push_styled(ip, false, false, &mut pieces);
         for (text, bold, kai_style) in pieces {
-            // 宿主标出的列表编号在 Word 里就是普通文字。
-            let text = text.replace([LIST_LABEL_OPEN, LIST_LABEL_CLOSE], "");
-            let mut run = Run::new().add_text(&text).size(size);
-            // 中文排版不排斜体、不写 w:i：bold 优先排加粗；纯强调在楷体容器里用黑体、
-            // 普通正文里用楷体。
-            if bold {
-                run = run.fonts(font_set(font)).bold();
-            } else if kai_style {
-                let emphasis_font = if kai_container {
-                    head_font()
+            let chars = text.chars().count();
+            let mask = paren_mask
+                .as_ref()
+                .map(|all| &all[paren_offset..paren_offset + chars]);
+            paren_offset += chars;
+            // 完整括号内改成楷体；先按原始字符切片，再清掉宿主标出的列表编号。
+            let mut styled = Vec::new();
+            for (index, ch) in text.chars().enumerate() {
+                if matches!(ch, LIST_LABEL_OPEN | LIST_LABEL_CLOSE) {
+                    continue;
+                }
+                let kai = kai_style || mask.is_some_and(|mask| mask[index]);
+                let merge = styled
+                    .last()
+                    .is_some_and(|last: &(String, bool)| last.1 == kai);
+                if merge {
+                    if let Some(last) = styled.last_mut() {
+                        last.0.push(ch);
+                    }
                 } else {
-                    kai_font()
-                };
-                run = run.fonts(font_set(emphasis_font));
-            } else {
-                run = run.fonts(font_set(font));
+                    styled.push((ch.to_string(), kai));
+                }
             }
-            p = p.add_run(run);
+            for (text, kai_style) in styled {
+                let mut run = Run::new().add_text(&text).size(size);
+                // 中文排版不排斜体、不写 w:i：bold 优先排加粗；纯强调在楷体容器里
+                // 用黑体、普通正文里用楷体。
+                if bold {
+                    run = run.fonts(font_set(font)).bold();
+                } else if kai_style {
+                    let emphasis_font = if kai_container {
+                        head_font()
+                    } else {
+                        kai_font()
+                    };
+                    run = run.fonts(font_set(emphasis_font));
+                } else {
+                    run = run.fonts(font_set(font));
+                }
+                p = p.add_run(run);
+            }
         }
     }
     p
@@ -2451,6 +2502,7 @@ fn add_citation(mut docx: Docx, items: &[QuoteItem], image_base_dir: &Path) -> D
             kai_font(),
             body_size(),
             true,
+            false,
         ));
     }
     docx
@@ -2488,6 +2540,7 @@ fn add_box(
         head_font(),
         SIZE_BOX,
         true,
+        false,
     );
     let mut cell = TableCell::new()
         .width(TABLE_CONTENT_WIDTH_TWIPS, WidthType::Dxa)
@@ -2518,6 +2571,7 @@ fn add_box(
             kai_font(),
             SIZE_BOX,
             true,
+            false,
         ));
     }
     let border = |position| TableBorder::new(position).size(5);
@@ -3256,5 +3310,28 @@ mod research_docx_consistency_tests {
                 && xml.contains("标题强调"),
             "{xml}"
         );
+    }
+
+    #[test]
+    fn body_and_aligned_parentheses_use_kai_font_in_word() {
+        let blocks = parser::parse(
+            "<!-- [正文] -->\n## 测试\n\n\
+             正文（附注）结束。\n\n\
+             <!-- [居中] -->\n（独立居中）\n\n\
+             <!-- [居右] -->\n（独立居右）\n\n\
+             | 列 |\n| --- |\n| 单元格（表注） |\n",
+        );
+        let mut e = MainEmitter::new();
+        let xml = document_xml_of(e.emit_all(Docx::new(), &blocks));
+        for needle in ["（附注）", "（独立居中）", "（独立居右）"] {
+            let run = run_for(&xml, needle);
+            assert!(
+                run.contains(FONT_KAI),
+                "正文与独立行的括号内文字应排楷体：{run}"
+            );
+        }
+        // 表格格沿用表格自身版式，不套正文括号规则。
+        let cell = run_for(&xml, "（表注）");
+        assert!(!cell.contains(FONT_KAI), "表格格不该换楷体：{cell}");
     }
 }

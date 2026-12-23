@@ -11,10 +11,9 @@ use crate::preview::gutter;
 use crate::preview::layout::{MeasuredTable, TableRowSources, measure_table};
 use crate::preview::marks;
 use crate::preview::{
-    BODY_PT, CLOSING_GAP_LINES, HEADER_PT, INDENT_CHARS, LINE_PT, MM, Metrics, PAREN_PT,
-    document_number, first_ink, header_unit, heading_family, indent, is_renderable_paragraph, job,
-    justified_rows, layout, row_tint_offset, scroll_preview_to_rect, signature_date, single_line,
-    text_format,
+    BODY_PT, CLOSING_GAP_LINES, HEADER_PT, INDENT_CHARS, LINE_PT, MM, Metrics, document_number,
+    first_ink, header_unit, heading_family, indent, is_renderable_paragraph, job, justified_rows,
+    layout, row_tint_offset, scroll_preview_to_rect, signature_date, single_line, text_format,
 };
 use crate::theme;
 use crate::units::UnitDisplay;
@@ -280,10 +279,9 @@ fn red_inline_job(
     for segment in segments {
         let font = match segment.style {
             RedTextStyle::Heading(level) => metrics.font(heading_family(level), BODY_PT),
-            RedTextStyle::Body | RedTextStyle::List if segment.parenthesized => {
-                metrics.font(theme::FONT_KAITI, PAREN_PT)
-            }
-            RedTextStyle::Body | RedTextStyle::List if segment.kai && !segment.bold => {
+            RedTextStyle::Body | RedTextStyle::List
+                if segment.parenthesized || (segment.kai && !segment.bold) =>
+            {
                 metrics.font(theme::FONT_KAITI, BODY_PT)
             }
             RedTextStyle::Body | RedTextStyle::List if segment.bold && metrics.dedicated_bold => {

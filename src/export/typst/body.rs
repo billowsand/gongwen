@@ -360,6 +360,58 @@ mod tests {
         assert!(!json.contains("表："), "表题段落不应再按正文排：{json}");
         assert!(json.contains("甲表") && json.contains("乙表") && json.contains("甲图"));
     }
+
+    /// 实际排成独立一行的括注（居中 / 靠右）与正文里的括注一样标成楷体，
+    /// 不含任何字号字段：字号由模板按所在正文继承。
+    #[test]
+    fn aligned_and_body_parentheses_all_mark_kai() {
+        let markdown = "# 标题\n\n\
+            <!-- [居中] -->\n（居中括注）\n\
+            <!-- [居右] -->\n（居右括注）\n\n\
+            （正文独立行）\n\n\
+            正文（行内括注）结束。\n";
+        let numbering = NumberingConfig::default();
+        let (blocks, lines, prefixes) =
+            parse_markdown_with_lines_and_prefixes(markdown, &numbering);
+        let parts = sections(
+            &blocks,
+            &lines,
+            &prefixes,
+            StyleMode::default(),
+            false,
+            &numbering,
+            false,
+        );
+        let kai_text = |runs: &Runs| -> String {
+            runs.iter()
+                .filter(|run| run.k)
+                .filter_map(|run| run.t.as_deref())
+                .collect()
+        };
+        let aligned: Vec<_> = parts
+            .body
+            .iter()
+            .filter_map(|block| match block {
+                Block::Aligned { align, runs } => Some((*align, runs)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(aligned.len(), 2);
+        assert_eq!(aligned[0].0, "center");
+        assert_eq!(kai_text(aligned[0].1), "（居中括注）");
+        assert_eq!(aligned[1].0, "right");
+        assert_eq!(kai_text(aligned[1].1), "（居右括注）");
+        let paragraphs: Vec<_> = parts
+            .body
+            .iter()
+            .filter_map(|block| match block {
+                Block::Par { runs, .. } => Some(kai_text(runs)),
+                _ => None,
+            })
+            .collect();
+        assert!(paragraphs.iter().any(|text| text == "（正文独立行）"));
+        assert!(paragraphs.iter().any(|text| text == "（行内括注）"));
+    }
 }
 
 #[cfg(test)]

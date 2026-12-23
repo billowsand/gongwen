@@ -1013,7 +1013,7 @@ pub(crate) struct NumberedSegment {
 /// 先按花脸稿哨兵切块、块内再切行内样式（与 [`inline_segments`] 同一个切法）。
 /// `numbers` 是解析器生成的段内列表编号占的可见字符范围（见
 /// `LocatedBlock::generated_prefixes`）：编号是版式不是括号注释，「（1）」「(1)」这类
-/// 编号不标 `parenthesized`，不排楷体四号，与正文同字面。PDF 与纸面预览共用。
+/// 编号不标 `parenthesized`，不排括号楷体，与正文同字面。PDF 与纸面预览共用。
 /// `numbers` 为空时与逐块 `inline_segments` 一致。
 pub(crate) fn numbered_inline_segments(
     text: &str,

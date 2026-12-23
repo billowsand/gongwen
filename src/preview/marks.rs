@@ -227,8 +227,8 @@ impl LineMarks {
         }
     }
 
-    /// 一行里一段连续新增的框。框高按本行最大的新增字号定死，括号里的小一号字
-    /// 不把框压矮（TeX 侧的 `\GwBoxFreeze`）。
+    /// 一行里一段连续新增的框。框高按本行最大的新增字号定死，小字不把框压矮
+    /// （TeX 侧的 `\GwBoxFreeze`）。
     #[allow(clippy::too_many_arguments)]
     fn paint_box(
         &self,

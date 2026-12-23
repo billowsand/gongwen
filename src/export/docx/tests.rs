@@ -217,9 +217,9 @@ fn aligned_lines_export_as_centered_and_right_paragraphs() {
             &input,
             "# 对齐测试\n\
              <!-- [居中] -->\n\
-             居中一行\n\
+             居中一行（甲项）\n\
              <!-- [居右] -->\n\
-             居右一行\n\
+             居右一行（乙项）\n\
              \n\
              恢复正文。",
         )
@@ -228,6 +228,15 @@ fn aligned_lines_export_as_centered_and_right_paragraphs() {
         let center = paragraph_containing(&xml, "居中一行");
         assert!(center.contains(r#"<w:jc w:val="center" />"#), "{center}");
         assert!(!center.contains("w:firstLine"), "{center}");
+        // 实际排成独立一行、居中或靠右的括号：内部仍是楷体，字号与正文相同。
+        for needle in ["（甲项）", "（乙项）"] {
+            let run = bold_run(&xml, needle);
+            assert!(run.contains(r#"w:eastAsia="楷体_GB2312""#), "{run}");
+            assert!(
+                run.contains(&format!(r#"w:val="{BODY_SIZE}""#)),
+                "{needle} 字号应随正文：{run}"
+            );
+        }
         let right = paragraph_containing(&xml, "居右一行");
         assert!(right.contains(r#"<w:jc w:val="right" />"#), "{right}");
         let body = paragraph_containing(&xml, "恢复正文");
@@ -974,8 +983,12 @@ fn leader_reading_enlarges_body_but_keeps_title_and_tables() {
     assert!(body.contains(r#"w:eastAsia="宋体""#), "{body}");
     assert!(body.contains(r#"<w:sz w:val="36" />"#), "{body}");
     assert!(
-        body.contains(r#"<w:sz w:val="32" />"#),
-        "括号楷体比正文小一号：{body}"
+        body.contains(r#"w:eastAsia="楷体_GB2312""#),
+        "括号内容仍排楷体：{body}"
+    );
+    assert!(
+        !body.contains(r#"<w:sz w:val="32" />"#),
+        "括号字号随正文改小二，不再另排三号：{body}"
     );
     assert!(body.contains("<w:b />"), "没勾加粗时行内加粗照旧：{body}");
     let heading = paragraph_containing(&xml, "工作目标");
@@ -1903,7 +1916,7 @@ fn meeting_agenda_docx_has_required_fonts_indents_and_numbering() {
 }
 
 #[test]
-fn parenthesized_body_uses_kaiti_and_smaller_size() {
+fn parenthesized_body_uses_kaiti_at_body_size() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("parens.docx");
     let mut input = DraftInput::default();
@@ -1918,17 +1931,18 @@ fn parenthesized_body_uses_kaiti_and_smaller_size() {
     .unwrap();
     let xml = zip_text(&path, "word/document.xml");
     let paragraph = paragraph_containing(&xml, "现就");
-    // 完整括号段用楷体_GB2312，字号为四号（28 半磅）；其余正文保持仿宋三号。
+    // 完整括号段用楷体_GB2312，字号与正文相同；其余正文保持仿宋三号。
+    let paren = bold_run(&xml, "（有关事项）");
+    assert!(paren.contains("w:eastAsia=\"楷体_GB2312\""), "{paren}");
     assert!(
-        paragraph.contains("w:eastAsia=\"楷体_GB2312\""),
-        "{paragraph}"
+        paren.contains(&format!(r#"w:val="{BODY_SIZE}""#)),
+        "括号字号应与正文相同：{paren}"
     );
     assert!(
-        paragraph.contains(&format!(r#"w:val="{PAREN_SIZE}""#)),
-        "{paragraph}"
+        !paragraph.contains(r#"w:val="28""#),
+        "括号不再比正文小一号：{paragraph}"
     );
     assert!(paragraph.contains("w:eastAsia=\"仿宋_GB2312\""));
-    assert!(paragraph.contains(&format!(r#"w:val="{BODY_SIZE}""#)));
     assert!(paragraph.contains("“"));
     assert!(paragraph.contains("”"));
     assert!(!paragraph.contains("**"));
