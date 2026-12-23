@@ -50,12 +50,7 @@ pub(crate) fn body_runs(text: &str, bold: BoldFont<'_>) -> Vec<Run> {
             continue;
         }
         for segment in segments {
-            let mut run = if segment.parenthesized {
-                Run::new()
-                    .add_text(segment.text)
-                    .fonts(chinese_fonts("楷体_GB2312"))
-                    .size(body_size())
-            } else if segment.kai && !segment.bold {
+            let mut run = if segment.parenthesized || (segment.kai && !segment.bold) {
                 Run::new()
                     .add_text(segment.text)
                     .fonts(chinese_fonts("楷体_GB2312"))

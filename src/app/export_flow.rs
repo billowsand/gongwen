@@ -114,6 +114,8 @@ pub(crate) struct ExportRequest {
     pub expected_single: bool,
     pub seal_offer: SealOffer,
     pub destination_offer: DestinationOffer,
+    /// 是否默认预选「光盘 / IS903」目标（需 LocalAndMedium 且工作区已解锁才生效）。
+    pub target_medium_default: bool,
     pub password_offer: PasswordOffer,
     pub default_dir: Option<PathBuf>,
     pub prefer_default_dir: bool,
@@ -151,6 +153,7 @@ impl ExportRequest {
                 allow_archive7z: true,
             },
             destination_offer: DestinationOffer::Local,
+            target_medium_default: false,
             password_offer: PasswordOffer::Export,
             default_dir: None,
             prefer_default_dir: false,
@@ -321,6 +324,12 @@ fn static_ext(ext: &str) -> &'static str {
         "zip" => "zip",
         "txt" => "txt",
         "md" => "md",
+        "json" => "json",
+        "yaml" | "yml" => "yaml",
+        "ofd" => "ofd",
+        "7z" => "7z",
+        "gwx" => "gwx",
+        "csv" => "csv",
         _ => "txt",
     }
 }
@@ -340,6 +349,8 @@ pub(crate) struct QuickRiskConfirm {
     operation: String,
     risks: RiskFlags,
     scope: WorkspaceScope,
+    /// 用户在二次确认点「取消」时的状态提示；None 用默认「已取消操作。」。
+    cancel_status: Option<String>,
     action: QuickRiskActionFn,
 }
 
@@ -368,10 +379,12 @@ fn produce_stream_container_for_medium(
         .context("创建临时容器目录失败")?;
     let target = tmp.path().join(format!("{archive_stem}.{native_ext}"));
     let (written_path, _summary) = stream_fn(&target, key.password_text(), options, progress)?;
+    // 光盘 ISO 镜像上限 512 MiB（IS903 更低）：超限容器无法刻录，读入内存前先按镜像上限拦截，
+    // 避免 4 GiB 备份先全量读进内存再因镜像超限失败。
     let bytes = crate::file_limits::read_bytes(
         &written_path,
-        crate::file_limits::MAX_PACKAGE_BYTES,
-        "待刻录加密容器",
+        crate::optical_image::MAX_IMAGE_BYTES as u64,
+        "待刻录加密容器（超过介质镜像 512 MiB 上限）",
     )?;
     let file_name = written_path
         .file_name()
@@ -455,6 +468,9 @@ impl GongwenApp {
         // 已保存导出密码依赖解锁句柄读取；无锁普通工作区默认直接用「本次密码」，不再卡在无密码框的坏状态。
         let use_saved_password =
             request.password_offer == PasswordOffer::Export && scope.unlock.is_some();
+        let initial_target_medium = request.target_medium_default
+            && request.destination_offer == DestinationOffer::LocalAndMedium
+            && scope.unlock.is_some();
         let mut archive_stem = request.archive_stem.clone();
         archive_stem = archive_stem.trim_end_matches(".7z").to_owned();
         let mut request = request;
@@ -466,7 +482,7 @@ impl GongwenApp {
             running: false,
             request,
             mode: default_mode,
-            target_medium: false,
+            target_medium: initial_target_medium,
             use_default_dir,
             use_saved_password,
             permit: None,
@@ -505,10 +521,39 @@ impl GongwenApp {
         risks: RiskFlags,
         action: impl FnOnce(&mut GongwenApp, PlaintextPermit) + 'static,
     ) {
+        self.open_export_risk_confirm_inner(operation.into(), risks, None, action);
+    }
+
+    /// 导出成功后的二次风险确认（如自动外部打开）：取消时不把导出成功提示抹成「已取消操作」。
+    pub(crate) fn open_export_risk_confirm_after_success(
+        &mut self,
+        operation: impl Into<String>,
+        risks: RiskFlags,
+        success_status: &str,
+        action: impl FnOnce(&mut GongwenApp, PlaintextPermit) + 'static,
+    ) {
+        self.open_export_risk_confirm_inner(
+            operation.into(),
+            risks,
+            Some(format!(
+                "{success_status}（已取消后续打开操作，文件已导出成功）"
+            )),
+            action,
+        );
+    }
+
+    fn open_export_risk_confirm_inner(
+        &mut self,
+        operation: String,
+        risks: RiskFlags,
+        cancel_status: Option<String>,
+        action: impl FnOnce(&mut GongwenApp, PlaintextPermit) + 'static,
+    ) {
         self.export_quick_risk = Some(QuickRiskConfirm {
-            operation: operation.into(),
+            operation,
             risks,
             scope: WorkspaceScope::capture(),
+            cancel_status,
             action: Box::new(action),
         });
     }
@@ -645,8 +690,11 @@ impl GongwenApp {
             },
         );
         if cancel || response.dismissed {
-            self.export_quick_risk = None;
-            self.status = "已取消操作。".into();
+            let cancel_status = self
+                .export_quick_risk
+                .take()
+                .and_then(|pending| pending.cancel_status);
+            self.status = cancel_status.unwrap_or_else(|| "已取消操作。".into());
             return;
         }
         if ok && let Some(pending) = self.export_quick_risk.take() {
@@ -666,17 +714,36 @@ impl GongwenApp {
     fn export_session_window(&mut self, ctx: &egui::Context) {
         let mut password_result: Option<anyhow::Result<()>> = None;
         if let Some(session) = self.export_session.as_mut() {
-            if let Some(rx) = session.scan_rx.as_ref()
-                && let Ok(scan) = rx.try_recv()
-            {
-                session.medium_scan = Some(scan);
-                session.scan_rx = None;
+            if let Some(rx) = session.scan_rx.as_ref() {
+                match rx.try_recv() {
+                    Ok(scan) => {
+                        session.medium_scan = Some(scan);
+                        session.scan_rx = None;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        session.scan_rx = None;
+                        session.medium_scan = Some(crate::app::media_export::MediaScan {
+                            devices: Vec::new(),
+                            notices: vec![
+                                "介质检测任务异常中断，请点击「重新检测介质」重试。".into(),
+                            ],
+                        });
+                    }
+                }
             }
-            if let Some(rx) = session.pw.checking.as_ref()
-                && let Ok(result) = rx.try_recv()
-            {
-                session.pw.checking = None;
-                password_result = Some(result);
+            if let Some(rx) = session.pw.checking.as_ref() {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        session.pw.checking = None;
+                        password_result = Some(result);
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        session.pw.checking = None;
+                        session.pw.notice = "密码校验任务异常中断，请重新点击导出。".into();
+                    }
+                }
             }
         }
         if let Some(result) = password_result {
@@ -1126,6 +1193,8 @@ impl GongwenApp {
 
         let tx = self.sender.clone();
         let wake = ctx.clone();
+        let burn_started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let burn_started_worker = std::sync::Arc::clone(&burn_started);
         std::thread::spawn(move || {
             #[cfg(test)]
             crate::vault::set_thread_key_handle(scope.unlock.clone());
@@ -1191,6 +1260,9 @@ impl GongwenApp {
                     if let Some(k) = key.as_ref() {
                         k.check_scope()?;
                     }
+                    medium.ensure_capacity(&batch)?;
+                    scope.verify()?;
+                    burn_started_worker.store(true, std::sync::atomic::Ordering::Relaxed);
                     progress("正在读取光盘并刻录校验…");
                     let report = medium.burn_sealed(&medium_key, batch)?;
                     let message = format!(
@@ -1260,7 +1332,11 @@ impl GongwenApp {
             })();
             let result = result.map_err(|error| {
                 if is_medium {
-                    format!("刻录未完成：{error:#}")
+                    if burn_started_worker.load(std::sync::atomic::Ordering::Relaxed) {
+                        format!("刻录未完成（介质可能已部分写入）：{error:#}")
+                    } else {
+                        format!("导出准备未完成，尚未开始刻录：{error:#}")
+                    }
                 } else {
                     format!("导出未完成：{error:#}")
                 }
@@ -1388,7 +1464,7 @@ fn render_configure(
 ) -> SessionUiAction {
     let mut action = SessionUiAction::None;
     let title = session.request.title.clone();
-    modal::dialog(
+    let response = modal::dialog(
         ctx,
         egui::Id::unique("unified_export_configure"),
         &title,
@@ -1591,7 +1667,10 @@ fn render_configure(
                     (_, false) => "下一步：加密导出",
                 };
                 if ui
-                    .add_enabled(!checking, egui::Button::new(primary_label))
+                    .add_enabled(
+                        !checking && !session.picking_path,
+                        egui::Button::new(primary_label),
+                    )
                     .clicked()
                 {
                     action = SessionUiAction::Primary;
@@ -1608,6 +1687,9 @@ fn render_configure(
             }
         },
     );
+    if response.dismissed {
+        action = SessionUiAction::Close;
+    }
     action
 }
 
@@ -1716,7 +1798,7 @@ fn render_risk(
 ) -> SessionUiAction {
     let mut action = SessionUiAction::None;
     let flags = policy.plaintext_risks(session.target_medium, session.request.external_open_after);
-    modal::dialog(
+    let response = modal::dialog(
         ctx,
         egui::Id::unique("unified_export_risk"),
         "确认明文导出风险",
@@ -1741,9 +1823,15 @@ fn render_risk(
                 if ui.button("返回修改").clicked() {
                     action = SessionUiAction::BackFromRisk;
                 }
+                if ui.button("取消导出").clicked() {
+                    action = SessionUiAction::Close;
+                }
             });
         },
     );
+    if response.dismissed && matches!(action, SessionUiAction::None) {
+        action = SessionUiAction::BackFromRisk;
+    }
     action
 }
 
@@ -2173,6 +2261,125 @@ mod tests {
         assert!(!app.open_export_session(&egui::Context::default(), request));
         assert!(app.export_session.is_none());
         assert_eq!(app.status, "请先处理当前的导入密码窗口。");
+    }
+
+    #[test]
+    fn password_check_disconnected_clears_checking_instead_of_stuck() {
+        let (_dir, _reset) = plain_workspace();
+        let mut app = crate::app::management_samples::fixture();
+        let mut req = ExportRequest::new(
+            "测试导出",
+            "测试",
+            crate::export::pipeline::policy::Sensitivity::Unclassified { internal: false },
+            "t",
+        );
+        req.destination_offer = DestinationOffer::Local;
+        assert!(app.open_export_session(&egui::Context::default(), req));
+        let (tx, rx) = mpsc::channel::<anyhow::Result<()>>();
+        app.export_session.as_mut().unwrap().pw.checking = Some(rx);
+        drop(tx); // 模拟校验线程 panic/退出断开通道
+
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_windows_ui(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(2);
+        }
+        let session = app.export_session.as_ref().unwrap();
+        assert!(
+            session.pw.checking.is_none(),
+            "断开后必须清掉 checking 标志"
+        );
+        assert!(
+            session.pw.notice.contains("异常中断"),
+            "{}",
+            session.pw.notice
+        );
+    }
+
+    #[test]
+    fn configure_esc_and_risk_cancel_close_export_session() {
+        let (_dir, _reset) = plain_workspace();
+        let mut app = crate::app::management_samples::fixture();
+        let req = ExportRequest::new(
+            "测试导出",
+            "测试",
+            crate::export::pipeline::policy::Sensitivity::Classified,
+            "t",
+        );
+        assert!(app.open_export_session(&egui::Context::default(), req));
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_windows_ui(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(2);
+            harness.key_press(egui::Key::Escape);
+            harness.run_steps(2);
+        }
+        assert!(
+            app.export_session.is_none(),
+            "Configure 页 Esc 应关闭导出会话"
+        );
+
+        // Risk 页有「取消导出」按钮，Esc 返回 Configure。
+        let mut req = ExportRequest::new(
+            "明文导出",
+            "明文",
+            crate::export::pipeline::policy::Sensitivity::Unclassified { internal: false },
+            "t",
+        );
+        req.seal_offer = SealOffer::Choose {
+            default: SealMode::Plaintext,
+            allow_native: false,
+            allow_archive7z: true,
+        };
+        assert!(app.open_export_session(&egui::Context::default(), req));
+        app.export_session.as_mut().unwrap().step = Step::Risk;
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_windows_ui(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(2);
+            harness.get_by_label("取消导出").click();
+            harness.run_steps(2);
+        }
+        assert!(
+            app.export_session.is_none(),
+            "Risk 页「取消导出」应关闭会话"
+        );
+    }
+
+    #[test]
+    fn cancel_after_export_open_confirm_keeps_export_success_status() {
+        let (_dir, _reset) = plain_workspace();
+        let mut app = crate::app::management_samples::fixture();
+        let success = "已导出到 /tmp/out/公文.docx。".to_owned();
+        app.status = success.clone();
+        app.open_export_risk_confirm_after_success(
+            "用系统程序打开 Word",
+            RiskFlags::EXTERNAL_OPEN,
+            &success,
+            |_app, _permit| {},
+        );
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_windows_ui(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(2);
+            harness.get_by_label("取消").click();
+            harness.run_steps(2);
+        }
+        assert!(app.export_quick_risk.is_none());
+        assert!(
+            app.status.contains(&success),
+            "取消二次确认不能抹掉导出成功提示：{}",
+            app.status
+        );
+        assert!(app.status.contains("已取消后续打开"), "{}", app.status);
     }
 
     #[test]

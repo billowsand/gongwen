@@ -373,7 +373,7 @@ impl GongwenApp {
                             .clicked()
                         {
                             let ids = self.manuscript_selected.iter().copied().collect();
-                            self.start_manuscript_pdf_export_session(ui.ctx(), ids);
+                            self.start_manuscript_pdf_export_session_to_medium(ui.ctx(), ids, true);
                             ui.close();
                         }
                         if ui

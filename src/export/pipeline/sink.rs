@@ -43,8 +43,14 @@ pub(crate) fn write_local(batch: SealedBatch, target: LocalTarget) -> Result<Loc
                 .with_context(|| format!("无法创建输出目录 {}", dir.display()))?;
             let mut written = Vec::new();
             let mut mapping = Vec::new();
+            let mut seen_folded = std::collections::HashSet::new();
             for (rel_name, bytes) in files {
                 let rel = safe_rel_path(&rel_name)?;
+                let folded = rel.to_string_lossy().replace('\\', "/").to_lowercase();
+                ensure!(
+                    seen_folded.insert(folded),
+                    "导出文件名重复或仅大小写不同（在部分文件系统上会互相覆盖）：{rel_name}"
+                );
                 let path = dir.join(&rel);
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)?;
@@ -127,4 +133,28 @@ fn safe_rel_path(name: &str) -> Result<PathBuf> {
         "导出文件名包含不合法路径：{name}"
     );
     Ok(path.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::export::pipeline::policy::{PlaintextPermit, RiskFlags};
+    use crate::export::pipeline::seal::{SealMode, seal_batch};
+
+    #[test]
+    fn directory_write_rejects_names_differing_only_by_case() {
+        crate::storage::set_writes_blocked(false);
+        let entries = vec![
+            ("Note.txt".to_owned(), b"one".to_vec()),
+            ("note.txt".to_owned(), b"two".to_vec()),
+        ];
+        let permit = PlaintextPermit::issue(RiskFlags::PLAINTEXT_FILE).unwrap();
+        let batch = seal_batch(entries, SealMode::Plaintext, "测试", None, Some(permit)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let err = write_local(batch, LocalTarget::Directory(dir.path().to_path_buf()))
+            .err()
+            .expect("仅大小写不同的文件名应被拒绝")
+            .to_string();
+        assert!(err.contains("大小写"), "{err}");
+    }
 }

@@ -191,8 +191,9 @@ impl PolicyEngine {
             return false;
         }
         if !self.has_unlock_key {
-            // 无锁普通工作区只能本机明文交付（归档包仍可设密码），统一走一次明文确认（D4）。
-            return !on_medium;
+            // 无锁普通工作区只能本机明文交付（归档包仍可设密码），默认明文并确认一次（D4），
+            // 但「允许本机明文导出」总开关关闭时同样生效。
+            return !on_medium && self.settings.allow_plaintext_local;
         }
         if on_medium {
             self.settings.allow_plaintext_media
@@ -266,6 +267,25 @@ mod tests {
             Sensitivity::from_markings([""]),
             Sensitivity::Unclassified { internal: false }
         );
+    }
+
+    #[test]
+    fn passwordless_workspace_honours_local_plaintext_switch() {
+        // D4：默认开关开启时无锁工作区（含涉密标记）默认本机明文并确认风险。
+        let plain_open = engine(Sensitivity::Classified, false, true, true);
+        assert!(plain_open.allow_plaintext(false));
+        assert!(plain_open.default_plaintext(false));
+        assert!(!plain_open.allow_plaintext(true));
+
+        // 用户显式关闭本机明文开关后，无锁工作区也不能再默认或改选明文。
+        let plain_closed = engine(
+            Sensitivity::Unclassified { internal: false },
+            false,
+            false,
+            true,
+        );
+        assert!(!plain_closed.allow_plaintext(false));
+        assert!(!plain_closed.default_plaintext(false));
     }
 
     #[test]

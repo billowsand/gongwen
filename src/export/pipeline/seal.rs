@@ -131,6 +131,10 @@ impl SealedBatch {
         }
     }
 
+    pub(crate) fn file_entries(&self) -> &BTreeMap<String, Vec<u8>> {
+        &self.files
+    }
+
     pub(crate) fn into_files(self) -> BTreeMap<String, Vec<u8>> {
         self.files
     }

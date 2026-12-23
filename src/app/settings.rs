@@ -1676,7 +1676,7 @@ impl GongwenApp {
             changed |= ui
                 .checkbox(
                     &mut self.config.export_policy.allow_plaintext_local,
-                    "允许明文导出到本机文件（秘密、机密、绝密文件始终强制加密）",
+                    "允许明文导出到本机文件（加密工作区内秘密、机密、绝密文件仍强制加密；普通工作区按明文确认规则处理）",
                 )
                 .changed();
             changed |= ui

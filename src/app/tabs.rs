@@ -372,7 +372,8 @@ impl GongwenApp {
                     } else {
                         SealMode::Plaintext
                     };
-                    let stem = name.trim_end_matches(".pdf").to_owned();
+                    // 大小写不敏感地去掉 .pdf 后缀（原 trim_end_matches 会把「报告.PDF」变成「报告.PDF.pdf」）。
+                    let stem = pdf_attachment_stem(&name);
                     let export_title = request.title.clone();
                     let mut request = ExportRequest::new(
                         "另存 PDF 附件",
@@ -392,15 +393,35 @@ impl GongwenApp {
                             let Some(path) = outcome.files.first().cloned() else {
                                 return;
                             };
+                            // 用户选了密码 7z 封装时 path 是 .7z 而不是 .pdf：不能当 PDF 直接系统打开。
+                            if path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("7z"))
+                            {
+                                app.status = match reveal_in_os(&path) {
+                                    Ok(()) => format!(
+                                        "PDF 附件已导出为加密 7z 包（{}），已定位文件；请解压后用密码打开。",
+                                        path.display()
+                                    ),
+                                    Err(error) => format!(
+                                        "PDF 附件已导出为加密 7z 包（{}），请手动解压打开（定位失败：{error}）。",
+                                        path.display()
+                                    ),
+                                };
+                                return;
+                            }
                             if !outcome.is_encrypted {
                                 app.status = match open_in_os(&path) {
                                     Ok(()) => "已保存 PDF 附件并用系统程序打开。".into(),
                                     Err(error) => format!("PDF 已保存，但系统打开失败：{error}"),
                                 };
                             } else {
-                                app.open_export_risk_confirm(
+                                let success = app.status.clone();
+                                app.open_export_risk_confirm_after_success(
                                     format!("用系统程序打开 PDF 附件：{}", path.display()),
                                     RiskFlags::EXTERNAL_OPEN,
+                                    &success,
                                     move |app, _permit| {
                                         app.status = match open_in_os(&path) {
                                             Ok(()) => "已保存 PDF 附件并用系统程序打开。".into(),
@@ -915,6 +936,14 @@ impl GongwenApp {
         let default_dir = PathBuf::from(&self.config.output_dir);
         self.docs[index].export_error = None;
 
+        let save_selection = {
+            let mut sel = kind.selection(true, config.export.receipt);
+            sel.referenced_vocabulary = !sel.markdown && config.export.referenced_vocabulary;
+            sel
+        };
+        let has_companions = save_selection.referenced_vocabulary
+            || (save_selection.receipt
+                && input.kind == crate::models::TemplateKind::OfficialLetter);
         let mut request = ExportRequest::new(
             format!("另存{}", kind.label()),
             format!(
@@ -927,7 +956,8 @@ impl GongwenApp {
         .with_memory_job(move |_, _| render_save_copy_entries(&input, &markdown, &config, kind));
         request.native_ext = kind.extension();
         request.file_stem = stem;
-        request.expected_single = false;
+        // 无词库/随行单据等附加文件时另存只有一份主成品，恢复保存文件框。
+        request.expected_single = !has_companions;
         request.default_dir = Some(default_dir);
         request.prefer_default_dir = false;
         request.busy_doc = Some(key);
@@ -1017,6 +1047,16 @@ impl GongwenApp {
             },
         );
     }
+}
+
+/// PDF 附件另存的文件名主干：去掉最后一个扩展名（不区分大小写），空主干回退「附件」。
+fn pdf_attachment_stem(name: &str) -> String {
+    Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty() && *s != ".pdf")
+        .unwrap_or("附件")
+        .to_owned()
 }
 
 /// 导出完成后的元数据快照（`ExportOutcome` 不 Clone，只摘收尾需要的字段）。
@@ -1217,9 +1257,11 @@ fn open_draft_kind_after_export(
                 }
             } else {
                 let label = kind.label();
-                app.open_export_risk_confirm(
+                let success = app.status.clone();
+                app.open_export_risk_confirm_after_success(
                     format!("用系统程序打开 {label}：{}", path.display()),
                     RiskFlags::EXTERNAL_OPEN,
+                    &success,
                     move |app, _permit| match open_in_os(&path) {
                         Ok(()) => app.status.push_str(" 已用系统程序打开。"),
                         Err(error) => app.status.push_str(&format!(" 打开失败：{error}")),
@@ -1464,5 +1506,18 @@ mod tests {
             );
             assert!(!page.label().is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod pdf_stem_tests {
+    use super::*;
+
+    #[test]
+    fn pdf_attachment_stem_handles_uppercase_suffix() {
+        assert_eq!(pdf_attachment_stem("报告.PDF"), "报告");
+        assert_eq!(pdf_attachment_stem("报告.pdf"), "报告");
+        assert_eq!(pdf_attachment_stem("档案.v2.Pdf"), "档案.v2");
+        assert_eq!(pdf_attachment_stem(""), "附件");
     }
 }

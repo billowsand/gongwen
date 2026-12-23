@@ -255,6 +255,15 @@ impl GongwenApp {
         ctx: &egui::Context,
         ids: Vec<i64>,
     ) {
+        self.start_manuscript_pdf_export_session_to_medium(ctx, ids, false);
+    }
+
+    pub(crate) fn start_manuscript_pdf_export_session_to_medium(
+        &mut self,
+        ctx: &egui::Context,
+        ids: Vec<i64>,
+        prefer_medium: bool,
+    ) {
         if ids.is_empty() {
             self.status = "请先勾选要导出的稿件。".into();
             return;
@@ -359,6 +368,7 @@ impl GongwenApp {
         request.archive_stem = stem.clone();
         request.expected_single = false;
         request.destination_offer = DestinationOffer::LocalAndMedium;
+        request.target_medium_default = prefer_medium;
         request.password_offer = PasswordOffer::Export;
         request.pdf_options = Some(manuscript_io::PdfExportOptions {
             stamped: true,

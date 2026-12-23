@@ -160,12 +160,7 @@ fn body_runs(text: &str, bold: BoldFont<'_>) -> Vec<Run> {
     for (kind, segment) in pieces {
         // 片段内按「楷体 / 非楷体」再切一刀。
         for (text, kai) in kai_pieces(&segment.text, offset, &spans) {
-            let mut run = if segment.parenthesized {
-                Run::new()
-                    .add_text(text)
-                    .fonts(chinese_fonts("楷体_GB2312"))
-                    .size(body_size())
-            } else if kai || (segment.kai && !segment.bold) {
+            let mut run = if segment.parenthesized || kai || (segment.kai && !segment.bold) {
                 Run::new()
                     .add_text(text)
                     .fonts(chinese_fonts("楷体_GB2312"))

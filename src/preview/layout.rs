@@ -1636,9 +1636,7 @@ pub(crate) fn append_numbered_inline(
     for piece in &pieces {
         let segment = &piece.segment;
         for (part, kai) in export::minutes::kai_pieces(&segment.text, offset, &spans) {
-            let font = if segment.parenthesized {
-                metrics.font(theme::FONT_KAITI, metrics.body_pt)
-            } else if kai || (segment.kai && !segment.bold) {
+            let font = if segment.parenthesized || kai || (segment.kai && !segment.bold) {
                 metrics.font(theme::FONT_KAITI, metrics.body_pt)
             } else if segment.bold && metrics.dedicated_bold {
                 metrics.body_bold_font()
