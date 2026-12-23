@@ -28,6 +28,14 @@ use crate::modal::{self, Dismiss};
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
+/// 当前会话是否处在锁定/锁定过渡中（纯内存判断，不做 Vault::probe 磁盘读取）。
+/// 注意 GongwenApp::vault_locked 表示「应用锁已启用」，已解锁的加密工作区也是 true，
+/// 绝不能当作锁屏判断（回归教训：曾因此拦截所有已解锁加密工作区的导出）。
+fn workspace_blocked_for_scope(scope: &WorkspaceScope) -> bool {
+    crate::storage::writes_blocked()
+        || (scope.unlock.is_some() && crate::vault::key_handle().is_none())
+}
+
 pub(crate) type ProgressCallback<'a> = dyn FnMut(&str) + 'a;
 
 pub(crate) struct ProduceInput {
@@ -351,7 +359,7 @@ impl GongwenApp {
             return false;
         }
         let scope = WorkspaceScope::capture();
-        if scope.verify().is_err() || self.vault_locked {
+        if scope.verify().is_err() {
             self.status = "当前工作区未解锁或正在锁定，已取消导出。".into();
             return false;
         }
@@ -363,7 +371,7 @@ impl GongwenApp {
             request.sensitivity,
             self.config.export_policy,
             scope.unlock.is_some(),
-            self.vault_locked,
+            workspace_blocked_for_scope(&scope),
         );
         if !policy.workspace_writable() {
             self.status = "当前工作区未解锁，已取消导出。".into();
@@ -634,7 +642,7 @@ impl GongwenApp {
             session.request.sensitivity,
             self.config.export_policy,
             session.scope.unlock.is_some(),
-            self.vault_locked,
+            workspace_blocked_for_scope(&session.scope),
         );
         normalize_choices(&mut session, &policy);
         let default_dir = session.request.default_dir.clone();
@@ -736,7 +744,7 @@ impl GongwenApp {
             session.request.sensitivity,
             self.config.export_policy,
             session.scope.unlock.is_some(),
-            self.vault_locked,
+            workspace_blocked_for_scope(&session.scope),
         );
         let risks =
             policy.plaintext_risks(session.target_medium, session.request.external_open_after);
@@ -774,7 +782,7 @@ impl GongwenApp {
             session.request.sensitivity,
             self.config.export_policy,
             session.scope.unlock.is_some(),
-            self.vault_locked,
+            workspace_blocked_for_scope(&session.scope),
         );
         if session.target_medium {
             if session.mode == SealMode::Plaintext && !policy.allow_plaintext(true) {
@@ -884,7 +892,7 @@ impl GongwenApp {
                 session.request.sensitivity,
                 self.config.export_policy,
                 session.scope.unlock.is_some(),
-                self.vault_locked,
+                workspace_blocked_for_scope(&session.scope),
             );
             if !policy.allow_plaintext(session.target_medium) {
                 session.mode = SealMode::NativeFile;
@@ -1714,6 +1722,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(map.get("机密说明.txt").unwrap(), "敏感正文".as_bytes());
+    }
+
+    #[test]
+    fn unlocked_workspace_with_enabled_app_lock_opens_and_lock_cancels() {
+        let (_dir, _reset) = plain_workspace();
+        // 模拟「应用锁已启用」但当前处于解锁状态：key_handle 在内存里，UI 的 vault_locked 标志为 true。
+        crate::vault::set_key_handle([91; 32], true);
+        let mut app = crate::app::management_samples::fixture();
+        app.vault_locked = true;
+
+        let req = ExportRequest::new(
+            "测试导出",
+            "导出测试文本",
+            Sensitivity::Unclassified { internal: true },
+            "note",
+        )
+        .with_memory_job(|_, _| Ok(vec![("note.txt".into(), b"ok".to_vec())]));
+        let opened = app.open_export_session(&egui::Context::default(), req);
+        assert!(
+            opened && app.export_session.is_some(),
+            "已启用应用锁但已解锁的工作区必须能打开导出，status={}",
+            app.status
+        );
+        app.export_session.as_mut().unwrap().scan_rx = None;
+
+        // 会话打开后真正锁屏（密钥消失），渲染一帧应自动取消会话。
+        crate::vault::clear_key_handle();
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_session_window(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(2);
+        }
+        assert!(
+            app.export_session.is_none(),
+            "密钥消失（真实锁屏）时必须取消进行中的导出会话"
+        );
+        crate::vault::clear_key_handle();
     }
 
     #[test]

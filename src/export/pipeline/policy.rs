@@ -161,26 +161,28 @@ pub(crate) struct PolicyEngine {
     pub sensitivity: Sensitivity,
     pub settings: ExportPolicySettings,
     pub has_unlock_key: bool,
-    pub vault_locked: bool,
+    pub workspace_blocked: bool,
 }
 
 impl PolicyEngine {
+    /// `workspace_blocked` 表示「当前正在锁定/锁屏」（纯内存状态），不是「应用锁已启用」。
+    /// `has_unlock_key` 表示当前持有解锁密钥。
     pub(crate) fn new(
         sensitivity: Sensitivity,
         settings: ExportPolicySettings,
         has_unlock_key: bool,
-        vault_locked: bool,
+        workspace_blocked: bool,
     ) -> Self {
         Self {
             sensitivity,
             settings,
             has_unlock_key,
-            vault_locked,
+            workspace_blocked,
         }
     }
 
     pub(crate) fn workspace_writable(&self) -> bool {
-        !(self.vault_locked && !self.has_unlock_key)
+        !self.workspace_blocked
     }
 
     /// 明文是否被策略允许（hard rule > 本机设置）。
