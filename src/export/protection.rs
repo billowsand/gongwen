@@ -3,7 +3,7 @@
 pub(crate) mod office;
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -242,7 +242,7 @@ impl Protection {
             total <= crate::file_limits::MAX_PACKAGE_BYTES,
             "压缩包超过大小上限"
         );
-        let bytes = encrypt_archive(entries, &self.password)?;
+        let bytes = super::pipeline::archive7z::encode_archive_memory(entries, &self.password)?;
         self.check_slot()?;
         let path = path.with_extension("7z");
         crate::storage::atomic_write(&path, |file| {
@@ -254,71 +254,7 @@ impl Protection {
 
     pub(crate) fn encode(&self, path: &Path, bytes: &[u8]) -> Result<(PathBuf, Vec<u8>)> {
         self.check_slot()?;
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        match ext.as_str() {
-            "pdf" => Ok((path.into(), encrypt_pdf(bytes, &self.password)?)),
-            // .wps 的内容与 .docx 完全相同（OOXML），按 Office 加密；
-            // OFD 见下，走独立密码 7z。
-            "docx" | "xlsx" | "wps" => Ok((path.into(), encrypt_office(bytes, &self.password)?)),
-            // OFD 原生加密（GM/T 0099 口令方案）用现成的 ofdbox-crypto 就能做，
-            // 但 WPS / 数科 / 福昕 能不能打开这种包还没有真机验证；交付物打不开
-            // 的代价太大，按源码包同样处理：OFD 放进独立密码 7z，解压后再用
-            // 阅读器打开（2026-12-02 用户确认暂不改，见 docs/encrypted-export-design.md
-            // 「OFD 原生加密的现状」）。
-            "ofd" => {
-                let name = path
-                    .file_name()
-                    .context("缺少输出文件名")?
-                    .to_string_lossy()
-                    .into_owned();
-                Ok((
-                    path.with_extension("ofd.7z"),
-                    encrypt_archive(vec![(name, bytes.to_vec())], &self.password)?,
-                ))
-            }
-            "zip" => {
-                // 输入是程序刚生成的 ZIP；逐项转入 7z，不先解压到磁盘。
-                let mut zip = zip::ZipArchive::new(Cursor::new(bytes))?;
-                let mut entries = Vec::new();
-                let mut total = 0u64;
-                for i in 0..zip.len() {
-                    let mut entry = zip.by_index(i)?;
-                    ensure!(entry.enclosed_name().is_some(), "源码包路径不合法");
-                    if entry.is_dir() {
-                        continue;
-                    }
-                    total = total.checked_add(entry.size()).context("源码包大小溢出")?;
-                    ensure!(
-                        total <= crate::file_limits::MAX_PACKAGE_BYTES,
-                        "源码包超过大小上限"
-                    );
-                    let mut body = Vec::new();
-                    entry.read_to_end(&mut body)?;
-                    entries.push((entry.name()?.into_owned(), body));
-                }
-                Ok((
-                    path.with_extension("7z"),
-                    encrypt_archive(entries, &self.password)?,
-                ))
-            }
-            // 份号清单、单独的写作成果等以独立 7z 交付。
-            "txt" | "md" => {
-                let name = path
-                    .file_name()
-                    .context("缺少输出文件名")?
-                    .to_string_lossy()
-                    .into_owned();
-                Ok((
-                    path.with_extension("7z"),
-                    encrypt_archive(vec![(name, bytes.to_vec())], &self.password)?,
-                ))
-            }
-            _ => anyhow::bail!("该文件格式尚不支持加密导出，已取消本次导出"),
-        }
+        super::pipeline::seal::encode_entry(path, bytes, &self.password)
     }
 }
 
@@ -521,7 +457,7 @@ impl DocumentGuard {
     }
 }
 
-fn encrypt_office(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
+pub(in crate::export) fn encrypt_office(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
     ensure!(bytes.starts_with(b"PK"), "Office 产物不是有效的 OOXML 包");
     let mut writer = ms_offcrypto_writer::Ecma376AgileWriter::create(
         &mut rand09::rng(),
@@ -533,7 +469,7 @@ fn encrypt_office(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
     Ok(writer.into_inner().context("Office 加密失败")?.into_inner())
 }
 
-fn encrypt_pdf(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
+pub(in crate::export) fn encrypt_pdf(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
     let mut doc = Document::load_mem(bytes).context("无法读取待加密 PDF")?;
     ensure!(!doc.is_encrypted(), "PDF 已加密，无法重复加密");
     let key = Zeroizing::new(rand::random::<[u8; 32]>());
@@ -553,28 +489,6 @@ fn encrypt_pdf(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     doc.save_to(&mut output)?;
     Ok(output)
-}
-
-fn encrypt_archive(entries: Vec<(String, Vec<u8>)>, password: &str) -> Result<Vec<u8>> {
-    use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
-    use sevenz_rust2::{ArchiveEntry, ArchiveWriter, Password};
-    // 每个条目单独生成 salt 与 IV：7z 的 AES 参数是按「当前内容方法」用的，
-    // 整包共用一套参数会让同 key+IV 的 CBC 流泄露条目之间相同前缀的信息。
-    // 头部加密也复用同一套方法，所以最后还要换一套新参数再 finish。
-    fn methods(password: &str) -> Vec<sevenz_rust2::EncoderConfiguration> {
-        let mut aes = AesEncoderOptions::new(Password::from(password));
-        aes.num_cycles_power = 19;
-        vec![aes.into(), Lzma2Options::from_level(1).into()]
-    }
-    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new()))?;
-    writer.set_encrypt_header(true);
-    writer.set_content_methods(methods(password));
-    for (name, bytes) in entries {
-        writer.set_content_methods(methods(password));
-        writer.push_archive_entry(ArchiveEntry::new_file(&name), Some(bytes.as_slice()))?;
-    }
-    writer.set_content_methods(methods(password));
-    Ok(writer.finish()?.into_inner())
 }
 
 /// 本程序打开加密成果时只在内存中解密，供预览与打印复用。
@@ -730,6 +644,29 @@ fn pronounceable_password(rng: &mut impl RngExt) -> String {
 mod tests {
     use super::*;
     const PASSWORD: &str = "Jade!River7Cloud";
+
+    #[test]
+    fn protection_seal_delegates_to_pipeline_and_rechecks_slot() {
+        let workspace = Workspace::new();
+        workspace.configure();
+        let protection = match Protection::saved_state() {
+            SavedExportPassword::Ready(protection) => protection,
+            _ => panic!("应读取到已保存导出密码"),
+        };
+        let (target, sealed) = protection
+            .encode(Path::new("通知.txt"), "测试正文".as_bytes())
+            .unwrap();
+        assert_eq!(target, Path::new("通知.7z"));
+        assert!(sealed.starts_with(b"7z\xbc\xaf\x27\x1c"));
+        // 切换解锁句柄后，旧 Protection 的编码必须在写盘前被槽位校验拦住。
+        crate::vault::set_key_handle([99; 32], true);
+        assert!(
+            protection
+                .encode(Path::new("通知.txt"), "测试正文".as_bytes())
+                .is_err()
+        );
+        crate::vault::set_key_handle([37; 32], true);
+    }
 
     struct Workspace(tempfile::TempDir);
     impl Workspace {

@@ -6,20 +6,12 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+use crate::export::pipeline::archive7z;
 use anyhow::{Context, Result, bail, ensure};
-use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
-use sevenz_rust2::{Archive, ArchiveEntry, ArchiveWriter, BlockDecoder, EncoderMethod, Password};
+use sevenz_rust2::{Archive, ArchiveWriter, BlockDecoder, Password};
 
-const SEVEN_Z_SIGNATURE: &[u8; 6] = b"7z\xbc\xaf\x27\x1c";
 const MEMORY_LIMIT_KB: usize = 64 * 1024;
 const MAX_ENTRIES: usize = 100_000;
-
-// 7-Zip 常用的 2^19 轮 SHA-256 派生；库默认只有 2^8，必须显式提高。
-fn aes_options(password: &Password) -> AesEncoderOptions {
-    let mut options = AesEncoderOptions::new(password.clone());
-    options.num_cycles_power = 19;
-    options
-}
 
 pub(super) struct PackageWriter {
     writer: ArchiveWriter<File>,
@@ -30,33 +22,19 @@ impl PackageWriter {
     pub(super) fn new(file: File, password: &str) -> Result<Self> {
         ensure!(!password.is_empty(), "请输入稿件包密码");
         let password = Password::from(password);
+        // 即使没有成功写入 PDF，也不能在 finish 时生成未加密的头部（init_writer 已设纯 AES）。
         let mut writer = ArchiveWriter::new(file)?;
-        writer.set_encrypt_header(true);
-        // 即使没有成功写入 PDF，也不能在 finish 时生成未加密的头部。
-        writer.set_content_methods(vec![aes_options(&password).into()]);
+        archive7z::init_writer(&mut writer, &password)?;
         Ok(Self { writer, password })
     }
 
     pub(super) fn write(&mut self, name: &str, bytes: &[u8], compress: bool) -> Result<()> {
         // 每个条目独立成块、重新生成 salt / IV；按需读取附件时无需解压整包。
-        let mut methods = vec![aes_options(&self.password).into()];
-        methods.push(if compress {
-            Lzma2Options::from_level(1).into()
-        } else {
-            EncoderMethod::COPY.into()
-        });
-        self.writer.set_content_methods(methods);
-        self.writer
-            .push_archive_entry(ArchiveEntry::new_file(name), Some(bytes))?;
-        Ok(())
+        archive7z::push_entry(&mut self.writer, &self.password, name, bytes, compress)
     }
 
-    pub(super) fn finish(mut self) -> Result<File> {
-        // 头部加密复用当前内容方法的 AES 参数；换一套新 salt/IV 再 finish，
-        // 避免头部与最后一个条目共用同一组 CBC IV。
-        self.writer
-            .set_content_methods(vec![aes_options(&self.password).into()]);
-        Ok(self.writer.finish()?)
+    pub(super) fn finish(self) -> Result<File> {
+        archive7z::finish_writer(self.writer, &self.password)
     }
 }
 
@@ -108,7 +86,7 @@ impl PackageReader {
         file.read_exact(&mut magic)
             .context("文件不是有效的稿件包")?;
         file.seek(SeekFrom::Start(0))?;
-        if &magic == SEVEN_Z_SIGNATURE {
+        if &magic == archive7z::SEVEN_Z_MAGIC {
             let password = Password::from(password);
             let archive = Archive::read_with_memory_limit(&mut file, &password, MEMORY_LIMIT_KB)
                 .context("密码错误或 7z 稿件包损坏，无法读取文件目录")?;
@@ -227,6 +205,54 @@ mod tests {
     const NAME: &str = "pdf/关于人事安排的通知.pdf";
     const CONTENT: &[u8] = b"confidential document body for archive tests";
 
+    #[test]
+    fn shared_archive_codecs_are_mutually_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        // 1) 统一内存编码器产物（带嵌套目录）交给稿件包按块解码器读取。
+        let shared_bytes = archive7z::encode_archive_memory(
+            vec![
+                (NAME.to_owned(), CONTENT.to_vec()),
+                (
+                    "正文/说明.txt".to_owned(),
+                    "说明内容".repeat(500).into_bytes(),
+                ),
+            ],
+            PASSWORD,
+        )
+        .unwrap();
+        let path = dir.path().join("from_pipeline.gwx");
+        std::fs::write(&path, &shared_bytes).unwrap();
+        let mut reader = PackageReader::open(&path, PASSWORD).unwrap();
+        assert_eq!(reader.file_names().len(), 2);
+        assert_eq!(reader.read(NAME, PASSWORD, 1024).unwrap(), CONTENT);
+        assert_eq!(
+            reader.read("正文/说明.txt", PASSWORD, 64 * 1024).unwrap(),
+            "说明内容".repeat(500).as_bytes()
+        );
+        assert!(PackageReader::open(&path, "wrong-password").is_err());
+
+        // 2) PackageWriter（含 compress=false 的 COPY 分支）产物交给高层独立读取器。
+        let second = dir.path().join("from_package_writer.gwx");
+        let mut writer = PackageWriter::new(File::create(&second).unwrap(), PASSWORD).unwrap();
+        writer.write(NAME, CONTENT, false).unwrap();
+        writer
+            .write("manifests.json", b"{\"schema\":3}", true)
+            .unwrap();
+        writer.finish().unwrap();
+        let file = File::open(&second).unwrap();
+        let mut high_level = sevenz_rust2::ArchiveReader::new_with_memory_limit(
+            file,
+            Password::from(PASSWORD),
+            64 * 1024,
+        )
+        .unwrap();
+        assert_eq!(high_level.read_file(NAME).unwrap(), CONTENT);
+        assert_eq!(
+            high_level.read_file("manifests.json").unwrap(),
+            b"{\"schema\":3}"
+        );
+    }
+
     /// 旧 ZIP 包的 EOCD 声明 ZIP64 条目数（0xFFFF）时必须先拒绝，
     /// 不能让 `ZipArchive::new` 先解析可能巨大的中央目录。
     #[test]
@@ -304,7 +330,11 @@ mod tests {
     fn truncated_and_unknown_packages_return_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.gwx");
-        for bytes in [b"".as_slice(), SEVEN_Z_SIGNATURE, b"not an archive"] {
+        for bytes in [
+            b"".as_slice(),
+            archive7z::SEVEN_Z_MAGIC.as_slice(),
+            b"not an archive",
+        ] {
             std::fs::write(&path, bytes).unwrap();
             assert!(PackageReader::open(&path, PASSWORD).is_err());
         }

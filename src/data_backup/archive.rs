@@ -1,7 +1,7 @@
 //! 独立密码保护内容和目录头；仅接受本程序新版 7z 备份。
 use super::*;
-use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
-use sevenz_rust2::{ArchiveEntry, ArchiveReader, ArchiveWriter, Password};
+use crate::export::pipeline::archive7z;
+use sevenz_rust2::{ArchiveReader, ArchiveWriter, Password};
 
 pub(super) type Reader = ArchiveReader<fs::File>;
 pub(super) const FORMAT_FILE: &str = "backup-format.json";
@@ -10,17 +10,15 @@ pub(super) const FORMAT: &[u8] =
 
 pub(super) fn writer(file: fs::File, password: &str) -> Result<ArchiveWriter<fs::File>> {
     crate::password_policy::validate_export(password)?;
+    let password = Password::from(password);
     let mut writer = ArchiveWriter::new(file)?;
-    writer.set_encrypt_header(true);
-    methods(&mut writer, password);
-    writer.push_archive_entry(ArchiveEntry::new_file(FORMAT_FILE), Some(FORMAT))?;
+    archive7z::init_writer(&mut writer, &password)?;
+    archive7z::push_entry(&mut writer, &password, FORMAT_FILE, FORMAT, true)?;
     Ok(writer)
 }
 
 pub(super) fn methods(writer: &mut ArchiveWriter<fs::File>, password: &str) {
-    let mut aes = AesEncoderOptions::new(Password::from(password));
-    aes.num_cycles_power = 19;
-    writer.set_content_methods(vec![aes.into(), Lzma2Options::from_level(1).into()]);
+    writer.set_content_methods(archive7z::entry_methods(&Password::from(password), true));
 }
 
 pub(super) fn open(path: &Path, password: &str) -> Result<Reader> {
