@@ -10,8 +10,6 @@ use crate::export::pipeline::seal::SealMode;
 use crate::lexicon::{self, TermState, export, scan};
 use crate::storage;
 use eframe::egui;
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -26,164 +24,11 @@ pub(crate) enum LexiconJob {
         current_title: String,
     },
     ScanFinished(Result<scan::ScanSummary, String>),
-    /// 后台解密/读取完成后回到主线程执行收尾或重新弹密码框（复用现有 Lexicon 消息通道）。
-    MainThread(Box<dyn FnOnce(&mut GongwenApp) + Send>),
-}
-
-pub(in crate::app) type InboundExtract<T> =
-    Arc<dyn Fn(&[u8], &str) -> anyhow::Result<T> + Send + Sync>;
-pub(in crate::app) type InboundDone<T> =
-    Arc<Mutex<Option<Box<dyn FnOnce(&mut GongwenApp, T) + Send>>>>;
-
-/// 把后台线程的结果投递到主线程事件循环。
-pub(in crate::app) fn deliver_main(
-    sender: &mpsc::Sender<WorkerResult>,
-    ctx: &egui::Context,
-    action: impl FnOnce(&mut GongwenApp) + Send + 'static,
-) {
-    let _ = sender.send(WorkerResult::Lexicon(LexiconJob::MainThread(Box::new(
-        action,
-    ))));
-    ctx.request_repaint();
-}
-
-fn run_inbound_done<T>(slot: &InboundDone<T>, app: &mut GongwenApp, value: T) {
-    if let Ok(mut guard) = slot.lock()
-        && let Some(done) = guard.take()
-    {
-        done(app, value);
-    }
-}
-
-/// 先试已保存导出密码在后台解开容器；密码类错误弹统一导入密码框供重试，
-/// 内容/条目不符（密码已正确解开）直接报错，不再反复索要密码。
-pub(in crate::app) fn start_inbound_decrypt<T: Send + 'static>(
-    sender: mpsc::Sender<WorkerResult>,
-    ctx: egui::Context,
-    bytes: Arc<[u8]>,
-    title: String,
-    subtitle: String,
-    extract: InboundExtract<T>,
-    on_done: InboundDone<T>,
-) {
-    use crate::export::pipeline::inbound::is_password_error;
-    let thread_extract = Arc::clone(&extract);
-    let thread_done = Arc::clone(&on_done);
-    std::thread::spawn(move || {
-        let saved = crate::export::protection::Protection::saved_password()
-            .ok()
-            .flatten()
-            .map(|p| p.password_text().to_owned());
-        let mut hint = None;
-        if let Some(password) = saved.as_deref() {
-            match thread_extract(&bytes, password) {
-                Ok(value) => {
-                    deliver_main(&sender, &ctx, move |app| {
-                        run_inbound_done(&thread_done, app, value);
-                    });
-                    return;
-                }
-                Err(error) if is_password_error(&error) => {
-                    hint = Some("已保存的导出密码无法打开该包，请手动输入密码。".to_owned());
-                }
-                Err(error) => {
-                    deliver_main(&sender, &ctx, move |app| {
-                        app.status = format!("导入失败：{error:#}");
-                    });
-                    return;
-                }
-            }
-        }
-        let sender_for_cb = sender.clone();
-        let ctx_for_cb = ctx.clone();
-        deliver_main(&sender, &ctx, move |app| {
-            prompt_inbound_retry(
-                app,
-                bytes,
-                title,
-                subtitle,
-                String::new(),
-                hint,
-                extract,
-                on_done,
-                sender_for_cb,
-                ctx_for_cb,
-            );
-        });
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn prompt_inbound_retry<T: Send + 'static>(
-    app: &mut GongwenApp,
-    bytes: Arc<[u8]>,
-    title: String,
-    subtitle: String,
-    initial_password: String,
-    hint: Option<String>,
-    extract: InboundExtract<T>,
-    on_done: InboundDone<T>,
-    sender: mpsc::Sender<WorkerResult>,
-    ctx: egui::Context,
-) {
-    let prompt_subtitle = match &hint {
-        Some(hint) => format!("{hint}{subtitle}"),
-        None => subtitle.clone(),
-    };
-    app.request_inbound_password(
-        title.clone(),
-        prompt_subtitle,
-        &initial_password,
-        move |_app, password| {
-            let bytes_for_prompt = Arc::clone(&bytes);
-            let bytes_for_worker = Arc::clone(&bytes);
-            let title_for_worker = title.clone();
-            let subtitle_for_worker = subtitle.clone();
-            let password_for_prompt = password.clone();
-            let extract_for_worker = Arc::clone(&extract);
-            let done_for_worker = Arc::clone(&on_done);
-            let sender_for_prompt = sender.clone();
-            let sender_for_worker = sender.clone();
-            let ctx_for_prompt = ctx.clone();
-            let ctx_for_worker = ctx.clone();
-            std::thread::spawn(move || {
-                use crate::export::pipeline::inbound::is_password_error;
-                match extract_for_worker(&bytes_for_worker, &password) {
-                    Ok(value) => {
-                        deliver_main(&sender_for_worker, &ctx_for_worker, move |app| {
-                            run_inbound_done(&done_for_worker, app, value);
-                        });
-                    }
-                    Err(error) if is_password_error(&error) => {
-                        deliver_main(&sender_for_worker, &ctx_for_worker, move |app| {
-                            prompt_inbound_retry(
-                                app,
-                                bytes_for_prompt,
-                                title_for_worker,
-                                subtitle_for_worker,
-                                password_for_prompt,
-                                Some("密码错误，请重试。".to_owned()),
-                                extract_for_worker,
-                                done_for_worker,
-                                sender_for_prompt,
-                                ctx_for_prompt,
-                            );
-                        });
-                    }
-                    Err(error) => {
-                        deliver_main(&sender_for_worker, &ctx_for_worker, move |app| {
-                            app.status = format!("导入失败：{error:#}");
-                        });
-                    }
-                }
-            });
-        },
-    );
 }
 
 /// 从词表 7z 条目里挑出主码表（跳过「重码」报告条目）。
 pub(in crate::app) fn pick_main_table_from_entries(
-    entries: BTreeMap<String, Vec<u8>>,
+    entries: Vec<crate::import::ImportEntry>,
 ) -> anyhow::Result<(String, Vec<u8>)> {
     let expected = export::suggested_file_name();
     let base_name = |name: &str| {
@@ -194,11 +39,12 @@ pub(in crate::app) fn pick_main_table_from_entries(
     };
     let mut candidates: Vec<(String, Vec<u8>)> = entries
         .into_iter()
-        .filter(|(name, _)| {
-            let base = base_name(name);
+        .filter(|entry| {
+            let base = base_name(&entry.name);
             let lower = base.to_ascii_lowercase();
             (lower.ends_with(".txt") || lower.ends_with(".tsv")) && !base.contains("重码")
         })
+        .map(|entry| (entry.name, entry.bytes))
         .collect();
     anyhow::ensure!(!candidates.is_empty(), "压缩包里找不到主码表 txt 条目");
     // 先按完整文件名（含当天日期）匹配；跨天导出的日期文件名退而按主码表前缀匹配。
@@ -495,7 +341,6 @@ impl GongwenApp {
                 // 扫描把标准词库的专名也并了进来，词典跟着换一次。
                 self.reload_lexicon_user_dict();
             }
-            LexiconJob::MainThread(action) => action(self),
         }
     }
 
@@ -622,7 +467,7 @@ mod tests {
 
     #[test]
     fn pick_main_table_ignores_conflict_report_in_password_7z() {
-        use crate::export::pipeline::inbound::{InboundLimits, read_7z_entries};
+        use crate::import::{InboundBudget, read_7z};
         let main_name = export::suggested_file_name();
         let report_name = export::suggested_conflict_file_name();
         let password = "Table!7zPassword";
@@ -635,11 +480,10 @@ mod tests {
         )
         .expect("生成测试 7z");
         assert!(
-            read_7z_entries(&archive, "wrong-password", &InboundLimits::default()).is_err(),
+            read_7z(&archive, "wrong-password", &InboundBudget::text_table()).is_err(),
             "错误密码不能解出主码表"
         );
-        let entries =
-            read_7z_entries(&archive, password, &InboundLimits::default()).expect("解密 7z");
+        let entries = read_7z(&archive, password, &InboundBudget::text_table()).expect("解密 7z");
         let (picked_name, picked_bytes) =
             pick_main_table_from_entries(entries).expect("挑出主码表");
         assert_eq!(picked_name, main_name);

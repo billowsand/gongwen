@@ -12,15 +12,15 @@
 //! 校对时才发现规则没生效。旁边的试验区是配套的：粘一段话进去立刻看命中在
 //! 哪儿，否则用户写完规则心里没底，就不会写第二条。
 
+use std::collections::BTreeMap;
+
 use super::file_dialog::FileDialogSpec;
-use super::lexicon_jobs::{deliver_main, start_inbound_decrypt};
 use crate::app::GongwenApp;
 use crate::app::export_flow::{DestinationOffer, ExportRequest, SealOffer};
-use crate::export::pipeline::inbound::{
-    InboundLimits, decrypt_office_bytes, is_7z, is_office_encrypted, read_7z_entries,
-};
+use crate::app::import_flow::{CredentialPolicy, ImportSession, ImportSource};
 use crate::export::pipeline::policy::Sensitivity;
 use crate::export::pipeline::seal::SealMode;
+use crate::import::{ImportFailure, InboundBudget};
 use crate::models::ProofreadRule;
 use crate::proofread::{self, Entry, Level};
 use crate::theme;
@@ -319,105 +319,68 @@ impl GongwenApp {
                 let Some(path) = path else {
                     return;
                 };
-                let sender = app.sender.clone();
-                let slot = crate::storage::current_slot();
-                let unlock = crate::vault::key_handle();
-                app.status = "正在读取校对词表…".into();
-                std::thread::spawn(move || {
-                    let bytes = match crate::file_limits::read_bytes(
-                        &path,
-                        crate::vocabulary_xlsx::MAX_WORKBOOK_BYTES,
-                        "校对词表",
-                    ) {
-                        Ok(bytes) => bytes,
-                        Err(error) => {
-                            deliver_main(&sender, &ctx, move |app| {
-                                app.status = format!("读取校对词表失败：{error}");
-                            });
-                            return;
-                        }
-                    };
-                    if is_7z(&bytes) || is_office_encrypted(&bytes) {
-                        let extract = std::sync::Arc::new(
-                            |bytes: &[u8], password: &str| -> anyhow::Result<Vec<u8>> {
-                                if is_7z(bytes) {
-                                    let entries = read_7z_entries(
-                                        bytes,
-                                        password,
-                                        &InboundLimits::default(),
-                                    )?;
-                                    crate::proofread_xlsx::pick_xlsx_from_entries(entries)
-                                } else {
-                                    Ok(decrypt_office_bytes(bytes, password)?.to_vec())
-                                }
-                            },
-                        );
-                        let on_done = std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(
-                            move |app: &mut GongwenApp, xlsx_bytes: Vec<u8>| {
-                                if !proofread_import_same_workspace(slot, &unlock) {
-                                    app.status = "工作区已变化，已取消校对词表导入。".into();
-                                    return;
-                                }
-                                let result = crate::proofread_xlsx::parse_bytes(&xlsx_bytes);
-                                app.apply_proofread_xlsx_result(result);
-                            },
-                        )
-                            as Box<dyn FnOnce(&mut GongwenApp, Vec<u8>) + Send>)));
-                        start_inbound_decrypt(
-                            sender,
-                            ctx,
-                            bytes.into(),
-                            "输入校对词表密码".into(),
-                            "支持导入本软件导出的密码 7z 或原生加密 Excel。".into(),
-                            extract,
-                            on_done,
-                        );
-                    } else {
-                        let result = crate::proofread_xlsx::parse_bytes(&bytes);
-                        deliver_main(&sender, &ctx, move |app| {
-                            if !proofread_import_same_workspace(slot, &unlock) {
-                                app.status = "工作区已变化，已取消校对词表导入。".into();
-                                return;
-                            }
-                            app.apply_proofread_xlsx_result(result);
-                        });
-                    }
-                });
+                app.start_proofread_xlsx_import(ctx, vec![ImportSource::from(path)]);
             },
         );
     }
 
+    /// 走统一导入会话：读文件、7z / Office Agile 解密与密码框重试、解析都在框架后台线程完成，
+    /// 主线程只在工作区守卫校验通过后原子合并落盘。
+    fn start_proofread_xlsx_import(&mut self, ctx: egui::Context, sources: Vec<ImportSource>) {
+        let session = ImportSession::new(
+            ctx,
+            "导入校对词表",
+            sources,
+            InboundBudget::workbook(),
+            CredentialPolicy {
+                label: "校对词表密码".into(),
+                ..Default::default()
+            },
+            |payload| {
+                let xlsx_bytes = match payload.body {
+                    crate::app::import_flow::DecodedBody::Archive(entries) => {
+                        let entries: BTreeMap<String, Vec<u8>> = entries
+                            .into_iter()
+                            .map(|entry| (entry.name, entry.bytes))
+                            .collect();
+                        crate::proofread_xlsx::pick_xlsx_from_entries(entries)
+                    }
+                    crate::app::import_flow::DecodedBody::Raw(bytes)
+                    | crate::app::import_flow::DecodedBody::Office(bytes) => Ok(bytes),
+                }
+                .map_err(|e| ImportFailure::Business(format!("导入校对词表失败：{e:#}")))?;
+                crate::proofread_xlsx::parse_bytes(&xlsx_bytes)
+                    .map_err(|e| ImportFailure::Business(format!("导入校对词表失败：{e:#}")))
+            },
+            |app, (rules, warnings), _guard| app.apply_proofread_xlsx_result(rules, warnings),
+        );
+        self.status = "正在读取校对词表…".into();
+        self.start_import_session(session);
+    }
+
     fn apply_proofread_xlsx_result(
         &mut self,
-        result: anyhow::Result<(Vec<ProofreadRule>, Vec<String>)>,
-    ) {
-        match result {
-            Ok((rules, warnings)) => {
-                // 先克隆配置在暂存副本上合并并落盘，写盘成功后再替换内存配置，
-                // 避免保存失败时内存词表已变、界面却报「已导入」。
-                let mut staged = self.config.clone();
+        rules: Vec<ProofreadRule>,
+        warnings: Vec<String>,
+    ) -> Result<String, String> {
+        // 先克隆配置在暂存副本上合并并落盘，写盘成功后再替换内存配置，
+        // 避免保存失败时内存词表已变、界面却报「已导入」。
+        let report =
+            super::import_flow::commit_staged_config(self, "导入校对词表", |staged| {
                 let report = crate::proofread_xlsx::merge(&mut staged.proofread, rules);
-                if let Err(error) = crate::storage::save(&staged) {
-                    self.status =
-                        format!("导入校对词表失败：配置保存未成功，词表保持原样（{error:#}）");
-                    return;
-                }
-                self.config = staged;
-                self.note_config_persisted();
-                // 坏行数量要说出来。只报"导入成功"，用户不会知道有几条被丢了。
-                self.status = if warnings.is_empty() {
-                    format!("校对词表已导入：{}。", report.summary())
-                } else {
-                    format!(
-                        "校对词表已导入：{}；{} 行有问题被跳过（{}）。",
-                        report.summary(),
-                        warnings.len(),
-                        warnings.join("；")
-                    )
-                };
-            }
-            Err(error) => self.status = format!("导入校对词表失败：{error:#}"),
-        }
+                Ok(report)
+            })?;
+        // 坏行数量要说出来。只报"导入成功"，用户不会知道有几条被丢了。
+        Ok(if warnings.is_empty() {
+            format!("校对词表已导入：{}。", report.summary())
+        } else {
+            format!(
+                "校对词表已导入：{}；{} 行有问题被跳过（{}）。",
+                report.summary(),
+                warnings.len(),
+                warnings.join("；")
+            )
+        })
     }
 
     /// 搜索 + 分组 + 级别三个筛选，外加整组启停。
@@ -1063,22 +1026,14 @@ fn level_color(level: Level) -> egui::Color32 {
     }
 }
 
-fn proofread_import_same_workspace(
-    slot: crate::storage::DataSlot,
-    unlock: &Option<crate::vault::KeyHandle>,
-) -> bool {
-    let same_unlock = match (unlock, crate::vault::key_handle()) {
-        (Some(expected), Some(current)) => expected.same_unlock(&current),
-        (None, None) => true,
-        _ => false,
-    };
-    same_unlock && slot == crate::storage::current_slot() && !crate::storage::writes_blocked()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::import_flow::{WorkspaceGuard, drive_import_test};
+    use crate::export::pipeline::archive7z::encode_archive_memory;
     use crate::models::ProofreadConfig;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[test]
     fn newest_custom_rule_is_first_in_management_list() {
@@ -1111,11 +1066,30 @@ mod tests {
             id: format!("USR-IMP-{wrong}"),
             wrong: wrong.into(),
             suggestion: "正确写法".into(),
-            level: "必须改".into(),
+            level: "必错".into(),
             condition: "总是".into(),
+            group: "自定义".into(),
             enabled: true,
             ..Default::default()
         }
+    }
+
+    fn sample_xlsx_bytes(wrong: &str) -> Vec<u8> {
+        let mut config = ProofreadConfig::default();
+        config.custom.push(rule_with_wrong(wrong));
+        crate::proofread_xlsx::to_xlsx_bytes(&config).expect("生成测试 xlsx")
+    }
+
+    fn bytes_source(label: &str, bytes: Vec<u8>) -> ImportSource {
+        ImportSource::Bytes {
+            label: label.into(),
+            bytes: Arc::from(bytes),
+        }
+    }
+
+    fn app_with_temp_config(dir: &tempfile::TempDir) -> GongwenApp {
+        crate::storage::set_test_config_dir(Some(dir.path().to_path_buf()));
+        crate::app::management_samples::fixture()
     }
 
     #[test]
@@ -1131,18 +1105,22 @@ mod tests {
         std::fs::write(&blocker, b"not a dir").unwrap();
         crate::storage::set_test_config_dir(Some(blocker));
 
-        app.apply_proofread_xlsx_result(Ok((vec![rule_with_wrong("导入甲")], Vec::new())));
+        let err = app
+            .apply_proofread_xlsx_result(vec![rule_with_wrong("导入甲")], Vec::new())
+            .expect_err("落盘失败应返回 Err");
         assert_eq!(
             serde_json::to_value(&app.config.proofread).unwrap(),
             serde_json::to_value(&before).unwrap(),
             "落盘失败时内存词表不得改变"
         );
-        assert!(app.status.contains("保存未成功"), "{}", app.status);
-        assert!(!app.status.contains("校对词表已导入"), "{}", app.status);
+        assert!(err.contains("保存未成功"), "{err}");
+        assert!(!err.contains("校对词表已导入"), "{err}");
 
         // 恢复正常目录后落盘成功，内存配置才更新并给出成功提示。
         crate::storage::set_test_config_dir(Some(dir.path().to_path_buf()));
-        app.apply_proofread_xlsx_result(Ok((vec![rule_with_wrong("导入甲")], Vec::new())));
+        let ok = app
+            .apply_proofread_xlsx_result(vec![rule_with_wrong("导入甲")], Vec::new())
+            .expect("落盘成功应返回 Ok");
         assert!(
             app.config
                 .proofread
@@ -1151,6 +1129,239 @@ mod tests {
                 .any(|r| r.wrong == "导入甲"),
             "落盘成功后内存词表应包含新规则"
         );
+        assert!(ok.contains("校对词表已导入"), "{ok}");
+    }
+
+    #[test]
+    fn proofread_session_imports_plain_xlsx_without_password_prompt() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut app = app_with_temp_config(&dir);
+        let _guard = TestDirGuard;
+
+        app.start_proofread_xlsx_import(
+            egui::Context::default(),
+            vec![bytes_source(
+                "明文词表.xlsx",
+                sample_xlsx_bytes("明文导入词"),
+            )],
+        );
+        let prompted = AtomicBool::new(false);
+        drive_import_test(&mut app, 15000, |_| {
+            prompted.store(true, Ordering::SeqCst);
+            None
+        });
+
+        assert!(!prompted.load(Ordering::SeqCst), "明文 xlsx 不应弹密码框");
+        assert!(app.inbound_password.is_none());
+        assert!(
+            app.config
+                .proofread
+                .custom
+                .iter()
+                .any(|r| r.wrong == "明文导入词"),
+            "明文 xlsx 应合并进词表，status={}",
+            app.status
+        );
         assert!(app.status.contains("校对词表已导入"), "{}", app.status);
+    }
+
+    #[test]
+    fn proofread_session_imports_encrypted_7z_and_native_office_xlsx() {
+        const PW: &str = "Proofread!2026";
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut app = app_with_temp_config(&dir);
+        let _guard = TestDirGuard;
+        let xlsx = sample_xlsx_bytes("加密导入词");
+
+        // 1) 密码 7z 包：先试候选密码，再弹一次密码框输入正确密码。
+        let archive_7z =
+            encode_archive_memory(vec![("公文助手校对词表.xlsx".to_owned(), xlsx.clone())], PW)
+                .expect("生成密码 7z");
+        app.start_proofread_xlsx_import(
+            egui::Context::default(),
+            vec![bytes_source("加密词表.7z", archive_7z)],
+        );
+        drive_import_test(&mut app, 15000, |_| Some(PW.to_owned()));
+        assert!(app.inbound_password.is_none());
+        assert!(
+            app.config
+                .proofread
+                .custom
+                .iter()
+                .any(|r| r.wrong == "加密导入词"),
+            "密码 7z 应回导成功，status={}",
+            app.status
+        );
+        assert!(app.status.contains("校对词表已导入"), "{}", app.status);
+
+        // 2) 本软件原生加密导出（encode_entry 对 .xlsx 走 Office Agile）：候选/弹框密码正确即可解。
+        let (_, office_enc) = crate::export::pipeline::seal::encode_entry(
+            std::path::Path::new("公文助手校对词表.xlsx"),
+            &xlsx,
+            PW,
+        )
+        .expect("生成原生加密 xlsx");
+        app.start_proofread_xlsx_import(
+            egui::Context::default(),
+            vec![bytes_source("公文助手校对词表.xlsx", office_enc)],
+        );
+        drive_import_test(&mut app, 15000, |_| Some(PW.to_owned()));
+        assert!(app.inbound_password.is_none());
+        assert!(app.status.contains("校对词表已导入"), "{}", app.status);
+    }
+
+    #[test]
+    fn proofread_session_wrong_password_retries_with_notice_then_succeeds() {
+        const PW: &str = "RightPw!789";
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut app = app_with_temp_config(&dir);
+        let _guard = TestDirGuard;
+
+        let archive_7z = encode_archive_memory(
+            vec![("词表.xlsx".to_owned(), sample_xlsx_bytes("重试导入词"))],
+            PW,
+        )
+        .unwrap();
+        app.start_proofread_xlsx_import(
+            egui::Context::default(),
+            vec![bytes_source("加密词表.7z", archive_7z)],
+        );
+
+        let ctx = egui::Context::default();
+        let wait_prompt = |app: &mut GongwenApp| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while app.inbound_password.is_none() && std::time::Instant::now() < deadline {
+                app.poll_import_sessions(&ctx);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(app.inbound_password.is_some(), "应弹出密码框");
+        };
+
+        wait_prompt(&mut app);
+        {
+            let prompt = app.inbound_password.as_ref().unwrap();
+            assert!(prompt.password.is_empty(), "首次密码框不应预填");
+            assert!(prompt.notice.is_none(), "首次弹框无错误提示");
+        }
+        let prompt = app.inbound_password.take().unwrap();
+        (prompt.on_submit)(&mut app, "wrong-password".to_owned());
+
+        wait_prompt(&mut app);
+        {
+            let prompt = app.inbound_password.as_ref().unwrap();
+            assert_eq!(prompt.notice.as_deref(), Some("密码不正确，请重试。"));
+            assert!(prompt.password.is_empty(), "重试框不得预填错误密码");
+        }
+        let prompt = app.inbound_password.take().unwrap();
+        (prompt.on_submit)(&mut app, PW.to_owned());
+
+        drive_import_test(&mut app, 15000, |_| None);
+        assert!(app.inbound_password.is_none(), "成功后不应残留密码框");
+        assert!(
+            app.config
+                .proofread
+                .custom
+                .iter()
+                .any(|r| r.wrong == "重试导入词")
+        );
+        assert!(app.status.contains("校对词表已导入"), "{}", app.status);
+    }
+
+    /// 打一份未加密 7z：容器本身无需密码，可单独验证「内容不符绝不弹密码框」。
+    fn encode_plain_7z(entries: Vec<(String, Vec<u8>)>) -> Vec<u8> {
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+        let mut writer = ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+        writer.set_encrypt_header(false);
+        for (name, bytes) in entries {
+            writer
+                .push_archive_entry::<&[u8]>(ArchiveEntry::new_file(&name), Some(bytes.as_slice()))
+                .unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn proofread_session_bad_archive_xlsx_count_is_business_error_without_prompt() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut app = app_with_temp_config(&dir);
+        let _guard = TestDirGuard;
+
+        let no_xlsx = encode_plain_7z(vec![("说明.txt".to_owned(), b"no workbook".to_vec())]);
+        let two_xlsx = encode_plain_7z(vec![
+            ("a.xlsx".to_owned(), sample_xlsx_bytes("甲")),
+            ("b.xlsx".to_owned(), sample_xlsx_bytes("乙")),
+        ]);
+
+        for (label, bytes) in [("无词表.7z", no_xlsx), ("双词表.7z", two_xlsx)] {
+            app.start_proofread_xlsx_import(
+                egui::Context::default(),
+                vec![bytes_source(label, bytes)],
+            );
+            let prompt_calls = Arc::new(AtomicUsize::new(0));
+            let calls_clone = Arc::clone(&prompt_calls);
+            drive_import_test(&mut app, 15000, move |_| {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                None
+            });
+            assert_eq!(
+                prompt_calls.load(Ordering::SeqCst),
+                0,
+                "包内 xlsx 数量不符属于内容错，不应弹密码框"
+            );
+            assert!(app.inbound_password.is_none());
+            assert!(app.status.contains("失败 1 项"), "{}", app.status);
+            assert!(
+                app.status.contains("应恰好有一份 .xlsx"),
+                "status 应含失败原因：{}",
+                app.status
+            );
+        }
+        assert!(!app.config.proofread.custom.iter().any(|r| r.wrong == "甲"));
+    }
+
+    #[test]
+    fn proofread_session_workspace_slot_mismatch_drops_late_result() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut app = app_with_temp_config(&dir);
+        let _guard = TestDirGuard;
+        let before = serde_json::to_value(&app.config.proofread).unwrap();
+
+        let mut wrong_guard = WorkspaceGuard::capture();
+        wrong_guard.slot = match wrong_guard.slot {
+            crate::storage::DataSlot::Real => crate::storage::DataSlot::Decoy,
+            crate::storage::DataSlot::Decoy => crate::storage::DataSlot::Real,
+        };
+        let called = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&called);
+        let session = ImportSession::with_guard(
+            wrong_guard,
+            egui::Context::default(),
+            "导入校对词表",
+            vec![bytes_source("明文词表.xlsx", sample_xlsx_bytes("迟到词"))],
+            InboundBudget::workbook(),
+            CredentialPolicy::default(),
+            |payload| {
+                let bytes = payload
+                    .body
+                    .into_raw()
+                    .ok_or_else(|| ImportFailure::Business("预期原始 xlsx".into()))?;
+                crate::proofread_xlsx::parse_bytes(&bytes)
+                    .map_err(|e| ImportFailure::Business(format!("{e:#}")))
+            },
+            move |app, (rules, warnings), _| {
+                flag.store(true, Ordering::SeqCst);
+                app.apply_proofread_xlsx_result(rules, warnings)
+            },
+        );
+        app.start_import_session(session);
+        drive_import_test(&mut app, 15000, |_| None);
+
+        assert!(!called.load(Ordering::SeqCst), "切槽后不得执行写入回调");
+        assert_eq!(
+            serde_json::to_value(&app.config.proofread).unwrap(),
+            before,
+            "切槽后迟到结果不得写入配置"
+        );
+        assert!(app.status.contains("工作区已切换或锁定"), "{}", app.status);
     }
 }

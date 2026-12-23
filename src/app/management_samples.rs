@@ -47,6 +47,8 @@ pub(crate) fn fixture() -> GongwenApp {
         export_session: None,
         export_quick_risk: None,
         inbound_password: None,
+        import_sessions: Vec::new(),
+        background_tasks: Vec::new(),
         inbound_password_queue: std::collections::VecDeque::new(),
         clipboard: super::clipboard::Clipboard::default(),
         send_package: None,
@@ -71,7 +73,6 @@ pub(crate) fn fixture() -> GongwenApp {
         #[cfg(feature = "ai-workbench")]
         model_picker_show_all: std::collections::HashSet::new(),
         vocabulary_import_conflicts: None,
-        vocabulary_import: None,
         vocabulary_export_busy: false,
         vocabulary_dirty: false,
         vocabulary_setup_name: String::new(),

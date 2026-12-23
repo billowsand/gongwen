@@ -22,7 +22,6 @@ use std::collections::BTreeMap;
 mod drag;
 pub(super) use drag::SortUndo;
 mod exchange;
-pub(super) use exchange::VocabularyImport;
 
 /// 同理，词库树上的增删和排序也要等本帧渲染完再改动 `Vec`。
 pub(crate) enum VocabAction {

@@ -741,7 +741,7 @@ pub(super) fn run(app: &mut GongwenApp, id: CommandId, ctx: &egui::Context) {
             app.draft_actions.push(DraftAction::OpenIssueLedger);
         }
         CommandId::ImportPackageGwx => app.start_import_manuscript(),
-        CommandId::NewFromFile => app.new_manuscript_from_document(),
+        CommandId::NewFromFile => app.new_manuscript_from_document(ctx),
     }
 }
 

@@ -959,7 +959,7 @@ impl GongwenApp {
             ))
             .clicked()
         {
-            self.new_manuscript_from_document();
+            self.new_manuscript_from_document(ui.ctx());
             ui.close();
         }
         if ui
@@ -970,7 +970,7 @@ impl GongwenApp {
             .on_hover_text("按文件名升序合并文件夹第一层的 .md 文件，并导入本地图片与 BibTeX")
             .clicked()
         {
-            self.new_research_manuscript_from_folder();
+            self.new_research_manuscript_from_folder(ui.ctx());
             ui.close();
         }
     }

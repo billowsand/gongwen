@@ -527,13 +527,10 @@ impl GongwenApp {
         #[cfg(not(feature = "ai-workbench"))]
         let ai_busy = false;
         ai_busy
+            || !self.import_sessions.is_empty()
             || self.print_jobs_in_flight > 0
             || self.lexicon_busy
             || self.vocabulary_export_busy
-            || self
-                .vocabulary_import
-                .as_ref()
-                .is_some_and(super::vocabulary::VocabularyImport::busy)
             || self.backup_busy
             || self.backup_restore_running
             || self.docs.iter().any(|doc| doc.busy || doc.in_flight > 0)
@@ -1332,33 +1329,48 @@ impl GongwenApp {
         let wake = ctx.clone();
         #[cfg(test)]
         let worker_config_dir = crate::storage::config_dir().ok();
-        std::thread::spawn(move || {
-            #[cfg(test)]
-            if let Some(dir) = worker_config_dir {
-                crate::storage::set_test_config_dir_in_current_thread(dir);
-            }
-            if let Some(handle) = workspace_unlock.as_ref() {
-                crate::vault::set_key_handle_for_slot(
-                    *handle.dek(),
-                    handle.db_active(),
-                    handle.slot(),
-                );
-            }
-            let result =
-                if crate::vault::workspace_matches(workspace_unlock.as_ref(), workspace_slot) {
-                    crate::doc_import::to_draft_markdown(&path, detect_title)
-                        .map_err(|error| format!("{error:#}"))
-                } else {
-                    Err("工作区已锁定或切换，已取消导入".into())
+        crate::app::import_flow::collect_document_bytes_batch(
+            self,
+            ctx.clone(),
+            format!("导入文档：{}", crate::doc_import::file_label(&path)),
+            vec![path],
+            move |_app, items| {
+                let Some((path, bytes)) = items.into_iter().next() else {
+                    return; // 取消或失败提示已由导入会话写入状态栏。
                 };
-            let _ = tx.send(crate::app::WorkerResult::DraftDocumentInsertFinished {
-                key,
-                path,
-                anchor,
-                result,
-            });
-            wake.request_repaint();
-        });
+                let tx = tx.clone();
+                let wake = wake.clone();
+                std::thread::spawn(move || {
+                    #[cfg(test)]
+                    if let Some(dir) = worker_config_dir {
+                        crate::storage::set_test_config_dir_in_current_thread(dir);
+                    }
+                    if let Some(handle) = workspace_unlock.as_ref() {
+                        crate::vault::set_key_handle_for_slot(
+                            *handle.dek(),
+                            handle.db_active(),
+                            handle.slot(),
+                        );
+                    }
+                    let result = if crate::vault::workspace_matches(
+                        workspace_unlock.as_ref(),
+                        workspace_slot,
+                    ) {
+                        crate::doc_import::to_draft_markdown_with_bytes(&path, &bytes, detect_title)
+                            .map_err(|error| format!("{error:#}"))
+                    } else {
+                        Err("工作区已锁定或切换，已取消导入".into())
+                    };
+                    let _ = tx.send(crate::app::WorkerResult::DraftDocumentInsertFinished {
+                        key,
+                        path,
+                        anchor,
+                        result,
+                    });
+                    wake.request_repaint();
+                });
+            },
+        );
     }
 
     /// 起草页「插入图片」确认后：后台线程读图并写入 SQLCipher 资源库，回主线程写 Markdown。

@@ -51,6 +51,7 @@ mod export_password;
 pub(crate) mod file_dialog;
 pub(crate) mod gate;
 mod ime_page;
+pub(crate) mod import_flow;
 mod issue_ledger;
 mod jobs;
 #[cfg(feature = "ai-workbench")]
@@ -242,6 +243,8 @@ pub struct GongwenApp {
     pub(crate) export_session: Option<export_flow::ExportSession>,
     pub(crate) export_quick_risk: Option<export_flow::QuickRiskConfirm>,
     pub(crate) inbound_password: Option<export_flow::InboundPasswordPrompt>,
+    pub(crate) import_sessions: Vec<import_flow::ImportSession>,
+    pub(crate) background_tasks: Vec<std::sync::mpsc::Receiver<import_flow::BackgroundTaskMessage>>,
     /// 并发导入任务同时请求密码时的排队队列：避免后到的请求直接覆盖前一个回调。
     pub(crate) inbound_password_queue:
         std::collections::VecDeque<export_flow::InboundPasswordPrompt>,
@@ -251,7 +254,6 @@ pub struct GongwenApp {
     /// 正在后台进行的送批材料合并导出；同一时间只跑一个。
     send_package_export: Option<SendPackageExportJob>,
     vocabulary_import_conflicts: Option<Vec<vocabulary_xlsx::Conflict>>,
-    vocabulary_import: Option<vocabulary::VocabularyImport>,
     vocabulary_export_busy: bool,
     /// 词库有尚未写入本机配置的编辑。
     vocabulary_dirty: bool,
@@ -858,6 +860,8 @@ impl GongwenApp {
             export_session: None,
             export_quick_risk: None,
             inbound_password: None,
+            import_sessions: Vec::new(),
+            background_tasks: Vec::new(),
             inbound_password_queue: std::collections::VecDeque::new(),
             clipboard: clipboard::Clipboard::default(),
             send_package: None,
@@ -896,7 +900,6 @@ impl GongwenApp {
             #[cfg(feature = "ai-workbench")]
             model_picker_show_all: std::collections::HashSet::new(),
             vocabulary_import_conflicts: None,
-            vocabulary_import: None,
             vocabulary_export_busy: false,
             vocabulary_dirty: false,
             vocabulary_setup_name: String::new(),
@@ -1687,7 +1690,6 @@ impl GongwenApp {
         // 损坏配置、崩溃日志、备份恢复都是全局提示，不依附任何标签页。
         self.data_safety_windows(&ctx);
         self.export_windows_ui(&ctx);
-        self.vocabulary_import_window(&ctx);
         // 缩放边框放在最后：它要盖在所有浮窗之上，贴边那几像素归窗口缩放。
         self.window_resize_borders(&ctx);
         // 候选窗浮在所有面板之上；这时编辑框已经画完，光标矩形是本帧最终的那一个。
@@ -2414,5 +2416,4 @@ mod tests {
 #[cfg(test)]
 mod management_samples;
 #[cfg(test)]
-#[cfg(feature = "ai-workbench")]
 pub(crate) use management_samples::fixture as ui_fixture;

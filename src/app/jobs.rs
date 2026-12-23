@@ -48,14 +48,6 @@ pub(crate) enum WorkerResult {
     IssueLedgerSynced(Result<usize, String>),
     /// 文件汇编：编译合并后的内存 PDF。
     CompilationMerged(Result<(Vec<u8>, crate::export::pipeline::policy::Sensitivity), String>),
-    /// 风格档案密码 7z 后台解密与文本读取结果（Err 为字符串错误描述，password_retryable 表示可换密码重试）。
-    #[cfg(feature = "ai-workbench")]
-    StyleImportDecoded {
-        path: PathBuf,
-        password: Option<String>,
-        password_retryable: bool,
-        result: Result<String, String>,
-    },
     /// 外部程序把文件放进系统剪贴板的结果，后台线程执行。
     FileCopied {
         path: PathBuf,
@@ -651,20 +643,6 @@ impl GongwenApp {
                     }
                     ctx.request_repaint();
                 }
-                #[cfg(feature = "ai-workbench")]
-                WorkerResult::StyleImportDecoded {
-                    path,
-                    password,
-                    password_retryable,
-                    result,
-                } => {
-                    self.apply_style_import_decode(
-                        path,
-                        password,
-                        password_retryable,
-                        result.map_err(|e| anyhow::anyhow!(e)),
-                    );
-                }
                 WorkerResult::FileCopied { path, result } => {
                     let name = path
                         .file_name()
@@ -686,7 +664,7 @@ impl GongwenApp {
                 }
                 WorkerResult::DocumentImported { path, result } => {
                     ctx.request_repaint();
-                    self.finish_document_import(&path, result);
+                    self.finish_document_import(ctx, &path, result);
                 }
                 WorkerResult::DraftDocumentInsertFinished {
                     key,
@@ -1167,7 +1145,7 @@ impl GongwenApp {
     /// 但一次选几十个文件、或几百页的 PDF 就会卡住界面。失败（扫描版 PDF、加密、
     /// 格式坏了）逐个记下，汇总在结果摘要里，不让后一条把前一条覆盖掉。
     #[cfg(feature = "ai-workbench")]
-    pub(crate) fn knowledge_confirm_import(&mut self) {
+    pub(crate) fn knowledge_confirm_import(&mut self, ctx: &egui::Context) {
         let Some(draft) = self.knowledge_import.take() else {
             return;
         };
@@ -1201,100 +1179,119 @@ impl GongwenApp {
         let workspace_slot = storage::current_slot();
         let workspace_unlock = crate::vault::key_handle();
         let tx = self.sender.clone();
-        thread::spawn(move || {
-            // 测试构建的句柄是线程局部的：与稿件包导入一样，把父线程这份带进线程。
-            #[cfg(test)]
-            if let Some(handle) = workspace_unlock.as_ref() {
-                crate::vault::set_key_handle_for_slot(
-                    *handle.dek(),
-                    handle.db_active(),
-                    handle.slot(),
-                );
-            }
-            let mut ok = 0usize;
-            let mut failed: Vec<(String, String)> = Vec::new();
-            let mut auto_materials = Vec::new();
-            let mut store = match knowledge::KnowledgeStore::open(&db_path) {
-                Ok(store) => store,
-                Err(error) => {
-                    failed.push(("知识库".into(), format!("打开知识库失败：{error:#}")));
+        crate::app::import_flow::collect_document_bytes_batch(
+            self,
+            ctx.clone(),
+            "导入知识库文档",
+            paths,
+            move |app, decoded_files| {
+                if decoded_files.is_empty() {
+                    app.knowledge_busy = false;
+                    app.knowledge_index_progress = None;
+                    return;
+                }
+                let total = decoded_files.len();
+                app.knowledge_index_progress = Some((0, total, String::new()));
+                thread::spawn(move || {
+                    // 测试构建的句柄是线程局部的：与稿件包导入一样，把父线程这份带进线程。
+                    #[cfg(test)]
+                    if let Some(handle) = workspace_unlock.as_ref() {
+                        crate::vault::set_key_handle_for_slot(
+                            *handle.dek(),
+                            handle.db_active(),
+                            handle.slot(),
+                        );
+                    }
+                    let mut ok = 0usize;
+                    let mut failed: Vec<(String, String)> = Vec::new();
+                    let mut auto_materials = Vec::new();
+                    let mut store = match knowledge::KnowledgeStore::open(&db_path) {
+                        Ok(store) => store,
+                        Err(error) => {
+                            failed.push(("知识库".into(), format!("打开知识库失败：{error:#}")));
+                            let _ =
+                                tx.send(WorkerResult::Knowledge(KnowledgeJob::ImportFinished {
+                                    ok,
+                                    failed,
+                                    auto_enabled,
+                                    auto_materials,
+                                }));
+                            return;
+                        }
+                    };
+                    for (index, (path, bytes)) in decoded_files.iter().enumerate() {
+                        let name = doc_import::file_label(path);
+                        // 导入途中工作区被锁定/切换：别再往错误的库写。
+                        if !crate::vault::workspace_matches(
+                            workspace_unlock.as_ref(),
+                            workspace_slot,
+                        ) {
+                            failed.push((name.clone(), "工作区已锁定或切换，已取消导入".into()));
+                            break;
+                        }
+                        let _ = tx.send(WorkerResult::Knowledge(KnowledgeJob::IndexProgress {
+                            done: index,
+                            total,
+                            current_title: name.clone(),
+                        }));
+                        let content =
+                            match doc_import::to_knowledge_markdown_with_bytes(path, bytes) {
+                                Ok(content) => content,
+                                // 摘要里已经有文件名，只留根因，别把"解析 X 失败"再说一遍。
+                                Err(error) => {
+                                    failed.push((name, error.root_cause().to_string()));
+                                    continue;
+                                }
+                            };
+                        // Word / PDF 转出来的大多没有 `# ` 大标题，用文件名兜底，
+                        // 免得整库都叫「未命名公文」。
+                        let stem = path
+                            .file_stem()
+                            .map(|stem| stem.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        let item = knowledge::KnowledgeImportItem {
+                            source: knowledge::KnowledgeSource::Markdown,
+                            source_manuscript_id: None,
+                            source_path: path.display().to_string(),
+                            kind,
+                            title: knowledge::import_title(&content, &stem),
+                            content_markdown: content,
+                        };
+                        match store.import_document(&item) {
+                            Ok(id) => {
+                                match store.index_local_document(id) {
+                                    Ok(true) => ok += 1,
+                                    Ok(false) => {
+                                        failed.push((name.clone(), "导入完成后文档已被移除".into()))
+                                    }
+                                    Err(error) => failed
+                                        .push((name.clone(), format!("全文索引失败：{error:#}"))),
+                                }
+                                if auto_enabled
+                                    && super::task_assistant::can_add_material(
+                                        &auto_materials,
+                                        &item.content_markdown,
+                                    )
+                                {
+                                    auto_materials.push((
+                                        item.title.clone(),
+                                        item.content_markdown.clone(),
+                                        format!("knowledge:{}", item.source_path),
+                                    ));
+                                }
+                            }
+                            Err(error) => failed.push((name, format!("写入知识库失败：{error:#}"))),
+                        }
+                    }
                     let _ = tx.send(WorkerResult::Knowledge(KnowledgeJob::ImportFinished {
                         ok,
                         failed,
                         auto_enabled,
                         auto_materials,
                     }));
-                    return;
-                }
-            };
-            for (index, path) in paths.iter().enumerate() {
-                let name = doc_import::file_label(path);
-                // 导入途中工作区被锁定/切换：别再往错误的库写。
-                if !crate::vault::workspace_matches(workspace_unlock.as_ref(), workspace_slot) {
-                    failed.push((name.clone(), "工作区已锁定或切换，已取消导入".into()));
-                    break;
-                }
-                let _ = tx.send(WorkerResult::Knowledge(KnowledgeJob::IndexProgress {
-                    done: index,
-                    total,
-                    current_title: name.clone(),
-                }));
-                let content = match doc_import::to_knowledge_markdown(path) {
-                    Ok(content) => content,
-                    // 摘要里已经有文件名，只留根因，别把"解析 X 失败"再说一遍。
-                    Err(error) => {
-                        failed.push((name, error.root_cause().to_string()));
-                        continue;
-                    }
-                };
-                // Word / PDF 转出来的大多没有 `# ` 大标题，用文件名兜底，
-                // 免得整库都叫「未命名公文」。
-                let stem = path
-                    .file_stem()
-                    .map(|stem| stem.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let item = knowledge::KnowledgeImportItem {
-                    source: knowledge::KnowledgeSource::Markdown,
-                    source_manuscript_id: None,
-                    source_path: path.display().to_string(),
-                    kind,
-                    title: knowledge::import_title(&content, &stem),
-                    content_markdown: content,
-                };
-                match store.import_document(&item) {
-                    Ok(id) => {
-                        match store.index_local_document(id) {
-                            Ok(true) => ok += 1,
-                            Ok(false) => {
-                                failed.push((name.clone(), "导入完成后文档已被移除".into()))
-                            }
-                            Err(error) => {
-                                failed.push((name.clone(), format!("全文索引失败：{error:#}")))
-                            }
-                        }
-                        if auto_enabled
-                            && super::task_assistant::can_add_material(
-                                &auto_materials,
-                                &item.content_markdown,
-                            )
-                        {
-                            auto_materials.push((
-                                item.title.clone(),
-                                item.content_markdown.clone(),
-                                format!("knowledge:{}", item.source_path),
-                            ));
-                        }
-                    }
-                    Err(error) => failed.push((name, format!("写入知识库失败：{error:#}"))),
-                }
-            }
-            let _ = tx.send(WorkerResult::Knowledge(KnowledgeJob::ImportFinished {
-                ok,
-                failed,
-                auto_enabled,
-                auto_materials,
-            }));
-        });
+                });
+            },
+        );
     }
 
     /// 把稿件库当前勾选的稿件加入知识库（只入库，不建索引）。稿件正文已在库里，

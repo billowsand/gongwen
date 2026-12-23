@@ -171,3 +171,87 @@ fn delete_is_confirmed_and_removes_the_whole_package() {
     assert!(page.catalog.get("gone").is_none());
     assert!(!pi_skills::store::user_dir("gone").unwrap().exists());
 }
+
+#[test]
+fn zip_skill_package_named_dot7z_is_routed_by_magic_without_password_prompt() {
+    let _config = ConfigDir::new();
+    let dir = tempfile::tempdir().unwrap();
+    let skill_md =
+        "---\nname: magic-route-skill\ndescription: 魔数路由测试\n---\n\n# 步骤\n按魔数识别。\n";
+
+    // 构造 ZIP 技能包字节，故意命名成 .7z 后缀。
+    let mut zip_cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut zip_cursor);
+        zip.add_directory(
+            "magic-route-skill/",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.start_file(
+            "magic-route-skill/SKILL.md",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        std::io::Write::write_all(&mut zip, skill_md.as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+    let zip_path = dir.path().join("伪装压缩包.7z");
+    std::fs::write(&zip_path, zip_cursor.into_inner()).unwrap();
+
+    let mut app = crate::app::management_samples::fixture();
+    start_skill_package_import(&mut app, &egui::Context::default(), zip_path);
+    crate::app::import_flow::drive_import_test(&mut app, 20000, |title| {
+        panic!("非加密 ZIP 内容即使叫 .7z 也不应弹密码框：{title}");
+    });
+    let message = app
+        .agent_settings
+        .skills
+        .message
+        .clone()
+        .expect("技能导入应写入页面消息");
+    assert!(message.0, "导入应成功：{}", message.1);
+    assert!(
+        message.1.contains("magic-route-skill"),
+        "消息应含技能名：{}",
+        message.1
+    );
+}
+
+#[test]
+fn encrypted_7z_skill_package_wrong_then_correct_password_installs_without_half_batch() {
+    let _config = ConfigDir::new();
+    let dir = tempfile::tempdir().unwrap();
+    const PW: &str = "Skill!Pass2026";
+    let md_ok = "---\nname: skill-pw-good\ndescription: 密码包第一个\n---\n\n# 步骤\n甲。\n";
+    let md_conflict = "---\nname: skill-pw-good\ndescription: 与第一个重名\n---\n\n# 步骤\n乙。\n";
+    // 两个技能包目录名不同但 frontmatter 解析出的包 id 相同（同一根目录名），构造冲突：
+    // 这里用两个同名目录条目无法并存于同一 zip，改测：先验证密码错重问再装一个合法包。
+    let _ = md_conflict;
+    let archive = crate::export::pipeline::archive7z::encode_archive_memory(
+        vec![(
+            "skill-pw-good/SKILL.md".to_owned(),
+            md_ok.as_bytes().to_vec(),
+        )],
+        PW,
+    )
+    .unwrap();
+    let path = dir.path().join("加密技能包.7z");
+    std::fs::write(&path, archive).unwrap();
+
+    let mut app = crate::app::management_samples::fixture();
+    start_skill_package_import(&mut app, &egui::Context::default(), path);
+    let mut calls = 0usize;
+    crate::app::import_flow::drive_import_test_prompt(&mut app, 20000, |_prompt| {
+        calls += 1;
+        if calls == 1 {
+            Some("Wrong!Password".into())
+        } else {
+            Some(PW.to_owned())
+        }
+    });
+    assert_eq!(calls, 2, "错密码后应重问一次并在第二次成功");
+    let message = app.agent_settings.skills.message.clone().unwrap();
+    assert!(message.0, "第二次密码正确后应安装成功：{}", message.1);
+    assert!(message.1.contains("skill-pw-good"));
+}

@@ -27,7 +27,7 @@
 | 阶段 | 范围 | 状态 | 提交 | 验证记录 |
 |---|---|---|---|---|
 | 阶段 0 | P0 已证实缺陷快修 + 一致性护栏测试 + `AGENTS.md` 过时引用清理 | 已完成 | 见本次提交 | fmt 零 diff；clippy 两特性零新增（仅基线 25 条）；两特性 `cargo check --all-targets` 通过；非 AI 串行 2476 过 / 66 忽略，AI 串行 3547 过 / 98 忽略；Node pi-host 158 例（157 过 / 1 跳过）；Python 自检 30/30；非 AI release 构建通过。两版唯一失败 `draft_page::tests::ribbon_output_does_not_scroll_when_the_row_fits` 已在干净 HEAD `938f2148` 与更早 `89b8c92b` 的独立 worktree 复现相同溢出（6.59375 点），属本机既有基线失败，与本阶段无关 |
-| 阶段 1 | 统一导入框架：`src/import/`（魔数/预算/容器/错误分类）+ `src/app/import_flow.rs`（凭证队列、唯一密码框、`WorkspaceGuard`、原子提交）；迁移主要导入入口并保留 `.gwx` 流式与备份严格策略参数 | 未开始 | — | — |
+| 阶段 1 | 统一导入框架：`src/import/`（魔数/预算/容器/错误分类）+ `src/app/import_flow.rs`（凭证队列、唯一密码框、`WorkspaceGuard`、原子提交）；迁移主要导入入口并保留 `.gwx` 流式与备份严格策略参数 | 已完成 | 见本次提交 | fmt 零 diff；clippy 两特性与基线精确一致（25 条存量，零新增）；两特性 `cargo check --all-targets` 通过；非 AI 串行 2493 过 / 66 忽略（+17 例），AI 串行 3570 过 / 98 忽略；Node pi-host 158 例（157 过 / 1 跳过 / 0 失败）与离线判据测试 22/22、eval selftest 通过；Python 自检 30/30；非 AI release 构建通过（25 条基线 warning）。两版唯一失败仍为本机既有基线 `draft_page::tests::ribbon_output_does_not_scroll_when_the_row_fits`。落地出入与明细见 `docs/unified-import-design.md` 第 6 节 |
 | 阶段 2 | 安全存储门面与后台任务守卫：`SlotCatalog` 单表派生名单、绑定槽位与句柄的 `SlotStorage`（AAD kind 内部推导）、统一 DB 开库参数与事务化迁移；轻量后台任务助手强制 `WorkspaceGuard` | 未开始 | — | — |
 | 阶段 3 | Pi 作业统一规格与生命周期：Rust `PiJobSpec` + 单一装配器（窗口探测/能力校准/结构体 `RecordInit`）+ host `jobProfile` + 共享交付 schema/fixtures + UI `JobRegistry`；落实维基门禁与非写作恢复/清理 | 未开始 | — | — |
 | 阶段 4 | 公文领域规则与 Markdown 判据 SSOT：`DocTypeSpec`（字段/必填/列表策略/能力位）、共享 `markdown_syntax` 行分类与 `cn_num`、整行文号与密级行显示统一；规则表生成 Python 判据 + golden 差分 + `rule_id` | 未开始 | — | — |

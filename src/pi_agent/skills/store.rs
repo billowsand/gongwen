@@ -475,13 +475,17 @@ fn packages_from_archive_files(
 fn collect_packages(path: &Path) -> Result<BTreeMap<String, Package>, String> {
     let mut packages = BTreeMap::new();
     if path.is_file() {
-        let files = Package::read_zip_with(path, archive_package_limits())
-            .map_err(|error| format!("{error:#}"))?;
+        let bytes = crate::import::read_limited(
+            path,
+            crate::import::InboundBudget::skill_package().max_file_bytes,
+            "技能压缩包",
+        )
+        .map_err(|error| error.to_string())?;
         let stem = path
             .file_stem()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
-        return packages_from_archive_files(&files, stem, &path.display().to_string());
+        return prepare_zip_bytes(&bytes, stem);
     } else if path.join("SKILL.md").is_file() {
         let id = path
             .file_name()
@@ -518,7 +522,7 @@ fn collect_packages(path: &Path) -> Result<BTreeMap<String, Package>, String> {
     Ok(packages)
 }
 
-fn check_import(name: &str, package: &Package) -> Result<(), String> {
+fn validate_package_spec(name: &str, package: &Package) -> Result<(), String> {
     for relative in package.files.keys() {
         relative_path_with(relative, LIMITS).map_err(|error| format!("{error:#}"))?;
     }
@@ -539,7 +543,12 @@ fn check_import(name: &str, package: &Package) -> Result<(), String> {
     let text = std::str::from_utf8(entry)
         .map_err(|_| format!("「{name}」的 SKILL.md 不是 UTF-8 文本。"))?;
     parser::parse(name, text)?;
-    if has_user_copy(name) {
+    Ok(())
+}
+
+fn check_import(name: &str, package: &Package, existing: &Bundles) -> Result<(), String> {
+    validate_package_spec(name, package)?;
+    if existing.contains_key(name) {
         return Err(format!(
             "已经存在名为「{name}」的技能，导入不会覆盖。请先复制或删除现有技能，再导入。"
         ));
@@ -547,17 +556,33 @@ fn check_import(name: &str, package: &Package) -> Result<(), String> {
     Ok(())
 }
 
-/// 导入文件夹或标准技能包。先校验全部包，再逐个安装；任何一个不合规都不写盘。
-pub(crate) fn import(path: &Path) -> Result<Vec<String>, String> {
-    let packages = collect_packages(path)?;
-    install_packages(packages)
+/// 从磁盘目录 / ZIP 纯读取并拆出候选技能包（不写盘，可放后台 worker 线程执行）。
+pub(crate) fn prepare_import(path: &Path) -> Result<BTreeMap<String, Package>, String> {
+    collect_packages(path)
 }
 
-/// 导入已在内存解密完成的 7z 条目（统一导出默认的密码 7z 技能包回导）。
-pub(crate) fn import_decrypted_archive(
+/// 从内存 ZIP / .skill 字节纯拆出候选技能包（先预检解压预算，全程不落临时盘）。
+pub(crate) fn prepare_zip_bytes(
+    bytes: &[u8],
+    fallback_stem: &str,
+) -> Result<BTreeMap<String, Package>, String> {
+    let limits = archive_package_limits();
+    crate::import::ensure_zip_entry_budget(
+        std::io::Cursor::new(bytes),
+        limits.max_archive_entries,
+        limits.max_archive_total,
+    )
+    .map_err(|error| error.to_string())?;
+    let files =
+        Package::read_zip_bytes_with(bytes, limits).map_err(|error| format!("{error:#}"))?;
+    packages_from_archive_files(&files, fallback_stem, fallback_stem)
+}
+
+/// 从已解密的 7z 条目纯拆出候选技能包（不写盘，可放后台 worker 线程执行）。
+pub(crate) fn prepare_archive_packages(
     entries: BTreeMap<String, Vec<u8>>,
     fallback_stem: &str,
-) -> Result<Vec<String>, String> {
+) -> Result<BTreeMap<String, Package>, String> {
     let mut files = Package::default();
     for (name, bytes) in entries {
         files
@@ -569,23 +594,50 @@ pub(crate) fn import_decrypted_archive(
     } else {
         fallback_stem.to_string()
     };
-    let packages = packages_from_archive_files(&files, fallback_stem, &label)?;
+    packages_from_archive_files(&files, fallback_stem, &label)
+}
+
+/// 主线程一次合并提交：先校验全部包（对同一份 bundles 快照核对重名），
+/// 全部通过才单次读取 + 全部 insert + 单次 `write_bundles` 原子写出。
+/// 任何一包不合规或与已有技能冲突都保证**整批零落盘**，绝不半批生效。
+pub(crate) fn install_prepared(packages: BTreeMap<String, Package>) -> Result<Vec<String>, String> {
     install_packages(packages)
 }
 
+/// 导入文件夹或标准技能包。先校验全部包，再一次合并写出；任何一个不合规都不写盘。
+#[cfg(test)]
+pub(crate) fn import(path: &Path) -> Result<Vec<String>, String> {
+    install_packages(collect_packages(path)?)
+}
+
+/// 导入已在内存解密完成的 7z 条目（统一导出默认的密码 7z 技能包回导）。
+#[cfg(test)]
+pub(crate) fn import_decrypted_archive(
+    entries: BTreeMap<String, Vec<u8>>,
+    fallback_stem: &str,
+) -> Result<Vec<String>, String> {
+    install_packages(prepare_archive_packages(entries, fallback_stem)?)
+}
+
 fn install_packages(packages: BTreeMap<String, Package>) -> Result<Vec<String>, String> {
+    let mut bundles = read_bundles()?;
     for (name, package) in &packages {
-        check_import(name, package)?;
+        check_import(name, package, &bundles)?;
     }
     // 再查一遍同名冲突，避免一组包里两个名字大小写不同却落到同一目录。
     let mut seen = BTreeMap::new();
-    for (name, package) in &packages {
+    for name in packages.keys() {
         let lower = name.to_lowercase();
         if seen.insert(lower, name).is_some() {
             return Err(format!("导入包里有重名的技能「{name}」。"));
         }
-        install_new(name, package)?;
     }
+    for (name, package) in &packages {
+        user_dir(name)?;
+        bundles.insert(name.clone(), package.files.clone());
+    }
+    write_bundles(&bundles)?;
+    super::bump_revision();
     Ok(packages.keys().cloned().collect())
 }
 
@@ -678,13 +730,14 @@ mod tests {
             PW,
         )
         .unwrap();
-        let entries = crate::export::pipeline::inbound::read_7z_entries(
+        let entries = crate::import::read_7z_entries(
             &archive,
             PW,
-            &crate::export::pipeline::inbound::InboundLimits {
+            &crate::import::InboundBudget {
                 max_entries: 2048,
                 max_entry_bytes: 8 * 1024 * 1024,
                 max_total_bytes: 64 * 1024 * 1024,
+                ..crate::import::InboundBudget::default()
             },
         )
         .unwrap();
@@ -915,5 +968,47 @@ mod tests {
         let error = import(&root).unwrap_err();
         assert!(error.contains("bad"), "{error}");
         assert!(!user_dir("bad").unwrap().exists());
+    }
+
+    #[test]
+    fn mixed_batch_with_late_conflict_leaves_bundles_untouched() {
+        let _dir = ConfigDir::new();
+        create("existing-skill", Some("已存在")).unwrap();
+        let mk = |desc: &str, body: &str| -> Package {
+            let mut p = Package::default();
+            p.insert_with(
+                "SKILL.md".to_owned(),
+                format!("---\nname: placeholder\ndescription: {desc}\n---\n\n{body}\n")
+                    .into_bytes(),
+                LIMITS,
+            )
+            .unwrap();
+            p
+        };
+        // 第一个包名 a-new-skill 字典序排在 existing-skill 前面；旧逻辑会先写它再失败造成半批生效。
+        let mut first = mk("新技能", "新步骤");
+        let mut files = std::collections::BTreeMap::new();
+        files.insert(
+            "SKILL.md".to_owned(),
+            b"---\nname: a-new-skill\ndescription: \xe6\x96\xb0\xe6\x8a\x80\xe8\x83\xbd\n---\n\n\xe6\xad\xa5\xe9\xaa\xa4\n".to_vec(),
+        );
+        first.files = files;
+        let mut batch = BTreeMap::new();
+        batch.insert("a-new-skill".to_owned(), first);
+        let mut conflict = Package::default();
+        conflict.insert_with(
+            "SKILL.md".to_owned(),
+            b"---\nname: existing-skill\ndescription: \xe5\x86\xb2\xe7\xaa\x81\n---\n\n\xe6\xad\xa5\xe9\xaa\xa4\n".to_vec(),
+            LIMITS,
+        ).unwrap();
+        batch.insert("existing-skill".to_owned(), conflict);
+
+        let err = install_prepared(batch).expect_err("已有同名技能应整批拒绝");
+        assert!(err.contains("existing-skill"), "{err}");
+        assert!(
+            skill_text("a-new-skill").is_err(),
+            "半批生效的技能不得出现在 bundles 中"
+        );
+        assert!(skill_text("existing-skill").unwrap().contains("已存在"));
     }
 }

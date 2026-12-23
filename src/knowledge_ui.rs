@@ -1266,7 +1266,7 @@ fn import_dialog(app: &mut GongwenApp, ui: &mut egui::Ui) {
         },
     );
     if dialog.inner {
-        app.knowledge_confirm_import();
+        app.knowledge_confirm_import(&ui.ctx().clone());
     } else if dialog.dismissed {
         app.knowledge_import = None;
     }

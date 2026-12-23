@@ -124,7 +124,7 @@ pub fn parse(path: &Path) -> Result<(Vec<ProofreadRule>, Vec<String>)> {
     )?;
     let file = File::open(path).with_context(|| format!("无法打开 {}", path.display()))?;
     let mut reader = BufReader::new(file);
-    crate::export::pipeline::inbound::ensure_zip_entry_budget(
+    crate::import::ensure_zip_entry_budget(
         &mut reader,
         MAX_ZIP_ENTRIES,
         crate::vocabulary_xlsx::MAX_WORKBOOK_BYTES,
@@ -136,7 +136,7 @@ pub fn parse(path: &Path) -> Result<(Vec<ProofreadRule>, Vec<String>)> {
 
 /// 直接从内存字节解析 xlsx（解密 Office 或从 7z 解出后无需落盘）。
 pub(crate) fn parse_bytes(bytes: &[u8]) -> Result<(Vec<ProofreadRule>, Vec<String>)> {
-    crate::export::pipeline::inbound::ensure_zip_entry_budget(
+    crate::import::ensure_zip_entry_budget(
         Cursor::new(bytes),
         MAX_ZIP_ENTRIES,
         crate::vocabulary_xlsx::MAX_WORKBOOK_BYTES,
@@ -449,10 +449,8 @@ mod tests {
 
     #[test]
     fn in_memory_encrypted_office_and_7z_roundtrip_directly() {
-        use crate::export::pipeline::inbound::{
-            InboundLimits, decrypt_office_bytes, is_office_encrypted, read_7z_entries,
-        };
         use crate::export::pipeline::seal::encode_entry;
+        use crate::import::{decrypt_office_bytes, read_7z_entries};
 
         let config = ProofreadConfig::default();
         let bytes = to_xlsx_bytes(&config).expect("生成内存 xlsx");
@@ -460,7 +458,10 @@ mod tests {
         let (_out_path, office_cipher) =
             encode_entry(Path::new("公文助手校对词表.xlsx"), &bytes, password)
                 .expect("原生加密 Office");
-        assert!(is_office_encrypted(&office_cipher), "应为 CFB 加密 Office");
+        assert!(
+            crate::import::is_office_agile_encrypted(&office_cipher),
+            "应为 CFB 加密 Office"
+        );
         assert!(
             decrypt_office_bytes(&office_cipher, "Wrong!Password9").is_err(),
             "错误 Office 密码必须被拒绝"
@@ -481,11 +482,16 @@ mod tests {
         )
         .expect("打包密码 7z");
         assert!(
-            read_7z_entries(&archive, "Wrong!Password9", &InboundLimits::default()).is_err(),
+            read_7z_entries(
+                &archive,
+                "Wrong!Password9",
+                &crate::import::InboundBudget::default()
+            )
+            .is_err(),
             "错误 7z 密码必须被拒绝"
         );
-        let entries =
-            read_7z_entries(&archive, password, &InboundLimits::default()).expect("解开密码 7z");
+        let entries = read_7z_entries(&archive, password, &crate::import::InboundBudget::default())
+            .expect("解开密码 7z");
         let inner_xlsx = pick_xlsx_from_entries(entries).expect("取出唯一 xlsx 条目");
         let (from_7z_rules, warnings7z) = parse_bytes(&inner_xlsx).expect("解析 7z 内 xlsx 字节");
         assert!(warnings7z.is_empty());

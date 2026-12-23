@@ -89,6 +89,9 @@ pub(crate) struct ResearchFolderImport {
     /// 没能入库的图片引用（文件缺失、格式不支持、路径越界）。正文里这些引用
     /// 原样保留，交给界面提示用户补齐。
     pub(crate) skipped_images: Vec<String>,
+    /// 本次新入库图片的逻辑引用：若结果未采用（如工作区变化放弃建稿），调用方必须
+    /// 用 `crate::images::discard_refs(&created_images)` 回滚，避免孤儿图片引用。
+    pub(crate) created_images: Vec<String>,
 }
 
 /// 按 mdx research 规则合并目录第一层的 Markdown，并把图片与 BibTeX 变成
@@ -122,6 +125,22 @@ pub(crate) fn import_research_folder(folder: &Path) -> Result<ResearchFolderImpo
     });
     if files.is_empty() {
         bail!("所选文件夹第一层没有 .md 文件");
+    }
+    // 先核对全部 .md 总大小预算再开始读，避免几十个超大文件把内存撑爆。
+    let mut md_total = 0u64;
+    for path in &files {
+        let size = crate::file_limits::check_file_size(
+            path,
+            crate::file_limits::MAX_TEXT_BYTES,
+            "Markdown 文件",
+        )?;
+        md_total = md_total.saturating_add(size);
+        if md_total > crate::file_limits::MAX_RESEARCH_RESOURCE_BYTES as u64 {
+            bail!(
+                "Markdown 文件总大小超过 {} MiB 上限",
+                crate::file_limits::MAX_RESEARCH_RESOURCE_BYTES / 1024 / 1024
+            );
+        }
     }
 
     let mut chunks = Vec::with_capacity(files.len());
@@ -165,8 +184,10 @@ pub(crate) fn import_research_folder(folder: &Path) -> Result<ResearchFolderImpo
             .with_context(|| format!("无法读取 BibTeX 文件 {}", path.display()))?;
     }
 
-    let (markdown, skipped_images) = crate::images::import_referenced_from(body.trim(), folder)?;
+    let (markdown, skipped_images, created_images) =
+        crate::images::import_referenced_from_tracked(body.trim(), folder)?;
     if markdown.trim().is_empty() {
+        crate::images::discard_refs(&created_images);
         bail!("合并后的研究报告正文为空");
     }
     Ok(ResearchFolderImport {
@@ -178,6 +199,7 @@ pub(crate) fn import_research_folder(folder: &Path) -> Result<ResearchFolderImpo
             .map(|path| file_label(path))
             .collect::<Vec<_>>(),
         skipped_images,
+        created_images,
     })
 }
 
@@ -201,19 +223,41 @@ pub(crate) fn supported_summary() -> String {
 }
 
 /// 把一个文档转成 markdown。返回的内容已经归一化，可直接插进编辑器。
+#[cfg(any(test, feature = "ai-workbench"))]
 pub(crate) fn to_markdown(path: &Path) -> Result<String> {
-    if extension_of(path) == "pdf" {
-        return convert_pdf(path);
+    let max_bytes = read_budget_for_path(path)?;
+    let bytes = read_document_bytes(path, max_bytes)?;
+    to_markdown_with_bytes(path, &bytes)
+}
+
+/// 从已在内存中的文档字节提取 Markdown：若字节仍是加密的 Office Agile 文件会明确报错；
+/// 正常路径下调用方已通过统一导入密码流程先解密（Office 解密后的 OOXML 字节）。
+pub(crate) fn to_markdown_with_bytes(path: &Path, bytes: &[u8]) -> Result<String> {
+    if crate::import::is_office_agile_encrypted(bytes) {
+        bail!(
+            "{} 是加密的 Office 文档，请先输入密码解密后再导入",
+            file_label(path)
+        );
     }
-    convert(path)
+    if crate::import::probe_kind(bytes) == crate::import::ContainerKind::Pdf {
+        return convert_pdf_bytes(path, bytes);
+    }
+    convert_bytes(path, bytes)
 }
 
 /// 知识库导入用的转换：给没用标题样式的公文补出章节标题（见 [`promote_headings`]）。
 /// Markdown 原文作者自己排过结构，不动。
 #[cfg(any(test, feature = "ai-workbench"))]
 pub(crate) fn to_knowledge_markdown(path: &Path) -> Result<String> {
+    let max_bytes = read_budget_for_path(path)?;
+    let bytes = read_document_bytes(path, max_bytes)?;
+    to_knowledge_markdown_with_bytes(path, &bytes)
+}
+
+#[cfg(any(test, feature = "ai-workbench"))]
+pub(crate) fn to_knowledge_markdown_with_bytes(path: &Path, bytes: &[u8]) -> Result<String> {
     let extension = extension_of(path);
-    let markdown = to_markdown(path)?;
+    let markdown = to_markdown_with_bytes(path, bytes)?;
     if matches!(extension.as_str(), "md" | "markdown") {
         Ok(markdown)
     } else {
@@ -238,19 +282,46 @@ pub(crate) struct DraftImport {
 /// `detect_title` 为假时不把开头的段落升成 `# `——往已经有标题的稿子里插入时用。
 /// Markdown 原文作者自己排过结构，不动，只把正文引用的本地图片复制入库；纯文本按
 /// 「一行一段」读。
+#[cfg(test)]
 pub(crate) fn to_draft_markdown(path: &Path, detect_title: bool) -> Result<DraftImport> {
+    let max_bytes = read_budget_for_path(path)?;
+    let bytes = read_document_bytes(path, max_bytes)?;
+    to_draft_markdown_with_bytes(path, &bytes, detect_title)
+}
+
+/// 与 [`to_draft_markdown`] 相同，但直接使用内存字节（支持 Office Agile 解密后的字节回导，
+/// 不再次从磁盘读取加密原文件；Markdown 相对图片仍以原文件所在目录为基准）。
+pub(crate) fn to_draft_markdown_with_bytes(
+    path: &Path,
+    bytes: &[u8],
+    detect_title: bool,
+) -> Result<DraftImport> {
+    if crate::import::is_office_agile_encrypted(bytes) {
+        bail!(
+            "{} 是加密的 Office 文档，请先输入密码解密后再导入",
+            file_label(path)
+        );
+    }
     let extension = extension_of(path);
-    let (markdown, images, mut created_images) = if CONVERTED.contains(&extension.as_str()) {
-        let rendered = convert_with_images(path)?;
+    let is_pdf = crate::import::probe_kind(bytes) == crate::import::ContainerKind::Pdf;
+    let (markdown, images, mut created_images) = if is_pdf {
+        (
+            convert_pdf_bytes(path, bytes)?,
+            embedded::ImageReport::default(),
+            Vec::new(),
+        )
+    } else if CONVERTED.contains(&extension.as_str()) {
+        let rendered = convert_with_images_bytes(path, bytes)?;
         (rendered.markdown, rendered.images, rendered.stored_images)
     } else {
         (
-            to_markdown(path)?,
+            to_markdown_with_bytes(path, bytes)?,
             embedded::ImageReport::default(),
             Vec::new(),
         )
     };
-    let (markdown, rewritten_images) = draft_structure(path, &extension, markdown, detect_title);
+    let structure_ext = if is_pdf { "pdf" } else { &extension };
+    let (markdown, rewritten_images) = draft_structure(path, structure_ext, markdown, detect_title);
     created_images.extend(rewritten_images);
     Ok(DraftImport {
         markdown,
@@ -299,22 +370,20 @@ fn draft_structure(
 /// 走 anydoc 的格式先解析成文档模型，内嵌图片入库后再渲染（见 [`embedded`]）。
 /// 格式判定与 `anydoc::to_markdown` 相同：先认文件内容，认不出再看扩展名；
 /// 内容其实是 PDF 的交给 PDF 那条路。
-fn convert_with_images(path: &Path) -> Result<embedded::Rendered> {
-    // 先卡体积：用户挑的文件再大也不整体读进内存。
-    let bytes =
-        crate::file_limits::read_bytes(path, crate::file_limits::MAX_DOCUMENT_BYTES, "导入的文件")
-            .with_context(|| format!("读取 {} 失败", file_label(path)))?;
-    let format = anydoc::Format::from_bytes(&bytes).or_else(|| anydoc::Format::from_path(path));
-    if format == Some(anydoc::Format::Pdf) {
+fn convert_with_images_bytes(path: &Path, bytes: &[u8]) -> Result<embedded::Rendered> {
+    let format = anydoc::Format::from_bytes(bytes).or_else(|| anydoc::Format::from_path(path));
+    if format == Some(anydoc::Format::Pdf)
+        || crate::import::probe_kind(bytes) == crate::import::ContainerKind::Pdf
+    {
         return Ok(embedded::Rendered {
-            markdown: convert_pdf_bytes(path, &bytes)?,
+            markdown: convert_pdf_bytes(path, bytes)?,
             images: embedded::ImageReport::default(),
             stored_images: Vec::new(),
         });
     }
     let document = format
         .ok_or_else(|| anyhow!("无法识别文件内容"))
-        .and_then(|format| anydoc::to_document(&bytes, format).map_err(describe_convert_error))
+        .and_then(|format| anydoc::to_document(bytes, format).map_err(describe_convert_error))
         .with_context(|| format!("解析 {} 失败", file_label(path)))?;
     let stem = path
         .file_stem()
@@ -349,22 +418,44 @@ fn extension_of(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// 读盘前核对扩展名白名单并给出读取字节上限：纯文本卡 `MAX_TEXT_BYTES`，其余文档卡 `MAX_DOCUMENT_BYTES`。
+#[cfg(any(test, feature = "ai-workbench"))]
+fn read_budget_for_path(path: &Path) -> Result<u64> {
+    let extension = extension_of(path);
+    if extension == "pdf" || CONVERTED.contains(&extension.as_str()) {
+        Ok(crate::file_limits::MAX_DOCUMENT_BYTES)
+    } else if PLAIN.contains(&extension.as_str()) {
+        Ok(crate::file_limits::MAX_TEXT_BYTES)
+    } else {
+        bail!(
+            "不支持的文件格式 .{extension}：可导入 {}。",
+            supported_summary()
+        )
+    }
+}
+
 /// 在调用解析器之前按上限读入文件字节：超限直接拒绝，不交给 anydoc 内部裸读。
+#[cfg(any(test, feature = "ai-workbench"))]
 fn read_document_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
     crate::file_limits::read_bytes(path, max_bytes, "导入的文件")
         .with_context(|| format!("读取 {} 失败", file_label(path)))
 }
 
 /// 非 PDF 格式的转换：纯文本直读，其余走 `anydoc`。
-fn convert(path: &Path) -> Result<String> {
+fn convert_bytes(path: &Path, bytes: &[u8]) -> Result<String> {
     let extension = extension_of(path);
     let markdown = if PLAIN.contains(&extension.as_str()) {
-        crate::text_file::read_to_string(path)
-            .with_context(|| format!("读取 {} 失败", file_label(path)))?
+        if bytes.len() as u64 > crate::file_limits::MAX_TEXT_BYTES {
+            bail!(
+                "{} 超过文本大小上限 {} MiB",
+                file_label(path),
+                crate::file_limits::MAX_TEXT_BYTES / 1024 / 1024
+            );
+        }
+        crate::text_file::decode(bytes).0
     } else if CONVERTED.contains(&extension.as_str()) {
-        let bytes = read_document_bytes(path, crate::file_limits::MAX_DOCUMENT_BYTES)?;
-        let format = anydoc::Format::from_bytes(&bytes).or_else(|| anydoc::Format::from_path(path));
-        anydoc::to_markdown_bytes(&bytes, format)
+        let format = anydoc::Format::from_bytes(bytes).or_else(|| anydoc::Format::from_path(path));
+        anydoc::to_markdown_bytes(bytes, format)
             .map_err(describe_convert_error)
             .with_context(|| format!("解析 {} 失败", file_label(path)))?
     } else {
@@ -378,11 +469,6 @@ fn convert(path: &Path) -> Result<String> {
 
 /// 电子版 PDF 的转换。扫描页（哪怕只有一页）整份拒收：缺了那几页的内容
 /// 进了知识库，检索时会被当成"原文里没有"，比不收更误导。
-fn convert_pdf(path: &Path) -> Result<String> {
-    let bytes = read_document_bytes(path, crate::file_limits::MAX_DOCUMENT_BYTES)?;
-    convert_pdf_bytes(path, &bytes)
-}
-
 fn convert_pdf_bytes(path: &Path, bytes: &[u8]) -> Result<String> {
     let format = anydoc::Format::from_bytes(bytes).or_else(|| anydoc::Format::from_path(path));
     let markdown = anydoc::to_markdown_bytes(bytes, format)
@@ -1568,5 +1654,101 @@ mod tests {
                 output.display()
             );
         }
+    }
+
+    #[test]
+    fn office_agile_encrypted_docx_imports_through_password_session() {
+        use crate::app::import_flow::{collect_document_bytes_batch, drive_import_test_prompt};
+        use std::sync::{Arc, Mutex};
+
+        // 用 docx-rs 造一份真实最小 Word 文档，再经导出侧原生 Office Agile 加密。
+        let docx = docx_rs::Docx::new().add_paragraph(
+            docx_rs::Paragraph::new()
+                .add_run(docx_rs::Run::new().add_text("关于加密回导验收的正文段落")),
+        );
+        let mut raw = std::io::Cursor::new(Vec::new());
+        docx.build().pack(&mut raw).expect("打包最小 docx");
+        let docx_bytes = raw.into_inner();
+        assert!(!crate::import::is_office_agile_encrypted(&docx_bytes));
+
+        const PW: &str = "Agile!回导Pass42";
+        let cipher = crate::export::protection::encrypt_office(&docx_bytes, PW).unwrap();
+        assert!(crate::import::is_office_agile_encrypted(&cipher));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("加密公文.docx");
+        std::fs::write(&path, &cipher).unwrap();
+
+        // 伪造的 CFB 头（旧二进制 .doc 外形，但非 Agile 流）不能被当作可解密 Office。
+        let legacy = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1\x00\x00\x00\x00not-agile";
+
+        let mut app = crate::app::ui_fixture();
+        let out: Arc<Mutex<Option<Result<String, String>>>> = Arc::new(Mutex::new(None));
+        let sink = Arc::clone(&out);
+        collect_document_bytes_batch(
+            &mut app,
+            egui::Context::default(),
+            "导入加密 Word",
+            vec![path.clone()],
+            move |_app, items| {
+                let result = items
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "未收到文档字节".to_string())
+                    .and_then(|(p, bytes)| {
+                        crate::doc_import::to_draft_markdown_with_bytes(&p, &bytes, true)
+                            .map(|draft| draft.markdown)
+                            .map_err(|e| format!("{e:#}"))
+                    });
+                *sink.lock().unwrap() = Some(result);
+            },
+        );
+        let mut prompts = 0usize;
+        drive_import_test_prompt(&mut app, 20000, |prompt| {
+            prompts += 1;
+            assert!(prompt.password.is_empty(), "重试密码框不得预填旧密码");
+            if prompts == 1 {
+                // 故意先答错一次，第二次应带密码错误 notice 且不预填。
+                assert!(prompt.notice.is_none(), "首次弹框不应显示错误提示");
+                Some("Wrong!FirstTry".into())
+            } else {
+                assert!(
+                    prompt
+                        .notice
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("密码不正确"),
+                    "第二次弹框应带密码错误提示，实际：{:?}",
+                    prompt.notice
+                );
+                Some(PW.to_owned())
+            }
+        });
+        assert_eq!(prompts, 2, "应先因错密码重问一次，再用正确密码打开");
+        let markdown = out
+            .lock()
+            .unwrap()
+            .take()
+            .expect("on_batch 应回调")
+            .expect("解密后的 docx 应成功转出正文");
+        assert!(
+            markdown.contains("关于加密回导验收的正文段落"),
+            "解出的正文应包含原 docx 段落：{markdown}"
+        );
+        let _ = legacy;
+    }
+
+    #[test]
+    fn research_folder_rejects_oversize_markdown_before_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let md = dir.path().join("01-超大.md");
+        let file = std::fs::File::create(&md).unwrap();
+        file.set_len(crate::file_limits::MAX_TEXT_BYTES + 1)
+            .unwrap();
+        let err = import_research_folder(dir.path()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Markdown"),
+            "应给出体积预算提示：{err:#}"
+        );
     }
 }

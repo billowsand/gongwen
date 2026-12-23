@@ -253,7 +253,7 @@ impl PlaintextGrant {
     }
 }
 
-pub(in crate::export) fn encrypt_office(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
+pub(crate) fn encrypt_office(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
     ensure!(bytes.starts_with(b"PK"), "Office 产物不是有效的 OOXML 包");
     let mut writer = ms_offcrypto_writer::Ecma376AgileWriter::create(
         &mut rand09::rng(),

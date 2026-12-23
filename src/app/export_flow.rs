@@ -335,14 +335,16 @@ fn static_ext(ext: &str) -> &'static str {
 }
 
 type InboundSubmitFn = Box<dyn FnOnce(&mut GongwenApp, String) + 'static>;
+type InboundCancelFn = Box<dyn FnOnce(&mut GongwenApp) + 'static>;
 
 pub(crate) struct InboundPasswordPrompt {
-    title: String,
-    subtitle: String,
-    password: Zeroizing<String>,
+    pub(crate) title: String,
+    pub(crate) subtitle: String,
+    pub(crate) password: Zeroizing<String>,
     show: bool,
-    notice: Option<String>,
-    on_submit: InboundSubmitFn,
+    pub(crate) notice: Option<String>,
+    pub(crate) on_submit: InboundSubmitFn,
+    pub(crate) on_cancel: Option<InboundCancelFn>,
 }
 
 pub(crate) struct QuickRiskConfirm {
@@ -559,6 +561,7 @@ impl GongwenApp {
     }
 
     pub(crate) fn export_windows_ui(&mut self, ctx: &egui::Context) {
+        self.poll_import_sessions(ctx);
         self.export_session_window(ctx);
         self.export_quick_risk_window(ctx);
         self.inbound_password_window(ctx);
@@ -566,6 +569,7 @@ impl GongwenApp {
 
     /// 统一导入密码框：当导入本软件导出的加密 7z / 加密 Office 词表时需要密码时调用。
     /// 回调在输入非空密码点确认时于主线程运行；若密码不对，业务侧可重新调用本方法重试。
+    #[cfg(test)]
     pub(crate) fn request_inbound_password(
         &mut self,
         title: impl Into<String>,
@@ -573,30 +577,90 @@ impl GongwenApp {
         initial_password: &str,
         on_submit: impl FnOnce(&mut GongwenApp, String) + 'static,
     ) {
+        self.enqueue_inbound_password(
+            title.into(),
+            subtitle.into(),
+            None,
+            initial_password,
+            Box::new(on_submit),
+            None,
+        );
+    }
+
+    /// 扩展版统一导入密码框：支持 `notice` 错误提示与 `on_cancel` 取消回调（用户取消/关闭窗口时调用一次）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn request_inbound_password_full(
+        &mut self,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        notice: Option<String>,
+        initial_password: &str,
+        on_submit: impl FnOnce(&mut GongwenApp, String) + 'static,
+        on_cancel: impl FnOnce(&mut GongwenApp) + 'static,
+    ) {
+        self.enqueue_inbound_password(
+            title.into(),
+            subtitle.into(),
+            notice,
+            initial_password,
+            Box::new(on_submit),
+            Some(Box::new(on_cancel)),
+        );
+    }
+
+    fn enqueue_inbound_password(
+        &mut self,
+        title: String,
+        subtitle: String,
+        notice: Option<String>,
+        initial_password: &str,
+        on_submit: InboundSubmitFn,
+        on_cancel: Option<InboundCancelFn>,
+    ) {
         const MAX_QUEUED_PROMPTS: usize = 16;
         let prompt = InboundPasswordPrompt {
-            title: title.into(),
-            subtitle: subtitle.into(),
+            title,
+            subtitle,
             password: Zeroizing::new(initial_password.to_owned()),
             show: false,
-            notice: None,
-            on_submit: Box::new(on_submit) as InboundSubmitFn,
+            notice,
+            on_submit,
+            on_cancel,
         };
         if self.inbound_password.is_some() {
             if self.inbound_password_queue.len() >= MAX_QUEUED_PROMPTS {
                 self.status = "导入密码请求过多，已忽略多余的重复请求。".into();
+                // 队列满被丢弃时必须通知调用方取消回调，避免会话永久卡在「等待密码」状态。
+                let mut prompt = prompt;
+                if let Some(cancel) = prompt.on_cancel.take() {
+                    cancel(self);
+                }
                 return;
             }
             self.inbound_password_queue.push_back(prompt);
+        } else if self.other_modal_password_open() {
+            // 已有其它压缩包密码模态打开时排入 FIFO，避免同帧叠画多个密码模态。
+            if self.inbound_password_queue.len() < MAX_QUEUED_PROMPTS {
+                self.inbound_password_queue.push_back(prompt);
+            } else if let Some(mut pending) = self.inbound_password.take() {
+                self.inbound_password = Some(std::mem::replace(&mut pending, prompt));
+            }
         } else {
             self.inbound_password = Some(prompt);
         }
     }
 
+    fn other_modal_password_open(&self) -> bool {
+        self.manuscript_zip_password.is_some()
+    }
+
     /// 密码校验失败后保留原标题与回调重开（调用方重新提供回调）。
     /// 若当前正开着导出向导/风险确认框则暂缓弹出，避免两个模态框叠放。
     pub(crate) fn inbound_password_window(&mut self, ctx: &egui::Context) {
-        if self.export_session.is_some() || self.export_quick_risk.is_some() {
+        if self.export_session.is_some()
+            || self.export_quick_risk.is_some()
+            || self.other_modal_password_open()
+        {
             return;
         }
         if self.inbound_password.is_none() {
@@ -641,8 +705,15 @@ impl GongwenApp {
             },
         );
         if cancel || response.dismissed {
-            self.inbound_password = self.inbound_password_queue.pop_front();
-            // 不覆盖全局 status：其它后台导入/导出任务可能刚写入了结果提示。
+            if let Some(mut pending) = self.inbound_password.take()
+                && let Some(on_cancel) = pending.on_cancel.take()
+            {
+                on_cancel(self);
+            }
+            if self.inbound_password.is_none() {
+                self.inbound_password = self.inbound_password_queue.pop_front();
+            }
+            // 不覆盖全局 status：回调（如 ImportSession 取消汇总）或后台任务可自行写状态提示。
             return;
         }
         if ok && let Some(pending) = self.inbound_password.take() {
@@ -2010,12 +2081,8 @@ mod tests {
             app.status
         );
         let bytes = std::fs::read(&sealed_path).unwrap();
-        let map = crate::export::pipeline::inbound::read_7z_entries(
-            &bytes,
-            "Jade!River7Cloud",
-            &Default::default(),
-        )
-        .unwrap();
+        let map = crate::import::read_7z_entries(&bytes, "Jade!River7Cloud", &Default::default())
+            .unwrap();
         assert_eq!(map.get("机密说明.txt").unwrap(), "敏感正文".as_bytes());
     }
 
@@ -2459,7 +2526,7 @@ mod tests {
         assert!(finished, "无锁自定义密码 7z 导出应完成：{}", app.status);
         let sealed = out_dir.join("pkg.7z");
         assert!(sealed.exists(), "应生成密码 7z 包：{}", app.status);
-        let map = crate::export::pipeline::inbound::read_7z_entries(
+        let map = crate::import::read_7z_entries(
             &std::fs::read(&sealed).unwrap(),
             "Jade!River7Cloud",
             &Default::default(),

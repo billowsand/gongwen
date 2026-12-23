@@ -298,8 +298,20 @@ impl Package {
         Self::read_zip_with(path, Limits::LEGACY)
     }
 
+    #[cfg(test)]
     pub(crate) fn read_zip_with(path: &Path, limits: Limits) -> Result<Self> {
-        let mut archive = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+        Self::read_zip_reader_with(std::fs::File::open(path)?, limits)
+    }
+
+    pub(crate) fn read_zip_bytes_with(bytes: &[u8], limits: Limits) -> Result<Self> {
+        Self::read_zip_reader_with(std::io::Cursor::new(bytes), limits)
+    }
+
+    pub(crate) fn read_zip_reader_with<R: std::io::Read + std::io::Seek>(
+        reader: R,
+        limits: Limits,
+    ) -> Result<Self> {
+        let mut archive = zip::ZipArchive::new(reader)?;
         anyhow::ensure!(
             archive.len() <= limits.max_archive_entries,
             "技能包里的条目超过 {} 个",

@@ -90,24 +90,18 @@ impl GongwenApp {
                         let Some(path) = path else {
                             return;
                         };
-                        let is_7z = path
-                            .extension()
-                            .and_then(|ext| ext.to_str())
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("7z"));
-                        if is_7z {
-                            start_skill_7z_import(app, &ctx_for_cb, path);
-                        } else {
-                            app.agent_settings.skills.import(&path);
-                        }
+                        // 按魔数而非后缀分流：7z 密码包、ZIP / .skill 统一交给导入会话。
+                        start_skill_package_import(app, &ctx_for_cb, path);
                     },
                 );
             }
             PiSkillDialog::ImportFolder => {
-                self.request_file(FileDialogSpec::pick_folder(), |app, path| {
+                let ctx_for_cb = ctx.clone();
+                self.request_file(FileDialogSpec::pick_folder(), move |app, path| {
                     let Some(path) = path else {
                         return;
                     };
-                    app.agent_settings.skills.import(&path);
+                    start_skill_folder_import(app, &ctx_for_cb, path);
                 });
             }
             PiSkillDialog::Export(name) => {
@@ -393,15 +387,6 @@ impl PiSkillsPage {
         self.buffers
             .values()
             .any(|buffer| buffer.text != buffer.saved)
-    }
-
-    fn import(&mut self, path: &Path) {
-        if self.has_unsaved_buffers() {
-            self.message = Some((false, "请先保存或放弃未保存的修改，再导入技能。".into()));
-            return;
-        }
-        let result = pi_skills::store::import(path);
-        self.apply_import_result(result);
     }
 
     fn apply_import_result(&mut self, result: Result<Vec<String>, String>) {
@@ -1045,26 +1030,11 @@ impl PiSkillsPage {
     }
 }
 
-fn skill_7z_limits() -> crate::export::pipeline::inbound::InboundLimits {
-    crate::export::pipeline::inbound::InboundLimits {
-        max_entries: 2048,
-        max_entry_bytes: 8 * 1024 * 1024,
-        max_total_bytes: 64 * 1024 * 1024,
-    }
-}
-
-fn apply_skill_7z_entries(
-    app: &mut GongwenApp,
-    entries: std::collections::BTreeMap<String, Vec<u8>>,
-    fallback_stem: &str,
-) {
-    // 安装走主线程：与原有目录/ZIP 导入一致，且保持加密槽位句柄的线程上下文。
-    let result = pi_skills::store::import_decrypted_archive(entries, fallback_stem);
-    app.agent_settings.skills.apply_import_result(result);
-}
-
-fn start_skill_7z_import(app: &mut GongwenApp, ctx: &egui::Context, path: std::path::PathBuf) {
-    use crate::app::lexicon_jobs::deliver_main;
+fn start_skill_package_import(app: &mut GongwenApp, ctx: &egui::Context, path: std::path::PathBuf) {
+    use crate::app::import_flow::{
+        CredentialPolicy, DecodedBody, ImportSession, ImportSource, PreparedPayload,
+    };
+    use crate::import::{ImportFailure, InboundBudget};
 
     if app.agent_settings.skills.has_unsaved_buffers() {
         app.agent_settings.skills.message =
@@ -1075,72 +1045,106 @@ fn start_skill_7z_import(app: &mut GongwenApp, ctx: &egui::Context, path: std::p
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "skill".to_owned());
-    let saved = crate::export::protection::Protection::saved_password()
-        .ok()
-        .flatten()
-        .map(|p| p.password_text().to_owned());
-    let sender = app.sender.clone();
-    let ctx = ctx.clone();
-    std::thread::spawn(move || {
-        let limits = skill_7z_limits();
-        let bytes = match crate::file_limits::read_bytes(&path, 128 * 1024 * 1024, "技能 7z 包")
-        {
-            Ok(bytes) => std::sync::Arc::<[u8]>::from(bytes),
-            Err(error) => {
-                let message = format!("读取技能包失败：{error:#}");
-                deliver_main(&sender, &ctx, move |app| {
-                    app.agent_settings.skills.message = Some((false, message));
-                });
-                return;
+    let stem_for_prepare = fallback_stem.clone();
+    let stem_for_finish = fallback_stem.clone();
+    let session = ImportSession::new(
+        ctx.clone(),
+        "导入技能包",
+        vec![ImportSource::from(path)],
+        InboundBudget::skill_package(),
+        CredentialPolicy {
+            try_saved_password: true,
+            label: "导出密码".into(),
+            empty_password_probe: true,
+            first_password: None,
+        },
+        move |payload: PreparedPayload| match payload.body {
+            DecodedBody::Archive(entries) => {
+                let map = entries
+                    .into_iter()
+                    .map(|entry| (entry.name, entry.bytes))
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                pi_skills::store::prepare_archive_packages(map, &stem_for_prepare)
+                    .map_err(ImportFailure::Business)
             }
-        };
-        if let Some(pw) = saved.as_deref()
-            && let Ok(entries) =
-                crate::export::pipeline::inbound::read_7z_entries(&bytes, pw, &limits)
-        {
-            deliver_main(&sender, &ctx, move |app| {
-                apply_skill_7z_entries(app, entries, &fallback_stem);
-            });
+            DecodedBody::Raw(bytes) => {
+                if crate::import::probe_kind(&bytes) != crate::import::ContainerKind::Zip {
+                    return Err(ImportFailure::Business(
+                        "技能包文件不是有效的 ZIP 或 7z 压缩包；若是文件夹请改用「导入文件夹」。"
+                            .into(),
+                    ));
+                }
+                pi_skills::store::prepare_zip_bytes(&bytes, &stem_for_prepare)
+                    .map_err(ImportFailure::Business)
+            }
+            DecodedBody::Office(_) => Err(ImportFailure::Business(
+                "Office 加密文档不能作为技能包导入。".into(),
+            )),
+        },
+        |app, packages: std::collections::BTreeMap<String, Package>, _guard| {
+            let result = pi_skills::store::install_prepared(packages);
+            app.agent_settings
+                .skills
+                .apply_import_result(result.clone());
+            result.map(|ids| format!("已导入技能：{}", ids.join("、")))
+        },
+    )
+    .with_on_finish(move |app, summary| {
+        let status = app.status.clone();
+        let page = &mut app.agent_settings.skills;
+        if summary.cancelled {
+            if summary.imported > 0 {
+                if let Some((ok, msg)) = &mut page.message {
+                    *ok = false;
+                    msg.push_str(&format!(
+                        "；后续密码输入已取消，{} 个技能包未处理。",
+                        summary.remaining
+                    ));
+                }
+            } else {
+                page.message = Some((
+                    false,
+                    format!("已取消「{stem_for_finish}」的密码输入，本次技能包未导入。"),
+                ));
+            }
             return;
         }
-        let ctx_for_prompt = ctx.clone();
-        deliver_main(&sender, &ctx, move |app| {
-            let sender = app.sender.clone();
-            let ctx_for_cb = ctx_for_prompt;
-            app.request_inbound_password(
-                "输入技能包密码",
-                format!(
-                    "正在导入「{fallback_stem}」。请输入导出时使用的导出密码（或自定义密码）："
-                ),
-                "",
-                move |_app, password| {
-                    let sender = sender.clone();
-                    let ctx = ctx_for_cb.clone();
-                    let bytes = std::sync::Arc::clone(&bytes);
-                    std::thread::spawn(move || {
-                        match crate::export::pipeline::inbound::read_7z_entries(
-                            &bytes,
-                            &password,
-                            &skill_7z_limits(),
-                        ) {
-                            Ok(entries) => {
-                                deliver_main(&sender, &ctx, move |app| {
-                                    apply_skill_7z_entries(app, entries, &fallback_stem);
-                                });
-                            }
-                            Err(error) => {
-                                let message =
-                                    format!("技能包解密失败（密码错误或内容不合规）：{error:#}");
-                                deliver_main(&sender, &ctx, move |app| {
-                                    app.agent_settings.skills.message = Some((false, message));
-                                });
-                            }
-                        }
-                    });
-                },
-            );
-        });
+        if summary.imported == 0 && summary.failed > 0 {
+            let detail = if summary.errors.is_empty() {
+                status
+            } else {
+                summary.errors.join("；")
+            };
+            page.message = Some((false, format!("导入失败：{detail}")));
+        }
     });
+    app.start_import_session(session);
+}
+
+fn start_skill_folder_import(app: &mut GongwenApp, ctx: &egui::Context, path: std::path::PathBuf) {
+    use crate::app::import_flow::WorkspaceGuard;
+
+    if app.agent_settings.skills.has_unsaved_buffers() {
+        app.agent_settings.skills.message =
+            Some((false, "请先保存或放弃未保存的修改，再导入技能。".into()));
+        return;
+    }
+    let label = path.display().to_string();
+    let guard = WorkspaceGuard::capture();
+    app.status = format!("正在后台解析技能目录 {label}…");
+    app.spawn_background_task(
+        ctx,
+        move || pi_skills::store::prepare_import(&path),
+        move |app, prepared| {
+            if guard.verify().is_err() {
+                app.agent_settings.skills.message =
+                    Some((false, "工作区已切换或锁定，已放弃本次技能目录导入。".into()));
+                return;
+            }
+            let result = prepared.and_then(pi_skills::store::install_prepared);
+            app.agent_settings.skills.apply_import_result(result);
+        },
+    );
 }
 
 fn file_rows(package: &Package) -> Vec<(String, usize)> {

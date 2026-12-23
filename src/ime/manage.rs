@@ -8,7 +8,6 @@ use super::{
     table::{self, BaseDiff, Entry, OverlayReport, Parsed},
 };
 use eframe::egui;
-use std::path::Path;
 
 enum RulesAction {
     Edit,
@@ -352,21 +351,6 @@ impl Ime {
         self.table.personal.clone()
     }
 
-    /// 读取用户选中的词表，暂存待确认。
-    pub(crate) fn stage_import_from(&mut self, path: &Path, four: bool) {
-        match crate::text_file::read_to_string(path) {
-            Ok(text) => {
-                let name = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                self.stage_import_text(&text, name, four);
-            }
-            Err(error) => self.manager.message = error.to_string(),
-        }
-    }
-
     /// 从已解出的文本内容暂存词表（明文路径与 7z 内存解出共用，保留原暂存确认预览）。
     pub(crate) fn stage_import_text(&mut self, text: &str, name: String, four: bool) {
         let parsed = table::parse(text, four);
@@ -419,18 +403,6 @@ impl Ime {
     /// 先展示备份覆盖范围，确认后才写入；取消文件选择不显示成功。
     pub(super) fn stage_backup(&mut self) {
         self.page.request = Some(PageAction::RestoreWordTableBackup);
-    }
-
-    /// 读取用户选中的备份，暂存待确认。
-    pub(crate) fn stage_backup_from(&mut self, path: &Path) {
-        match crate::file_limits::read_bytes(
-            path,
-            crate::file_limits::MAX_TEXT_BYTES,
-            "个人词表备份",
-        ) {
-            Ok(bytes) => self.stage_backup_bytes(&bytes),
-            Err(error) => self.manager.message = format!("备份读取失败：{error}"),
-        }
     }
 
     /// 从已解出的 JSON 字节暂存备份（保留覆盖范围确认框）。

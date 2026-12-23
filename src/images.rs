@@ -815,18 +815,6 @@ pub(crate) fn migrate_legacy_files() -> Result<MigrateReport> {
     Ok(report)
 }
 
-/// 把外部 Markdown 引用的本地图片复制入资源库并改写引用，返回改写后的
-/// 正文和跳过的引用清单。
-///
-/// 路径都相对给定基准目录解析；绝对路径与父目录穿越一律拒绝（恶意 Markdown 不
-/// 能借此读到资源库外的文件），而**缺失的文件、不支持的格式和网络图片只是跳过**
-/// ——引用原样保留，由调用方汇报。一份几十个图的稿子里少一张图，不该让整次导入
-/// 失败后连正文都拿不到。
-pub(crate) fn import_referenced_from(markdown: &str, base: &Path) -> Result<(String, Vec<String>)> {
-    let (rewritten, skipped, _created) = import_referenced_from_tracked(markdown, base)?;
-    Ok((rewritten, skipped))
-}
-
 /// 与 [`import_referenced_from`] 相同，另返回本次新入库的逻辑引用（供导入被取消时回滚）。
 pub(crate) fn import_referenced_from_tracked(
     markdown: &str,

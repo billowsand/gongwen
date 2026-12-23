@@ -46,6 +46,7 @@ mod gl_boot;
 mod highlight;
 mod images;
 mod ime;
+mod import;
 #[cfg(feature = "ai-workbench")]
 mod knowledge;
 #[cfg(feature = "ai-workbench")]

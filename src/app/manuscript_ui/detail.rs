@@ -1143,49 +1143,90 @@ impl GongwenApp {
 
     /// 选一个现成文档，把它转成 markdown，作为一篇新稿件打开。
     /// 只带正文——抬头、文号这些要素还得在左侧要素区自己填。
-    pub(crate) fn new_manuscript_from_document(&mut self) {
-        self.request_file(doc_import::file_dialog_spec(), |app, path| {
+    pub(crate) fn new_manuscript_from_document(&mut self, ctx: &egui::Context) {
+        let ctx_for_cb = ctx.clone();
+        self.request_file(doc_import::file_dialog_spec(), move |app, path| {
             let Some(path) = path else {
                 return;
             };
-            app.queue_manuscript_from_document(path);
+            app.queue_manuscript_from_document(&ctx_for_cb, path);
         });
     }
 
     /// 按文件名顺序合并目录第一层的 Markdown，新建一篇研究报告。
-    pub(crate) fn new_research_manuscript_from_folder(&mut self) {
-        self.request_file(doc_import::folder_spec(), |app, folder| {
+    pub(crate) fn new_research_manuscript_from_folder(&mut self, ctx: &egui::Context) {
+        let ctx_for_cb = ctx.clone();
+        self.request_file(doc_import::folder_spec(), move |app, folder| {
             let Some(folder) = folder else {
                 return;
             };
-            match doc_import::import_research_folder(&folder) {
-                Ok(imported) => {
-                    let chars = imported.markdown.chars().count();
-                    let count = imported.file_names.len();
-                    let names = imported.file_names.join("、");
-                    let session = DraftSession::with_research_markdown(
-                        0,
-                        imported.markdown,
-                        imported.title,
-                        imported.metadata,
-                    );
-                    let skipped = imported.skipped_images.clone();
-                    app.open_doc(session);
-                    app.status =
-                        format!("已按文件名顺序合并 {count} 个 Markdown（{chars} 字）：{names}");
-                    // 缺图不阻断导入，但必须说出来：正文里这些引用还指着原文件夹，
-                    // 不补齐的话编译 PDF 时才会失败。
-                    if !skipped.is_empty() {
-                        app.status.push_str(&format!(
-                            "；{} 张图片未能入库，请补齐后重新插入：{}",
-                            skipped.len(),
-                            skipped.join("、")
-                        ));
-                    }
-                }
-                Err(error) => app.status = format!("研究报告文件夹导入失败：{error:#}"),
-            }
+            app.start_research_folder_import(&ctx_for_cb, folder);
         });
+    }
+
+    /// 后台合并研究报告 Markdown 并入库相对图片；工作区切换或锁定导致结果未采用时，
+    /// 回滚已新建的图片引用（`created_images`），避免留下孤儿引用。
+    pub(crate) fn start_research_folder_import(&mut self, ctx: &egui::Context, folder: PathBuf) {
+        let label = folder.display().to_string();
+        self.status = format!("正在后台合并研究报告文件夹 {label}…");
+        let guard = crate::app::import_flow::WorkspaceGuard::capture();
+        self.spawn_background_task(
+            ctx,
+            move || {
+                #[cfg(test)]
+                if let Some(handle) = crate::vault::key_handle().as_ref() {
+                    crate::vault::set_key_handle_for_slot(
+                        *handle.dek(),
+                        handle.db_active(),
+                        handle.slot(),
+                    );
+                }
+                doc_import::import_research_folder(&folder)
+            },
+            move |app, result| {
+                if guard.verify().is_err() {
+                    if let Ok(imported) = &result {
+                        crate::images::discard_refs(&imported.created_images);
+                    }
+                    app.status = "工作区已切换或锁定，已放弃研究报告文件夹导入。".into();
+                    return;
+                }
+                app.apply_research_folder_result(result);
+            },
+        );
+    }
+
+    fn apply_research_folder_result(
+        &mut self,
+        result: anyhow::Result<doc_import::ResearchFolderImport>,
+    ) {
+        match result {
+            Ok(imported) => {
+                let chars = imported.markdown.chars().count();
+                let count = imported.file_names.len();
+                let names = imported.file_names.join("、");
+                let session = DraftSession::with_research_markdown(
+                    0,
+                    imported.markdown,
+                    imported.title,
+                    imported.metadata,
+                );
+                let skipped = imported.skipped_images.clone();
+                self.open_doc(session);
+                self.status =
+                    format!("已按文件名顺序合并 {count} 个 Markdown（{chars} 字）：{names}");
+                // 缺图不阻断导入，但必须说出来：正文里这些引用还指着原文件夹，
+                // 不补齐的话编译 PDF 时才会失败。
+                if !skipped.is_empty() {
+                    self.status.push_str(&format!(
+                        "；{} 张图片未能入库，请补齐后重新插入：{}",
+                        skipped.len(),
+                        skipped.join("、")
+                    ));
+                }
+            }
+            Err(error) => self.status = format!("研究报告文件夹导入失败：{error:#}"),
+        }
     }
 }
 

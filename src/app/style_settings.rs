@@ -355,11 +355,12 @@ impl GongwenApp {
             }
         }
 
+        let ctx = ui.ctx().clone();
         if let Some(action) = action {
-            self.apply_styles_action(action);
+            self.apply_styles_action(&ctx, action);
         }
         if let Some(action) = file_request {
-            self.apply_styles_action(action);
+            self.apply_styles_action(&ctx, action);
         }
     }
 
@@ -431,8 +432,39 @@ impl GongwenApp {
 
     fn start_style_learning(
         &mut self,
+        ctx: &egui::Context,
         chosen: Vec<(RefSource, i64)>,
         files: Vec<std::path::PathBuf>,
+        keep: Option<StyleProfile>,
+    ) {
+        if files.is_empty() {
+            self.start_style_learning_decoded(chosen, Vec::new(), keep);
+            return;
+        }
+        // 加密 Office 样稿先在统一导入会话里输密码解成内存字节（此阶段不占写作门禁），
+        // 再交给 Pi 学习流程在后台线程转 Markdown。
+        crate::app::import_flow::collect_document_bytes_batch(
+            self,
+            ctx.clone(),
+            "导入风格学习样稿",
+            files.clone(),
+            move |app, decoded: Vec<(std::path::PathBuf, Vec<u8>)>| {
+                if decoded.is_empty() {
+                    app.styles_page.message = Some((
+                        false,
+                        "样稿未解密成功或已取消密码输入，未启动风格学习。".into(),
+                    ));
+                    return;
+                }
+                app.start_style_learning_decoded(chosen, decoded, keep);
+            },
+        );
+    }
+
+    fn start_style_learning_decoded(
+        &mut self,
+        chosen: Vec<(RefSource, i64)>,
+        files: Vec<(std::path::PathBuf, Vec<u8>)>,
         keep: Option<StyleProfile>,
     ) {
         if self.styles_page.learning.is_some() {
@@ -489,11 +521,11 @@ impl GongwenApp {
                         &old.learning_workspace,
                     )?);
                 }
-                for path in files {
+                for (path, bytes) in files {
                     if cancel.load(Ordering::Relaxed) {
                         return Err("已停止".into());
                     }
-                    let text = crate::doc_import::to_knowledge_markdown(&path)
+                    let text = crate::doc_import::to_knowledge_markdown_with_bytes(&path, &bytes)
                         .map_err(|e| format!("读取上传样稿失败：{e:#}"))?;
                     if text.trim().is_empty() || text.len() > 512 * 1024 {
                         return Err("上传样稿为空或转换后超过512 KiB，请缩减材料。".into());
@@ -516,7 +548,7 @@ impl GongwenApp {
         });
     }
 
-    fn apply_styles_action(&mut self, action: PageAction) {
+    fn apply_styles_action(&mut self, ctx: &egui::Context, action: PageAction) {
         // 要开对话框的两种先走：它们要拿整个应用（页面状态在 self 里）。
         match action {
             PageAction::ChooseSamples => {
@@ -542,13 +574,14 @@ impl GongwenApp {
                 return;
             }
             PageAction::ChooseImportFile => {
+                let ctx_for_cb = ctx.clone();
                 self.request_file(
                     FileDialogSpec::pick_file().filter("风格档案", &["json", "7z"]),
-                    |app, path| {
+                    move |app, path| {
                         let Some(path) = path else {
                             return;
                         };
-                        app.apply_styles_action(PageAction::Import(path));
+                        app.apply_styles_action(&ctx_for_cb, PageAction::Import(path));
                     },
                 );
                 return;
@@ -650,7 +683,7 @@ impl GongwenApp {
             }
             PageAction::Learn => {
                 if let Some(picker) = page.picker.clone() {
-                    self.start_style_learning(picker.chosen, picker.files, picker.relearn);
+                    self.start_style_learning(ctx, picker.chosen, picker.files, picker.relearn);
                 }
             }
             PageAction::Relearn => {
@@ -662,10 +695,10 @@ impl GongwenApp {
                         .map(|source| (source.source, source.id))
                         .collect();
                     let keep = editor.profile.clone();
-                    self.start_style_learning(chosen, Vec::new(), Some(keep));
+                    self.start_style_learning(ctx, chosen, Vec::new(), Some(keep));
                 }
             }
-            PageAction::Import(path) => self.import_styles(path),
+            PageAction::Import(path) => self.import_styles(ctx, path),
             // 要开对话框的两种已经在前面处理过了。
             PageAction::ChooseImportFile
             | PageAction::ChooseExportFile
@@ -673,65 +706,71 @@ impl GongwenApp {
         }
     }
 
-    /// 导入一份风格档案：明文 `.json` 或本软件导出的密码 `.7z` 包都直接识别。
-    fn import_styles(&mut self, path: std::path::PathBuf) {
-        let initial = crate::export::protection::Protection::saved_password()
-            .ok()
-            .flatten()
-            .map(|p| p.password_text().to_owned());
-        spawn_style_decode(self, path, initial, false);
-    }
+    /// 导入一份风格档案：明文 `.json` 或本软件导出的密码 `.7z` 包都经统一导入会话识别。
+    fn import_styles(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
+        use crate::app::import_flow::{CredentialPolicy, DecodedBody, ImportSession, ImportSource};
+        use crate::import::{ImportFailure, InboundBudget};
 
-    pub(crate) fn apply_style_import_decode(
-        &mut self,
-        path: std::path::PathBuf,
-        _password: Option<String>,
-        password_retryable: bool,
-        result: anyhow::Result<String>,
-    ) {
-        match result {
-            Ok(text) => {
+        let budget =
+            InboundBudget::text_table().with_max_file_bytes(crate::file_limits::MAX_DOCUMENT_BYTES);
+        let credentials = CredentialPolicy {
+            label: "导出密码".into(),
+            ..Default::default()
+        };
+        let session = ImportSession::new(
+            ctx.clone(),
+            "导入风格档案",
+            vec![ImportSource::from(path)],
+            budget,
+            credentials,
+            |payload| match payload.body {
+                DecodedBody::Archive(entries) => {
+                    let json = pick_style_json_from_entries(&entries)?;
+                    String::from_utf8(json.to_vec())
+                        .map_err(|e| ImportFailure::Business(format!("JSON 编码无效：{e}")))
+                }
+                DecodedBody::Raw(bytes) | DecodedBody::Office(bytes) => String::from_utf8(bytes)
+                    .map_err(|e| ImportFailure::Business(format!("文件不是 UTF-8 文本：{e}"))),
+            },
+            |app, text: String, _guard| {
                 // 先在克隆的风格库上导入并落盘，保存成功后再换入内存，
                 // 避免 `import_text` 或 `save` 中途失败污染当前风格库。
-                let mut staged_book = self.styles_page.book.clone();
+                let mut staged_book = app.styles_page.book.clone();
                 let outcome = staged_book.import_text(&text).and_then(|count| {
                     staged_book.save()?;
                     Ok(count)
                 });
                 match outcome {
                     Ok(count) => {
-                        self.styles_page.book = staged_book;
-                        self.styles_page.stale = stale_map(&self.styles_page.book);
-                        self.styles_page.message =
-                            Some((true, format!("导入了 {count} 份风格档案。")));
+                        app.styles_page.book = staged_book;
+                        app.styles_page.stale = stale_map(&app.styles_page.book);
+                        let message = format!("导入了 {count} 份风格档案。");
+                        app.styles_page.message = Some((true, message.clone()));
+                        Ok(message)
                     }
                     Err(error) => {
-                        self.styles_page.message = Some((false, format!("导入失败：{error:#}")));
+                        let message = format!("导入失败：{error:#}");
+                        app.styles_page.message = Some((false, message.clone()));
+                        Err(message)
                     }
                 }
+            },
+        )
+        .with_on_finish(|app, summary| {
+            if summary.failed > 0 || summary.cancelled {
+                app.styles_page.message = Some((false, app.status.clone()));
             }
-            Err(error) if password_retryable => {
-                self.request_inbound_password(
-                    "输入风格档案密码",
-                    format!(
-                        "无法解密这个密码 7z 包（{error:#}）。请输入导出时使用的密码（默认为导出密码）："
-                    ),
-                    "",
-                    move |app, pw| spawn_style_decode(app, path.clone(), Some(pw), true),
-                );
-            }
-            Err(error) => {
-                self.styles_page.message = Some((false, format!("导入失败：{error:#}")));
-            }
-        }
+        });
+        self.start_import_session(session);
     }
 }
 
 /// 从 7z 条目里挑出风格档案 JSON：扩展名大小写不敏感，多份候选时优先唯一的
 /// 业务文件名「风格档案.json」，找不到或有歧义时明确报错而不是随手拿字典序第一份。
 fn pick_style_json_from_entries(
-    entries: &std::collections::BTreeMap<String, Vec<u8>>,
-) -> anyhow::Result<&[u8]> {
+    entries: &[crate::import::ImportEntry],
+) -> Result<&[u8], crate::import::ImportFailure> {
+    use crate::import::ImportFailure;
     const BUSINESS_NAME: &str = "风格档案.json";
     fn base_name(name: &str) -> &str {
         std::path::Path::new(name)
@@ -739,75 +778,34 @@ fn pick_style_json_from_entries(
             .and_then(|s| s.to_str())
             .unwrap_or(name)
     }
-    let candidates: Vec<&String> = entries
-        .keys()
-        .filter(|name| name.to_ascii_lowercase().ends_with(".json"))
-        .collect();
-    anyhow::ensure!(!candidates.is_empty(), "密码包内没有找到 JSON 风格档案");
-
-    let business: Vec<&&String> = candidates
+    let candidates: Vec<&crate::import::ImportEntry> = entries
         .iter()
-        .filter(|name| base_name(name).eq_ignore_ascii_case(BUSINESS_NAME))
+        .filter(|entry| entry.name.to_ascii_lowercase().ends_with(".json"))
+        .collect();
+    if candidates.is_empty() {
+        return Err(ImportFailure::Business(
+            "密码包内没有找到 JSON 风格档案".into(),
+        ));
+    }
+
+    let business: Vec<&&crate::import::ImportEntry> = candidates
+        .iter()
+        .filter(|entry| base_name(&entry.name).eq_ignore_ascii_case(BUSINESS_NAME))
         .collect();
     if !business.is_empty() {
-        anyhow::ensure!(
-            business.len() == 1,
-            "密码包内有多份 {BUSINESS_NAME}，无法确定要导入哪一份"
-        );
-        return Ok(&entries[*business[0]]);
+        if business.len() != 1 {
+            return Err(ImportFailure::AmbiguousEntries(format!(
+                "密码包内有多份 {BUSINESS_NAME}，无法确定要导入哪一份"
+            )));
+        }
+        return Ok(&business[0].bytes);
     }
-    anyhow::ensure!(
-        candidates.len() == 1,
-        "密码包内有多份 JSON 文件，无法确定风格档案；请解压后选择 {BUSINESS_NAME} 导入"
-    );
-    Ok(&entries[candidates[0]])
-}
-
-fn spawn_style_decode(
-    app: &mut GongwenApp,
-    path: std::path::PathBuf,
-    password: Option<String>,
-    _user_supplied: bool,
-) {
-    let tx = app.sender.clone();
-    std::thread::spawn(move || {
-        // 第二个元素表示是否值得弹密码框重试：只有 7z 密码错误才是 true；
-        // 文件读取失败、路径/体积超限、数据块损坏、包内无 JSON 都不是密码问题，不反复弹框。
-        let outcome = (|| -> Result<String, (bool, String)> {
-            let bytes = crate::file_limits::read_bytes(
-                &path,
-                crate::file_limits::MAX_DOCUMENT_BYTES,
-                "风格档案",
-            )
-            .map_err(|e| (false, format!("读取文件失败：{e}")))?;
-            if crate::export::pipeline::inbound::is_7z(&bytes) {
-                let entries = crate::export::pipeline::inbound::read_7z_entries(
-                    &bytes,
-                    password.as_deref().unwrap_or(""),
-                    &crate::export::pipeline::inbound::InboundLimits::default(),
-                )
-                .map_err(|e| {
-                    let retryable = crate::export::pipeline::inbound::is_password_error(&e);
-                    (retryable, format!("{e:#}"))
-                })?;
-                let json = pick_style_json_from_entries(&entries)
-                    .map_err(|e| (false, format!("{e:#}")))?;
-                String::from_utf8(json.to_vec()).map_err(|e| (false, format!("JSON 编码无效：{e}")))
-            } else {
-                String::from_utf8(bytes).map_err(|e| (false, format!("文件不是 UTF-8 文本：{e}")))
-            }
-        })();
-        let (password_retryable, result) = match outcome {
-            Ok(text) => (false, Ok(text)),
-            Err((retryable, error)) => (retryable, Err(error)),
-        };
-        let _ = tx.send(crate::app::WorkerResult::StyleImportDecoded {
-            path,
-            password,
-            password_retryable,
-            result,
-        });
-    });
+    if candidates.len() != 1 {
+        return Err(ImportFailure::AmbiguousEntries(format!(
+            "密码包内有多份 JSON 文件，无法确定风格档案；请解压后选择 {BUSINESS_NAME} 导入"
+        )));
+    }
+    Ok(&candidates[0].bytes)
 }
 
 enum PageAction {
@@ -1076,7 +1074,7 @@ mod tests {
     fn learning_requires_pi_and_never_falls_back_to_the_auxiliary_model() {
         let mut app = crate::app::management_samples::fixture();
         app.config.pi_model = Default::default();
-        app.start_style_learning(Vec::new(), Vec::new(), None);
+        app.start_style_learning(&egui::Context::default(), Vec::new(), Vec::new(), None);
         assert!(app.styles_page.learning.is_none());
         assert!(
             app.styles_page
@@ -1118,30 +1116,19 @@ mod tests {
         std::fs::write(&good_path, good_7z).unwrap();
 
         let mut app = crate::app::management_samples::fixture();
-        spawn_style_decode(&mut app, good_path.clone(), Some(PW.into()), false);
-        let msg = app
-            .receiver
-            .recv_timeout(std::time::Duration::from_secs(15))
-            .expect("后台解码应返回");
-        let crate::app::WorkerResult::StyleImportDecoded {
-            path,
-            password,
-            password_retryable,
-            result,
-        } = msg
-        else {
-            panic!("应收到 StyleImportDecoded");
-        };
-        assert!(!password_retryable);
-        app.apply_style_import_decode(
-            path,
-            password,
-            password_retryable,
-            result.map_err(|e| anyhow::anyhow!(e)),
+        let mut prompts = 0usize;
+        app.import_styles(&egui::Context::default(), good_path.clone());
+        crate::app::import_flow::drive_import_test(&mut app, 15000, |_| {
+            prompts += 1;
+            Some(PW.into())
+        });
+        assert_eq!(
+            prompts, 1,
+            "初始候选密码不对弹一次框，输入正确密码后直接成功"
         );
         assert!(
             app.inbound_password.is_none(),
-            "正确密码直接导入，不弹密码框"
+            "正确密码导入后不应残留密码框"
         );
         assert!(
             app.styles_page
@@ -1152,71 +1139,78 @@ mod tests {
             "默认导出的 风格档案.7z 应能回导进风格库：{:?}",
             app.styles_page.message
         );
+        assert_eq!(
+            app.styles_page.message.as_ref().map(|m| m.0),
+            Some(true),
+            "成功导入后 on_finish 不得覆盖成功提示"
+        );
 
-        // 密码正确但包内没有 JSON：给出内容错误，不得再弹密码框。
-        let no_json_7z = crate::export::pipeline::archive7z::encode_archive_memory(
-            vec![("说明.txt".to_owned(), b"hello".to_vec())],
-            PW,
-        )
-        .unwrap();
+        // 未加密 7z 但包内没有 JSON：空密码直接解开，给出内容错误，完全不弹密码框。
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+        let mut writer = ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+        writer.set_encrypt_header(false);
+        writer
+            .push_archive_entry::<&[u8]>(ArchiveEntry::new_file("说明.txt"), Some(&b"hello"[..]))
+            .unwrap();
+        let no_json_7z = writer.finish().unwrap().into_inner();
         let no_json_path = dir.path().join("非风格包.7z");
         std::fs::write(&no_json_path, no_json_7z).unwrap();
-        spawn_style_decode(&mut app, no_json_path, Some(PW.into()), false);
-        let msg = app
-            .receiver
-            .recv_timeout(std::time::Duration::from_secs(15))
-            .expect("后台解码应返回");
-        let crate::app::WorkerResult::StyleImportDecoded {
-            path,
-            password,
-            password_retryable,
-            result,
-        } = msg
-        else {
-            panic!("应收到 StyleImportDecoded");
-        };
-        assert!(!password_retryable, "包内缺 JSON 不是密码错误");
-        app.apply_style_import_decode(
-            path,
-            password,
-            password_retryable,
-            result.map_err(|e| anyhow::anyhow!(e)),
-        );
+        let mut no_json_prompts = 0usize;
+        app.import_styles(&egui::Context::default(), no_json_path);
+        crate::app::import_flow::drive_import_test(&mut app, 15000, |_| {
+            no_json_prompts += 1;
+            None
+        });
+        assert_eq!(no_json_prompts, 0, "包内缺 JSON 不是密码错误，不得弹密码框");
         assert!(app.inbound_password.is_none());
+        assert_eq!(app.styles_page.message.as_ref().map(|m| m.0), Some(false));
         assert!(
             app.styles_page
                 .message
                 .as_ref()
                 .unwrap()
                 .1
-                .contains("没有找到 JSON")
+                .contains("没有找到 JSON"),
+            "风格页消息应包含失败原因：{:?}",
+            app.styles_page.message
         );
     }
 
     #[test]
     fn style_7z_json_picker_is_case_insensitive_and_prefers_business_name() {
-        let mut entries = std::collections::BTreeMap::new();
-        entries.insert("notes.txt".to_owned(), b"note".to_vec());
+        use crate::import::ImportEntry;
+        let entry = |name: &str, bytes: &[u8]| ImportEntry {
+            name: name.to_owned(),
+            bytes: bytes.to_vec(),
+        };
+        let mut entries = vec![entry("notes.txt", b"note")];
         assert!(pick_style_json_from_entries(&entries).is_err());
 
-        entries.insert("风格档案.JSON".to_owned(), br#"{"styles":[]}"#.to_vec());
+        entries.push(entry("风格档案.JSON", br#"{"styles":[]}"#));
         assert_eq!(
             pick_style_json_from_entries(&entries).unwrap(),
             br#"{"styles":[]}"#
         );
 
         // 多份 JSON 时优先业务文件名「风格档案.json」，不受字典序干扰。
-        entries.insert("A说明.json".to_owned(), b"other".to_vec());
+        entries.push(entry("A说明.json", b"other"));
         assert_eq!(
             pick_style_json_from_entries(&entries).unwrap(),
             br#"{"styles":[]}"#
         );
 
         // 没有业务文件名且有多份候选 → 明确报歧义，不拿字典序第一份。
-        entries.remove("风格档案.JSON");
+        entries.retain(|e| e.name != "风格档案.JSON");
         assert_eq!(pick_style_json_from_entries(&entries).unwrap(), b"other");
-        entries.insert("B副本.json".to_owned(), b"copy".to_vec());
+        entries.push(entry("B副本.json", b"copy"));
         assert!(pick_style_json_from_entries(&entries).is_err());
+
+        // 两份同名业务文件（不同目录）也算歧义。
+        let dup_business = vec![
+            entry("一/风格档案.json", b"one"),
+            entry("二/风格档案.json", b"two"),
+        ];
+        assert!(pick_style_json_from_entries(&dup_business).is_err());
     }
 
     #[test]
@@ -1234,7 +1228,8 @@ mod tests {
         // 破坏数据块但保留文件头：密码正确却解不开数据，属于非密码错。
         use crate::export::pipeline::archive7z::{finish_writer, init_writer, push_entry};
         use sevenz_rust2::{ArchiveWriter, Password};
-        let pw = Password::from("Jade!River7Cloud");
+        const PW: &str = "Jade!River7Cloud";
+        let pw = Password::from(PW);
         let mut writer = ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
         init_writer(&mut writer, &pw).unwrap();
         push_entry(
@@ -1253,64 +1248,71 @@ mod tests {
         std::fs::write(&corrupt_path, corrupt).unwrap();
 
         let mut app = crate::app::management_samples::fixture();
-        spawn_style_decode(
-            &mut app,
-            corrupt_path,
-            Some("Jade!River7Cloud".into()),
-            false,
+        let mut corrupt_prompts = 0usize;
+        app.import_styles(&egui::Context::default(), corrupt_path);
+        crate::app::import_flow::drive_import_test(&mut app, 15000, |_| {
+            corrupt_prompts += 1;
+            // 第一次弹框（候选密码未命中）给出正确密码；解开后是数据损坏，不得再弹第二次。
+            Some(PW.into())
+        });
+        assert_eq!(
+            corrupt_prompts, 1,
+            "数据块损坏属非密码错，输入正确密码解出头部后不得再弹密码框"
         );
-        let msg = app
-            .receiver
-            .recv_timeout(std::time::Duration::from_secs(15))
-            .expect("后台解码返回");
-        let crate::app::WorkerResult::StyleImportDecoded {
-            path,
-            password,
-            password_retryable,
-            result,
-        } = msg
-        else {
-            panic!("应收到 StyleImportDecoded");
-        };
-        assert!(!password_retryable, "数据块损坏不应标为可重试密码错误");
-        app.apply_style_import_decode(
-            path,
-            password,
-            password_retryable,
-            result.map_err(|e| anyhow::anyhow!(e)),
+        assert!(app.inbound_password.is_none(), "非密码错不得残留密码框");
+        assert_eq!(
+            app.styles_page.message.as_ref().map(|m| m.0),
+            Some(false),
+            "数据损坏应导入失败：{:?}",
+            app.styles_page.message
         );
-        assert!(app.inbound_password.is_none(), "非密码错不得弹密码框");
 
-        // 密码错误：弹密码框但不预填上次密码（初始值传空串），提交正确密码后可继续。
+        // 密码错误：弹密码框重试，第一次给错密码、第二次给正确密码后成功导入。
+        let book = crate::ai_services::style::StyleBook {
+            styles: vec![StyleProfile {
+                name: "重试成功风格".into(),
+                ..Default::default()
+            }],
+        };
         let good_7z = crate::export::pipeline::archive7z::encode_archive_memory(
-            vec![("风格档案.json".to_owned(), b"{\"styles\":[]}".to_vec())],
-            "Jade!River7Cloud",
+            vec![(
+                "风格档案.json".to_owned(),
+                serde_json::to_vec(&book).unwrap(),
+            )],
+            PW,
         )
         .unwrap();
         let good_path = dir.path().join("密码包.7z");
         std::fs::write(&good_path, good_7z).unwrap();
-        spawn_style_decode(&mut app, good_path, Some("wrong-pw".into()), true);
-        let msg = app
-            .receiver
-            .recv_timeout(std::time::Duration::from_secs(15))
-            .expect("后台解码返回");
-        let crate::app::WorkerResult::StyleImportDecoded {
-            path,
-            password,
-            password_retryable,
-            result,
-        } = msg
-        else {
-            panic!("应收到 StyleImportDecoded");
-        };
-        assert!(password_retryable, "密码错误必须可重试");
-        app.apply_style_import_decode(
-            path,
-            password,
-            password_retryable,
-            result.map_err(|e| anyhow::anyhow!(e)),
+        let mut attempt = 0usize;
+        app.import_styles(&egui::Context::default(), good_path);
+        crate::app::import_flow::drive_import_test(&mut app, 15000, |title| {
+            attempt += 1;
+            assert!(
+                title.contains("导出密码"),
+                "密码框标题应带导出密码标签：{title}"
+            );
+            match attempt {
+                1 => Some("wrong-pw".into()),
+                2 => Some(PW.into()),
+                _ => None,
+            }
+        });
+        assert_eq!(attempt, 2, "错密码应弹框重试一次，随后成功");
+        assert!(app.inbound_password.is_none());
+        assert_eq!(
+            app.styles_page.message.as_ref().map(|m| m.0),
+            Some(true),
+            "重试正确密码后应导入成功：{:?}",
+            app.styles_page.message
         );
-        assert!(app.inbound_password.is_some(), "密码错应弹密码框");
+        assert!(
+            app.styles_page
+                .book
+                .styles
+                .iter()
+                .any(|s| s.name == "重试成功风格")
+        );
     }
 
     #[test]
@@ -1328,9 +1330,6 @@ mod tests {
         let mut app = crate::app::management_samples::fixture();
         let before = app.styles_page.book.clone();
 
-        let blocker = dir.path().join("blocker");
-        std::fs::write(&blocker, b"not a dir").unwrap();
-        crate::storage::set_test_config_dir(Some(blocker));
         let text = serde_json::to_string(&crate::ai_services::style::StyleBook {
             styles: vec![StyleProfile {
                 name: "原子性测试风格".into(),
@@ -1338,12 +1337,20 @@ mod tests {
             }],
         })
         .unwrap();
-        app.apply_style_import_decode(dir.path().join("a.json"), None, false, Ok(text.clone()));
+        let json_path = dir.path().join("a.json");
+        std::fs::write(&json_path, text.as_bytes()).unwrap();
+
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"not a dir").unwrap();
+        crate::storage::set_test_config_dir(Some(blocker));
+        app.import_styles(&egui::Context::default(), json_path.clone());
+        crate::app::import_flow::drive_import_test(&mut app, 15000, |_| None);
         assert_eq!(app.styles_page.book, before, "保存失败不得污染内存风格库");
         assert_eq!(app.styles_page.message.as_ref().map(|m| m.0), Some(false));
 
         crate::storage::set_test_config_dir(Some(dir.path().to_path_buf()));
-        app.apply_style_import_decode(dir.path().join("a.json"), None, false, Ok(text));
+        app.import_styles(&egui::Context::default(), json_path);
+        crate::app::import_flow::drive_import_test(&mut app, 15000, |_| None);
         assert_eq!(app.styles_page.message.as_ref().map(|m| m.0), Some(true));
         assert!(
             app.styles_page
@@ -1422,7 +1429,7 @@ mod tests {
         assert!(!editor.profile.enabled);
         assert_eq!(editor.profile.uses, 9);
         assert_eq!(StyleBook::load().unwrap().styles[0].description, "旧描述");
-        app.apply_styles_action(PageAction::Save);
+        app.apply_styles_action(&egui::Context::default(), PageAction::Save);
         assert_eq!(
             StyleBook::load().unwrap().styles[0].description,
             "Pi学到的新写法"

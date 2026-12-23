@@ -513,12 +513,12 @@ impl GongwenApp {
             }
         }
         if !dropped.is_empty() {
-            self.receive_dropped_paths(dropped);
+            self.receive_dropped_paths(ctx, dropped);
         }
     }
 
     /// 把一次拖放的文件按类型分流：稿件包走导入，文档排队新建稿件，其余给出提示。
-    fn receive_dropped_paths(&mut self, paths: Vec<PathBuf>) {
+    fn receive_dropped_paths(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
         let DroppedPaths {
             packages,
             documents,
@@ -538,12 +538,12 @@ impl GongwenApp {
             for path in documents {
                 self.pending_document_imports.push_back(path);
             }
-            self.pump_document_imports();
+            self.pump_document_imports(ctx);
         }
     }
 
     /// 按「从文件新建文档」打开一个文档：排队后交给后台线程转换。
-    pub(crate) fn queue_manuscript_from_document(&mut self, path: PathBuf) {
+    pub(crate) fn queue_manuscript_from_document(&mut self, ctx: &egui::Context, path: PathBuf) {
         if !doc_import::is_document_path(&path) {
             self.status = format!(
                 "{} 不是支持的文档格式：可导入 {}。",
@@ -553,12 +553,12 @@ impl GongwenApp {
             return;
         }
         self.pending_document_imports.push_back(path);
-        self.pump_document_imports();
+        self.pump_document_imports(ctx);
     }
 
     /// 每帧与任务结束时调用：串行地把排队文档放到后台转换成 Markdown。
     /// 文档转换（尤其带图片的 Word / 大 PDF）可能几百毫秒以上，不能占住主线程。
-    pub(crate) fn pump_document_imports(&mut self) {
+    pub(crate) fn pump_document_imports(&mut self, ctx: &egui::Context) {
         if self.document_import_busy {
             return;
         }
@@ -570,33 +570,50 @@ impl GongwenApp {
         let workspace_slot = storage::current_slot();
         let workspace_unlock = crate::vault::key_handle();
         let tx = self.sender.clone();
-        let worker_path = path.clone();
-        thread::spawn(move || {
-            #[cfg(test)]
-            if let Some(handle) = workspace_unlock.as_ref() {
-                crate::vault::set_key_handle_for_slot(
-                    *handle.dek(),
-                    handle.db_active(),
-                    handle.slot(),
-                );
-            }
-            let result =
-                if crate::vault::workspace_matches(workspace_unlock.as_ref(), workspace_slot) {
-                    doc_import::to_draft_markdown(&worker_path, true)
-                        .map_err(|error| format!("{error:#}"))
-                } else {
-                    Err("工作区已锁定或切换，已取消导入".into())
+        let ctx_for_retry = ctx.clone();
+        crate::app::import_flow::collect_document_bytes_batch(
+            self,
+            ctx.clone(),
+            format!("导入文档：{}", doc_import::file_label(&path)),
+            vec![path],
+            move |app, items| {
+                let Some((worker_path, bytes)) = items.into_iter().next() else {
+                    // 密码框取消或读取失败：复位占用标记并继续处理队列里的后续文档。
+                    app.document_import_busy = false;
+                    app.pump_document_imports(&ctx_for_retry);
+                    return;
                 };
-            let _ = tx.send(WorkerResult::DocumentImported {
-                path: worker_path,
-                result,
-            });
-        });
+                thread::spawn(move || {
+                    #[cfg(test)]
+                    if let Some(handle) = workspace_unlock.as_ref() {
+                        crate::vault::set_key_handle_for_slot(
+                            *handle.dek(),
+                            handle.db_active(),
+                            handle.slot(),
+                        );
+                    }
+                    let result = if crate::vault::workspace_matches(
+                        workspace_unlock.as_ref(),
+                        workspace_slot,
+                    ) {
+                        doc_import::to_draft_markdown_with_bytes(&worker_path, &bytes, true)
+                            .map_err(|error| format!("{error:#}"))
+                    } else {
+                        Err("工作区已锁定或切换，已取消导入".into())
+                    };
+                    let _ = tx.send(WorkerResult::DocumentImported {
+                        path: worker_path,
+                        result,
+                    });
+                });
+            },
+        );
     }
 
     /// 后台转换完成：在主线程开一篇新稿件并切过去，随后接着处理队列里的下一个。
     pub(crate) fn finish_document_import(
         &mut self,
+        ctx: &egui::Context,
         path: &std::path::Path,
         result: Result<doc_import::DraftImport, String>,
     ) {
@@ -620,7 +637,7 @@ impl GongwenApp {
                 );
             }
         }
-        self.pump_document_imports();
+        self.pump_document_imports(ctx);
     }
 
     /// 口令框、导入预览或待处理分支合并框是否开着。开着时新来的包先排队。
@@ -2028,6 +2045,7 @@ mod document_drop_tests {
         app.document_import_busy = true;
         let before = app.docs.len();
         app.finish_document_import(
+            &egui::Context::default(),
             std::path::Path::new("通知.md"),
             Ok(doc_import::DraftImport {
                 markdown: "# 通知\n\n正文内容".into(),
@@ -2047,6 +2065,7 @@ mod document_drop_tests {
         app.document_import_busy = true;
         let before = app.docs.len();
         app.finish_document_import(
+            &egui::Context::default(),
             std::path::Path::new("坏文件.docx"),
             Err("无法识别文件内容".into()),
         );

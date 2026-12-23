@@ -131,7 +131,7 @@ pub(crate) fn parse_bytes(
     existing_unit_codes: &[String],
 ) -> Result<ImportReport, ImportError> {
     let report = (|| -> anyhow::Result<ImportReport> {
-        crate::export::pipeline::inbound::ensure_zip_entry_budget(
+        crate::import::ensure_zip_entry_budget(
             std::io::Cursor::new(bytes),
             1024,
             MAX_WORKBOOK_BYTES,
