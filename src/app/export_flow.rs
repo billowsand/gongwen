@@ -2,8 +2,6 @@
 //! 密码门禁与明文风险确认，再由统一后台执行器完成内存封装、原子写盘或介质刻录。
 //!
 //! 产品口径见 `docs/unified-export-design.md`（D1–D5 已确认）。
-// 临时：并行迁移期间允许部分入口尚未接入，收口阶段删除本行。
-#![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -87,6 +85,8 @@ pub(crate) struct FlowOutcome {
     pub files: Vec<PathBuf>,
     pub is_medium: bool,
     pub is_encrypted: bool,
+    /// 本机写出的 `(原始逻辑路径, 实际路径)` 映射；介质与流式直写为空。
+    pub mapping: Vec<(PathBuf, PathBuf)>,
 }
 
 pub(crate) type BeforeRunFn = Box<dyn FnOnce(&mut GongwenApp) -> anyhow::Result<()> + Send>;
@@ -297,29 +297,6 @@ impl ExportSession {
                 .file_name(file_name),
         }
     }
-
-    fn with_default_directory(mut self, spec: FileDialogSpec) -> FileDialogSpec {
-        if let Some(dir) = self.request.default_dir.take() {
-            spec.directory(dir)
-        } else {
-            spec
-        }
-    }
-
-    fn plaintext_risks_for_display(&self) -> RiskFlags {
-        let mut flags = if self.target_medium {
-            RiskFlags::PLAINTEXT_MEDIA
-        } else {
-            RiskFlags::PLAINTEXT_FILE
-        };
-        if matches!(self.request.sensitivity, Sensitivity::AuxiliarySensitive) {
-            flags |= RiskFlags::PII_CONTENT;
-        }
-        if self.request.external_open_after {
-            flags |= RiskFlags::EXTERNAL_OPEN;
-        }
-        flags
-    }
 }
 
 fn static_ext(ext: &str) -> &'static str {
@@ -399,7 +376,7 @@ impl GongwenApp {
                 allow_native,
                 allow_archive7z,
             } => {
-                if default == SealMode::Plaintext && !policy.allow_plaintext(false) {
+                if default == SealMode::Plaintext && !policy.default_plaintext(false) {
                     if allow_native {
                         SealMode::NativeFile
                     } else {
@@ -670,7 +647,7 @@ impl GongwenApp {
                 default_dir.as_deref(),
                 self.config.export_policy,
             ),
-            Step::Risk => render_risk(ctx, &mut session),
+            Step::Risk => render_risk(ctx, &mut session, &policy),
             Step::Running => {
                 modal::dialog(
                     ctx,
@@ -755,7 +732,14 @@ impl GongwenApp {
         let Some(mut session) = self.export_session.take() else {
             return;
         };
-        let risks = session.plaintext_risks_for_display();
+        let policy = PolicyEngine::new(
+            session.request.sensitivity,
+            self.config.export_policy,
+            session.scope.unlock.is_some(),
+            self.vault_locked,
+        );
+        let risks =
+            policy.plaintext_risks(session.target_medium, session.request.external_open_after);
         match PlaintextPermit::issue(risks) {
             Ok(permit) => {
                 session.permit = Some(permit);
@@ -1048,13 +1032,7 @@ impl GongwenApp {
         let wake = ctx.clone();
         std::thread::spawn(move || {
             #[cfg(test)]
-            if let Some(handle) = scope.unlock.as_ref() {
-                crate::vault::set_key_handle_for_slot(
-                    *handle.dek(),
-                    handle.db_active(),
-                    handle.slot(),
-                );
-            }
+            crate::vault::set_thread_key_handle(scope.unlock.clone());
             let progress_tx = tx.clone();
             let progress_wake = wake.clone();
             let mut progress = move |message: &str| {
@@ -1082,6 +1060,7 @@ impl GongwenApp {
                         files: vec![written],
                         is_medium: false,
                         is_encrypted: true,
+                        mapping: Vec::new(),
                     });
                 }
                 let memory_fn = memory_fn.expect("已检查 memory_fn 存在");
@@ -1115,10 +1094,13 @@ impl GongwenApp {
                         files: Vec::new(),
                         is_medium: true,
                         is_encrypted,
+                        mapping: Vec::new(),
                     });
                 }
                 let target = local_target.context("缺少本机导出位置")?;
-                let files = write_local(batch, target)?;
+                let written = write_local(batch, target)?;
+                let files = written.files;
+                let mapping = written.mapping;
                 let message = if files.len() == 1 {
                     format!(
                         "已导出到 {}。{}{}",
@@ -1153,6 +1135,7 @@ impl GongwenApp {
                     files,
                     is_medium: false,
                     is_encrypted,
+                    mapping,
                 })
             })();
             let result = result.map_err(|error| {
@@ -1289,7 +1272,20 @@ fn render_configure(
             if session.request.destination_offer == DestinationOffer::LocalAndMedium {
                 ui.horizontal(|ui| {
                     ui.radio_value(&mut session.target_medium, false, "本机文件");
-                    ui.radio_value(&mut session.target_medium, true, "光盘 / IS903 设备");
+                    if ui
+                        .radio_value(&mut session.target_medium, true, "光盘 / IS903 设备")
+                        .changed()
+                        && session.target_medium
+                        && session.mode == SealMode::Plaintext
+                    {
+                        // 介质刻录默认加密（D2）：从本机明文切到介质时回到 NativeFile。
+                        session.mode = match session.request.seal_offer {
+                            SealOffer::Choose { allow_native, .. } if !allow_native => {
+                                SealMode::Archive7z
+                            }
+                            _ => SealMode::NativeFile,
+                        };
+                    }
                 });
             }
             if session.target_medium {
@@ -1498,9 +1494,13 @@ fn render_password_fields(
     });
 }
 
-fn render_risk(ctx: &egui::Context, session: &mut ExportSession) -> SessionUiAction {
+fn render_risk(
+    ctx: &egui::Context,
+    session: &mut ExportSession,
+    policy: &PolicyEngine,
+) -> SessionUiAction {
     let mut action = SessionUiAction::None;
-    let flags = session.plaintext_risks_for_display();
+    let flags = policy.plaintext_risks(session.target_medium, session.request.external_open_after);
     modal::dialog(
         ctx,
         egui::Id::unique("unified_export_risk"),
@@ -1530,4 +1530,308 @@ fn render_risk(ctx: &egui::Context, session: &mut ExportSession) -> SessionUiAct
         },
     );
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::export::pipeline::policy::RiskFlags;
+    use crate::storage;
+    use crate::test_support::harness_ui_state;
+    use egui_kittest::kittest::Queryable;
+    use std::time::Duration;
+
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::vault::clear_key_handle();
+            storage::set_test_config_dir(None);
+        }
+    }
+
+    fn plain_workspace() -> (tempfile::TempDir, Reset) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("cfg")).unwrap();
+        storage::set_test_config_dir(Some(dir.path().join("cfg")));
+        (dir, Reset)
+    }
+
+    #[test]
+    fn plaintext_session_confirms_risk_inline_before_writing_any_file() {
+        let (dir, _reset) = plain_workspace();
+        let mut app = crate::app::management_samples::fixture();
+        let ctx = egui::Context::default();
+        let req = ExportRequest {
+            native_ext: "txt",
+            seal_offer: SealOffer::Choose {
+                default: SealMode::Plaintext,
+                allow_native: false,
+                allow_archive7z: true,
+            },
+            default_dir: Some(dir.path().to_path_buf()),
+            prefer_default_dir: true,
+            ..ExportRequest::new(
+                "导出文本",
+                "导出测试说明文本",
+                Sensitivity::AuxiliarySensitive,
+                "note",
+            )
+        }
+        .with_memory_job(|_, _| {
+            Ok(vec![(
+                "note.txt".to_owned(),
+                "你好导出".as_bytes().to_vec(),
+            )])
+        });
+        assert!(app.open_export_session(&ctx, req));
+        if let Some(session) = app.export_session.as_mut() {
+            session.scan_rx = None;
+            session.medium_scan = Some(MediaScan::default());
+        }
+
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_session_window(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(2);
+            harness.get_by_label("下一步：确认明文导出").click();
+            harness.run_steps(2);
+        }
+        assert!(
+            !dir.path().join("note.txt").exists(),
+            "仅进入明文风险确认页而不点确认时绝不能提前写文件"
+        );
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_session_window(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(2);
+            harness.get_by_label("确认风险并继续").click();
+            harness.run_steps(1);
+        }
+        // 收集后台完成消息并交给主线程收尾。
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            match app.receiver.recv_timeout(Duration::from_millis(200)) {
+                Ok(WorkerResult::ExportFlowFinished { session_id, result }) => {
+                    app.handle_export_flow_finished(session_id, result);
+                    break;
+                }
+                Ok(WorkerResult::ExportFlowProgress { .. }) => continue,
+                Ok(_) => continue,
+                Err(_) if std::time::Instant::now() < deadline => continue,
+                Err(error) => panic!("等待导出结果超时或断开：{error}"),
+            }
+        }
+        assert!(app.export_session.is_none());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("note.txt")).unwrap(),
+            "你好导出"
+        );
+        assert!(app.status.contains("已导出到"), "{}", app.status);
+    }
+
+    #[test]
+    fn native_file_session_uses_saved_export_password_and_encodes_archive() {
+        use crate::export::protection::ExportPolicy;
+        let (dir, _reset) = plain_workspace();
+        crate::vault::set_key_handle([55; 32], true);
+        ExportPolicy {
+            enabled: true,
+            password: "Jade!River7Cloud".into(),
+        }
+        .save(&crate::vault::key_handle().unwrap())
+        .unwrap();
+
+        let mut app = crate::app::management_samples::fixture();
+        let ctx = egui::Context::default();
+        let req = ExportRequest {
+            native_ext: "txt",
+            seal_offer: SealOffer::Choose {
+                default: SealMode::NativeFile,
+                allow_native: true,
+                allow_archive7z: true,
+            },
+            default_dir: Some(dir.path().to_path_buf()),
+            prefer_default_dir: true,
+            ..ExportRequest::new(
+                "加密导出",
+                "导出加密文本",
+                Sensitivity::Classified,
+                "机密说明",
+            )
+        }
+        .with_memory_job(|_, _| {
+            Ok(vec![(
+                "机密说明.txt".to_owned(),
+                "敏感正文".as_bytes().to_vec(),
+            )])
+        });
+        assert!(app.open_export_session(&ctx, req));
+        if let Some(session) = app.export_session.as_mut() {
+            session.scan_rx = None;
+            session.medium_scan = Some(MediaScan::default());
+        }
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_session_window(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(2);
+            // 涉密不允许明文：radio 存在但禁用，点击也不会改模式。
+            harness.get_by_label("不加密（明文文件）").click();
+            harness.run_steps(1);
+            harness.get_by_label("下一步：加密导出").click();
+            harness.run_steps(1);
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            match app.receiver.recv_timeout(Duration::from_millis(200)) {
+                Ok(WorkerResult::ExportFlowFinished { session_id, result }) => {
+                    app.handle_export_flow_finished(session_id, result);
+                    break;
+                }
+                Ok(WorkerResult::ExportFlowProgress { .. }) => continue,
+                Ok(_) => continue,
+                Err(_) if std::time::Instant::now() < deadline => continue,
+                Err(error) => panic!("等待加密导出结果超时：{error}"),
+            }
+        }
+        let sealed_path = dir.path().join("机密说明.7z");
+        assert!(
+            sealed_path.exists(),
+            "txt 在原生加密下应输出 7z：{}",
+            app.status
+        );
+        let bytes = std::fs::read(&sealed_path).unwrap();
+        let map = crate::export::pipeline::inbound::read_7z_entries(
+            &bytes,
+            "Jade!River7Cloud",
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(map.get("机密说明.txt").unwrap(), "敏感正文".as_bytes());
+    }
+
+    #[test]
+    fn quick_risk_and_inbound_password_dialogs_dispatch_or_cancel() {
+        let (_dir, _reset) = plain_workspace();
+        let mut app = crate::app::management_samples::fixture();
+        app.open_export_risk_confirm(
+            "测试剪贴板风险",
+            RiskFlags::CLIPBOARD,
+            |app, _permit| {
+                app.status = "quick-confirmed".into();
+            },
+        );
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_windows_ui(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(2);
+            harness.get_by_label("确认并继续").click();
+            harness.run_steps(2);
+        }
+        assert_eq!(app.status, "quick-confirmed");
+        assert!(app.export_quick_risk.is_none());
+
+        app.request_inbound_password(
+            "输入词表密码",
+            "请输入密码",
+            "initial-pw",
+            |app, pw| {
+                app.status = format!("inbound:{pw}");
+            },
+        );
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_windows_ui(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(2);
+            harness.get_by_label("确认").click();
+            harness.run_steps(2);
+        }
+        assert_eq!(app.status, "inbound:initial-pw");
+        assert!(app.inbound_password.is_none());
+    }
+
+    #[test]
+    #[ignore = "渲染统一导出向导与明文确认样张到 tmp/，供人工目视检查"]
+    fn unified_export_dialog_snapshots() {
+        use crate::export::protection::ExportPolicy;
+        let (_dir, _reset) = plain_workspace();
+        crate::vault::set_key_handle([71; 32], true);
+        ExportPolicy {
+            enabled: true,
+            password: "Jade!River7Cloud".into(),
+        }
+        .save(&crate::vault::key_handle().unwrap())
+        .unwrap();
+
+        for state in ["configure", "risk"] {
+            let mut app = crate::app::management_samples::fixture();
+            let size = egui::vec2(760.0, 640.0);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let ctx = egui::Context::default();
+            crate::theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+            crate::theme::configure_icons(&ctx);
+            crate::theme::configure_style(&ctx);
+            ctx.set_pixels_per_point(1.0);
+
+            let req = ExportRequest {
+                pdf_options: Some(manuscript_io::PdfExportOptions {
+                    stamped: true,
+                    compiled: true,
+                }),
+                destination_offer: DestinationOffer::LocalAndMedium,
+                default_dir: Some(PathBuf::from("/home/user/公文输出")),
+                prefer_default_dir: true,
+                native_ext: "pdf",
+                expected_single: false,
+                ..ExportRequest::new(
+                    "导出稿件 PDF",
+                    "导出 3 篇稿件的 PDF（可选盖章件 / 非盖章件）",
+                    Sensitivity::Unclassified { internal: false },
+                    "稿件PDF导出",
+                )
+            }
+            .with_memory_job(|_, _| Ok(Vec::new()));
+            assert!(app.open_export_session(&ctx, req));
+            if state == "risk"
+                && let Some(session) = app.export_session.as_mut()
+            {
+                session.step = Step::Risk;
+            }
+            if let Some(session) = app.export_session.as_mut() {
+                session.scan_rx = None;
+                session.medium_scan = Some(MediaScan::default());
+            }
+
+            let mut canvas = crate::ui_snapshot::Canvas::default();
+            for _ in 0..30 {
+                let mut output = ctx.run_ui(raw.clone(), |ui| {
+                    ui.heading("稿件管理");
+                    app.export_session_window(ui.ctx());
+                });
+                canvas.absorb(&mut output.textures_delta);
+            }
+            let mut output = ctx.run_ui(raw.clone(), |ui| {
+                ui.heading("稿件管理");
+                app.export_session_window(ui.ctx());
+            });
+            canvas.absorb(&mut output.textures_delta);
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tmp")
+                .join(format!("unified-export-{state}.png"));
+            canvas.render(&ctx, output, size, crate::theme::canvas(), &path);
+        }
+    }
 }

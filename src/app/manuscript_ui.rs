@@ -3,7 +3,6 @@
 //! 页面实现已拆分到 `app/manuscript_ui/` 子模块（对话框、导入预览、列表、详情、
 //! 同步收发），这里保留页面状态类型与测试。
 
-use crate::manuscript::ManuscriptFilter;
 use crate::manuscript::send_package::{PinChoice, PinPreview};
 use crate::manuscript_io;
 use std::path::PathBuf;
@@ -18,7 +17,7 @@ mod sync_io;
 pub(crate) use dialogs::{
     archive_form, batch_delete_dialog, dialog_notice, large_dialog_size, single_delete_dialog,
 };
-pub(crate) use disposal::{DisposalDialog, DisposalReview};
+pub(crate) use disposal::DisposalDialog;
 pub(crate) use import::{import_preview_form, pending_merge_form};
 pub(crate) use sync_io::purge_plaintext_caches;
 
@@ -100,15 +99,6 @@ pub(crate) struct ArchivePending {
     pin_choice: PinChoice,
 }
 
-/// 「导出 PDF」选项弹窗的勾选状态：盖章件取附件、非盖章件编译生成。
-/// `ids` 是打开弹窗那一刻的勾选，之后一路带到导出，不再回头读当前勾选。
-#[derive(Debug, Clone)]
-pub(crate) struct PdfExportDialog {
-    stamped: bool,
-    compiled: bool,
-    ids: Vec<i64>,
-}
-
 pub(crate) struct SingleDeleteConfirm {
     id: i64,
     title: String,
@@ -141,34 +131,20 @@ pub(crate) struct BatchDeleteConfirm {
     export_count: usize,
 }
 
-/// ZIP 密码框之后要做的事。导出范围在打开密码框时就定下来（所选稿件的 id、
-/// 或当时的过滤条件），密码框开着时改勾选、改筛选都不影响这次导出。
+/// 压缩包导入密码框的用途：稿件包导入与全量备份恢复。
+/// 所有加密导出的密码输入已统一收进 `crate::app::export_flow` 的导出会话。
 #[derive(Debug, Clone)]
 pub(crate) enum ZipPasswordPurpose {
-    FilteredExport(ManuscriptFilter),
-    SelectedExport(Vec<i64>),
-    PdfExport(manuscript_io::PdfExportOptions, Vec<i64>),
     Import(PathBuf),
-    BackupExport,
     BackupImport(PathBuf),
 }
 
-impl ZipPasswordPurpose {
-    fn is_import(&self) -> bool {
-        matches!(self, Self::Import(_) | Self::BackupImport(_))
-    }
-}
-
-/// 每次 ZIP 导入/导出都显示的密码弹窗。导出要二次确认并检查强度；导入只验证非空，
-/// 以便兼容由其他工具生成的历史压缩包。
+/// 导入加密压缩包时的密码输入弹窗（只验证非空，兼容外部工具打包的压缩包）。
 pub(crate) struct ZipPasswordDialog {
     purpose: ZipPasswordPurpose,
     password: String,
-    confirmation: String,
     remember: bool,
     show_password: bool,
-    /// 导出同步包时连同所选呈批件的送批材料一起打包（默认勾选）。
-    include_send_package: bool,
     error: Option<String>,
 }
 
@@ -177,11 +153,9 @@ impl ZipPasswordDialog {
         let password = remembered.unwrap_or_default().to_string();
         Self {
             purpose,
-            confirmation: password.clone(),
             password,
             remember: remembered.is_some(),
             show_password: false,
-            include_send_package: true,
             error: None,
         }
     }

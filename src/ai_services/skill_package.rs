@@ -343,12 +343,6 @@ impl Package {
         Ok(())
     }
 
-    pub(crate) fn zip_bytes(&self, prefix: &str) -> Result<Vec<u8>> {
-        Ok(self
-            .zip_into(std::io::Cursor::new(Vec::new()), prefix)?
-            .into_inner())
-    }
-
     fn zip_into<W: Write + std::io::Seek>(&self, writer: W, prefix: &str) -> Result<W> {
         let mut zip = zip::ZipWriter::new(writer);
         for (name, bytes) in &self.files {

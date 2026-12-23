@@ -1,16 +1,16 @@
 //! 标准词库 Excel 的文件、介质交付与回导。
+use crate::app::export_flow::{DestinationOffer, ExportRequest, SealOffer};
 use crate::app::file_dialog::FileDialogSpec;
-use crate::app::jobs::WorkerResult;
-use crate::app::media_export::{DeliveryOptions, Medium, require_workspace};
 use crate::app::{GongwenApp, warn};
-use crate::export::protection::{self, Protection, office};
+use crate::export::pipeline::policy::Sensitivity;
+use crate::export::pipeline::seal::SealMode;
+use crate::export::protection::office;
 use crate::modal::{self, Dismiss};
-use crate::models::{VocabularyEntry, VocabularySetupStatus};
+use crate::models::VocabularySetupStatus;
 use crate::storage::{self, DataSlot};
 use crate::vault::KeyHandle;
 use crate::vocabulary_xlsx::{self, ImportError, ImportReport};
 use eframe::egui;
-use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use zeroize::Zeroizing;
 
@@ -54,11 +54,6 @@ impl GongwenApp {
     fn can_start_vocabulary_import(&self, state: &VocabularyImport) -> bool {
         state.same_workspace() && self.vocabulary_import.is_none()
     }
-}
-
-enum WorkbookDestination {
-    File(PathBuf, Option<Protection>),
-    Disc(Medium, KeyHandle),
 }
 
 impl GongwenApp {
@@ -234,188 +229,98 @@ impl GongwenApp {
     }
 
     pub(super) fn export_vocabulary_xlsx(&mut self, ctx: &egui::Context, blank: bool) {
-        let (filename, operation) = if blank {
+        let (filename, file_stem, operation) = if blank {
             (
                 "公文助手标准词库模板.xlsx",
+                "公文助手标准词库模板",
                 "导出空白词库模板（含单位编码下拉）",
             )
         } else {
             (
                 "公文助手标准词库.xlsx",
+                "公文助手标准词库",
                 "导出标准词库 Excel（含姓名、职务、联系电话、个人简介）",
             )
         };
         let vocabulary = self.config.vocabulary.clone();
-        let file_vocabulary = vocabulary.clone();
-        let save = Box::new(move |app: &mut Self| {
-            // 文件出口与其它文档一致：加密工作区使用本次导出凭据（已保存密码或本次
-            // 临时设置的密码）；普通工作区的明文风险已由调用方确认过，这里直接开保存框。
-            let credential = app.export_credential();
-            let protection = match credential.protection() {
-                Ok(protection) => protection,
-                Err(error) => {
-                    app.status = format!("无法导出：{error:#}");
-                    return;
-                }
-            };
-            app.request_file_with_context(
-                FileDialogSpec::save_file()
-                    .filter("Excel", &["xlsx"])
-                    .file_name(filename),
-                move |app, path, ctx| {
-                    if let Some(path) = path {
-                        app.start_vocabulary_workbook_export(
-                            ctx,
-                            file_vocabulary,
-                            filename,
-                            blank,
-                            WorkbookDestination::File(path.with_extension("xlsx"), protection),
-                        );
-                    }
-                },
-            );
-        });
-        if protection::encryption_enabled() {
-            self.choose_document_delivery(
-                ctx,
-                None,
-                operation.into(),
-                save,
-                move |app, medium, key, _encrypt, ctx| {
-                    app.start_vocabulary_workbook_export(
-                        ctx,
-                        vocabulary,
-                        filename,
-                        blank,
-                        WorkbookDestination::Disc(medium, key),
-                    );
-                },
-                DeliveryOptions {
-                    file_label: "导出密码加密 Excel…",
-                    ..DeliveryOptions::default()
-                },
-            );
+        let default_seal = if crate::vault::key_handle().is_some() {
+            SealMode::NativeFile
         } else {
-            self.request_output_with_warning(
+            SealMode::Plaintext
+        };
+        let mut request = ExportRequest {
+            native_ext: "xlsx",
+            expected_single: true,
+            seal_offer: SealOffer::Choose {
+                default: default_seal,
+                allow_native: true,
+                allow_archive7z: false,
+            },
+            destination_offer: DestinationOffer::LocalAndMedium,
+            ..ExportRequest::new(
                 operation,
-                crate::app::output_guard::PII_EXPORT_WARNING,
-                save,
-            );
+                operation,
+                Sensitivity::AuxiliarySensitive,
+                file_stem,
+            )
         }
+        .with_memory_job(move |_input, _progress| {
+            let entries = if blank { &[][..] } else { &vocabulary[..] };
+            let bytes =
+                vocabulary_xlsx::xlsx_bytes(entries, &vocabulary_xlsx::unit_codes(&vocabulary))?;
+            Ok(vec![(filename.to_owned(), bytes)])
+        });
+        attach_workbook_busy_hooks(&mut request);
+        self.open_export_session(ctx, request);
     }
 
     /// 通讯录 Excel：只出至少有一个号码的人员，办公电话与手机分列。
     pub(super) fn export_address_book_xlsx(&mut self) {
         let vocabulary = self.config.vocabulary.clone();
-        if protection::encryption_enabled() {
-            self.request_document_output(
-                "导出通讯录 Excel",
-                Box::new(move |app: &mut Self| app.open_address_book_save(vocabulary)),
-            );
+        let default_seal = if crate::vault::key_handle().is_some() {
+            SealMode::NativeFile
         } else {
-            self.request_output_with_warning(
-                "导出通讯录 Excel",
-                crate::app::output_guard::PII_EXPORT_WARNING,
-                Box::new(move |app: &mut Self| app.open_address_book_save(vocabulary)),
-            );
-        }
-    }
-
-    fn open_address_book_save(&mut self, vocabulary: Vec<VocabularyEntry>) {
-        let credential = self.export_credential();
-        let protection = match credential.protection() {
-            Ok(protection) => protection,
-            Err(error) => {
-                self.status = format!("无法导出通讯录：{error:#}");
-                return;
-            }
+            SealMode::Plaintext
         };
-        self.request_file_with_context(
-            FileDialogSpec::save_file()
-                .filter("Excel", &["xlsx"])
-                .file_name("公文助手通讯录.xlsx"),
-            move |app, path, ctx| {
-                if let Some(path) = path {
-                    app.start_address_book_export(
-                        ctx,
-                        vocabulary.clone(),
-                        path.with_extension("xlsx"),
-                        protection,
-                    );
-                }
+        let mut request = ExportRequest {
+            native_ext: "xlsx",
+            expected_single: true,
+            seal_offer: SealOffer::Choose {
+                default: default_seal,
+                allow_native: true,
+                allow_archive7z: false,
             },
-        );
-    }
-
-    fn start_address_book_export(
-        &mut self,
-        ctx: egui::Context,
-        vocabulary: Vec<VocabularyEntry>,
-        path: PathBuf,
-        protection: Option<Protection>,
-    ) {
-        self.status = "正在生成通讯录…".into();
-        let tx = self.sender.clone();
-        std::thread::spawn(move || {
-            let result = (|| {
-                let bytes = crate::export::address_book::xlsx_bytes(&vocabulary)?;
-                let path = protection::write_final_with(protection.as_ref(), &path, &bytes)?;
-                Ok::<_, anyhow::Error>(format!("通讯录已导出到 {}。", path.display()))
-            })()
-            .map_err(|error| format!("{error:#}"));
-            let _ = tx.send(WorkerResult::AddressBookExported(result));
-            ctx.request_repaint();
-        });
-    }
-
-    fn start_vocabulary_workbook_export(
-        &mut self,
-        ctx: egui::Context,
-        vocabulary: Vec<VocabularyEntry>,
-        filename: &'static str,
-        blank: bool,
-        target: WorkbookDestination,
-    ) {
-        if self.vocabulary_export_busy {
-            self.status = "已有词库工作簿正在导出。".into();
-            return;
+            destination_offer: DestinationOffer::Local,
+            ..ExportRequest::new(
+                "导出通讯录 Excel",
+                "导出通讯录 Excel（办公电话与手机分列）",
+                Sensitivity::AuxiliarySensitive,
+                "公文助手通讯录",
+            )
         }
-        self.vocabulary_export_busy = true;
-        self.status = "正在生成 Excel 工作簿…".into();
-        let tx = self.sender.clone();
-        std::thread::spawn(move || {
-            let result = (|| {
-                if let WorkbookDestination::Disc(_, key) = &target {
-                    require_workspace(key)?;
-                }
-                let entries = if blank { &[][..] } else { &vocabulary[..] };
-                let mut workbook = Zeroizing::new(vocabulary_xlsx::xlsx_bytes(
-                    entries,
-                    &vocabulary_xlsx::unit_codes(&vocabulary),
-                )?);
-                match target {
-                    WorkbookDestination::File(path, protection) => {
-                        let path =
-                            protection::write_final_with(protection.as_ref(), &path, &workbook)?;
-                        Ok::<_, anyhow::Error>(format!("已导出 Excel 到 {}。", path.display()))
-                    }
-                    WorkbookDestination::Disc(medium, key) => {
-                        let files = [(filename.to_owned(), std::mem::take(&mut *workbook))].into();
-                        let report = medium.burn_files(&key, files)?;
-                        Ok(format!(
-                            "Excel 已刻录并回读校验：{}（{} 个文件{}）。",
-                            medium.label(),
-                            report.file_count,
-                            report.renamed_note()
-                        ))
-                    }
-                }
-            })()
-            .map_err(|error| format!("{error:#}"));
-            let _ = tx.send(WorkerResult::VocabularyWorkbookExported(result));
-            ctx.request_repaint();
+        .with_memory_job(move |_input, _progress| {
+            let bytes = crate::export::address_book::xlsx_bytes(&vocabulary)?;
+            Ok(vec![("公文助手通讯录.xlsx".to_owned(), bytes)])
         });
+        attach_workbook_busy_hooks(&mut request);
+        self.open_export_session(&egui::Context::default(), request);
     }
+}
+
+fn attach_workbook_busy_hooks(request: &mut ExportRequest) {
+    request.before_run = Some(Box::new(|app| {
+        if app.vocabulary_export_busy {
+            anyhow::bail!("已有词库工作簿正在导出");
+        }
+        app.vocabulary_export_busy = true;
+        Ok(())
+    }));
+    request.on_done = Some(Box::new(|app, _outcome| {
+        app.vocabulary_export_busy = false;
+    }));
+    request.on_error = Some(Box::new(|app, _error| {
+        app.vocabulary_export_busy = false;
+    }));
 }
 
 fn load_workbook(
@@ -433,6 +338,7 @@ fn load_workbook(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::VocabularyEntry;
 
     /// 当前口径：词库正在读取/解密时计入忙状态，锁定要等它结束（锁定会丢弃工作区，
     /// 晚到的导入结果不会写回）。这里把这个取舍钉住，改锁定时能看见影响面。

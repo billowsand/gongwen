@@ -1184,6 +1184,9 @@ impl AppShell {
         if let ShellPhase::Ready(app) = &self.phase {
             self.gate_follows_system = app.config.theme_follows_system;
         }
+        if let ShellPhase::Ready(app) = &mut self.phase {
+            app.cancel_export_session_on_lock();
+        }
         let previous = std::mem::replace(&mut self.phase, ShellPhase::Gate(GateState::unlock()));
         if let ShellPhase::Ready(mut app) = previous
             && let Some(startup) = self.startup.as_mut()

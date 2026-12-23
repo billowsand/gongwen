@@ -109,14 +109,50 @@ impl GongwenApp {
                     .catalog
                     .get(&name)
                     .is_none_or(|entry| entry.user);
-                if user_skill && self.auxiliary_requires_protection() {
+                if user_skill {
+                    use crate::app::export_flow::{DestinationOffer, ExportRequest, SealOffer};
+                    use crate::export::pipeline::policy::Sensitivity;
+                    use crate::export::pipeline::seal::SealMode;
+                    let default_seal = if crate::vault::key_handle().is_some() {
+                        SealMode::Archive7z
+                    } else {
+                        SealMode::Plaintext
+                    };
                     let operation = format!("导出技能包：{name}");
-                    let archive_name = format!("{name}.7z");
-                    self.request_protected_archive(operation, archive_name, move || {
-                        let package =
-                            pi_skills::store::load_package(&name).map_err(anyhow::Error::msg)?;
-                        Ok(vec![(format!("{name}.zip"), package.zip_bytes(&name)?)])
+                    let file_stem = name.clone();
+                    let mut request = ExportRequest {
+                        native_ext: "zip",
+                        expected_single: false,
+                        seal_offer: SealOffer::Choose {
+                            default: default_seal,
+                            allow_native: false,
+                            allow_archive7z: true,
+                        },
+                        destination_offer: DestinationOffer::Local,
+                        ..ExportRequest::new(
+                            operation.clone(),
+                            format!("{operation}（技能目录原样作为条目导出，不打 zip 套 7z）"),
+                            Sensitivity::AuxiliarySensitive,
+                            file_stem.clone(),
+                        )
+                    }
+                    .with_memory_job(move |_input, _progress| {
+                        let package = pi_skills::store::load_package(&file_stem)
+                            .map_err(anyhow::Error::msg)?;
+                        Ok(package
+                            .files
+                            .into_iter()
+                            .map(|(rel, bytes)| (format!("{file_stem}/{rel}"), bytes))
+                            .collect())
                     });
+                    request.on_done = Some(Box::new(|app, outcome| {
+                        app.agent_settings.skills.message = Some((true, outcome.message.clone()));
+                    }));
+                    request.on_error = Some(Box::new(|app, error| {
+                        app.agent_settings.skills.message =
+                            Some((false, format!("导出失败：{error}")));
+                    }));
+                    self.open_export_session(&eframe::egui::Context::default(), request);
                     return;
                 }
                 let spec = FileDialogSpec::save_file()

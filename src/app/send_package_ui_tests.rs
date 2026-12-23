@@ -404,11 +404,15 @@ fn protected_send_package_offers_media_even_without_export_password() {
         app.manuscript_store = Some(store);
         app.send_package = Some(panel);
         app.start_send_package_export(&egui::Context::default());
-        assert!(app.media_export.is_some(), "{kind:?}");
-        assert!(app.pending_output.is_none());
+        assert!(
+            app.export_session.is_some(),
+            "{kind:?} 应打开并停留在统一导出会话中"
+        );
         assert!(!app.send_package_exporting());
         assert!(!path.exists());
+        // 计划已冻结进会话，确认面板关闭；取消会话不触发写盘。
         assert!(app.send_package.as_ref().unwrap().confirm.is_some());
+        app.export_session = None;
     }
 }
 

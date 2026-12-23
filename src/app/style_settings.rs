@@ -554,31 +554,38 @@ impl GongwenApp {
                 return;
             }
             PageAction::ChooseExportFile => {
+                use crate::app::export_flow::{DestinationOffer, ExportRequest, SealOffer};
+                use crate::export::pipeline::policy::Sensitivity;
+                use crate::export::pipeline::seal::SealMode;
                 const FILE_NAME: &str = "风格档案.json";
-                if self.auxiliary_requires_protection() {
-                    let book = self.styles_page.book.clone();
-                    self.request_protected_archive("导出风格档案", FILE_NAME, move || {
-                        Ok(vec![(FILE_NAME.into(), serde_json::to_vec_pretty(&book)?)])
-                    });
-                    return;
-                }
-                let spec = FileDialogSpec::save_file()
-                    .filter("风格档案", &["json"])
-                    .file_name(FILE_NAME);
-                let count = self.styles_page.book.styles.len();
-                // 风格档案含样稿原文片段与稿件标题，加密工作区里写成普通文件要先确认风险。
-                self.request_output_with_warning(
-                    format!("导出 {count} 份风格档案（含样稿原文片段与稿件标题）"),
-                    super::output_guard::PII_EXPORT_WARNING,
-                    move |app| {
-                        app.request_file(spec, |app, path| {
-                            let Some(path) = path else {
-                                return;
-                            };
-                            app.apply_styles_action(PageAction::Export(path));
-                        });
+                let book = self.styles_page.book.clone();
+                let count = book.styles.len();
+                let mut request = ExportRequest {
+                    native_ext: "json",
+                    expected_single: true,
+                    seal_offer: SealOffer::Choose {
+                        default: SealMode::Archive7z,
+                        allow_native: false,
+                        allow_archive7z: true,
                     },
-                );
+                    destination_offer: DestinationOffer::Local,
+                    ..ExportRequest::new(
+                        "导出风格档案",
+                        format!("导出 {count} 份风格档案（含样稿原文片段与稿件标题；默认密码 7z 包，也可选明文 JSON）"),
+                        Sensitivity::AuxiliarySensitive,
+                        "风格档案",
+                    )
+                }
+                .with_memory_job(move |_input, _progress| {
+                    Ok(vec![(FILE_NAME.into(), serde_json::to_vec_pretty(&book)?)])
+                });
+                request.on_done = Some(Box::new(|app, outcome| {
+                    app.styles_page.message = Some((true, outcome.message.clone()));
+                }));
+                request.on_error = Some(Box::new(|app, error| {
+                    app.styles_page.message = Some((false, format!("导出失败：{error}")));
+                }));
+                self.open_export_session(&eframe::egui::Context::default(), request);
                 return;
             }
             _ => {}
@@ -659,7 +666,6 @@ impl GongwenApp {
                 }
             }
             PageAction::Import(path) => self.import_styles(path),
-            PageAction::Export(path) => self.export_styles(path),
             // 要开对话框的两种已经在前面处理过了。
             PageAction::ChooseImportFile
             | PageAction::ChooseExportFile
@@ -667,29 +673,90 @@ impl GongwenApp {
         }
     }
 
-    /// 导入一份风格档案。
+    /// 导入一份风格档案：明文 `.json` 或本软件导出的密码 `.7z` 包都直接识别。
     fn import_styles(&mut self, path: std::path::PathBuf) {
-        let page = &mut self.styles_page;
-        page.message = Some(
-            match page.book.import(&path).and_then(|count| {
-                page.book.save()?;
-                Ok(count)
-            }) {
-                Ok(count) => (true, format!("导入了 {count} 份风格档案。")),
-                Err(error) => (false, format!("导入失败：{error:#}")),
-            },
-        );
-        page.stale = stale_map(&page.book);
+        let initial = crate::export::protection::Protection::saved_password()
+            .ok()
+            .flatten()
+            .map(|p| p.password_text().to_owned());
+        spawn_style_decode(self, path, initial, false);
     }
 
-    /// 导出全部风格档案到一个文件。
-    fn export_styles(&mut self, path: std::path::PathBuf) {
-        let page = &mut self.styles_page;
-        page.message = Some(match page.book.export(&path) {
-            Ok(()) => (true, format!("已导出到 {}", path.display())),
-            Err(error) => (false, format!("导出失败：{error:#}")),
-        });
+    pub(crate) fn apply_style_import_decode(
+        &mut self,
+        path: std::path::PathBuf,
+        password: Option<String>,
+        result: anyhow::Result<String>,
+    ) {
+        match result {
+            Ok(text) => {
+                let outcome = self.styles_page.book.import_text(&text).and_then(|count| {
+                    self.styles_page.book.save()?;
+                    Ok(count)
+                });
+                self.styles_page.message = Some(match outcome {
+                    Ok(count) => (true, format!("导入了 {count} 份风格档案。")),
+                    Err(error) => (false, format!("导入失败：{error:#}")),
+                });
+                self.styles_page.stale = stale_map(&self.styles_page.book);
+            }
+            Err(error) => {
+                let is_7z = std::fs::read(&path)
+                    .map(|bytes| crate::export::pipeline::inbound::is_7z(&bytes))
+                    .unwrap_or(false);
+                if is_7z {
+                    self.request_inbound_password(
+                        "输入风格档案密码",
+                        format!(
+                            "无法解密这个密码 7z 包（{error:#}）。请输入导出时使用的密码重试："
+                        ),
+                        password.as_deref().unwrap_or(""),
+                        move |app, pw| spawn_style_decode(app, path.clone(), Some(pw), true),
+                    );
+                } else {
+                    self.styles_page.message = Some((false, format!("导入失败：{error:#}")));
+                }
+            }
+        }
     }
+}
+
+fn spawn_style_decode(
+    app: &mut GongwenApp,
+    path: std::path::PathBuf,
+    password: Option<String>,
+    _user_supplied: bool,
+) {
+    let tx = app.sender.clone();
+    std::thread::spawn(move || {
+        let result = (|| -> anyhow::Result<String> {
+            let bytes = std::fs::read(&path)?;
+            anyhow::ensure!(
+                bytes.len() as u64 <= crate::file_limits::MAX_DOCUMENT_BYTES,
+                "风格档案文件过大"
+            );
+            if crate::export::pipeline::inbound::is_7z(&bytes) {
+                let entries = crate::export::pipeline::inbound::read_7z_entries(
+                    &bytes,
+                    password.as_deref().unwrap_or(""),
+                    &crate::export::pipeline::inbound::InboundLimits::default(),
+                )?;
+                let json = entries
+                    .iter()
+                    .find(|(name, _)| name.ends_with(".json"))
+                    .map(|(_, body)| body)
+                    .ok_or_else(|| anyhow::anyhow!("密码包内没有找到 JSON 风格档案"))?;
+                String::from_utf8(json.clone()).map_err(Into::into)
+            } else {
+                String::from_utf8(bytes).map_err(Into::into)
+            }
+        })();
+        let _ = tx.send(crate::app::WorkerResult::StyleImportDecoded {
+            path,
+            password,
+            result: result.map_err(|e| format!("{e:#}")),
+        });
+    });
 }
 
 enum PageAction {
@@ -707,7 +774,6 @@ enum PageAction {
     /// 请求打开「导出风格档案」的文件对话框（路径要等用户挑完才有）。
     ChooseExportFile,
     Import(std::path::PathBuf),
-    Export(std::path::PathBuf),
 }
 
 enum EditorAction {

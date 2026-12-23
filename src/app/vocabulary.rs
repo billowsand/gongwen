@@ -2098,27 +2098,20 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_vocabulary_export_waits_for_confirmation_and_cancel_writes_nothing() {
+    fn encrypted_vocabulary_export_opens_unified_session_and_cancel_writes_nothing() {
         let (mut app, dir, _reset) = encrypted_app();
         app.export_vocabulary_xlsx(&egui::Context::default(), false);
-        assert!(app.media_export.is_some());
-        assert!(app.pending_output.is_none());
-        assert!(
-            app.pending_file_dialogs.is_empty(),
-            "选择交付方式前不能打开保存框"
-        );
+        assert!(app.export_session.is_some(), "应直接打开统一导出会话");
+        assert!(app.pending_file_dialogs.is_empty());
         let mut harness = harness_ui_state(
-            |ui, app: &mut GongwenApp| app.media_export_window(ui.ctx()),
+            |ui, app: &mut GongwenApp| app.export_windows_ui(ui.ctx()),
             app,
         );
-        // 介质扫描在后台线程跑，窗口里的进度环会让 `run`（要求尽快稳定）超步；
-        // 这里只要把窗口画出来、点取消，用固定步数即可。
         harness.run_steps(2);
         harness.get_by_label("取消").click();
         harness.run_steps(2);
         let app = harness.into_state();
-        assert!(app.media_export.is_none());
-        assert!(app.pending_output.is_none());
+        assert!(app.export_session.is_none());
         assert!(app.pending_file_dialogs.is_empty(), "取消后不能打开保存框");
         assert!(
             !dir.path().join("公文助手标准词库.xlsx").exists()
@@ -2127,57 +2120,40 @@ mod tests {
         );
     }
 
-    /// 导出密码已保存：词库导出不再弹密码框，直接走到开保存框这一步。
+    /// 统一导出会话停留在配置页：未点确认前不弹旧密码框、不打开保存框也不写文件。
     #[test]
-    fn encrypted_vocabulary_export_goes_straight_to_the_save_dialog() {
+    fn encrypted_vocabulary_export_stays_in_configure_without_legacy_prompts() {
         let (mut app, dir, _reset) = encrypted_app();
         app.export_vocabulary_xlsx(&egui::Context::default(), false);
-        assert!(app.media_export.is_some());
-        // 占住文件对话框槽位：走到「开保存框」就停下，不真的弹系统窗口。
-        app.occupy_file_dialog_for_test();
+        assert!(app.export_session.is_some());
+        assert!(app.pending_file_dialogs.is_empty());
         let mut harness = harness_ui_state(
-            |ui, app: &mut GongwenApp| app.media_export_window(ui.ctx()),
+            |ui, app: &mut GongwenApp| app.export_windows_ui(ui.ctx()),
             app,
         );
         harness.run_steps(2);
-        harness.get_by_label("导出密码加密 Excel…").click();
-        harness.run_steps(2);
         let app = harness.into_state();
-        assert!(
-            app.pending_output.is_none(),
-            "导出密码已保存，不能再弹输入框"
-        );
-        assert!(
-            app.status.contains("文件对话框"),
-            "应直接走到开保存框这一步：{}",
-            app.status
-        );
+        assert!(app.export_session.is_some());
         assert!(
             !dir.path().join("公文助手标准词库.xlsx").exists(),
-            "还没选保存位置，不能生成词库文件"
+            "还没确认导出位置与选项，不能生成词库文件"
         );
     }
 
-    /// 输入法词表也走文档出口：导出密码已保存时不再弹输入框，直接开保存框。
+    /// 输入法词表同样进入统一导出会话，不再走旧 request_output 分支。
     #[test]
-    fn encrypted_ime_word_table_export_goes_straight_to_the_save_dialog() {
+    fn encrypted_ime_word_table_export_opens_unified_session() {
         let (mut app, dir, _reset) = encrypted_app();
-        // 占住文件对话框槽位：走到「开保存框」就停下，不真的弹系统窗口。
-        app.occupy_file_dialog_for_test();
         app.apply_ime_page_action(crate::ime::PageAction::ExportWordTable { filtered: false });
         assert!(
-            app.pending_output.is_none(),
-            "导出密码已保存，不能再弹输入框"
+            app.export_session.is_some(),
+            "应通过统一导出会话进行配置与确认"
         );
-        assert!(
-            app.status.contains("文件对话框"),
-            "应直接走到开保存框这一步：{}",
-            app.status
-        );
+        assert!(app.pending_file_dialogs.is_empty());
         assert!(
             !dir.path().join("词表输入法-生效词表.txt").exists()
                 && !dir.path().join("词表输入法-生效词表.7z").exists(),
-            "还没选保存位置，不能生成词表文件"
+            "还没确认导出，不能生成词表文件"
         );
     }
 }

@@ -524,7 +524,10 @@ mod tests {
                 Ok(fake_pdf(&snapshot.title_hint, pages, (595, 842), true))
             },
             |_| {},
-            |pdf| crate::export::protection::write_final_with(None, &output, &pdf),
+            |pdf| {
+                std::fs::write(&output, &pdf)?;
+                Ok(output.clone())
+            },
         )
         .unwrap();
         // 先逐件编译，目录页最后排（要用到各件页数）。
@@ -604,7 +607,10 @@ mod tests {
             false,
             |_, _, _| unreachable!(),
             |_| {},
-            |pdf| crate::export::protection::write_final_with(None, &output, &pdf),
+            |pdf| {
+                std::fs::write(&output, &pdf)?;
+                Ok(output.clone())
+            },
         )
         .unwrap_err()
         .to_string();
@@ -624,7 +630,10 @@ mod tests {
                 Ok(fake_pdf("x", 1, (595, 842), false))
             },
             |_| {},
-            |pdf| crate::export::protection::write_final_with(None, &output, &pdf),
+            |pdf| {
+                std::fs::write(&output, &pdf)?;
+                Ok(output.clone())
+            },
         )
         .unwrap_err();
         assert!(

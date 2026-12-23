@@ -1,7 +1,6 @@
 //! 表格即工作区：统一搜索、行内编辑、多选移除与即时撤销。
 use super::*;
 use egui_extras::{Column, TableBuilder};
-use std::path::Path;
 
 impl Ime {
     pub(super) fn quick_header(&mut self, ui: &mut egui::Ui) -> Option<PageAction> {
@@ -160,13 +159,6 @@ impl Ime {
         self.page.request = Some(PageAction::ExportWordTable { filtered });
     }
 
-    /// 把词表写到用户选定的位置。
-    pub(crate) fn export_text_to(&mut self, path: &Path, filtered: bool) {
-        let text = self.export_word_table_text(filtered);
-        let result = super::super::data::save_bytes(path, text.as_bytes());
-        self.report(result, "词表已导出。");
-    }
-
     pub(crate) fn export_word_table_text(&mut self, filtered: bool) -> String {
         if filtered {
             self.filtered_rows()
@@ -181,15 +173,6 @@ impl Ime {
     /// 导出个人设置：文件对话框由应用层开，这里只登记请求。
     fn export_personal(&mut self) {
         self.page.request = Some(PageAction::ExportPersonalSettings);
-    }
-
-    /// 把个人设置写到用户选定的位置。
-    pub(crate) fn export_personal_to(&mut self, path: &Path) {
-        let result = super::super::data::save_json(path, &self.table.personal);
-        self.report(
-            result,
-            "个人词条、导入表、屏蔽、排序与构词规则已备份；不含基础表。",
-        );
     }
 
     fn remove_checked(&mut self) {

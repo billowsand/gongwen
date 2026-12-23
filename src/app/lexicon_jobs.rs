@@ -3,11 +3,15 @@
 //! 扫描要遍历整个稿件库并逐篇分词，放后台线程；确认、改读音、导出都在毫秒级，
 //! 直接在主线程做。
 
-use super::file_dialog::FileDialogSpec;
+use crate::app::export_flow::{DestinationOffer, ExportRequest, SealOffer};
 use crate::app::{GongwenApp, LexiconPreview, WorkerResult};
+use crate::export::pipeline::policy::Sensitivity;
+use crate::export::pipeline::seal::SealMode;
 use crate::lexicon::{self, TermState, export, scan};
 use crate::storage;
 use eframe::egui;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -22,6 +26,165 @@ pub(crate) enum LexiconJob {
         current_title: String,
     },
     ScanFinished(Result<scan::ScanSummary, String>),
+    /// 后台解密/读取完成后回到主线程执行收尾或重新弹密码框（复用现有 Lexicon 消息通道）。
+    MainThread(Box<dyn FnOnce(&mut GongwenApp) + Send>),
+}
+
+pub(in crate::app) type InboundExtract<T> =
+    Arc<dyn Fn(&[u8], &str) -> anyhow::Result<T> + Send + Sync>;
+pub(in crate::app) type InboundDone<T> =
+    Arc<Mutex<Option<Box<dyn FnOnce(&mut GongwenApp, T) + Send>>>>;
+
+/// 把后台线程的结果投递到主线程事件循环。
+pub(in crate::app) fn deliver_main(
+    sender: &mpsc::Sender<WorkerResult>,
+    ctx: &egui::Context,
+    action: impl FnOnce(&mut GongwenApp) + Send + 'static,
+) {
+    let _ = sender.send(WorkerResult::Lexicon(LexiconJob::MainThread(Box::new(
+        action,
+    ))));
+    ctx.request_repaint();
+}
+
+fn run_inbound_done<T>(slot: &InboundDone<T>, app: &mut GongwenApp, value: T) {
+    if let Ok(mut guard) = slot.lock()
+        && let Some(done) = guard.take()
+    {
+        done(app, value);
+    }
+}
+
+/// 先试已保存导出密码在后台解开容器；失败或没有保存密码时弹统一导入密码框，密码错误可继续重试。
+pub(in crate::app) fn start_inbound_decrypt<T: Send + 'static>(
+    sender: mpsc::Sender<WorkerResult>,
+    ctx: egui::Context,
+    bytes: Arc<[u8]>,
+    title: String,
+    subtitle: String,
+    extract: InboundExtract<T>,
+    on_done: InboundDone<T>,
+) {
+    let thread_extract = Arc::clone(&extract);
+    let thread_done = Arc::clone(&on_done);
+    std::thread::spawn(move || {
+        let saved = crate::export::protection::Protection::saved_password()
+            .ok()
+            .flatten()
+            .map(|p| p.password_text().to_owned());
+        if let Some(password) = saved.as_deref()
+            && let Ok(value) = thread_extract(&bytes, password)
+        {
+            deliver_main(&sender, &ctx, move |app| {
+                run_inbound_done(&thread_done, app, value);
+            });
+            return;
+        }
+        let had_saved = saved.is_some();
+        let sender_for_cb = sender.clone();
+        let ctx_for_cb = ctx.clone();
+        deliver_main(&sender, &ctx, move |app| {
+            prompt_inbound_retry(
+                app,
+                bytes,
+                title,
+                subtitle,
+                String::new(),
+                had_saved,
+                extract,
+                on_done,
+                sender_for_cb,
+                ctx_for_cb,
+            );
+        });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prompt_inbound_retry<T: Send + 'static>(
+    app: &mut GongwenApp,
+    bytes: Arc<[u8]>,
+    title: String,
+    subtitle: String,
+    initial_password: String,
+    wrong_password: bool,
+    extract: InboundExtract<T>,
+    on_done: InboundDone<T>,
+    sender: mpsc::Sender<WorkerResult>,
+    ctx: egui::Context,
+) {
+    let prompt_subtitle = if wrong_password {
+        format!("密码错误，请重试。{subtitle}")
+    } else {
+        subtitle.clone()
+    };
+    app.request_inbound_password(
+        title.clone(),
+        prompt_subtitle,
+        &initial_password,
+        move |_app, password| {
+            let bytes_for_prompt = Arc::clone(&bytes);
+            let bytes_for_worker = Arc::clone(&bytes);
+            let title_for_worker = title.clone();
+            let subtitle_for_worker = subtitle.clone();
+            let password_for_prompt = password.clone();
+            let extract_for_worker = Arc::clone(&extract);
+            let done_for_worker = Arc::clone(&on_done);
+            let sender_for_prompt = sender.clone();
+            let sender_for_worker = sender.clone();
+            let ctx_for_prompt = ctx.clone();
+            let ctx_for_worker = ctx.clone();
+            std::thread::spawn(
+                move || match extract_for_worker(&bytes_for_worker, &password) {
+                    Ok(value) => {
+                        deliver_main(&sender_for_worker, &ctx_for_worker, move |app| {
+                            run_inbound_done(&done_for_worker, app, value);
+                        });
+                    }
+                    Err(_) => {
+                        deliver_main(&sender_for_worker, &ctx_for_worker, move |app| {
+                            prompt_inbound_retry(
+                                app,
+                                bytes_for_prompt,
+                                title_for_worker,
+                                subtitle_for_worker,
+                                password_for_prompt,
+                                true,
+                                extract_for_worker,
+                                done_for_worker,
+                                sender_for_prompt,
+                                ctx_for_prompt,
+                            );
+                        });
+                    }
+                },
+            );
+        },
+    );
+}
+
+/// 从词表 7z 条目里挑出主码表（跳过「重码」报告条目）。
+pub(in crate::app) fn pick_main_table_from_entries(
+    entries: BTreeMap<String, Vec<u8>>,
+) -> anyhow::Result<(String, Vec<u8>)> {
+    let expected = export::suggested_file_name();
+    let mut candidates: Vec<(String, Vec<u8>)> = entries
+        .into_iter()
+        .filter(|(name, _)| {
+            let base = std::path::Path::new(name)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let lower = base.to_ascii_lowercase();
+            (lower.ends_with(".txt") || lower.ends_with(".tsv")) && !base.contains("重码")
+        })
+        .collect();
+    anyhow::ensure!(!candidates.is_empty(), "压缩包里找不到主码表 txt 条目");
+    let pos = candidates
+        .iter()
+        .position(|(name, _)| name == &expected)
+        .unwrap_or(0);
+    Ok(candidates.swap_remove(pos))
 }
 
 impl GongwenApp {
@@ -305,6 +468,7 @@ impl GongwenApp {
                 // 扫描把标准词库的专名也并了进来，词典跟着换一次。
                 self.reload_lexicon_user_dict();
             }
+            LexiconJob::MainThread(action) => action(self),
         }
     }
 
@@ -327,60 +491,48 @@ impl GongwenApp {
             self.lexicon_error = Some("当前口径下没有可导出的词。".into());
             return;
         }
-        if self.auxiliary_requires_protection() {
-            let file_name = export::suggested_file_name();
-            let report_name = export::suggested_conflict_file_name();
-            self.request_protected_archive(
-                "导出公文四码词表",
-                std::path::Path::new(&file_name).with_extension("7z"),
-                move || {
-                    let mut entries = vec![(file_name, built.table.into_bytes())];
-                    if !built.conflicts.is_empty() {
-                        entries.push((report_name, built.conflicts.into_bytes()));
-                    }
-                    Ok(entries)
-                },
-            );
-            return;
-        }
-        let spec = FileDialogSpec::save_file()
-            .filter("公文四码词表", &["txt"])
-            .file_name(export::suggested_file_name());
-        // 四码词表与重码报告都是从稿件与词库派生的用语，加密工作区里导出成普通文本要先确认一次风险。
-        self.request_output_with_warning(
-            "导出公文四码词表（有重码时同一次确认还包含重码报告）",
-            super::output_guard::PII_EXPORT_WARNING,
-            move |app| {
-                app.request_file(spec, move |app, path| {
-                    let Some(path) = path else {
-                        return;
-                    };
-                    if let Err(error) = std::fs::write(&path, built.table.as_bytes()) {
-                        app.lexicon_error = Some(format!("写入码表失败：{error}"));
-                        return;
-                    }
-                    let mut message =
-                        format!("码表已导出到 {}：{}", path.display(), built.describe());
-                    if !built.conflicts.is_empty() {
-                        let report = path
-                            .parent()
-                            .map(|dir| dir.join(export::suggested_conflict_file_name()))
-                            .unwrap_or_else(|| {
-                                std::path::PathBuf::from(export::suggested_conflict_file_name())
-                            });
-                        match std::fs::write(&report, built.conflicts.as_bytes()) {
-                            Ok(()) => {
-                                message.push_str(&format!("；重码报告见 {}", report.display()))
-                            }
-                            Err(error) => message.push_str(&format!("；重码报告写入失败：{error}")),
-                        }
-                    }
-                    message.push_str("。在「设置 → 输入法」导入四码词表即可生效。");
-                    app.lexicon_export_result = Some(message.clone());
-                    app.status = message;
-                });
+        let file_name = export::suggested_file_name();
+        let report_name = export::suggested_conflict_file_name();
+        let file_stem = std::path::Path::new(&file_name)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "公文四码词表".into());
+        let describe = built.describe();
+        let table = built.table.into_bytes();
+        let conflicts = built.conflicts.into_bytes();
+        let has_conflicts = !conflicts.is_empty();
+        let mut request = ExportRequest {
+            native_ext: "txt",
+            expected_single: false,
+            seal_offer: SealOffer::Choose {
+                default: SealMode::Archive7z,
+                allow_native: false,
+                allow_archive7z: true,
             },
-        );
+            destination_offer: DestinationOffer::Local,
+            ..ExportRequest::new(
+                "导出公文四码词表",
+                "导出公文四码词表（有重码报告时一并打包；选明文则把码表与重码报告一起写入所选目录）",
+                Sensitivity::AuxiliarySensitive,
+                file_stem,
+            )
+        }
+        .with_memory_job(move |_input, _progress| {
+            let mut entries = vec![(file_name, table)];
+            if has_conflicts {
+                entries.push((report_name, conflicts));
+            }
+            Ok(entries)
+        });
+        request.on_done = Some(Box::new(move |app, outcome| {
+            let message = format!(
+                "{describe}；{}。在「设置 → 输入法」导入四码词表即可生效。",
+                outcome.message
+            );
+            app.lexicon_export_result = Some(message.clone());
+            app.status = message;
+        }));
+        self.open_export_session(&egui::Context::default(), request);
     }
 }
 
@@ -439,5 +591,31 @@ mod tests {
             (1, 1)
         );
         storage::set_test_config_dir(None);
+    }
+
+    #[test]
+    fn pick_main_table_ignores_conflict_report_in_password_7z() {
+        use crate::export::pipeline::inbound::{InboundLimits, read_7z_entries};
+        let main_name = export::suggested_file_name();
+        let report_name = export::suggested_conflict_file_name();
+        let password = "Table!7zPassword";
+        let archive = crate::export::pipeline::archive7z::encode_archive_memory(
+            vec![
+                (report_name, "aa,1=重码词\n".as_bytes().to_vec()),
+                (main_name.clone(), "ab,2=主码表词\n".as_bytes().to_vec()),
+            ],
+            password,
+        )
+        .expect("生成测试 7z");
+        assert!(
+            read_7z_entries(&archive, "wrong-password", &InboundLimits::default()).is_err(),
+            "错误密码不能解出主码表"
+        );
+        let entries =
+            read_7z_entries(&archive, password, &InboundLimits::default()).expect("解密 7z");
+        let (picked_name, picked_bytes) =
+            pick_main_table_from_entries(entries).expect("挑出主码表");
+        assert_eq!(picked_name, main_name);
+        assert_eq!(picked_bytes, "ab,2=主码表词\n".as_bytes());
     }
 }

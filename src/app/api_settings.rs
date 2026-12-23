@@ -417,76 +417,77 @@ impl GongwenApp {
                 );
             }
             ApiDialog::ExportConfig => {
+                use crate::app::export_flow::{DestinationOffer, ExportRequest, SealOffer};
+                use crate::export::pipeline::policy::Sensitivity;
+                use crate::export::pipeline::seal::SealMode;
                 let files = apidef::export(&self.agent_settings.apis.store);
                 if files.is_empty() {
                     self.agent_settings.apis.message = Some((false, "还没有接口可以导出。".into()));
                     return;
                 }
-                if self.auxiliary_requires_protection() {
-                    self.request_protected_archive(
-                        format!("导出数据接口配置（{} 个服务）", files.len()),
-                        "数据接口配置.7z",
-                        move || {
-                            files
-                                .into_iter()
-                                .map(|(name, doc)| {
-                                    Ok((name, apidef::to_text(&doc, false)?.into_bytes()))
-                                })
-                                .collect()
-                        },
-                    );
-                    return;
+                let count = files.len();
+                let mut entries = Vec::with_capacity(count);
+                for (name, doc) in files {
+                    let lower = name.to_ascii_lowercase();
+                    let yaml = lower.ends_with(".yaml") || lower.ends_with(".yml");
+                    match apidef::to_text(&doc, yaml) {
+                        Ok(text) => entries.push((name, text.into_bytes())),
+                        Err(error) => {
+                            self.agent_settings.apis.message =
+                                Some((false, format!("接口导出序列化失败：{error:#}")));
+                            return;
+                        }
+                    }
                 }
-                if files.len() == 1 {
-                    let (name, doc) = files.into_iter().next().expect("刚检查过有一个文件");
-                    let operation = format!("导出数据接口配置：{name}");
-                    let spec = FileDialogSpec::save_file()
-                        .file_name(name)
-                        .filter("OpenAPI（JSON）", &["json"])
-                        .filter("OpenAPI（YAML）", &["yaml", "yml"]);
-                    // 导出的 OpenAPI 文档含内网地址与服务描述，加密工作区里写成普通文件要先确认风险。
-                    self.request_output_with_warning(
-                        operation,
-                        super::output_guard::PLAINTEXT_WARNING,
-                        move |app| {
-                            app.request_file(spec, move |app, path| {
-                                let Some(path) = path else {
-                                    return;
-                                };
-                                let written =
-                                    write_doc(&path, &doc).map(|()| path.display().to_string());
-                                app.agent_settings.apis.message = Some(match written {
-                                    Ok(place) => (true, format!("已导出到 {place}（不含密钥）")),
-                                    Err(error) => (false, format!("导出失败：{error:#}")),
-                                });
-                            });
-                        },
-                    );
+                let single = count == 1;
+                let native_ext = if single {
+                    let lower = entries[0].0.to_ascii_lowercase();
+                    if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+                        "yaml"
+                    } else {
+                        "json"
+                    }
                 } else {
-                    let operation = format!("导出数据接口配置（{} 个服务）", files.len());
-                    // 同上：一次确认覆盖整批文件。
-                    self.request_output_with_warning(
-                        operation,
-                        super::output_guard::PLAINTEXT_WARNING,
-                        move |app| {
-                            app.request_file(FileDialogSpec::pick_folder(), move |app, dir| {
-                                let Some(dir) = dir else {
-                                    return;
-                                };
-                                let written = files
-                                    .iter()
-                                    .try_for_each(|(name, doc)| write_doc(&dir.join(name), doc))
-                                    .map(|()| {
-                                        format!("{}（{} 个服务）", dir.display(), files.len())
-                                    });
-                                app.agent_settings.apis.message = Some(match written {
-                                    Ok(place) => (true, format!("已导出到 {place}（不含密钥）")),
-                                    Err(error) => (false, format!("导出失败：{error:#}")),
-                                });
-                            });
-                        },
-                    );
+                    "json"
+                };
+                let file_stem = if single {
+                    std::path::Path::new(&entries[0].0)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "数据接口配置".into())
+                } else {
+                    "数据接口配置".into()
+                };
+                let operation = if single {
+                    format!("导出数据接口配置：{}", entries[0].0)
+                } else {
+                    format!("导出数据接口配置（{count} 个服务）")
+                };
+                let mut request = ExportRequest {
+                    native_ext,
+                    expected_single: single,
+                    seal_offer: SealOffer::Choose {
+                        default: SealMode::Archive7z,
+                        allow_native: false,
+                        allow_archive7z: true,
+                    },
+                    destination_offer: DestinationOffer::Local,
+                    ..ExportRequest::new(
+                        operation.clone(),
+                        format!("{operation}（不含密钥；默认密码 7z 包，也可选明文）"),
+                        Sensitivity::AuxiliarySensitive,
+                        file_stem,
+                    )
                 }
+                .with_memory_job(move |_input, _progress| Ok(entries));
+                request.on_done = Some(Box::new(|app, outcome| {
+                    app.agent_settings.apis.message =
+                        Some((true, format!("{}（不含密钥）", outcome.message)));
+                }));
+                request.on_error = Some(Box::new(|app, error| {
+                    app.agent_settings.apis.message = Some((false, format!("导出失败：{error}")));
+                }));
+                self.open_export_session(&eframe::egui::Context::default(), request);
             }
         }
     }
@@ -729,16 +730,6 @@ fn import_config(page: &mut ApisPage, paths: Vec<std::path::PathBuf>) {
 ",
         ),
     ));
-}
-
-/// 按扩展名写 JSON 或 YAML。
-fn write_doc(path: &std::path::Path, doc: &Value) -> anyhow::Result<()> {
-    let yaml = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
-    std::fs::write(path, apidef::to_text(doc, yaml)?)?;
-    Ok(())
 }
 
 /// 一组接口的 Key 状态。

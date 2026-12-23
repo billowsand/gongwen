@@ -449,65 +449,8 @@ pub(crate) fn export_artifacts(
     if crate::storage::writes_blocked() {
         anyhow::bail!("工作区正在锁定或切换，已取消导出");
     }
-    // 捕获整批成品后再写出（加密或获准明文），附属清单也不能绕过；预览/打印的
-    // 内存捕获不落盘。按稿件实际生效的密级判定（研究报告在 research.security）：
-    // 「内部」、公开或未标密时不加密，也就不需要导出密码。
-    if !mdx::memory_files::output_is_captured()
-        && let guard = protection::DocumentGuard::for_marking(input.security_marking().0)?
-        && guard.captures()
-    {
-        let (result, outputs) = mdx::memory_files::capture_outputs(|| {
-            export_artifacts(
-                output_dir,
-                input,
-                markdown,
-                selection,
-                display,
-                fonts,
-                numbering,
-                version_name,
-                transmit_defaults,
-            )
-        });
-        let mut artifacts = result?;
-        let paths = guard.persist(outputs)?;
-        artifacts.files = artifacts
-            .files
-            .into_iter()
-            .map(|p| {
-                paths
-                    .get(&p)
-                    .cloned()
-                    .with_context(|| format!("加密输出缺失：{}", p.display()))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let title = document_title(input, markdown);
-        let export_stem = document_stem_prefix(input, &title);
-        let file_stem = export_file_stem(input, &title, version_name, "")?;
-        let document_dir = output_dir.join(&export_stem);
-        // 加密后扩展名可能变化（.zip / .txt → .7z）：清理上一次明文导出的同名旧文件。
-        naming::remove_replaced_plaintext(&document_dir, &paths)?;
-        // 清单不参与主格式查找，但用户也应能找到加密后的清单。
-        for path in paths.values() {
-            if !artifacts.files.contains(path) {
-                artifacts.files.push(path.clone());
-            }
-        }
-        // 加密出口同样要更新导出清单：否则上一次明文导出的同名兄弟文件
-        // （-源码包.zip、.份号清单.txt）会一直留在输出目录里，用户以为
-        // 再导出一次就只剩加密成品了。清单只记文件名，不含正文。
-        if !artifacts.files.is_empty() {
-            naming::record_outputs(
-                &document_dir,
-                input,
-                &file_stem,
-                &artifacts.files,
-                selection.receipt && input.kind == TemplateKind::OfficialLetter,
-                artifacts.compile_error.is_none(),
-            )?;
-        }
-        return Ok(artifacts);
-    }
+    // 本函数是纯渲染器：只在给定目录（或调用方捕获的虚拟内存目录）产原始成品字节；
+    // 加密/明文选择与最终落盘由统一导出会话 `seal_batch` + `sink` 负责。
     let mut live_input = input.clone();
     crate::units::identity::complete_live_export(&mut live_input, display.entries());
     let input = &live_input;
@@ -768,6 +711,38 @@ pub(crate) fn export_artifacts(
         compile_error,
         sheets: sheet_outputs,
     })
+}
+
+/// 统一导出会话本机写完起草成品后登记导出清单，并清理上一次明文同名旧文件。
+pub(crate) fn record_draft_export_manifest(
+    input: &DraftInput,
+    markdown: &str,
+    mapping: &[(PathBuf, PathBuf)],
+    receipt: bool,
+    complete: bool,
+) -> Result<()> {
+    if mapping.is_empty() {
+        return Ok(());
+    }
+    let document_dir = mapping
+        .first()
+        .and_then(|(_, final_path)| final_path.parent())
+        .map(Path::to_path_buf)
+        .context("无法确定导出目录")?;
+    let title = document_title(input, markdown);
+    let file_stem = export_file_stem(input, &title, None, "")?;
+    let pairs: std::collections::HashMap<PathBuf, PathBuf> = mapping.iter().cloned().collect();
+    naming::remove_replaced_plaintext(&document_dir, &pairs)?;
+    let final_files: Vec<PathBuf> = mapping.iter().map(|(_, f)| f.clone()).collect();
+    naming::record_outputs(
+        &document_dir,
+        input,
+        &file_stem,
+        &final_files,
+        receipt,
+        complete,
+    )?;
+    Ok(())
 }
 
 /// 追加一条导出错误：已有的错误留在前面，两条都留。

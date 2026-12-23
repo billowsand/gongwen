@@ -320,7 +320,7 @@ impl GongwenApp {
 
     /// 显式导出备份时保存全部已改动稿件，不受定时自动保存开关影响。
     /// 任一保存失败都中止打包，且无论成功与否都还原当前稿件下标。
-    fn prepare_backup_export(&mut self) -> anyhow::Result<()> {
+    pub(crate) fn prepare_backup_export(&mut self) -> anyhow::Result<()> {
         let previous = self.active_doc;
         let result = (|| {
             for index in 0..self.docs.len() {
@@ -345,15 +345,8 @@ impl GongwenApp {
             self.status = "请先启用应用锁并完成加密，再导出全量备份；恢复过程也只写密文。".into();
             return;
         }
-        self.open_zip_password_dialog(super::manuscript_ui::ZipPasswordPurpose::BackupExport);
-    }
-
-    pub(crate) fn perform_backup_export(&mut self, password: zeroize::Zeroizing<String>) {
-        if !self.backup_ready() {
-            return;
-        }
-        let file_name = format!(
-            "公文助手备份-{}.7z",
+        let stem = format!(
+            "公文助手备份-{}",
             crate::time_util::Local::now().format("%Y%m%d-%H%M%S")
         );
         // 起始目录跟原来一致：输出目录存在就从它开始挑。
@@ -366,42 +359,44 @@ impl GongwenApp {
                 None
             }
         };
-        let mut spec = FileDialogSpec::save_file()
-            .filter("加密 7z 备份", &["7z"])
-            .file_name(file_name);
-        if let Some(directory) = output_dir {
-            spec = spec.directory(directory);
-        }
-        // 备份包含数据库、配置、图片与风格档案等用户数据，加密工作区里写成普通 ZIP 要先确认风险。
-        self.request_output_with_warning(
-            "导出加密 7z 全量备份",
-            super::output_guard::BACKUP_WARNING,
-            move |app| {
-                app.request_file(spec, move |app, path| {
-                    let Some(path) = path else {
-                        return;
-                    };
-                    let path = path.with_extension("7z");
-                    if let Err(error) = app.prepare_backup_export() {
-                        app.status = format!("备份前保存失败，未导出备份：{error:#}");
-                        return;
-                    }
-                    app.backup_busy = true;
-                    app.status = format!("正在打包备份到 {}…", path.display());
-                    let tx = app.sender.clone();
-                    thread::spawn(move || {
-                        let result = data_backup::export_backup(&path, &password)
-                            .map(|()| {
-                                std::fs::metadata(&path)
-                                    .map(|metadata| metadata.len())
-                                    .unwrap_or(0)
-                            })
-                            .map_err(|error| format!("{error:#}"));
-                        let _ = tx.send(WorkerResult::BackupExported { path, result });
-                    });
-                });
-            },
-        );
+        let mut request = crate::app::export_flow::ExportRequest::new(
+            "导出全量备份",
+            "导出加密 7z 全量备份（数据库、配置、图片与风格档案，须使用独立备份密码）",
+            crate::export::pipeline::policy::Sensitivity::DisasterBackup,
+            stem,
+        )
+        .with_stream_file_job(|target_path, password, _input, _progress| {
+            let path_7z = target_path.with_extension("7z");
+            data_backup::export_backup(&path_7z, password)?;
+            let bytes = std::fs::metadata(&path_7z)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
+            let message = format!(
+                "备份完成：{}（{}）。",
+                path_7z.display(),
+                data_backup::format_bytes(bytes)
+            );
+            Ok((path_7z, message))
+        });
+        request.native_ext = "7z";
+        request.expected_single = true;
+        request.seal_offer = crate::app::export_flow::SealOffer::ArchiveOnly;
+        request.destination_offer = crate::app::export_flow::DestinationOffer::Local;
+        request.password_offer = crate::app::export_flow::PasswordOffer::Backup;
+        request.default_dir = output_dir;
+        request.before_run = Some(Box::new(|app| {
+            app.prepare_backup_export()?;
+            app.backup_busy = true;
+            Ok(())
+        }));
+        request.on_done = Some(Box::new(|app, _outcome| {
+            app.backup_busy = false;
+        }));
+        request.on_error = Some(Box::new(|app, error| {
+            app.backup_busy = false;
+            app.status = format!("导出备份失败：{error}");
+        }));
+        self.open_export_session(&egui::Context::default(), request);
     }
 
     /// 选 ZIP 并在后台校验；结果回来后弹二次确认框。
@@ -1015,6 +1010,26 @@ mod tests {
             harness.run();
             drop(harness);
             assert!(app.manuscript_zip_password.is_none(), "取消后应关闭密码框");
+        });
+    }
+
+    #[test]
+    fn backup_export_opens_unified_session_with_backup_password() {
+        with_app(|app, dir| {
+            crate::vault::set_key_handle([57; 32], true);
+            struct ResetVault;
+            impl Drop for ResetVault {
+                fn drop(&mut self) {
+                    crate::vault::clear_key_handle();
+                }
+            }
+            let _reset_vault = ResetVault;
+            app.config.output_dir = dir.display().to_string();
+            app.start_backup_export();
+            assert!(app.export_session.is_some(), "应打开统一导出会话");
+            assert!(app.manuscript_zip_password.is_none(), "不再弹旧导出密码框");
+            assert!(!app.backup_busy, "真正开始后台导出前不占用备份忙标记");
+            app.export_session = None;
         });
     }
 

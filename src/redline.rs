@@ -87,13 +87,41 @@ pub struct RedlineFormats {
     pub docx: bool,
 }
 
-/// 生成花脸稿文件。返回写出的文件路径。
+/// 在内存中生成花脸稿逻辑文件 `(相对路径名, 明文字节)`，由统一导出会话负责封装与落盘。
 ///
 /// 复用定稿那条导出链路：同一个 `.cls`、同一套字体和版心，所以花脸稿看起来就是
 /// 这份公文本身，只是多了增删标记。唯一的不同是文件名带 `-花脸稿`，且落在自己的
-/// 子目录里，不会和定稿混在一起被误发。研究报告的 Word 走 mdx 转换器，标记在产物
-/// 落地后注入；PDF 由 Typst 模板直接画删除线与新增框。
-pub fn export_files(
+/// 相对子路径里，不会和定稿混在一起被误发。研究报告的 Word 走 mdx 转换器，标记在产物
+/// 生成后注入；PDF 由 Typst 模板直接画删除线与新增框。
+pub fn render_files(
+    input: &DraftInput,
+    doc: &RedlineDoc,
+    formats: RedlineFormats,
+    display: &UnitDisplay,
+    fonts: &FontConfig,
+    numbering: &NumberingConfig,
+) -> Result<Vec<(String, Vec<u8>)>> {
+    if crate::storage::writes_blocked() {
+        anyhow::bail!("工作区正在锁定或切换，已取消导出");
+    }
+    let root = Path::new("redline-memory-export");
+    let (result, mut outputs) = mdx::memory_files::capture_outputs(|| {
+        write_files(root, input, doc, formats, display, fonts, numbering)
+    });
+    let paths = result?;
+    let mut entries = Vec::with_capacity(paths.len());
+    for path in paths {
+        let rel = path.strip_prefix(root).unwrap_or(&path);
+        let name = rel.to_string_lossy().replace('\\', "/");
+        let bytes = outputs
+            .remove(&path)
+            .with_context(|| format!("内存中缺少花脸稿产物：{name}"))?;
+        entries.push((name, bytes));
+    }
+    Ok(entries)
+}
+
+fn write_files(
     output_dir: &Path,
     input: &DraftInput,
     doc: &RedlineDoc,
@@ -102,21 +130,6 @@ pub fn export_files(
     fonts: &FontConfig,
     numbering: &NumberingConfig,
 ) -> Result<Vec<PathBuf>> {
-    // 花脸稿同样经 mdx::write_output 落盘；锁定开始后不能再写明文。
-    if crate::storage::writes_blocked() {
-        anyhow::bail!("工作区正在锁定或切换，已取消导出");
-    }
-    if !mdx::memory_files::output_is_captured()
-        && let guard = export::protection::DocumentGuard::for_marking(input.security_marking().0)?
-        && guard.captures()
-    {
-        let (result, outputs) = mdx::memory_files::capture_outputs(|| {
-            export_files(output_dir, input, doc, formats, display, fonts, numbering)
-        });
-        result?;
-        let paths = guard.persist(outputs)?;
-        return Ok(paths.into_values().collect());
-    }
     let markdown = &doc.markdown;
     // 标题取自正文 H1，哨兵已在生成时避开标题语法位置，这里再兜一层底：
     // 文件名里绝不能出现私用区字符。
@@ -1454,8 +1467,7 @@ mod consistency_tests {
             let md_old = "# 关于开展专项检查的函\n\n现将有关事项函告如下。\n";
             let md_new = "# 关于开展专项检查的函\n\n现将有关事项进一步函告如下。\n";
             let doc = super::build_with_inputs(md_old, md_new, old, new, &display);
-            let files = super::export_files(
-                &out,
+            let files = super::render_files(
                 new,
                 &doc,
                 super::RedlineFormats {
@@ -1467,12 +1479,14 @@ mod consistency_tests {
                 &crate::models::NumberingConfig::default(),
             )
             .unwrap_or_else(|error| panic!("{name} 花脸稿导出失败：{error:#}"));
-            let pdf = files
+            let (_, bytes) = files
                 .iter()
-                .find(|path| path.extension().is_some_and(|ext| ext == "pdf"))
-                .unwrap_or_else(|| panic!("{name} 没编出 PDF：{files:?}"));
+                .find(|(name, _)| name.ends_with(".pdf"))
+                .unwrap_or_else(|| panic!("{name} 没编出 PDF"));
+            let pdf = out.join(format!("{name}.pdf"));
+            std::fs::write(&pdf, bytes).unwrap();
             println!("{name}: {}", pdf.display());
-            rasterize_first_and_last(pdf, &out, name);
+            rasterize_first_and_last(&pdf, &out, name);
         }
     }
 
@@ -1516,7 +1530,7 @@ mod research_tests {
     //! `visual_diff::postprocess` 换成删除线 / 边框；PDF 由 Typst 路径把哨兵换成
     //! 片段标注（`export::typst::research_redline`）。
 
-    use super::{RedlineFormats, build, export_files};
+    use super::{RedlineFormats, build, render_files};
     use crate::models::{DraftInput, FontConfig, TemplateKind};
     use crate::units::UnitDisplay;
 
@@ -1537,9 +1551,7 @@ mod research_tests {
         let doc = build(old, new);
         assert!(!doc.is_empty());
 
-        let dir = tempfile::tempdir().expect("临时目录");
-        let files = export_files(
-            dir.path(),
+        let files = render_files(
             &research_input(),
             &doc,
             RedlineFormats {
@@ -1551,12 +1563,11 @@ mod research_tests {
             &crate::models::NumberingConfig::default(),
         )
         .expect("研究报告花脸稿 Word 应导出成功");
-        let path = files
+        let (_, bytes) = files
             .iter()
-            .find(|path| path.extension().is_some_and(|ext| ext == "docx"))
+            .find(|(name, _)| name.ends_with(".docx"))
             .expect("有 docx");
-        let bytes = std::fs::read(path).expect("读 docx");
-        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("解包");
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes.clone())).expect("解包");
         use std::io::Read as _;
         let mut xml = String::new();
         archive

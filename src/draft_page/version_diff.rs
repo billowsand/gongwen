@@ -24,7 +24,6 @@ use crate::version_link::{ChangeLinks, line_range, line_starts};
 use eframe::egui;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
@@ -1173,75 +1172,26 @@ impl DraftPage<'_> {
             return;
         }
         // print_preview 的花脸稿只进内存（见 jobs.rs 的 RedlinePrintPreview 处理），
-        // 不落盘也不需要确认；只有真正导出普通文件才走风险确认。
+        // 不落盘也不需要确认；普通文件导出统一交给导出会话。
         if !print_preview {
-            let key = self.doc.key;
-            let location = self.config.output_dir.clone();
             self.actions
-                .push(crate::app::DraftAction::ConfirmPlaintextOutput {
-                    operation: format!("导出花脸稿（含删除和新增的内容）\n输出位置：{location}"),
-                    warning: crate::app::output_guard::DOCUMENT_WARNING,
-                    marking: Some(input.security_marking().0.to_owned()),
-                    action: Box::new(move |app| {
-                        if let Some(index) = app.doc_index_of_key(key) {
-                            let credential = app.export_credential();
-                            app.draft_page_at(index).export_redline_confirmed(
-                                doc,
-                                input,
-                                formats,
-                                print_preview,
-                                credential,
-                            );
-                        }
-                    }),
+                .push(crate::app::DraftAction::OpenRedlineExport {
+                    key: self.doc.key,
+                    doc: Box::new(doc),
+                    input: Box::new(input),
+                    formats,
                 });
             return;
         }
-        self.export_redline_confirmed(
-            doc,
-            input,
-            formats,
-            print_preview,
-            crate::export::protection::ExportCredential::default(),
-        );
+        self.start_redline_print_preview(doc, input);
     }
 
-    pub(crate) fn export_redline_confirmed(
-        &mut self,
-        doc: redline::RedlineDoc,
-        input: DraftInput,
-        formats: RedlineFormats,
-        print_preview: bool,
-        credential: crate::export::protection::ExportCredential,
-    ) {
-        if self.doc.busy {
+    fn start_redline_print_preview(&mut self, doc: redline::RedlineDoc, input: DraftInput) {
+        if self.doc.busy || doc.is_empty() {
             return;
         }
-        if doc.is_empty() {
-            *self.status = "当前修订与基准版一致，没有可出的花脸稿。".into();
-            return;
-        }
-        let guard = if print_preview {
-            None
-        } else {
-            match crate::export::protection::DocumentGuard::for_marking_with(
-                input.security_marking().0,
-                &credential,
-            ) {
-                Ok(guard) => Some(guard),
-                Err(error) => {
-                    *self.status = format!("无法导出：{error:#}");
-                    return;
-                }
-            }
-        };
-        let output_dir = PathBuf::from(&self.config.output_dir);
         let (key, seq) = self.begin_job();
-        *self.status = if print_preview {
-            "正在排版花脸稿打印预览…".into()
-        } else {
-            "正在生成花脸稿…".into()
-        };
+        *self.status = "正在排版花脸稿打印预览…".into();
         let vocabulary = self.config.vocabulary.clone();
         let fonts = self.config.fonts.clone();
         let numbering = self.config.numbering;
@@ -1250,43 +1200,18 @@ impl DraftPage<'_> {
             let display = UnitDisplay::new(&vocabulary);
             // 与定稿导出同样先落实字体：本机字体文件不在了就退回内置字体。
             let (fonts, _warnings) = crate::system_fonts::resolve(&fonts);
-            let job = if print_preview {
-                DocJob::RedlinePrintPreview(
-                    crate::export::compile_pdf(
-                        &input,
-                        &doc.markdown,
-                        &display,
-                        &fonts,
-                        &numbering,
-                        &doc.elements,
-                    )
-                    .map(|out| out.pdf)
-                    .map_err(|e| format!("{e:#}")),
+            let job = DocJob::RedlinePrintPreview(
+                crate::export::compile_pdf(
+                    &input,
+                    &doc.markdown,
+                    &display,
+                    &fonts,
+                    &numbering,
+                    &doc.elements,
                 )
-            } else {
-                let render = || {
-                    redline::export_files(
-                        &output_dir,
-                        &input,
-                        &doc,
-                        formats,
-                        &display,
-                        &fonts,
-                        &numbering,
-                    )
-                };
-                let result = if let Some(guard) = guard.filter(|guard| guard.captures()) {
-                    let (result, files) = mdx::memory_files::capture_outputs(render);
-                    result.and_then(|_| {
-                        guard
-                            .persist(files)
-                            .map(|paths| paths.into_values().collect())
-                    })
-                } else {
-                    render()
-                };
-                DocJob::RedlineExported(result.map_err(|error| format!("{error:#}")))
-            };
+                .map(|out| out.pdf)
+                .map_err(|e| format!("{e:#}")),
+            );
             let _ = tx.send(WorkerResult::Doc { key, seq, job });
         });
     }

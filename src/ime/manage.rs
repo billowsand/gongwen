@@ -352,44 +352,33 @@ impl Ime {
         self.table.personal.clone()
     }
 
-    /// 把最终生效的词表写到用户选定的位置。
-    pub(crate) fn export_final_word_table_to(&mut self, path: &Path) {
-        let text = self.export_word_table_text(false);
-        self.manager.message = match data::save_bytes(path, text.as_bytes()) {
-            Ok(()) => "最终词表已导出。".into(),
-            Err(e) => e.to_string(),
-        };
-    }
-
-    /// 把个人层备份写到用户选定的位置。
-    pub(crate) fn export_personal_backup_to(&mut self, path: &Path) {
-        self.manager.message = match data::save_json(path, &self.table.personal) {
-            Ok(()) => "公文导入表、个人词条、屏蔽、排序与构词规则已备份。".into(),
-            Err(e) => e.to_string(),
-        };
-    }
-
     /// 读取用户选中的词表，暂存待确认。
     pub(crate) fn stage_import_from(&mut self, path: &Path, four: bool) {
         match crate::text_file::read_to_string(path) {
             Ok(text) => {
-                let parsed = table::parse(&text, four);
-                let summary = self.table.preview(&parsed, !four);
-                let upgrade = (!four).then(|| self.upgrade_preview(&parsed.entries));
-                self.manager.staged = Some(Staged {
-                    name: path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned(),
-                    base: !four,
-                    parsed,
-                    summary,
-                    upgrade,
-                });
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                self.stage_import_text(&text, name, four);
             }
             Err(error) => self.manager.message = error.to_string(),
         }
+    }
+
+    /// 从已解出的文本内容暂存词表（明文路径与 7z 内存解出共用，保留原暂存确认预览）。
+    pub(crate) fn stage_import_text(&mut self, text: &str, name: String, four: bool) {
+        let parsed = table::parse(text, four);
+        let summary = self.table.preview(&parsed, !four);
+        let upgrade = (!four).then(|| self.upgrade_preview(&parsed.entries));
+        self.manager.staged = Some(Staged {
+            name,
+            base: !four,
+            parsed,
+            summary,
+            upgrade,
+        });
     }
 
     /// 换成新基础表后的差异与个人层影响：拿新表与现有个人层另建一张表来算。
@@ -434,13 +423,20 @@ impl Ime {
 
     /// 读取用户选中的备份，暂存待确认。
     pub(crate) fn stage_backup_from(&mut self, path: &Path) {
+        match crate::file_limits::read_bytes(
+            path,
+            crate::file_limits::MAX_TEXT_BYTES,
+            "个人词表备份",
+        ) {
+            Ok(bytes) => self.stage_backup_bytes(&bytes),
+            Err(error) => self.manager.message = format!("备份读取失败：{error}"),
+        }
+    }
+
+    /// 从已解出的 JSON 字节暂存备份（保留覆盖范围确认框）。
+    pub(crate) fn stage_backup_bytes(&mut self, bytes: &[u8]) {
         let result = (|| -> anyhow::Result<table::Personal> {
-            let bytes = crate::file_limits::read_bytes(
-                path,
-                crate::file_limits::MAX_TEXT_BYTES,
-                "个人词表备份",
-            )?;
-            let personal = serde_json::from_slice(&bytes)?;
+            let personal = serde_json::from_slice(bytes)?;
             super::ops::validate(&personal)?;
             Ok(personal)
         })();

@@ -1,9 +1,10 @@
 //! 稿件管理中的销毁审批表预览、确认和后台导出。
 
-use crate::app::file_dialog::FileDialogSpec;
+use crate::app::export_flow::{DestinationOffer, ExportRequest, PasswordOffer, SealOffer};
 use crate::app::manuscript_ui::large_dialog_size;
 use crate::app::{GongwenApp, WorkerResult, centered_cell_text, centered_header, warn};
-use crate::export::protection::DocumentGuard;
+use crate::export::pipeline::policy::Sensitivity;
+use crate::export::pipeline::seal::SealMode;
 use crate::manuscript::ManuscriptStore;
 use crate::manuscript::disposal::{DisposalBatch, FormKind};
 use crate::modal::{self, Dismiss};
@@ -11,8 +12,8 @@ use crate::storage;
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
-use std::path::{Path, PathBuf};
-use zeroize::Zeroizing;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 pub(crate) enum DisposalDialog {
     Preparing,
@@ -79,9 +80,7 @@ impl GongwenApp {
     }
 
     pub(crate) fn disposal_forms_window(&mut self, ctx: &egui::Context) {
-        let can_act = self.pending_file_dialogs.is_empty()
-            && self.pending_output.is_none()
-            && self.pending_export_password.is_none();
+        let can_act = self.pending_file_dialogs.is_empty() && self.export_session.is_none();
         let Some(dialog) = self.manuscript_disposal.as_mut() else {
             return;
         };
@@ -120,82 +119,100 @@ impl GongwenApp {
         if response.dismissed && can_act {
             self.manuscript_disposal = None;
         } else if response.inner {
-            self.choose_disposal_output();
+            self.choose_disposal_output(ctx);
         }
     }
 
-    fn choose_disposal_output(&mut self) {
-        // 表里的密级可以改，导出时按当前值判定：任一行涉密就整份加密。
+    fn choose_disposal_output(&mut self, ctx: &egui::Context) {
+        // 表里的密级可以改，导出时按当前值判定：任一行涉密默认原生加密且禁止明文。
         let markings = match self.manuscript_disposal.as_ref() {
             Some(DisposalDialog::Review(review)) => review.markings(),
             _ => Vec::new(),
         };
-        let file_markings = markings.clone();
-        self.request_document_output_for(
-            markings.iter().map(String::as_str),
-            "导出销毁审批表（Word）",
-            move |app| {
-                let credential = app.export_credential();
-                let settings = DocumentGuard::for_markings_with(
-                    file_markings.iter().map(String::as_str),
-                    &credential,
-                )
-                .and_then(|guard| Ok((guard, storage::manuscript_db_path()?)));
-                let (guard, db_path) = match settings {
-                    Ok(settings) => settings,
-                    Err(error) => {
-                        if let Some(DisposalDialog::Review(review)) =
-                            app.manuscript_disposal.as_mut()
-                        {
-                            review.notice = Some(format!("无法导出：{error:#}"));
-                        }
-                        return;
-                    }
-                };
-                app.request_file_with_context(
-                    FileDialogSpec::pick_folder(),
-                    move |app, path, ctx| {
-                        let Some(directory) = path else { return };
-                        let Some(DisposalDialog::Review(mut review)) =
-                            app.manuscript_disposal.take()
-                        else {
-                            return;
-                        };
-                        app.manuscript_disposal = Some(DisposalDialog::Exporting);
-                        let tx = app.sender.clone();
-                        std::thread::spawn(move || {
-                            let result = review
-                                .export(&db_path, &directory, &guard)
-                                .map_err(|error| (review, format!("{error:#}")));
-                            let _ = tx.send(WorkerResult::DisposalFormsExported(result));
-                            ctx.request_repaint();
-                        });
-                    },
-                );
-            },
-        );
-        if self.pending_output.is_none()
-            && self.pending_export_password.is_none()
-            && let Some(DisposalDialog::Review(review)) = self.manuscript_disposal.as_mut()
-        {
-            review.notice = Some(self.status.clone());
-        }
-    }
-
-    pub(crate) fn disposal_forms_exported(
-        &mut self,
-        result: Result<PathBuf, (DisposalReview, String)>,
-    ) {
-        self.manuscript_disposal = match result {
-            Ok(directory) => {
-                self.status = format!("销毁审批表已导出至 {}", directory.display());
-                None
-            }
-            Err((mut review, error)) => {
-                review.notice = Some(format!("导出失败：{error}"));
-                Some(DisposalDialog::Review(review))
+        let db_path = match storage::manuscript_db_path() {
+            Ok(path) => path,
+            Err(error) => {
+                if let Some(DisposalDialog::Review(review)) = self.manuscript_disposal.as_mut() {
+                    review.notice = Some(format!("无法打开稿件库：{error:#}"));
+                }
+                return;
             }
         };
+        let Some(DisposalDialog::Review(review)) = self.manuscript_disposal.take() else {
+            return;
+        };
+        // 用户在向导里改交付方式期间，预览数据由共享槽保管，失败时可原样放回（含已预留编号）。
+        let slot = Arc::new(Mutex::new(Some(review)));
+        let produce_slot = Arc::clone(&slot);
+        let done_slot = Arc::clone(&slot);
+        let error_slot = Arc::clone(&slot);
+        let reject_slot = slot;
+
+        let sensitivity = Sensitivity::from_markings(markings.iter().map(String::as_str));
+        let default_mode = if sensitivity.is_classified() {
+            SealMode::NativeFile
+        } else {
+            SealMode::Plaintext
+        };
+        let stamp = crate::time_util::Local::now()
+            .format("%Y%m%d-%H%M%S")
+            .to_string();
+        let mut request = ExportRequest::new(
+            "导出销毁审批表（Word）",
+            "导出销毁审批表：所选 1~2 类 Word 表可写目录、原生加密或打 7z 密码包",
+            sensitivity,
+            "销毁审批表",
+        )
+        .with_memory_job(move |_input, progress| {
+            let mut review = produce_slot
+                .lock()
+                .map_err(|_| anyhow::anyhow!("导出状态异常"))?
+                .take()
+                .context("审批表预览数据已丢失")?;
+            progress("正在生成销毁审批表 Word…");
+            let rendered = review.render_docx_entries(&db_path);
+            if let Ok(mut guard) = produce_slot.lock() {
+                *guard = Some(review);
+            }
+            rendered
+        });
+        request.native_ext = "docx";
+        request.archive_stem = format!("销毁审批表-{stamp}");
+        request.expected_single = false;
+        request.destination_offer = DestinationOffer::Local;
+        request.password_offer = PasswordOffer::Export;
+        request.seal_offer = SealOffer::Choose {
+            default: default_mode,
+            allow_native: true,
+            allow_archive7z: true,
+        };
+        request.before_run = Some(Box::new(|app| {
+            app.manuscript_disposal = Some(DisposalDialog::Exporting);
+            Ok(())
+        }));
+        request.on_done = Some(Box::new(move |app, _outcome| {
+            if let Ok(mut guard) = done_slot.lock() {
+                let _ = guard.take();
+            }
+            app.manuscript_disposal = None;
+        }));
+        request.on_error = Some(Box::new(move |app, error| {
+            let review = error_slot.lock().ok().and_then(|mut guard| guard.take());
+            match review {
+                Some(mut review) => {
+                    review.notice = Some(format!("导出失败：{error}"));
+                    app.manuscript_disposal = Some(DisposalDialog::Review(review));
+                }
+                None => app.manuscript_disposal = None,
+            }
+        }));
+        if !self.open_export_session(ctx, request) {
+            let review = reject_slot.lock().ok().and_then(|mut guard| guard.take());
+            if let Some(mut review) = review {
+                review.notice = Some(self.status.clone());
+                self.manuscript_disposal = Some(DisposalDialog::Review(review));
+            }
+        }
     }
 }
 
@@ -301,41 +318,29 @@ impl DisposalReview {
             .collect()
     }
 
-    fn export(
-        &mut self,
-        db_path: &Path,
-        directory: &Path,
-        guard: &DocumentGuard,
-    ) -> Result<PathBuf> {
+    /// 纯内存渲染所选 1~2 份 Word 审批表；编号预留与预览状态保留在 `self` 中供失败重试。
+    fn render_docx_entries(&mut self, db_path: &Path) -> Result<Vec<(String, Vec<u8>)>> {
         ensure!(!storage::writes_blocked(), "工作区正在锁定，已取消导出");
-        let stamp = crate::time_util::Local::now().format("%Y%m%d-%H%M%S");
-        let output = tempfile::Builder::new()
-            .prefix(&format!("销毁审批表-{stamp}-"))
-            .rand_bytes(4)
-            .tempdir_in(directory)
-            .context("创建审批表输出目录失败")?;
-        // 编号先在库内事务中预留。磁盘写失败时保留在预览里，重试沿用原编号。
+        // 编号先在库内事务中预留。后续封装/写盘失败时 review 回到预览，重试沿用原编号。
         if self.disc {
             ManuscriptStore::open(db_path)?.reserve_disposal_disc_numbers(&mut self.batch)?;
         }
+        let mut entries = Vec::new();
         for kind in FormKind::ALL {
             let selected = match kind {
                 FormKind::File => self.file,
                 FormKind::Disc => self.disc,
             };
             if selected {
-                let path = output.path().join(format!("{}.docx", kind.title()));
-                let docx = Zeroizing::new(crate::export::build_disposal_docx(
-                    kind,
-                    self.batch.rows(kind),
-                )?);
-                guard
-                    .write(&path, &docx)
-                    .with_context(|| format!("无法保存《{}》", kind.title()))?;
+                let name = format!("{}.docx", kind.title());
+                let docx = crate::export::build_disposal_docx(kind, self.batch.rows(kind))
+                    .with_context(|| format!("无法生成《{}》", kind.title()))?;
+                entries.push((name, docx));
             }
         }
+        ensure!(!entries.is_empty(), "请至少选择一种审批表");
         ensure!(!storage::writes_blocked(), "工作区正在锁定，已取消导出");
-        Ok(output.keep())
+        Ok(entries)
     }
 }
 
@@ -376,19 +381,32 @@ mod tests {
             active_form: FormKind::File,
             notice: None,
         };
-        // 明文凭据：审批表按普通文件写出（密级闸门另有测试）。
-        let guard = DocumentGuard::for_marking("内部").unwrap();
-        let first = review.export(&db, directory.path(), &guard).unwrap();
-        assert!(first.join("文件销毁审批表.docx").is_file());
-        assert!(!first.join("光盘销毁审批表.docx").exists());
+        let first = review.render_docx_entries(&db).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, "文件销毁审批表.docx");
+        assert_docx_valid(&first[0].1);
         assert_eq!(store.disposal_batch(&[id]).unwrap().last_disc_serial, 0);
 
         review.disc = true;
-        let both = review.export(&db, directory.path(), &guard).unwrap();
-        assert_ne!(first, both);
-        assert!(both.join("文件销毁审批表.docx").is_file());
-        assert!(both.join("光盘销毁审批表.docx").is_file());
+        let both = review.render_docx_entries(&db).unwrap();
+        let names: Vec<_> = both.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, vec!["文件销毁审批表.docx", "光盘销毁审批表.docx"]);
+        for (_, bytes) in &both {
+            assert_docx_valid(bytes);
+        }
         assert_eq!(review.batch.discs[0].number, "GCB-0001");
         assert_eq!(store.disposal_batch(&[id]).unwrap().last_disc_serial, 1);
+
+        // 重试沿用已预留的编号，不重复递增序号。
+        let retry = review.render_docx_entries(&db).unwrap();
+        assert_eq!(retry.len(), 2);
+        assert_eq!(review.batch.discs[0].number, "GCB-0001");
+        assert_eq!(store.disposal_batch(&[id]).unwrap().last_disc_serial, 1);
+    }
+
+    fn assert_docx_valid(bytes: &[u8]) {
+        assert!(bytes.starts_with(b"PK\x03\x04"), "应为有效 docx ZIP 容器");
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("docx 可被解压");
+        assert!(archive.by_name("word/document.xml").is_ok());
     }
 }

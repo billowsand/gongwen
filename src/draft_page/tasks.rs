@@ -7,7 +7,9 @@ use crate::app::{DocJob, DraftAction, WorkerResult, export_and_compile, reveal_i
 use crate::doc_import;
 use crate::draft_page::{DocKey, DraftPage, ExportKind, FileAction};
 use crate::export;
-use crate::models::{DraftInput, ExportSelection, ManuscriptStatus, ReviewNote};
+#[cfg(any(test, feature = "ai-workbench"))]
+use crate::models::DraftInput;
+use crate::models::{ExportSelection, ManuscriptStatus, ReviewNote};
 #[cfg(feature = "ai-workbench")]
 use crate::revise_model;
 use crate::validator;
@@ -86,20 +88,19 @@ pub(crate) fn apply_global_export_addons(
         !print && !selection.markdown && configured.referenced_vocabulary;
 }
 
-/// 生成的是调用时传入的正文与要素快照；旧成品不参与另存。
-fn render_export_to(
+/// 测试辅助：在内存中按当前正文与要素重新渲染单一格式，返回逻辑路径与明文字节。
+#[cfg(test)]
+fn render_export_memory(
     input: &DraftInput,
     markdown: &str,
     config: &crate::models::AppConfig,
     kind: ExportKind,
-    target: &Path,
-    guard: &export::protection::DocumentGuard,
-) -> anyhow::Result<crate::app::widgets::ExportOutcome> {
+) -> anyhow::Result<(PathBuf, Vec<u8>)> {
     let memory_root = Path::new("memory-export");
     let mut selection = kind.selection(true, config.export.receipt);
     selection.print_trace = config.export.print_trace.clone();
     selection.referenced_vocabulary = !selection.markdown && config.export.referenced_vocabulary;
-    let (result, mut files) = mdx::memory_files::capture_outputs(|| {
+    let (result, files) = mdx::memory_files::capture_outputs(|| {
         export_and_compile(
             memory_root,
             input,
@@ -113,7 +114,7 @@ fn render_export_to(
             |_| {},
         )
     });
-    let mut outcome = result?;
+    let outcome = result?;
     if let Some(error) = &outcome.compile_error {
         anyhow::bail!("{error}");
     }
@@ -121,84 +122,10 @@ fn render_export_to(
         .find_in(&outcome.files)
         .ok_or_else(|| anyhow::anyhow!("未生成导出文件"))?;
     let bytes = files
-        .remove(source)
+        .get(source)
+        .cloned()
         .ok_or_else(|| anyhow::anyhow!("内存中未生成所选格式"))?;
-    // 加密时写哪个文件由逻辑名的扩展名决定（见 `protection::encode`），而保存框
-    // 里填的是最终的加密文件名：Typst 包是 `.7z`、OFD 是 `.ofd.7z`。先折回明文的
-    // `.zip` / `.ofd`，加密后的落盘路径才与用户选的一致。
-    let logical_target = match kind {
-        ExportKind::Typst => target.with_extension("zip"),
-        ExportKind::Ofd if guard.encrypts() => ofd_plaintext_target(target),
-        _ => target.to_path_buf(),
-    };
-    // 另存与直接导出遵循同一套附加项规则：勾选词库就写同名词库 Excel；公函 PDF/Word
-    // 勾选随行单据时把签收单、传发任务单写到所选位置同目录。所有文件放进同一批
-    // guard.persist：涉密时随行单据同样加密，绝不出现正文密文而单据明文混落一盘。
-    let mut to_write = std::collections::HashMap::new();
-    to_write.insert(logical_target.clone(), bytes);
-    let dir = logical_target.parent().unwrap_or_else(|| Path::new(""));
-    for (path, extra_bytes) in files {
-        let is_workbook = selection.referenced_vocabulary
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"));
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_default();
-        let is_receipt =
-            selection.receipt && (name.contains("_签收记录单.") || name.starts_with("传发任务单-"));
-        let target_path = if is_workbook {
-            let stem = logical_target
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("公文");
-            dir.join(format!("{stem}{}", export::vocabulary::FILE_SUFFIX))
-        } else if is_receipt {
-            let Some(file_name) = path.file_name() else {
-                continue;
-            };
-            dir.join(file_name)
-        } else {
-            continue;
-        };
-        // 主成品与附加项共用同一批 persist：绝不能用 HashMap 同键覆盖主成品或另一附加项。
-        anyhow::ensure!(
-            target_path != logical_target && !to_write.contains_key(&target_path),
-            "导出附加项文件名与主成品或其它输出重名（{}）：请更换主成品文件名或关闭对应附加项",
-            target_path.display()
-        );
-        to_write.insert(target_path, extra_bytes);
-    }
-    let mut paths = guard.persist(to_write)?;
-    let document = paths
-        .remove(&logical_target)
-        .ok_or_else(|| anyhow::anyhow!("成品路径缺失"))?;
-    let mut written = vec![document];
-    let mut extras: Vec<PathBuf> = paths.into_values().collect();
-    extras.sort();
-    written.extend(extras);
-    outcome.files = written;
-    Ok(outcome)
-}
-
-/// 加密工作区另存 OFD 时，保存框里的名字已经是最终的 `.ofd.7z`；加密按扩展名
-/// 决定做法，所以先去掉 `.7z` 还原成明文的 `.ofd` 逻辑名。名字没带 `.ofd` 的
-/// 补上后缀，免得加密后落在一个陌生扩展名的文件上。
-fn ofd_plaintext_target(target: &Path) -> PathBuf {
-    let stripped = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_suffix(".7z"))
-        .map_or_else(|| target.to_path_buf(), |stem| target.with_file_name(stem));
-    if stripped
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("ofd"))
-    {
-        stripped
-    } else {
-        stripped.with_extension("ofd")
-    }
+    Ok((source.clone(), bytes))
 }
 
 impl DraftPage<'_> {
@@ -253,112 +180,19 @@ impl DraftPage<'_> {
     ) {
         apply_global_export_addons(&mut selection, &self.config.export, print);
         if self.doc.busy || self.doc.generated_markdown.trim().is_empty() || !selection.any() {
-            // 沿用原入口的错误提示，不为不会启动的任务弹风险框。
-            self.start_confirmed_export(
-                selection,
-                open,
-                print,
-                false,
-                export::protection::ExportCredential::default(),
-            );
+            // 沿用原入口的错误提示，不为不会启动的任务打开导出向导。
+            if self.doc.generated_markdown.trim().is_empty() {
+                *self.status = "还没有可导出的内容：请先生成草稿，或直接在右侧粘贴稿件。".into();
+            } else if !selection.any() {
+                *self.status = "这一次没有要导出的格式。".into();
+            }
             return;
         }
         if print {
-            self.start_confirmed_export(
-                selection,
-                None,
-                true,
-                false,
-                export::protection::ExportCredential::default(),
-            );
+            self.start_print_pdf_job(selection);
             return;
         }
-        if crate::vault::key_handle().is_some() {
-            self.actions.push(DraftAction::ChooseDraftDelivery {
-                key: self.doc.key,
-                selection,
-                open,
-                copy: None,
-            });
-            return;
-        }
-        {
-            let key = self.doc.key;
-            let mut formats = Vec::new();
-            if selection.pdf {
-                formats.push("PDF");
-            }
-            if selection.docx {
-                formats.push("Word");
-            }
-            if selection.wps {
-                formats.push("WPS 兼容文件");
-            }
-            if selection.ofd {
-                formats.push("OFD");
-            }
-            if selection.markdown {
-                formats.push("Markdown 源码包");
-            }
-            if selection.typst {
-                formats.push("Typst 源码包");
-            }
-            if selection.receipt {
-                formats.push("随行单据");
-            }
-            if selection.referenced_vocabulary {
-                formats.push("引用词库 Excel");
-            }
-            let operation = format!(
-                "导出当前稿件\n格式：{}\n输出目录：{}",
-                formats.join("、"),
-                self.config.output_dir,
-            );
-            let warning = super::super::app::output_guard::DOCUMENT_WARNING;
-            self.actions.push(DraftAction::ConfirmPlaintextOutput {
-                operation,
-                warning,
-                marking: None,
-                action: Box::new(move |app| {
-                    if let Some(index) = app.doc_index_of_key(key) {
-                        let credential = app.export_credential();
-                        app.draft_page_at(index)
-                            .start_confirmed_export(selection, open, print, false, credential);
-                    }
-                }),
-            });
-        }
-    }
-
-    /// 仅由统一确认回调或未启用加密的入口调用，不持久化任何“已确认”状态。
-    pub(crate) fn start_confirmed_export(
-        &mut self,
-        selection: ExportSelection,
-        open: Option<ExportKind>,
-        print: bool,
-        external_open_confirmed: bool,
-        credential: export::protection::ExportCredential,
-    ) {
-        if self.doc.busy {
-            return;
-        }
-        if self.doc.generated_markdown.trim().is_empty() {
-            *self.status = "还没有可导出的内容：请先生成草稿，或直接在右侧粘贴稿件。".into();
-            return;
-        }
-        if crate::storage::writes_blocked() {
-            *self.status = "工作区正在锁定，已取消导出。".into();
-            return;
-        }
-        if !selection.any() {
-            *self.status = "这一次没有要导出的格式。".into();
-            return;
-        }
-        // 这里没有校验闸门，是想清楚了的：缺主送单位、名称不规范这类问题决定的是
-        // 这份稿子能不能签发，不决定 PDF 能不能排出来——而看版式、请人过目，靠的
-        // 恰恰就是这份 PDF。真正做不出成品的只有「正文为空」，上面那一条已经拦下了。
-        // 要素问题照样要让人看见，所以弹开审校抽屉；具体条目由导出结束后的
-        // revalidate 统一算，不必在这里先塞一份进去。
+        // 要素问题与成文日期提醒在这里先落一次抽屉，导出结束后的 revalidate 会刷新完整列表。
         if !validator::mustfix_issues(
             &self.doc.draft,
             &self.doc.generated_markdown,
@@ -369,8 +203,6 @@ impl DraftPage<'_> {
         {
             self.doc.result_drawer_open = true;
         }
-        // 成文日期只在导出这一刻查。编辑期间日期本来就该是旧的，那时候弹提示
-        // 纯属打扰；而稿子做好放了几天才签发、日期还停在上周，是真出过的事。
         if let Some(message) = crate::proofread_rules::check_doc_date(
             &self.doc.draft,
             crate::time_util::Local::now().date_naive(),
@@ -378,83 +210,46 @@ impl DraftPage<'_> {
             self.doc.warnings.push(ReviewNote::from(message));
             self.doc.result_drawer_open = true;
         }
+        self.actions.push(DraftAction::OpenDraftExport {
+            key: self.doc.key,
+            selection,
+            open,
+        });
+    }
 
-        // 按稿件实际生效的密级决定加密还是明文（研究报告看 research.security）：
-        // 秘密/机密/绝密必须用导出密码，「内部」、公开与未标密直接明文。打印只在
-        // 内存里排版，不走这里。
-        let guard = if print {
-            None
-        } else {
-            match export::protection::DocumentGuard::for_marking_with(
-                self.doc.draft.security_marking().0,
-                &credential,
-            ) {
-                Ok(guard) => Some(guard),
-                Err(error) => {
-                    *self.status = format!("无法导出：{error:#}");
-                    return;
-                }
-            }
-        };
-        let (key, seq) = self.begin_job();
-        *self.status = "正在导出当前审校稿…".into();
-        self.doc.open_after_export = open;
-        self.doc.open_after_export_external_confirmed = open.is_some() && external_open_confirmed;
-        if print {
-            *self.status = "正在内存中排版 PDF，排好后打开打印对话框…".into();
-        } else if let Some(kind) = open {
-            *self.status = format!("正在导出 {}，导完自动打开…", kind.label());
+    /// 「打印…」：只在内存排版 PDF，排版结果直接进内存预览，不经任何落盘导出路径。
+    fn start_print_pdf_job(&mut self, selection: ExportSelection) {
+        if self.doc.busy || self.doc.generated_markdown.trim().is_empty() || !selection.any() {
+            return;
         }
+        if crate::storage::writes_blocked() {
+            *self.status = "工作区正在锁定，已取消导出。".into();
+            return;
+        }
+        if let Some(message) = crate::proofread_rules::check_doc_date(
+            &self.doc.draft,
+            crate::time_util::Local::now().date_naive(),
+        ) {
+            self.doc.warnings.push(ReviewNote::from(message));
+            self.doc.result_drawer_open = true;
+        }
+        let (key, seq) = self.begin_job();
+        *self.status = "正在内存中排版 PDF，排好后打开打印对话框…".into();
+        self.doc.open_after_export = None;
+        self.doc.open_after_export_external_confirmed = false;
         self.doc.output_files.clear();
         self.doc.export_error = None;
         let input = self.doc.draft.clone();
-        let output_dir = PathBuf::from(&self.config.output_dir);
         let markdown = self.doc.generated_markdown.clone();
         let vocabulary = self.live_vocabulary_for_export().to_vec();
         let fonts = self.config.fonts.clone();
         let numbering = self.config.numbering;
-        // 设置页「加密传输单」里的默认填写内容：传发任务单上照填。
         let transmit_defaults = self.config.transmit_defaults.clone();
         let tx = self.sender.clone();
         thread::spawn(move || {
-            if print {
-                let (result, mut files) = mdx::memory_files::capture_outputs(|| {
-                    export_and_compile(
-                        Path::new("memory-print"),
-                        &input,
-                        &markdown,
-                        &selection,
-                        &vocabulary,
-                        &fonts,
-                        &numbering,
-                        &transmit_defaults,
-                        None,
-                        |_| {},
-                    )
-                });
-                let result = result
-                    .and_then(|outcome| {
-                        if let Some(error) = outcome.compile_error {
-                            anyhow::bail!("{error}");
-                        }
-                        let path = ExportKind::Pdf
-                            .find_in(&outcome.files)
-                            .ok_or_else(|| anyhow::anyhow!("未生成打印 PDF"))?;
-                        files
-                            .remove(path)
-                            .ok_or_else(|| anyhow::anyhow!("内存打印 PDF 不存在"))
-                    })
-                    .map_err(|e| format!("{e:#}"));
-                let _ = tx.send(WorkerResult::Doc {
-                    key,
-                    seq,
-                    job: DocJob::MemoryPrintPdf(result),
-                });
-                return;
-            }
-            let render = || {
+            let (result, mut files) = mdx::memory_files::capture_outputs(|| {
                 export_and_compile(
-                    &output_dir,
+                    Path::new("memory-print"),
                     &input,
                     &markdown,
                     &selection,
@@ -463,115 +258,27 @@ impl DraftPage<'_> {
                     &numbering,
                     &transmit_defaults,
                     None,
-                    |message| {
-                        let _ = tx.send(WorkerResult::Doc {
-                            key,
-                            seq,
-                            job: DocJob::ExportProgress(message.into()),
-                        });
-                    },
+                    |_| {},
                 )
-            };
-            let result = if let Some(guard) = guard.filter(|guard| guard.captures()) {
-                let (result, files) = mdx::memory_files::capture_outputs(render);
-                result.and_then(|mut outcome| {
-                    let paths = guard.persist(files)?;
-                    for path in &mut outcome.files {
-                        *path = paths
-                            .get(path)
-                            .cloned()
-                            .ok_or_else(|| anyhow::anyhow!("加密输出缺失：{}", path.display()))?;
+            });
+            let result = result
+                .and_then(|outcome| {
+                    if let Some(error) = outcome.compile_error {
+                        anyhow::bail!("{error}");
                     }
-                    for path in paths.into_values() {
-                        if !outcome.files.contains(&path) {
-                            outcome.files.push(path);
-                        }
-                    }
-                    Ok(outcome)
+                    let path = ExportKind::Pdf
+                        .find_in(&outcome.files)
+                        .ok_or_else(|| anyhow::anyhow!("未生成打印 PDF"))?;
+                    files
+                        .remove(path)
+                        .ok_or_else(|| anyhow::anyhow!("内存打印 PDF 不存在"))
                 })
-            } else {
-                render()
-            }
-            .map_err(|error| format!("{error:#}"));
+                .map_err(|e| format!("{e:#}"));
             let _ = tx.send(WorkerResult::Doc {
                 key,
                 seq,
-                job: DocJob::Exported(result),
+                job: DocJob::MemoryPrintPdf(result),
             });
-        });
-    }
-
-    pub(crate) fn start_media_export(
-        &mut self,
-        mut selection: ExportSelection,
-        medium: crate::app::media_export::Medium,
-        workspace: crate::vault::KeyHandle,
-        wake: egui::Context,
-    ) {
-        if self.doc.busy || self.doc.generated_markdown.trim().is_empty() || !selection.any() {
-            *self.status = "当前稿件没有可刻录的内容。".into();
-            return;
-        }
-        selection.overwrite = true;
-        let (key, seq) = self.begin_job();
-        let input = self.doc.draft.clone();
-        let markdown = self.doc.generated_markdown.clone();
-        let mut config = self.config.clone();
-        if self.doc.record_status == ManuscriptStatus::Archived {
-            config.vocabulary.clear();
-        }
-        let tx = self.sender.clone();
-        *self.status = "正在内存中生成刻录文件…".into();
-        thread::spawn(move || {
-            let result = (|| {
-                use anyhow::{Context as _, ensure};
-                crate::app::media_export::require_workspace(&workspace)?;
-                let (result, captured) = mdx::memory_files::capture_outputs(|| {
-                    export_and_compile(
-                        Path::new("media-export"),
-                        &input,
-                        &markdown,
-                        &selection,
-                        &config.vocabulary,
-                        &config.fonts,
-                        &config.numbering,
-                        &config.transmit_defaults,
-                        None,
-                        |_| {},
-                    )
-                });
-                let outcome = result?;
-                if let Some(error) = outcome.compile_error {
-                    anyhow::bail!("生成 PDF 失败：{error}");
-                }
-                ensure!(!captured.is_empty(), "未生成任何刻录文件");
-                let mut files = std::collections::BTreeMap::new();
-                for (path, data) in captured {
-                    let name = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .context("刻录文件名无效")?;
-                    ensure!(
-                        files.insert(name.to_owned(), data).is_none(),
-                        "刻录文件同名：{name}"
-                    );
-                }
-                let _ = tx.send(WorkerResult::Doc {
-                    key,
-                    seq,
-                    job: DocJob::ExportProgress("正在读取光盘并刻录校验…".into()),
-                });
-                wake.request_repaint();
-                let report = medium.burn_files(&workspace, files)?;
-                Ok::<_, anyhow::Error>(report)
-            })()
-            .map_err(|error| format!("{error:#}"));
-            let _ = tx.send(WorkerResult::Doc {
-                key,
-                seq,
-                job: DocJob::MediaExported(result),
-            });
-            wake.request_repaint();
         });
     }
 
@@ -734,42 +441,6 @@ impl DraftPage<'_> {
         });
     }
 
-    /// 由应用层单次明文输出确认和异步文件框回调进入；后台重新生成，绝不复制旧缓存。
-    pub(crate) fn export_current_to(
-        &mut self,
-        kind: ExportKind,
-        target: PathBuf,
-        referenced_vocabulary: bool,
-        guard: export::protection::DocumentGuard,
-    ) {
-        if self.doc.busy || self.doc.generated_markdown.trim().is_empty() {
-            return;
-        }
-        let input = self.doc.draft.clone();
-        let markdown = self.doc.generated_markdown.clone();
-        let mut config = self.config.clone();
-        config.export.referenced_vocabulary = referenced_vocabulary;
-        if self.doc.record_status == ManuscriptStatus::Archived {
-            config.vocabulary.clear();
-        }
-        let (key, seq) = self.begin_job();
-        self.doc.open_after_export = None;
-        self.doc.open_after_export_external_confirmed = false;
-        self.doc.output_files.clear();
-        self.doc.export_error = None;
-        *self.status = "正在按当前内容重新导出…".into();
-        let tx = self.sender.clone();
-        thread::spawn(move || {
-            let result = render_export_to(&input, &markdown, &config, kind, &target, &guard)
-                .map_err(|error| format!("{error:#}"));
-            let _ = tx.send(WorkerResult::Doc {
-                key,
-                seq,
-                job: DocJob::Exported(result),
-            });
-        });
-    }
-
     /// 功能区“导入文档”：选一个现成文档，转成 markdown 插到编辑器光标处。
     ///
     /// 文件框由应用层在后台线程开（主线程不能等），这里只把请求交出去。
@@ -883,25 +554,6 @@ impl DraftPage<'_> {
 mod delivery_tests {
     use super::*;
     use crate::models::TemplateKind;
-
-    /// 加密工作区「另存为 OFD」：保存框里的 `.ofd.7z` 要折回 `.ofd` 再加密，
-    /// 否则加密按 `.7z` 判断会直接报「该文件格式尚不支持加密导出」。
-    #[test]
-    fn encrypted_ofd_save_as_keeps_the_chosen_ofd_7z_name() {
-        assert_eq!(
-            ofd_plaintext_target(Path::new("C:/out/正文.ofd.7z")),
-            PathBuf::from("C:/out/正文.ofd")
-        );
-        assert_eq!(
-            ofd_plaintext_target(Path::new("C:/out/正文.ofd")),
-            PathBuf::from("C:/out/正文.ofd")
-        );
-        // 只填名字时补上 .ofd，加密后就是保存框里那个「名字.ofd.7z」。
-        assert_eq!(
-            ofd_plaintext_target(Path::new("C:/out/正文")),
-            PathBuf::from("C:/out/正文.ofd")
-        );
-    }
 
     #[test]
     fn captured_exports_leave_no_document_directory_or_hidden_export_manifest() {
@@ -1032,28 +684,24 @@ mod delivery_tests {
     }
 
     #[test]
-    fn export_to_regenerates_current_body_and_elements_and_replaces_target() {
+    fn render_export_memory_regenerates_current_body_and_elements() {
         use std::io::Read;
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("最新.docx");
-        std::fs::write(&target, b"old cached file").unwrap();
         let mut input = DraftInput {
             kind: TemplateKind::OfficialLetter,
             ..Default::default()
         };
         input.profile.department_code = "某办函".into();
         input.profile.document_number = "99".into();
-        let outcome = render_export_to(
+        let (path, bytes) = render_export_memory(
             &input,
             "# 最新标题\n\n这是修改后的最新正文。",
             &crate::models::AppConfig::default(),
             ExportKind::Word,
-            &target,
-            &export::protection::DocumentGuard::for_marking("内部").unwrap(),
         )
         .unwrap();
-        assert_eq!(outcome.files, vec![target.clone()]);
-        let mut archive = zip::ZipArchive::new(std::fs::File::open(&target).unwrap()).unwrap();
+        assert!(path.extension().is_some_and(|ext| ext == "docx"));
+        assert!(bytes.starts_with(b"PK"), "返回的应是未加密的 docx 字节");
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
         let mut xml = String::new();
         archive
             .by_name("word/document.xml")
@@ -1063,8 +711,6 @@ mod delivery_tests {
         assert!(xml.contains("这是修改后的最新正文。"));
         assert!(xml.contains("某办函"));
         assert!(xml.contains("99"));
-        // 指定位置只留下所选成品，不遗留额外目录、源码包或清单。
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

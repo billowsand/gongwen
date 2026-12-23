@@ -97,7 +97,8 @@ fn draft_pdf_previews_unsaved_content_without_export_password_or_disk_output() {
         vec![0]
     );
     assert!(app.docs[0].output_files.is_empty());
-    assert!(app.pending_output.is_none());
+    assert!(app.export_session.is_none());
+    assert!(app.export_quick_risk.is_none());
     assert_eq!(directory_entries(dir.path()), before);
     assert!(!dir.path().join("output").exists());
     assert!(!dir.path().join("mermaid-cache").exists());
@@ -183,7 +184,8 @@ fn draft_pdf_ribbon_click_opens_preview_instead_of_export() {
     assert!(harness.query_by_label("刷新预览").is_some());
     assert!(harness.query_by_label("打印").is_none());
     let app = harness.state_mut();
-    assert!(app.pending_output.is_none());
+    assert!(app.export_session.is_none());
+    assert!(app.export_quick_risk.is_none());
     wait_for_layout(app, &egui::Context::default());
     if crate::portable_runtime::find_font_dir().is_some() {
         let deadline = Instant::now() + Duration::from_secs(10);

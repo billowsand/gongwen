@@ -17,7 +17,6 @@ pub(crate) enum Sensitivity {
     Classified,
     Unclassified { internal: bool },
     AuxiliarySensitive,
-    PublicStatic,
     DisasterBackup,
 }
 
@@ -46,10 +45,8 @@ impl Sensitivity {
 pub(crate) struct RiskFlags(pub u32);
 
 impl RiskFlags {
-    pub const NONE: Self = Self(0);
     pub const PLAINTEXT_FILE: Self = Self(1 << 0);
     pub const PLAINTEXT_MEDIA: Self = Self(1 << 1);
-    pub const ARCHIVE_CONTENT: Self = Self(1 << 2);
     pub const EXTERNAL_OPEN: Self = Self(1 << 3);
     pub const PRINT_QUEUE: Self = Self(1 << 4);
     pub const CLIPBOARD: Self = Self(1 << 5);
@@ -87,10 +84,6 @@ impl RiskFlags {
             items.push("内容交给系统剪贴板后，剪贴板历史、跨设备同步或第三方工具可能保存副本，清空当前剪贴板不能保证删除历史。");
         }
         items
-    }
-
-    pub(crate) fn summary(self) -> String {
-        self.descriptions().join("\n")
     }
 }
 
@@ -140,7 +133,6 @@ impl WorkspaceScope {
 pub(crate) struct PlaintextPermit {
     grant: PlaintextGrant,
     scope: WorkspaceScope,
-    risks: RiskFlags,
 }
 
 impl PlaintextPermit {
@@ -150,11 +142,7 @@ impl PlaintextPermit {
         let scope = WorkspaceScope::capture();
         scope.verify()?;
         let grant = PlaintextGrant::new()?;
-        Ok(Self {
-            grant,
-            scope,
-            risks,
-        })
+        Ok(Self { grant, scope })
     }
 
     pub(crate) fn verify(&self) -> Result<()> {
@@ -164,10 +152,6 @@ impl PlaintextPermit {
 
     pub(crate) fn grant(&self) -> &PlaintextGrant {
         &self.grant
-    }
-
-    pub(crate) fn risks(&self) -> RiskFlags {
-        self.risks
     }
 }
 
@@ -203,9 +187,6 @@ impl PolicyEngine {
     pub(crate) fn allow_plaintext(&self, on_medium: bool) -> bool {
         if !self.workspace_writable() || matches!(self.sensitivity, Sensitivity::DisasterBackup) {
             return false;
-        }
-        if matches!(self.sensitivity, Sensitivity::PublicStatic) {
-            return true;
         }
         if !self.has_unlock_key {
             // 无锁普通工作区只能本机明文交付（归档包仍可设密码），统一走一次明文确认（D4）。
@@ -337,9 +318,8 @@ mod tests {
 
     #[test]
     fn plaintext_permit_enforces_risk_and_workspace_identity() {
-        assert!(PlaintextPermit::issue(RiskFlags::NONE).is_err());
+        assert!(PlaintextPermit::issue(RiskFlags(0)).is_err());
         let permit = PlaintextPermit::issue(RiskFlags::PLAINTEXT_FILE).unwrap();
         assert!(permit.verify().is_ok());
-        assert!(permit.risks().contains(RiskFlags::PLAINTEXT_FILE));
     }
 }

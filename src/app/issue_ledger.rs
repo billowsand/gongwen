@@ -6,11 +6,11 @@
 
 use crate::app::GongwenApp;
 use crate::app::NavPage;
-use crate::app::file_dialog::FileDialogSpec;
+use crate::app::export_flow::{DestinationOffer, ExportRequest, PasswordOffer, SealOffer};
 use crate::app::jobs::WorkerResult;
-use crate::app::output_guard::PII_EXPORT_WARNING;
 use crate::app::widgets::{SelectOption, single_select};
-use crate::export::protection::{self, DocumentGuard};
+use crate::export::pipeline::policy::Sensitivity;
+use crate::export::pipeline::seal::SealMode;
 use crate::manuscript::ManuscriptStore;
 use crate::manuscript::ledger::{
     self, DuplicateGroup, GapGroup, IssueEntry, IssueFilter, NewIssue,
@@ -460,7 +460,7 @@ impl GongwenApp {
                     self.issue_ledger.notice = Some("当前没有可导出的登记。".into());
                 } else {
                     let vocabulary = self.config.vocabulary.clone();
-                    self.export_issue_register(entries, vocabulary);
+                    self.export_issue_register(ctx, entries, vocabulary);
                 }
             }
             LedgerAction::SaveManual { id, form } => {
@@ -577,70 +577,38 @@ impl GongwenApp {
 
     fn export_issue_register(
         &mut self,
+        ctx: &egui::Context,
         entries: Vec<IssueEntry>,
         vocabulary: Vec<VocabularyEntry>,
     ) {
-        // 台账里任一行涉密就整份加密；全是「内部」或未标密时按明文导出并确认风险。
-        let classified = entries
-            .iter()
-            .any(|entry| protection::marking_requires_password(&entry.security));
-        let file_entries = entries.clone();
-        let save = move |app: &mut Self| {
-            let credential = app.export_credential();
-            let guard = match DocumentGuard::for_markings_with(
-                file_entries.iter().map(|entry| entry.security.as_str()),
-                &credential,
-            ) {
-                Ok(guard) => guard,
-                Err(error) => {
-                    app.status = format!("无法导出发文登记簿：{error:#}");
-                    return;
-                }
-            };
-            app.request_file_with_context(
-                FileDialogSpec::save_file()
-                    .filter("Excel", &["xlsx"])
-                    .file_name("公文助手发文登记簿.xlsx"),
-                move |app, path, ctx| {
-                    if let Some(path) = path {
-                        app.start_issue_register_export(
-                            ctx,
-                            entries.clone(),
-                            vocabulary.clone(),
-                            path.with_extension("xlsx"),
-                            guard,
-                        );
-                    }
-                },
-            );
-        };
-        if protection::encryption_enabled() && classified {
-            self.request_document_output("导出发文登记簿 Excel", save);
+        // 台账里任一行涉密就默认原生加密；全是「内部」或未标密时默认明文（会话内确认风险）。
+        let sensitivity =
+            Sensitivity::from_markings(entries.iter().map(|entry| entry.security.as_str()));
+        let default_mode = if sensitivity.is_classified() {
+            SealMode::NativeFile
         } else {
-            self.request_output_with_warning("导出发文登记簿 Excel", PII_EXPORT_WARNING, save);
-        }
-    }
-
-    fn start_issue_register_export(
-        &mut self,
-        ctx: egui::Context,
-        entries: Vec<IssueEntry>,
-        vocabulary: Vec<VocabularyEntry>,
-        path: std::path::PathBuf,
-        guard: DocumentGuard,
-    ) {
-        self.status = "正在生成发文登记簿…".into();
-        let tx = self.sender.clone();
-        std::thread::spawn(move || {
-            let result = (|| {
-                let bytes = crate::export::issue_register::xlsx_bytes(&entries, &vocabulary)?;
-                let path = guard.write(&path, &bytes)?;
-                Ok::<_, anyhow::Error>(format!("发文登记簿已导出到 {}。", path.display()))
-            })()
-            .map_err(|error| format!("{error:#}"));
-            let _ = tx.send(WorkerResult::IssueRegisterExported(result));
-            ctx.request_repaint();
+            SealMode::Plaintext
+        };
+        let request = ExportRequest::new(
+            "导出发文登记簿 Excel",
+            "导出发文登记簿 Excel（含当前筛选下的全部条目）",
+            sensitivity,
+            "公文助手发文登记簿",
+        );
+        let mut request = request.with_memory_job(move |_input, _progress| {
+            let bytes = crate::export::issue_register::xlsx_bytes(&entries, &vocabulary)?;
+            Ok(vec![("公文助手发文登记簿.xlsx".to_owned(), bytes)])
         });
+        request.native_ext = "xlsx";
+        request.expected_single = true;
+        request.destination_offer = DestinationOffer::Local;
+        request.password_offer = PasswordOffer::Export;
+        request.seal_offer = SealOffer::Choose {
+            default: default_mode,
+            allow_native: true,
+            allow_archive7z: true,
+        };
+        self.open_export_session(ctx, request);
     }
 }
 

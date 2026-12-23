@@ -93,10 +93,18 @@ pub(crate) enum SealMode {
     Plaintext,
 }
 
+type SinkParts = (
+    BTreeMap<String, Vec<u8>>,
+    Option<PlaintextPermit>,
+    BTreeMap<String, String>,
+);
+
 /// 已完成封装（或经许可明文）的交付批次：字段私有，外部无法伪造或篡改明文内容。
 /// 本地写出接口与介质刻录接口只接受这个类型。
 pub(crate) struct SealedBatch {
     files: BTreeMap<String, Vec<u8>>,
+    /// 实际落盘相对键 -> 原始逻辑相对名（用于替换旧明文同名文件与清单登记）。
+    origins: BTreeMap<String, String>,
     permit: Option<PlaintextPermit>,
     pre_encrypted: Vec<String>,
 }
@@ -127,8 +135,8 @@ impl SealedBatch {
         self.files
     }
 
-    pub(crate) fn into_sink_parts(self) -> (BTreeMap<String, Vec<u8>>, Option<PlaintextPermit>) {
-        (self.files, self.permit)
+    pub(crate) fn into_sink_parts(self) -> SinkParts {
+        (self.files, self.permit, self.origins)
     }
 }
 
@@ -154,8 +162,10 @@ pub(crate) fn seal_batch(
                     "导出文件名重复：{name}"
                 );
             }
+            let origins = files.keys().map(|k| (k.clone(), k.clone())).collect();
             Ok(SealedBatch {
                 files,
+                origins,
                 permit: Some(permit),
                 pre_encrypted: Vec::new(),
             })
@@ -168,8 +178,13 @@ pub(crate) fn seal_batch(
             let mut files = BTreeMap::new();
             let name = format!("{}.7z", archive_name.trim_end_matches(".7z"));
             files.insert(name, bytes);
+            let mut origins = BTreeMap::new();
+            if let Some(k) = files.keys().next() {
+                origins.insert(k.clone(), k.clone());
+            }
             Ok(SealedBatch {
                 files,
+                origins,
                 permit: None,
                 pre_encrypted: Vec::new(),
             })
@@ -180,6 +195,7 @@ pub(crate) fn seal_batch(
                 .context("原生文件加密需要导出密码凭据")?;
             protection.check_slot()?;
             let mut files = BTreeMap::new();
+            let mut origins = BTreeMap::new();
             let mut pre_encrypted = Vec::new();
             for (name, bytes) in entries {
                 let path = Path::new(&name);
@@ -193,7 +209,7 @@ pub(crate) fn seal_batch(
                     pre_encrypted.push(name.clone());
                     (path.to_path_buf(), bytes)
                 } else {
-                    encode_entry(path, &bytes, protection.password_text())?
+                    protection.encode(path, &bytes)?
                 };
                 let key = target.to_string_lossy().replace('\\', "/");
                 ensure!(!key.is_empty(), "导出文件名不能为空");
@@ -201,10 +217,12 @@ pub(crate) fn seal_batch(
                     files.insert(key.clone(), encoded).is_none(),
                     "导出文件名冲突：{key}"
                 );
+                origins.insert(key, name.replace('\\', "/"));
             }
             protection.check_slot()?;
             Ok(SealedBatch {
                 files,
+                origins,
                 permit: None,
                 pre_encrypted,
             })

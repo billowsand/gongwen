@@ -6,16 +6,14 @@
 use crate::app::accent;
 use crate::app::file_dialog::FileDialogSpec;
 use crate::app::manuscript_ui::{
-    ManuscriptAction, PdfExportDialog, ZipPasswordPurpose, archive_form, batch_delete_dialog,
-    import_preview_form, large_dialog_size, open_manuscript_label, pending_merge_form,
-    single_delete_dialog,
+    ManuscriptAction, archive_form, batch_delete_dialog, import_preview_form, large_dialog_size,
+    open_manuscript_label, pending_merge_form, single_delete_dialog,
 };
 use crate::app::{
     FORM_CONTROL_HEIGHT, GongwenApp, centered_cell_text, centered_header, empty_cell_placeholder,
     security_level_color, short_date, status_color, summarize, warn,
 };
 use crate::manuscript::{ManuscriptFilter, ManuscriptRow};
-use crate::manuscript_io;
 use crate::modal;
 use crate::modal::Dismiss;
 use crate::models::{ManuscriptStatus, SecurityLevel, TemplateKind};
@@ -355,11 +353,8 @@ impl GongwenApp {
                             )
                             .clicked()
                         {
-                            self.manuscript_pdf_export = Some(PdfExportDialog {
-                                stamped: true,
-                                compiled: true,
-                                ids: self.manuscript_selected.iter().copied().collect(),
-                            });
+                            let ids = self.manuscript_selected.iter().copied().collect();
+                            self.start_manuscript_pdf_export_session(ui.ctx(), ids);
                             ui.close();
                         }
                         if ui
@@ -378,14 +373,7 @@ impl GongwenApp {
                             .clicked()
                         {
                             let ids = self.manuscript_selected.iter().copied().collect();
-                            self.start_manuscript_media_delivery(
-                                ui.ctx(),
-                                manuscript_io::PdfExportOptions {
-                                    stamped: true,
-                                    compiled: true,
-                                },
-                                ids,
-                            );
+                            self.start_manuscript_pdf_export_session(ui.ctx(), ids);
                             ui.close();
                         }
                         if ui
@@ -578,77 +566,6 @@ impl GongwenApp {
                 }
             } else if dialog.dismissed {
                 self.manuscript_batch_delete = None;
-            }
-        }
-
-        if let Some(export) = self.manuscript_pdf_export.as_mut() {
-            let busy = self.manuscript_pdf_export_busy;
-            let media_available = crate::vault::key_handle().is_some() && !busy;
-            let dialog = modal::dialog(
-                ui.ctx(),
-                egui::Id::unique("manuscript_pdf_export"),
-                "导出 PDF",
-                520.0,
-                Dismiss::EscOnly,
-                |ui| {
-                    ui.label(format!(
-                        "已选 {} 篇稿件，选择导出内容与交付方式：",
-                        export.ids.len()
-                    ));
-                    ui.checkbox(&mut export.stamped, "导出盖章件（直接取附件 PDF）");
-                    ui.checkbox(&mut export.compiled, "导出非盖章件（编译生成 PDF）");
-                    ui.weak("文件名按稿件导出命名（不含时间戳）；盖章件名称追加（盖章）。本机导出为文件名加密的 7z；刻录到光盘 / IS903 时可选择加密或不加密。");
-                    ui.add_space(10.0);
-                    let mut choice = (false, false);
-                    let any_kind = export.stamped || export.compiled;
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                any_kind && !busy,
-                                theme::icon_text_button(theme::Icon::FileDown, "导出到本机…"),
-                            )
-                            .clicked()
-                        {
-                            choice.0 = true;
-                        }
-                        if ui
-                            .add_enabled(
-                                any_kind && media_available,
-                                theme::icon_text_button(
-                                    theme::Icon::FileDown,
-                                    "导出到光盘 / IS903…",
-                                ),
-                            )
-                            .on_disabled_hover_text(
-                                "光盘 / IS903 交付需在已解锁的加密工作区中使用（与起草页一致）",
-                            )
-                            .clicked()
-                        {
-                            choice.1 = true;
-                        }
-                        if ui.button("取消").clicked() {
-                            ui.close();
-                        }
-                    });
-                    choice
-                },
-            );
-            if dialog.dismissed {
-                self.manuscript_pdf_export = None;
-            } else if (dialog.inner.0 || dialog.inner.1)
-                && let Some(export) = self.manuscript_pdf_export.take()
-            {
-                let options = manuscript_io::PdfExportOptions {
-                    stamped: export.stamped,
-                    compiled: export.compiled,
-                };
-                if dialog.inner.0 {
-                    self.open_zip_password_dialog(ZipPasswordPurpose::PdfExport(
-                        options, export.ids,
-                    ));
-                } else {
-                    self.start_manuscript_media_delivery(ui.ctx(), options, export.ids);
-                }
             }
         }
 

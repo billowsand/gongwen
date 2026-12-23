@@ -1665,11 +1665,30 @@ impl GongwenApp {
         ui.separator();
         ui.add_space(8.0);
         let can_change_export = !self.any_busy()
-            && self.pending_output.is_none()
-            && self.pending_export_password.is_none()
-            && self.media_export.is_none()
+            && self.export_session.is_none()
+            && self.export_quick_risk.is_none()
+            && self.inbound_password.is_none()
             && self.pending_file_dialogs.is_empty();
-        ui.add_enabled_ui(can_change_export, |ui| self.vault_page.export.ui(ui));
+        ui.add_enabled_ui(can_change_export, |ui| {
+            self.vault_page.export.ui(ui);
+            ui.add_space(8.0);
+            let mut changed = false;
+            changed |= ui
+                .checkbox(
+                    &mut self.config.export_policy.allow_plaintext_local,
+                    "允许明文导出到本机文件（秘密、机密、绝密文件始终强制加密）",
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut self.config.export_policy.allow_plaintext_media,
+                    "允许未加密刻录到光盘 / IS903（关闭后介质刻录只能加密）",
+                )
+                .changed();
+            if changed && let Err(error) = self.save_config() {
+                self.status = format!("保存明文导出设置失败：{error:#}");
+            }
+        });
         ui.separator();
         self.vault_page.export_devices.ui(ui, can_change_export);
         self.print_trace_settings_ui(ui);

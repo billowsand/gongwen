@@ -238,23 +238,31 @@ impl GongwenApp {
                     self.start_confirmed_print(job, printer_prefs, Some(dialog_id), cancel, ctx);
                 } else {
                     let ctx = ctx.clone();
-                    self.request_print_output(format!("打印 PDF：{}", job.title), move |app| {
-                        app.start_confirmed_print(
-                            job,
-                            printer_prefs,
-                            Some(dialog_id),
-                            cancel,
-                            &ctx,
-                        );
-                    });
+                    self.open_export_risk_confirm(
+                        format!("打印 PDF：{}", job.title),
+                        crate::export::pipeline::policy::RiskFlags::PRINT_QUEUE,
+                        move |app, _permit| {
+                            app.start_confirmed_print(
+                                job,
+                                printer_prefs,
+                                Some(dialog_id),
+                                cancel,
+                                &ctx,
+                            );
+                        },
+                    );
                 }
             }
             DialogOutcome::SystemDialog => {
                 let ctx = ctx.clone();
-                self.request_print_output("通过系统对话框打印 PDF", move |app| {
-                    app.print_dialog = None;
-                    app.start_system_dialog_print(path, &ctx);
-                });
+                self.open_export_risk_confirm(
+                    "通过系统对话框打印 PDF",
+                    crate::export::pipeline::policy::RiskFlags::PRINT_QUEUE,
+                    move |app, _permit| {
+                        app.print_dialog = None;
+                        app.start_system_dialog_print(path, &ctx);
+                    },
+                );
             }
         }
     }
@@ -451,6 +459,7 @@ impl GongwenApp {
 
 /// 「打印…」导出结束后要打开哪个 PDF。排版失败（`compile_error` 有值）或没导出
 /// 任何 PDF 时返回 `None`，调用方据此不打印、只说明原因。
+#[cfg(test)]
 pub(super) fn exported_pdf_to_print(
     files: &[std::path::PathBuf],
     compile_error: Option<&str>,

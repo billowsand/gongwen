@@ -3,16 +3,17 @@
 //! 由 src/app/manuscript_ui.rs 拆分而来：本文件是模块 `app::manuscript_ui::sync_io`，与其它子模块共享
 //! `app::manuscript_ui` 根模块的私有可见性（结构体与根模块类型/常量仍在根文件中）。
 
+use crate::app::export_flow::{DestinationOffer, ExportRequest, PasswordOffer, SealOffer};
 use crate::app::file_dialog::FileDialogSpec;
 use crate::app::manuscript_ui::{
     ImportPreparation, ImportPreview, ManuscriptImportJob, PendingMergeDialog, ZipPasswordDialog,
     ZipPasswordPurpose,
 };
-use crate::app::media_export::{BurnMode, DeliveryOptions, Medium, require_workspace};
 use crate::app::{GongwenApp, NavPage, WorkerResult};
 use crate::doc_import;
 use crate::draft_page::DraftSession;
-use crate::export::protection::Protection;
+use crate::export::pipeline::policy::Sensitivity;
+use crate::export::pipeline::seal::SealMode;
 use crate::manuscript::{ManuscriptFilter, ManuscriptStore, ManuscriptUpdate};
 use crate::manuscript_io;
 use crate::modal::{self, Dismiss};
@@ -22,11 +23,12 @@ use crate::storage;
 use crate::theme;
 use crate::vocabulary_xlsx;
 use anyhow::Context;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
-/// 导出源在打开密码框时冻结：后续改筛选/勾选不影响这一次导出。
+/// 导出源在打开统一导出会话时冻结：后续改筛选/勾选不影响这一次导出。
+#[derive(Clone)]
 enum PackageExportSource {
     Filtered(ManuscriptFilter),
     Selected(Vec<i64>),
@@ -47,35 +49,10 @@ impl GongwenApp {
         purpose: ZipPasswordPurpose,
         password: String,
         remember: bool,
-        include_send_package: bool,
     ) {
         match purpose {
-            ZipPasswordPurpose::BackupExport => {
-                self.perform_backup_export(zeroize::Zeroizing::new(password))
-            }
             ZipPasswordPurpose::BackupImport(path) => {
                 self.perform_backup_inspection(path, zeroize::Zeroizing::new(password))
-            }
-            // 三个导出都要先问保存位置，而文件对话框是异步的（后台线程开），
-            // 所以「导出成功」与「记住密码」都挪到对话框回调里做。
-            ZipPasswordPurpose::FilteredExport(filter) => {
-                self.perform_export_manuscripts_zip(
-                    filter,
-                    &password,
-                    include_send_package,
-                    remember,
-                );
-            }
-            ZipPasswordPurpose::SelectedExport(ids) => {
-                self.perform_export_selected_manuscripts_zip(
-                    ids,
-                    &password,
-                    include_send_package,
-                    remember,
-                );
-            }
-            ZipPasswordPurpose::PdfExport(options, ids) => {
-                self.perform_export_selected_manuscript_pdfs(options, ids, &password, remember);
             }
             ZipPasswordPurpose::Import(path) => {
                 self.prepare_import_manuscript(path, password, remember);
@@ -142,47 +119,19 @@ impl GongwenApp {
             return;
         }
         let filter = self.manuscript_filter.clone();
-        self.open_zip_password_dialog(ZipPasswordPurpose::FilteredExport(filter));
-    }
-
-    /// 按筛选条件导出稿件包。保存位置由文件对话框给出（后台线程开，主线程不阻塞），
-    /// 用户挑完再打包；导出成功与否在回调里才知道，所以「记住密码」也一并挪进回调。
-    pub(crate) fn perform_export_manuscripts_zip(
-        &mut self,
-        filter: ManuscriptFilter,
-        password: &str,
-        include_send_package: bool,
-        remember: bool,
-    ) {
+        let markings: Vec<String> = self
+            .manuscript_rows
+            .iter()
+            .map(|row| row.security_level.clone())
+            .collect();
+        let sensitivity = package_sensitivity(markings);
         let stamp = crate::time_util::Local::now()
             .format("%Y%m%d-%H%M")
             .to_string();
-        let default_name = format!("公文稿件-{stamp}.{}", package_file::EXTENSION);
-        let password = password.to_string();
-        // 稿件包是加密工作区里最大的正文出口：外层虽然 AES-256 加密，解压后
-        // 正文/历史版本/图片/PDF 全是普通文件，必须先明确一次风险。
-        self.request_output_with_warning(
-            "导出稿件包（全部正文、历史版本、图片、PDF 附件与词库）",
-            super::super::output_guard::PACKAGE_ARCHIVE_WARNING,
-            move |app| {
-                app.request_file(package_save_spec(&default_name), move |app, path| {
-                    let Some(path) = path else {
-                        return;
-                    };
-                    let path = package_file::with_package_extension(path);
-                    if let Err(error) = app.save_open_manuscripts_for_zip(None) {
-                        app.status = format!("导出前保存当前工作稿失败：{error:#}");
-                        return;
-                    }
-                    app.start_package_export(
-                        PackageExportSource::Filtered(filter),
-                        include_send_package,
-                        path,
-                        password,
-                        remember,
-                    );
-                });
-            },
+        self.open_package_export_session(
+            PackageExportSource::Filtered(filter),
+            format!("公文稿件-{stamp}"),
+            sensitivity,
         );
     }
 
@@ -195,358 +144,242 @@ impl GongwenApp {
             self.status = "稿件库不可用，无法导出。".into();
             return;
         }
-        let ids = self.manuscript_selected.iter().copied().collect();
-        self.open_zip_password_dialog(ZipPasswordPurpose::SelectedExport(ids));
-    }
-
-    /// 导出勾选的稿件包。保存位置同样由文件对话框给出，挑完再打包。
-    pub(crate) fn perform_export_selected_manuscripts_zip(
-        &mut self,
-        mut ids: Vec<i64>,
-        password: &str,
-        include_send_package: bool,
-        remember: bool,
-    ) {
+        let ids: Vec<i64> = self.manuscript_selected.iter().copied().collect();
+        let mut markings: Vec<String> = Vec::new();
+        for id in &ids {
+            match self.manuscript_rows.iter().find(|row| row.id == *id) {
+                Some(row) => markings.push(row.security_level.clone()),
+                None => markings.push("秘密".into()),
+            }
+        }
+        let sensitivity = package_sensitivity(markings);
         let stamp = crate::time_util::Local::now()
             .format("%Y%m%d-%H%M")
             .to_string();
-        let default_name = format!("所选公文稿件-{stamp}.{}", package_file::EXTENSION);
-        let password = password.to_string();
-        self.request_output_with_warning(
-            "导出所选稿件包（正文、历史版本、图片、PDF 附件与词库）",
-            super::super::output_guard::PACKAGE_ARCHIVE_WARNING,
-            move |app| {
-                app.request_file(package_save_spec(&default_name), move |app, path| {
-                    let Some(path) = path else {
-                        return;
-                    };
-                    let path = package_file::with_package_extension(path);
-                    // 随行件也要进包时，它们在起草页里开着的工作稿同样先存一下。
-                    if include_send_package {
-                        let Some(store) = app.manuscript_store.as_ref() else {
-                            app.status = "稿件库不可用，无法展开送批材料。".into();
-                            return;
-                        };
-                        match store.with_send_package_items(&ids) {
-                            Ok(expanded) => ids = expanded,
-                            Err(error) => {
-                                app.status = format!("导出所选稿件失败：{error:#}");
-                                return;
-                            }
-                        }
-                    }
-                    if let Err(error) = app.save_open_manuscripts_for_zip(Some(&ids)) {
-                        app.status = format!("导出前保存所选工作稿失败：{error:#}");
-                        return;
-                    }
-                    // 随行件已并进 ids，后台不再重复展开。
-                    app.start_package_export(
-                        PackageExportSource::Selected(ids),
-                        false,
-                        path,
-                        password,
-                        remember,
-                    );
-                });
-            },
+        self.open_package_export_session(
+            PackageExportSource::Selected(ids),
+            format!("所选公文稿件-{stamp}"),
+            sensitivity,
         );
     }
 
-    /// 后台准备并写出稿件包：读取正文/历史版本/PDF/图片、算校验值和 7z 加密
-    /// 全部离开主线程；用只读事务固定导出瞬间的内容。
-    fn start_package_export(
+    /// 稿件包恒为加密 7z 容器 `.gwx`（D3），默认使用已保存导出密码（D1）。
+    fn open_package_export_session(
         &mut self,
         source: PackageExportSource,
-        include_send_package: bool,
-        path: PathBuf,
-        password: String,
-        remember: bool,
+        stem: String,
+        sensitivity: Sensitivity,
     ) {
         if self.manuscript_package_export_busy {
             self.status = "已有稿件包正在导出，请完成后再试。".into();
             return;
         }
-        let db_path = match storage::manuscript_db_path() {
-            Ok(path) => path,
-            Err(error) => {
-                self.status = format!("稿件库路径不可用，无法导出：{error:#}");
-                return;
-            }
+        let Ok(db_path) = storage::manuscript_db_path() else {
+            self.status = "稿件库路径不可用，无法导出。".into();
+            return;
         };
         let vocabulary = self.config.vocabulary.clone();
-        self.manuscript_package_export_busy = true;
-        self.status = "正在准备并加密稿件包内容与文件名…".into();
-        let tx = self.sender.clone();
-        thread::spawn(move || {
-            #[cfg(test)]
-            if let Some(handle) = crate::vault::key_handle() {
-                crate::vault::set_key_handle_for_slot(
-                    *handle.dek(),
-                    handle.db_active(),
-                    handle.slot(),
-                );
+        let mut request = ExportRequest::new(
+            "导出稿件包（.gwx）",
+            "导出稿件包：全部正文、历史版本、图片、PDF 附件与词库（恒为密码 7z 容器）",
+            sensitivity,
+            stem.clone(),
+        )
+        .with_stream_file_job(move |target_path, password, input, progress| {
+            let path = package_file::with_package_extension(target_path.to_path_buf());
+            progress("正在准备稿件包内容与文件名…");
+            let mut store = ManuscriptStore::open(&db_path)
+                .with_context(|| format!("无法打开稿件库 {}", db_path.display()))?;
+            let mut ids = match &source {
+                PackageExportSource::Filtered(filter) => store
+                    .list(filter)?
+                    .into_iter()
+                    .map(|row| row.id)
+                    .collect::<Vec<_>>(),
+                PackageExportSource::Selected(ids) => ids.clone(),
+            };
+            if input.include_send_package {
+                ids = store.with_send_package_items(&ids)?;
             }
-            let result: anyhow::Result<manuscript_io::ExportSummary> = (|| {
-                let mut store = ManuscriptStore::open(&db_path)
-                    .with_context(|| format!("无法打开稿件库 {}", db_path.display()))?;
-                let mut ids = match source {
-                    PackageExportSource::Filtered(filter) => store
-                        .list(&filter)?
-                        .into_iter()
-                        .map(|row| row.id)
-                        .collect::<Vec<_>>(),
-                    PackageExportSource::Selected(ids) => ids,
-                };
-                if include_send_package {
-                    ids = store.with_send_package_items(&ids)?;
-                }
-                // 先把检查点写进本机版本图，再开只读快照；否则每次导出都生成
-                // 一个本机没有的 head，多机往返会找不到共同祖先。
-                store.ensure_sync_heads(&ids)?;
-                let prepared = store.with_read_snapshot(|store| {
-                    manuscript_io::prepare_package(store, &ids, &vocabulary)
-                })?;
-                prepared.write(&path, &password)
-            })();
-            let _ = tx.send(WorkerResult::ManuscriptPackageExport {
-                path,
-                result: result.map_err(|error| format!("{error:#}")),
-                remembered_password: remember.then_some(password),
-            });
-        });
-    }
-
-    /// 把勾选的稿件按选项导出为 PDF 集合并打包 zip，后台线程执行避免卡界面。
-    /// 盖章件直接取附件；非盖章件编译 TeX 生成，缺引擎或失败时该篇记入汇总。
-    /// 保存位置由文件对话框给出（后台线程开），挑完再开导。
-    pub(crate) fn perform_export_selected_manuscript_pdfs(
-        &mut self,
-        options: manuscript_io::PdfExportOptions,
-        ids: Vec<i64>,
-        password: &str,
-        remember: bool,
-    ) {
-        if ids.is_empty() {
-            self.status = "请先勾选要导出的稿件。".into();
-            return;
-        }
-        let operation = format!("批量导出 {} 篇稿件的 PDF（独立密码 7z）", ids.len());
-        let password = password.to_string();
-        self.request_pdf_archive_output(operation, move |app| {
-            app.perform_export_selected_manuscript_pdfs_confirmed(
-                options, ids, &password, remember,
+            if ids.is_empty() {
+                anyhow::bail!("没有符合条件要导出的稿件");
+            }
+            store.ensure_sync_heads(&ids)?;
+            let prepared = store.with_read_snapshot(|store| {
+                manuscript_io::prepare_package(store, &ids, &vocabulary)
+            })?;
+            progress("正在加密并写出稿件包…");
+            let summary = prepared.write(&path, password)?;
+            let message = format!(
+                "稿件包已加密导出到 {}（{} 篇稿件、{} 个 PDF 附件及标准词库（{} 个单位、{} 名人员））。",
+                path.display(),
+                summary.records,
+                summary.pdfs,
+                summary.vocabulary_units,
+                summary.vocabulary_people
             );
+            Ok((path, message))
         });
+        request.native_ext = "gwx";
+        request.archive_stem = stem.clone();
+        request.file_stem = stem;
+        request.expected_single = true;
+        request.seal_offer = SealOffer::ArchiveOnly;
+        request.destination_offer = DestinationOffer::Local;
+        request.password_offer = PasswordOffer::Export;
+        request.package_send_option = true;
+        request.before_run = Some(Box::new(|app| {
+            app.save_open_manuscripts_for_zip(None)?;
+            app.manuscript_package_export_busy = true;
+            Ok(())
+        }));
+        request.on_done = Some(Box::new(|app, _outcome| {
+            app.manuscript_package_export_busy = false;
+        }));
+        request.on_error = Some(Box::new(|app, error| {
+            app.manuscript_package_export_busy = false;
+            app.status = format!("导出稿件包失败：{error}");
+        }));
+        self.open_export_session(&egui::Context::default(), request);
     }
 
-    fn perform_export_selected_manuscript_pdfs_confirmed(
-        &mut self,
-        options: manuscript_io::PdfExportOptions,
-        ids: Vec<i64>,
-        password: &str,
-        remember: bool,
-    ) {
-        if ids.is_empty() {
-            self.status = "请先勾选要导出的稿件。".into();
-            return;
-        }
-        let Some(db_path) = storage::manuscript_db_path().ok() else {
-            self.status = "稿件库路径不可用，无法导出 PDF。".into();
-            return;
-        };
-        let stamp = crate::time_util::Local::now()
-            .format("%Y%m%d-%H%M")
-            .to_string();
-        let default_name = format!("所选公文PDF-{stamp}.7z");
-        let password = password.to_string();
-        self.request_file(
-            FileDialogSpec::save_file()
-                .filter("7z PDF 压缩包（文件名加密）", &["7z"])
-                .file_name(default_name),
-            move |app, path| {
-                let Some(path) = path else {
-                    return;
-                };
-                let path = path.with_extension("7z");
-                let vocabulary = app.config.vocabulary.clone();
-                let fonts = app.config.fonts.clone();
-                let numbering = app.config.numbering;
-                app.manuscript_pdf_export_busy = true;
-                app.status = format!("正在导出 {} 篇稿件的 PDF…", ids.len());
-                let tx = app.sender.clone();
-                let thread_password = password.clone();
-                thread::spawn(move || {
-                    let result: anyhow::Result<manuscript_io::PdfExportSummary> = (|| {
-                        let mut store = ManuscriptStore::open(&db_path)
-                            .with_context(|| format!("无法打开稿件库 {}", db_path.display()))?;
-                        manuscript_io::export_selected_pdfs(
-                            &mut store,
-                            &ids,
-                            &options,
-                            &vocabulary,
-                            &fonts,
-                            &numbering,
-                            &path,
-                            &thread_password,
-                            |_| {},
-                        )
-                    })(
-                    );
-                    let _ = tx.send(WorkerResult::ManuscriptPdfExport {
-                        path,
-                        result: result.map_err(|error| format!("{error:#}")),
-                    });
-                });
-                app.update_remembered_zip_password(remember.then_some(password));
-            },
-        );
-    }
-
-    /// 稿件管理「导出到光盘 / IS903…」：复用起草页的交付方式窗口，
-    /// 本机文件仍走加密 7z；刻录默认用导出密码加密每份 PDF，也可勾选不加密。
-    pub(crate) fn start_manuscript_media_delivery(
+    /// 批量导出勾选稿件的 PDF：本机原生加密 PDF、密码 7z、明文或介质刻录都在统一会话里选。
+    pub(crate) fn start_manuscript_pdf_export_session(
         &mut self,
         ctx: &egui::Context,
-        options: manuscript_io::PdfExportOptions,
         ids: Vec<i64>,
     ) {
         if ids.is_empty() {
             self.status = "请先勾选要导出的稿件。".into();
             return;
         }
-        if !options.stamped && !options.compiled {
-            self.status = "请至少选择盖章件或非盖章件。".into();
+        if self.manuscript_pdf_export_busy {
+            self.status = "已有 PDF 导出任务正在进行，请稍候。".into();
             return;
         }
         if self.manuscript_store.is_none() {
             self.status = "稿件库不可用，无法导出。".into();
             return;
         }
-        if crate::vault::key_handle().is_none() {
-            self.status =
-                "光盘 / IS903 交付需在已解锁的加密工作区中使用（与起草页介质导出一致）。".into();
-            return;
-        }
-        let file_ids = ids.clone();
-        let file = Box::new(move |app: &mut Self| {
-            app.open_zip_password_dialog(ZipPasswordPurpose::PdfExport(options, file_ids));
-        });
-        let operation = format!("导出 {} 篇稿件的 PDF", ids.len());
-        self.choose_document_delivery(
-            ctx,
-            None,
-            operation,
-            file,
-            move |app, medium, key, encrypt, ctx| {
-                app.start_manuscript_media_pdf_export(&ctx, options, ids, medium, key, encrypt);
-            },
-            DeliveryOptions {
-                file_label: "导出加密 7z 包…",
-                burn_mode: BurnMode::OptionalEncryption,
-                file_manages_own_password: true,
-            },
-        );
-    }
-
-    /// 后台在内存中生成所选 PDF；`encrypt` 为真时逐份用导出密码加密，否则保留明文，
-    /// 最后交给起草页同一个 `Medium::burn_files` 写入介质并回读校验。
-    fn start_manuscript_media_pdf_export(
-        &mut self,
-        ctx: &egui::Context,
-        options: manuscript_io::PdfExportOptions,
-        ids: Vec<i64>,
-        medium: Medium,
-        workspace: crate::vault::KeyHandle,
-        encrypt: bool,
-    ) {
-        if self.manuscript_pdf_export_busy
-            || ids.is_empty()
-            || (!options.stamped && !options.compiled)
-        {
-            self.status = "当前已有 PDF 导出任务，或导出范围无效。".into();
-            return;
-        }
-        // 加密刻录的回调由导出密码门禁运行，这里立即取出本次凭据再交给后台线程。
-        let credential = encrypt.then(|| self.export_credential());
-        let medium_label = medium.label();
         let Ok(db_path) = storage::manuscript_db_path() else {
             self.status = "稿件库路径不可用，无法导出 PDF。".into();
             return;
         };
+        let mut markings = Vec::with_capacity(ids.len());
+        for id in &ids {
+            match self.manuscript_rows.iter().find(|row| row.id == *id) {
+                Some(row) => markings.push(row.security_level.clone()),
+                None => markings.push("秘密".into()),
+            }
+        }
+        let sensitivity = package_sensitivity(markings);
         let vocabulary = self.config.vocabulary.clone();
         let fonts = self.config.fonts.clone();
         let numbering = self.config.numbering;
-        self.manuscript_pdf_export_busy = true;
-        self.status = format!(
-            "正在生成{} PDF 并刻录到 {}…",
-            if encrypt { "加密" } else { "明文" },
-            medium_label
-        );
-        let tx = self.sender.clone();
-        let wake = ctx.clone();
-        thread::spawn(move || {
-            #[cfg(test)]
-            if let Some(handle) = crate::vault::key_handle() {
-                crate::vault::set_key_handle_for_slot(
-                    *handle.dek(),
-                    handle.db_active(),
-                    handle.slot(),
-                );
+        // 内存导出路径的未导出明细由 on_done 追加到会话默认完成提示后。
+        let failure_note = Arc::new(Mutex::new(String::new()));
+        let memory_note = Arc::clone(&failure_note);
+
+        let mem_ids = ids.clone();
+        let mem_db = db_path.clone();
+        let mem_vocabulary = vocabulary.clone();
+        let mem_fonts = fonts.clone();
+        let stamp = crate::time_util::Local::now()
+            .format("%Y%m%d-%H%M")
+            .to_string();
+        let stem = format!("稿件PDF导出-{stamp}");
+        let count = ids.len();
+        let mut request = ExportRequest::new(
+            "导出稿件 PDF",
+            format!("导出 {count} 篇稿件的 PDF（盖章件取附件，非盖章件编译生成）"),
+            sensitivity,
+            stem.clone(),
+        )
+        .with_memory_job(move |input, progress| {
+            let mut store = ManuscriptStore::open(&mem_db)
+                .with_context(|| format!("无法打开稿件库 {}", mem_db.display()))?;
+            let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+            let summary = manuscript_io::for_each_selected_pdf(
+                &mut store,
+                &mem_ids,
+                &input.pdf_options,
+                &mem_vocabulary,
+                &mem_fonts,
+                &numbering,
+                |message: &str| progress(message),
+                |name, bytes| {
+                    files.push((name.to_owned(), bytes.to_vec()));
+                    Ok(())
+                },
+            )?;
+            if files.is_empty() {
+                let detail = pdf_failure_details(&summary.failed);
+                anyhow::bail!("没有成功生成任何 PDF。{detail}");
             }
-            let result = (|| -> anyhow::Result<String> {
-                require_workspace(&workspace)?;
-                let protection = match credential.as_ref() {
-                    Some(credential) => Some(
-                        credential
-                            .protection()?
-                            .context("未设置导出密码，已取消加密刻录")?,
-                    ),
-                    None => None,
-                };
-                let mut store = ManuscriptStore::open(&db_path)
-                    .with_context(|| format!("无法打开稿件库 {}", db_path.display()))?;
-                let mut files = BTreeMap::new();
-                let summary = manuscript_io::for_each_selected_pdf(
-                    &mut store,
-                    &ids,
-                    &options,
-                    &vocabulary,
-                    &fonts,
-                    &numbering,
-                    |_| {},
-                    |name, bytes| {
-                        files.insert(name.to_owned(), bytes.to_vec());
-                        Ok(())
-                    },
-                )?;
-                if files.is_empty() {
-                    let detail = pdf_failure_details(&summary.failed);
-                    anyhow::bail!("没有成功生成任何 PDF。{detail}");
-                }
-                let files = encode_media_pdf_files(files, protection.as_ref())?;
-                require_workspace(&workspace)?;
-                let report = medium.burn_files(&workspace, files)?;
-                let mut message = format!(
-                    "已刻录到 {}：{} 个 PDF（{} 篇稿件，{}刻录），已回读校验{}。",
-                    medium_label,
-                    report.file_count,
-                    summary.records,
-                    if encrypt {
-                        "导出密码加密后"
-                    } else {
-                        "明文"
-                    },
-                    report.renamed_note()
-                );
-                if !summary.failed.is_empty() {
-                    message.push_str(&pdf_failure_details(&summary.failed));
-                }
-                Ok(message)
-            })()
-            .map_err(|error| format!("{error:#}"));
-            let _ = tx.send(WorkerResult::ManuscriptMediaPdfExported(result));
-            wake.request_repaint();
+            if let Ok(mut note) = memory_note.lock() {
+                *note = pdf_failure_details(&summary.failed);
+            }
+            Ok(files)
+        })
+        .with_stream_file_job(move |target_path, password, input, progress| {
+            let path_7z = target_path.with_extension("7z");
+            let mut store = ManuscriptStore::open(&db_path)
+                .with_context(|| format!("无法打开稿件库 {}", db_path.display()))?;
+            let summary = manuscript_io::export_selected_pdfs(
+                &mut store,
+                &ids,
+                &input.pdf_options,
+                &vocabulary,
+                &fonts,
+                &numbering,
+                &path_7z,
+                password,
+                |message: &str| progress(message),
+            )?;
+            if summary.pdfs == 0 {
+                let detail = pdf_failure_details(&summary.failed);
+                anyhow::bail!("没有成功生成任何 PDF。{detail}");
+            }
+            let message = format!(
+                "已导出 {} 篇稿件的 {} 个 PDF 到 {}（文件名加密 7z）。{}",
+                summary.records,
+                summary.pdfs,
+                path_7z.display(),
+                pdf_failure_details(&summary.failed)
+            );
+            Ok((path_7z, message))
         });
+        request.native_ext = "pdf";
+        request.archive_stem = stem.clone();
+        request.expected_single = false;
+        request.destination_offer = DestinationOffer::LocalAndMedium;
+        request.password_offer = PasswordOffer::Export;
+        request.pdf_options = Some(manuscript_io::PdfExportOptions {
+            stamped: true,
+            compiled: true,
+        });
+        request.seal_offer = SealOffer::Choose {
+            default: SealMode::NativeFile,
+            allow_native: true,
+            allow_archive7z: true,
+        };
+        request.before_run = Some(Box::new(|app| {
+            app.manuscript_pdf_export_busy = true;
+            Ok(())
+        }));
+        request.on_done = Some(Box::new(move |app, _outcome| {
+            app.manuscript_pdf_export_busy = false;
+            if let Ok(note) = failure_note.lock()
+                && !note.is_empty()
+            {
+                app.status.push_str(&note);
+            }
+        }));
+        request.on_error = Some(Box::new(|app, error| {
+            app.manuscript_pdf_export_busy = false;
+            app.status = format!("导出 PDF 失败：{error}");
+        }));
+        self.open_export_session(ctx, request);
     }
 
     pub(crate) fn start_import_manuscript(&mut self) {
@@ -1360,43 +1193,53 @@ impl GongwenApp {
             .as_ref()
             .filter(|detail| detail.pdfs.iter().any(|pdf| pdf.id == id))
             .map(|detail| detail.snapshot.security_marking().0.to_owned());
-        let operation = format!("另存 PDF 附件：{file_name}");
-        let file_marking = marking.clone();
-        let action = move |app: &mut Self| {
-            let credential = app.export_credential();
-            let guard = match file_marking.as_deref() {
-                Some(marking) => {
-                    crate::export::protection::DocumentGuard::for_marking_with(marking, &credential)
-                }
-                None => crate::export::protection::DocumentGuard::classified_with(&credential),
-            };
-            let guard = match guard {
-                Ok(guard) => guard,
-                Err(error) => {
-                    app.status = format!("无法导出：{error:#}");
-                    return;
-                }
-            };
-            app.request_file(
-                FileDialogSpec::save_file()
-                    .filter("PDF", &["pdf"])
-                    .file_name(file_name),
-                move |app, path| {
-                    let Some(path) = path else {
-                        return;
-                    };
-                    match guard.write(&path, &bytes) {
-                        Ok(_) => app.status = format!("已保存附件到 {}。", path.display()),
-                        Err(error) => app.status = format!("保存附件失败：{error}"),
-                    }
-                },
-            );
+        let sensitivity = match marking.as_deref() {
+            Some(marking) => Sensitivity::from_markings([marking]),
+            None => Sensitivity::Classified,
         };
-        match marking.as_deref() {
-            Some(marking) => self.request_document_output_for([marking], operation, action),
-            None => self.request_document_output(operation, action),
-        }
+        let default_mode = if sensitivity.is_classified() {
+            SealMode::NativeFile
+        } else {
+            SealMode::Plaintext
+        };
+        let stem = Path::new(&file_name)
+            .file_stem()
+            .and_then(|part| part.to_str())
+            .filter(|part| !part.is_empty())
+            .unwrap_or("附件")
+            .to_owned();
+        let entry_name = if file_name.to_ascii_lowercase().ends_with(".pdf") {
+            file_name.clone()
+        } else {
+            format!("{file_name}.pdf")
+        };
+        let operation = format!("另存 PDF 附件：{file_name}");
+        let mut request = ExportRequest::new(
+            operation,
+            format!("另存 PDF 附件《{file_name}》"),
+            sensitivity,
+            stem,
+        )
+        .with_memory_job(move |_input, _progress| Ok(vec![(entry_name, bytes)]));
+        request.native_ext = "pdf";
+        request.expected_single = true;
+        request.destination_offer = DestinationOffer::Local;
+        request.password_offer = PasswordOffer::Export;
+        request.seal_offer = SealOffer::Choose {
+            default: default_mode,
+            allow_native: true,
+            allow_archive7z: true,
+        };
+        self.open_export_session(&egui::Context::default(), request);
     }
+}
+
+/// 导出范围内稿件密级汇总；空范围按涉密处理（仅影响提示与默认封装，封装策略仍由权限矩阵决定）。
+fn package_sensitivity(markings: Vec<String>) -> Sensitivity {
+    if markings.is_empty() {
+        return Sensitivity::Classified;
+    }
+    Sensitivity::from_markings(markings.iter().map(String::as_str))
 }
 
 fn pdf_failure_details(failed: &[(String, String)]) -> String {
@@ -1417,38 +1260,6 @@ fn pdf_failure_details(failed: &[(String, String)]) -> String {
         text.push_str(&format!("\n另有 {more} 篇原因略。"));
     }
     text
-}
-
-/// 刻录前的内存编码：不加密时原样返回；加密时逐份用导出密码编码成打开密码 PDF，
-/// 不落临时文件。盖章附件本身已带打开密码的不再重复加密，仍按 .pdf 文件名写入。
-fn encode_media_pdf_files(
-    files: BTreeMap<String, Vec<u8>>,
-    protection: Option<&Protection>,
-) -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
-    let Some(protection) = protection else {
-        return Ok(files);
-    };
-    let mut encoded = BTreeMap::new();
-    for (name, bytes) in files {
-        let already_encrypted =
-            lopdf::Document::load_metadata_mem(&bytes).is_ok_and(|meta| meta.encrypted);
-        let (path, data) = if already_encrypted {
-            (PathBuf::from(&name), bytes)
-        } else {
-            protection.encode(Path::new(&name), &bytes)?
-        };
-        let target_name = path
-            .file_name()
-            .and_then(|part| part.to_str())
-            .context("加密 PDF 文件名无效")?
-            .to_owned();
-        anyhow::ensure!(
-            !encoded.contains_key(&target_name),
-            "加密 PDF 文件名冲突：{target_name}"
-        );
-        encoded.insert(target_name, data);
-    }
-    Ok(encoded)
 }
 
 /// 清掉旧版崩溃/强杀残留的 PDF 预览副本；新版内存预览不再生成这些文件。
@@ -1820,15 +1631,6 @@ fn paint_drop_hint(ctx: &egui::Context) {
     painter.galley(card.center() - text.size() / 2.0, text, theme::text());
 }
 
-/// 稿件包的保存框参数。新包统一 `.gwx`，旧 ZIP 只保留导入兼容。
-///
-/// 对话框由 [`GongwenApp::request_file`] 在后台线程开，用户挑完再补后缀。
-fn package_save_spec(default_name: &str) -> FileDialogSpec {
-    FileDialogSpec::save_file()
-        .filter(package_file::FILTER_NAME, &[package_file::EXTENSION])
-        .file_name(default_name)
-}
-
 #[cfg(test)]
 mod document_drop_tests {
     use super::*;
@@ -1916,101 +1718,32 @@ mod document_drop_tests {
 }
 
 #[cfg(test)]
-mod media_pdf_tests {
+mod export_helper_tests {
     use super::*;
-    use crate::export::protection::{ExportPolicy, SavedExportPassword};
 
-    const PASSWORD: &str = "Jade!River7Cloud";
-
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            crate::vault::clear_key_handle();
-            storage::set_test_config_dir(None);
-        }
-    }
-
-    fn test_pdf() -> Vec<u8> {
-        use lopdf::{Object, Stream, dictionary};
-        let mut doc = lopdf::Document::with_version("1.7");
-        let pages = doc.new_object_id();
-        let stream = doc.add_object(Stream::new(
-            dictionary! {},
-            b"BT (manuscript-media-pdf) Tj ET".to_vec(),
-        ));
-        let page = doc.add_object(dictionary! {
-            "Type" => "Page", "Parent" => pages,
-            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 300.into()],
-            "Contents" => stream,
-        });
-        doc.objects.insert(
-            pages,
-            dictionary! {"Type" => "Pages", "Kids" => vec![Object::Reference(page)], "Count" => 1}
-                .into(),
+    #[test]
+    fn package_sensitivity_picks_highest_marking_and_defaults_to_classified() {
+        assert_eq!(
+            package_sensitivity(vec!["公开".into(), "秘密".into()]),
+            Sensitivity::Classified
         );
-        let root = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages});
-        doc.trailer.set("Root", root);
-        let mut bytes = Vec::new();
-        doc.save_to(&mut bytes).unwrap();
-        bytes
+        assert_eq!(
+            package_sensitivity(vec!["内部".into(), "公开".into()]),
+            Sensitivity::Unclassified { internal: true }
+        );
+        assert_eq!(package_sensitivity(Vec::new()), Sensitivity::Classified);
     }
 
     #[test]
-    fn media_pdf_files_stay_plain_or_use_export_password_by_choice() {
-        let dir = tempfile::tempdir().unwrap();
-        storage::set_test_config_dir(Some(dir.path().to_path_buf()));
-        crate::vault::set_key_handle([43; 32], true);
-        let _reset = Reset;
-        ExportPolicy {
-            enabled: true,
-            password: PASSWORD.into(),
-        }
-        .save(&crate::vault::key_handle().unwrap())
-        .unwrap();
-        let protection = match crate::export::protection::Protection::saved_state() {
-            SavedExportPassword::Ready(protection) => protection,
-            _ => panic!("应能读取已保存的导出密码"),
-        };
-
-        let name = "关于开展检查的通知（盖章）.pdf".to_owned();
-        let plain = test_pdf();
-        let plain_map =
-            encode_media_pdf_files(BTreeMap::from([(name.clone(), plain.clone())]), None).unwrap();
-        assert_eq!(
-            plain_map.get(&name).unwrap(),
-            &plain,
-            "不加密时 PDF 字节原样刻录"
-        );
-
-        let encrypted_map = encode_media_pdf_files(
-            BTreeMap::from([(name.clone(), plain.clone())]),
-            Some(&protection),
-        )
-        .unwrap();
-        let encrypted = encrypted_map.get(&name).unwrap();
-        assert!(
-            lopdf::Document::load_metadata_mem(encrypted)
-                .unwrap()
-                .encrypted,
-            "加密刻录后仍是带打开密码的 PDF"
-        );
-        assert!(
-            lopdf::Document::load_mem_with_options(
-                encrypted,
-                lopdf::LoadOptions::with_password(PASSWORD),
-            )
-            .is_ok()
-        );
-        assert!(
-            lopdf::Document::load_mem_with_options(
-                encrypted,
-                lopdf::LoadOptions::with_password("wrong-password"),
-            )
-            .is_err()
-        );
-
-        // 已带打开密码的盖章附件不能因二次加密失败而整批中断。
-        let already = encode_media_pdf_files(encrypted_map.clone(), Some(&protection)).unwrap();
-        assert_eq!(already.get(&name).unwrap(), encrypted);
+    fn pdf_failure_details_lists_first_five_and_summarizes_rest() {
+        assert!(pdf_failure_details(&[]).is_empty());
+        let failed: Vec<_> = (1..=7)
+            .map(|index| (format!("稿件{index}"), format!("原因{index}")))
+            .collect();
+        let detail = pdf_failure_details(&failed);
+        assert!(detail.contains("以下稿件未完整导出："));
+        assert!(detail.contains("稿件5：原因5"));
+        assert!(!detail.contains("稿件6：原因6"));
+        assert!(detail.contains("另有 2 篇原因略。"));
     }
 }

@@ -14,22 +14,35 @@ pub(crate) enum LocalTarget {
     Directory(PathBuf),
 }
 
-pub(crate) fn write_local(batch: SealedBatch, target: LocalTarget) -> Result<Vec<PathBuf>> {
+pub(crate) struct LocalWriteResult {
+    pub(crate) files: Vec<PathBuf>,
+    /// `(原始逻辑完整路径, 实际写出路径)` 列表，供清单与旧明文清理使用。
+    pub(crate) mapping: Vec<(PathBuf, PathBuf)>,
+}
+
+pub(crate) fn write_local(batch: SealedBatch, target: LocalTarget) -> Result<LocalWriteResult> {
     ensure!(batch.len() > 0, "导出批次为空");
-    let (files, permit) = batch.into_sink_parts();
+    let (files, permit, origins) = batch.into_sink_parts();
     match target {
         LocalTarget::SingleFile(path) => {
             ensure!(files.len() == 1, "当前导出有多份文件，请改用选择目录方式");
             let (entry_name, bytes) = files.into_iter().next().expect("len==1 已断言");
             let path = align_single_path(&path, &entry_name);
             write_one(&path, &bytes, permit.as_ref())?;
-            Ok(vec![path])
+            let logical = origins
+                .get(&entry_name)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(&entry_name));
+            Ok(LocalWriteResult {
+                files: vec![path.clone()],
+                mapping: vec![(logical, path)],
+            })
         }
         LocalTarget::Directory(dir) => {
-            // 目录与文件都只在真正开始写密文/已许可明文时创建。
             std::fs::create_dir_all(&dir)
                 .with_context(|| format!("无法创建输出目录 {}", dir.display()))?;
             let mut written = Vec::new();
+            let mut mapping = Vec::new();
             for (rel_name, bytes) in files {
                 let rel = safe_rel_path(&rel_name)?;
                 let path = dir.join(&rel);
@@ -37,9 +50,17 @@ pub(crate) fn write_local(batch: SealedBatch, target: LocalTarget) -> Result<Vec
                     std::fs::create_dir_all(parent)?;
                 }
                 write_one(&path, &bytes, permit.as_ref())?;
+                let logical_rel = origins
+                    .get(&rel_name)
+                    .map(String::as_str)
+                    .unwrap_or(&rel_name);
+                mapping.push((dir.join(safe_rel_path(logical_rel)?), path.clone()));
                 written.push(path);
             }
-            Ok(written)
+            Ok(LocalWriteResult {
+                files: written,
+                mapping,
+            })
         }
     }
 }

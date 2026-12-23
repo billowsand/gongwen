@@ -39,7 +39,6 @@ mod ai_manage;
 pub(crate) mod ai_proposal;
 #[cfg(feature = "ai-workbench")]
 mod api_settings;
-mod auxiliary_export;
 mod chrome;
 pub(crate) mod clipboard;
 mod compilation;
@@ -61,7 +60,6 @@ mod manuscript_ui;
 pub(crate) mod media_export;
 #[cfg(feature = "ai-workbench")]
 mod model_health;
-pub(crate) mod output_guard;
 #[cfg(feature = "ai-workbench")]
 mod pi_jobs;
 #[cfg(feature = "ai-workbench")]
@@ -96,8 +94,7 @@ pub(crate) use jobs::KnowledgeMode;
 pub(crate) use jobs::{DocJob, WorkerResult};
 pub(crate) use lexicon_jobs::LexiconJob;
 pub(crate) use manuscript_ui::{
-    ArchivePending, BatchDeleteConfirm, ImportPreview, PdfExportDialog, PendingMergeDialog,
-    ZipPasswordDialog,
+    ArchivePending, BatchDeleteConfirm, ImportPreview, PendingMergeDialog, ZipPasswordDialog,
 };
 pub(crate) use proofread_ui::ProofreadPageState;
 #[cfg(feature = "ai-workbench")]
@@ -242,11 +239,6 @@ pub struct GongwenApp {
     next_print_dialog: u64,
     /// 还没问完结果的系统文件对话框；后台线程开窗，主线程每帧问一次。
     pending_file_dialogs: Vec<file_dialog::PendingFileDialog>,
-    pending_output: Option<output_guard::PendingOutput>,
-    pending_export_password: Option<output_guard::PendingExportPassword>,
-    /// 正在执行的导出动作所使用的导出密码凭据；只在输出闸门调用动作期间存在。
-    active_export_credential: Option<crate::export::protection::ExportCredential>,
-    media_export: Option<media_export::Chooser>,
     pub(crate) export_session: Option<export_flow::ExportSession>,
     pub(crate) export_quick_risk: Option<export_flow::QuickRiskConfirm>,
     pub(crate) inbound_password: Option<export_flow::InboundPasswordPrompt>,
@@ -325,7 +317,6 @@ pub struct GongwenApp {
     manuscript_pdf_export_busy: bool,
     manuscript_package_export_busy: bool,
     /// 「导出 PDF」选项弹窗；None 表示未打开。
-    manuscript_pdf_export: Option<PdfExportDialog>,
     manuscript_disposal: Option<manuscript_ui::DisposalDialog>,
     /// ZIP 导入/导出密码弹窗；所有 ZIP 操作必须先经过这里。
     manuscript_zip_password: Option<ZipPasswordDialog>,
@@ -859,10 +850,6 @@ impl GongwenApp {
             print_dialog: None,
             next_print_dialog: 1,
             pending_file_dialogs: Vec::new(),
-            pending_output: None,
-            pending_export_password: None,
-            active_export_credential: None,
-            media_export: None,
             export_session: None,
             export_quick_risk: None,
             inbound_password: None,
@@ -968,7 +955,6 @@ impl GongwenApp {
             manuscript_batch_delete: None,
             manuscript_pdf_export_busy: false,
             manuscript_package_export_busy: false,
-            manuscript_pdf_export: None,
             manuscript_disposal: None,
             manuscript_zip_password: None,
             remembered_zip_password: storage::load_remembered_zip_password().ok().flatten(),
@@ -1675,9 +1661,6 @@ impl GongwenApp {
         self.zip_password_window(&ctx);
         // 损坏配置、崩溃日志、备份恢复都是全局提示，不依附任何标签页。
         self.data_safety_windows(&ctx);
-        self.media_export_window(&ctx);
-        self.output_risk_window(&ctx);
-        self.output_password_window(&ctx);
         self.export_windows_ui(&ctx);
         self.vocabulary_import_window(&ctx);
         // 缩放边框放在最后：它要盖在所有浮窗之上，贴边那几像素归窗口缩放。

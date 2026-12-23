@@ -175,17 +175,24 @@ impl StyleBook {
         }
     }
 
-    /// 导出成 `.json`（与 `styles.json` 同格式），给同事导入。
+    /// 导出成 `.json`（与 `styles.json` 同格式），测试夹具用；业务导出走统一会话。
+    #[cfg(test)]
     pub(crate) fn export(&self, path: &std::path::Path) -> anyhow::Result<()> {
         std::fs::write(path, serde_json::to_string_pretty(self)?)?;
         Ok(())
     }
 
     /// 导入：同 id 的覆盖，其余追加；返回导入了几份。
+    #[cfg(test)]
     pub(crate) fn import(&mut self, path: &std::path::Path) -> anyhow::Result<usize> {
         let text = std::fs::read_to_string(path)?;
+        self.import_text(&text)
+    }
+
+    /// 从内存 JSON 文本导入（支持风格档案的密码 7z 在内存解包后直接导入）。
+    pub(crate) fn import_text(&mut self, text: &str) -> anyhow::Result<usize> {
         let value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("不是风格档案文件：{e}"))?;
+            serde_json::from_str(text).map_err(|e| anyhow::anyhow!("不是风格档案文件：{e}"))?;
         // 整本（`{"styles": [...]}`）或单份档案都认。
         let incoming: StyleBook = if value.get("styles").is_some() {
             serde_json::from_value(value)

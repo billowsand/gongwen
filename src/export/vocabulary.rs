@@ -2,7 +2,7 @@
 use crate::models::{DraftInput, VocabularyEntry};
 use crate::units::{UnitDisplay, identity};
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub(crate) const FILE_SUFFIX: &str = "-引用词库.xlsx";
 
@@ -49,43 +49,15 @@ pub(crate) fn workbook(entries: &[VocabularyEntry]) -> anyhow::Result<Option<Vec
     crate::vocabulary_xlsx::xlsx_bytes(&entries, &codes).map(Some)
 }
 
+/// 纯渲染器辅助：虚拟捕获目录下写虚拟文件，非捕获时写原始 xlsx 字节（最终落盘加密由会话负责）。
 pub(crate) fn write_workbook(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     if mdx::memory_files::output_is_captured() {
         mdx::memory_files::write_output(path, bytes)?;
     } else {
-        super::protection::write_final_with(None, path, bytes)?;
+        crate::storage::atomic_write(path, |file| {
+            std::io::Write::write_all(file, bytes)?;
+            Ok(())
+        })?;
     }
     Ok(())
-}
-
-/// 另存与送批材料均以用户指定的成品名称生成同目录的 Excel。
-pub(crate) fn write_document_with_workbook(
-    guard: &super::protection::DocumentGuard,
-    document_path: &Path,
-    document: Vec<u8>,
-    workbook: Option<Vec<u8>>,
-) -> anyhow::Result<(PathBuf, Option<PathBuf>)> {
-    let Some(workbook) = workbook else {
-        return Ok((guard.write(document_path, &document)?, None));
-    };
-    let stem = document_path
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .unwrap_or("公文");
-    let xlsx = document_path.with_file_name(format!("{stem}{FILE_SUFFIX}"));
-    anyhow::ensure!(!xlsx.is_dir(), "引用词库输出位置是目录：{}", xlsx.display());
-    let mut paths = guard.persist(
-        [
-            (document_path.to_owned(), document),
-            (xlsx.clone(), workbook),
-        ]
-        .into(),
-    )?;
-    let document = paths
-        .remove(document_path)
-        .ok_or_else(|| anyhow::anyhow!("成品路径缺失"))?;
-    let workbook = paths
-        .remove(&xlsx)
-        .ok_or_else(|| anyhow::anyhow!("引用词库路径缺失"))?;
-    Ok((document, Some(workbook)))
 }

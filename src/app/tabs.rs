@@ -3,13 +3,17 @@
 //! 由 src/app.rs 拆分而来：本文件是模块 `app::tabs`，与其它子模块共享
 //! `app` 根模块的私有可见性（`GongwenApp` 结构体与根模块常量仍在 app.rs 中）。
 
+use crate::app::export_flow::{DestinationOffer, ExportRequest, FlowOutcome, SealOffer};
 use crate::app::{DraftAction, GongwenApp, open_in_os, reveal_in_os};
-use crate::draft_page::{DocKey, DraftPage, DraftSession};
+use crate::draft_page::{DocKey, DraftPage, DraftSession, ExportKind};
+use crate::export::pipeline::policy::{RiskFlags, Sensitivity};
+use crate::export::pipeline::seal::SealMode;
 use crate::models::ManuscriptStatus;
 use crate::pdf_viewer::{PdfAction as PdfViewerAction, PdfKey, PdfSession};
 use crate::theme;
 use eframe::egui;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// 导航行上的常驻页面。起草不在其中——它由打开的稿件派生成标签。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,21 +281,6 @@ impl GongwenApp {
         self.activate_tab(self.tabs.len() - 1);
     }
 
-    /// 导出后直接打印：打开 PDF（带上打印提示），等它打开完自动弹一次打印对话框。
-    ///
-    /// 同一路径已经开着时先关掉旧标签再重开：「覆盖同名」策略下刚导出的文件就写在
-    /// 原处，旧标签里是上一版的页面与页数，切过去会预览旧内容、按旧页数校验页码。
-    pub(crate) fn open_pdf_for_printing(&mut self, path: PathBuf, hints: crate::print::PrintHints) {
-        self.reopen_exported_pdf(path.clone(), hints);
-        if let Some(pdf) = self
-            .pdfs
-            .iter_mut()
-            .find(|pdf| !pdf.is_memory() && pdf.path() == path)
-        {
-            pdf.request_print_when_ready_confirmed();
-        }
-    }
-
     /// 打开刚导出的 PDF。同一路径已经开着时先关掉旧标签再重开：「覆盖同名」策略下
     /// 新文件就写在原处，旧标签里还是上一版的页面。
     pub(crate) fn reopen_exported_pdf(&mut self, path: PathBuf, hints: crate::print::PrintHints) {
@@ -320,10 +309,10 @@ impl GongwenApp {
         for action in actions {
             match action {
                 PdfViewerAction::OpenExternal(path) => {
-                    self.request_output_with_warning(
+                    self.open_export_risk_confirm(
                         format!("用系统程序打开 PDF：{}", path.display()),
-                        super::output_guard::EXTERNAL_OPEN_WARNING,
-                        move |app| {
+                        RiskFlags::EXTERNAL_OPEN,
+                        move |app, _permit| {
                             app.status = match open_in_os(&path) {
                                 Ok(()) => format!("已用系统程序打开 {}。", path.display()),
                                 Err(error) => format!("打开 PDF 失败：{error}"),
@@ -356,79 +345,55 @@ impl GongwenApp {
                     };
                     // 附件跟着所属稿件的密级走；认不出所属稿件时按涉密处理。
                     let marking = memory_pdf_marking(self, request.pdf_key);
-                    let operation = format!("另存并系统打开 PDF 附件：{}", request.title);
-                    let plaintext_external_open = marking.as_deref().is_some_and(|marking| {
-                        !crate::export::protection::marking_requires_password(marking)
-                    });
-                    let file_marking = marking.clone();
-                    let action = move |app: &mut Self| {
-                        let credential = app.export_credential();
-                        let guard = match file_marking.as_deref() {
-                            Some(marking) => {
-                                crate::export::protection::DocumentGuard::for_marking_with(
-                                    marking,
-                                    &credential,
-                                )
-                            }
-                            None => crate::export::protection::DocumentGuard::classified_with(
-                                &credential,
-                            ),
-                        };
-                        let guard = match guard {
-                            Ok(guard) => guard,
-                            Err(error) => {
-                                app.status = format!("无法导出：{error:#}");
-                                return;
-                            }
-                        };
-                        app.request_file(
-                            super::file_dialog::FileDialogSpec::save_file()
-                                .filter("PDF", &["pdf"])
-                                .file_name(name),
-                            move |app, path| {
-                                let Some(path) = path else { return };
-                                if let Err(error) = guard.write(&path, &bytes) {
-                                    app.status = format!("保存 PDF 附件失败：{error:#}");
-                                    return;
-                                }
-                                if plaintext_external_open {
-                                    app.status = match open_in_os(&path) {
-                                        Ok(()) => "已保存 PDF 附件并用系统程序打开。".into(),
-                                        Err(error) => {
-                                            format!("PDF 已保存，但系统打开失败：{error}")
-                                        }
-                                    };
-                                } else {
-                                    app.request_output_with_warning(
-                                        format!("用系统程序打开 PDF 附件：{}", path.display()),
-                                        super::output_guard::EXTERNAL_OPEN_WARNING,
-                                        move |app| {
-                                            app.status = match open_in_os(&path) {
-                                                Ok(()) => {
-                                                    "已保存 PDF 附件并用系统程序打开。".into()
-                                                }
-                                                Err(error) => {
-                                                    format!("PDF 已保存，但系统打开失败：{error}")
-                                                }
-                                            };
-                                        },
-                                    );
-                                }
-                            },
-                        );
+                    let sensitivity = marking
+                        .as_deref()
+                        .map_or(Sensitivity::Classified, |m| Sensitivity::from_markings([m]));
+                    let default_mode = if sensitivity.is_classified() {
+                        SealMode::NativeFile
+                    } else {
+                        SealMode::Plaintext
                     };
-                    match marking.as_deref() {
-                        Some(marking) if plaintext_external_open => self
-                            .request_document_output_for_external_open(
-                                [marking],
-                                operation,
-                                action,
-                            ),
-                        Some(marking) => {
-                            self.request_document_output_for([marking], operation, action)
-                        }
-                        None => self.request_document_output(operation, action),
-                    }
+                    let stem = name.trim_end_matches(".pdf").to_owned();
+                    let export_title = request.title.clone();
+                    let mut request = ExportRequest::new(
+                        "另存 PDF 附件",
+                        format!("另存并系统打开 PDF 附件：{export_title}"),
+                        sensitivity,
+                        stem,
+                    )
+                    .with_memory_job(move |_, _| Ok(vec![(name, bytes.to_vec())]));
+                    request.native_ext = "pdf";
+                    request.expected_single = true;
+                    self.open_export_request_with(
+                        ctx,
+                        request,
+                        default_mode,
+                        true,
+                        move |app, outcome| {
+                            let Some(path) = outcome.files.first().cloned() else {
+                                return;
+                            };
+                            if !outcome.is_encrypted {
+                                app.status = match open_in_os(&path) {
+                                    Ok(()) => "已保存 PDF 附件并用系统程序打开。".into(),
+                                    Err(error) => format!("PDF 已保存，但系统打开失败：{error}"),
+                                };
+                            } else {
+                                app.open_export_risk_confirm(
+                                    format!("用系统程序打开 PDF 附件：{}", path.display()),
+                                    RiskFlags::EXTERNAL_OPEN,
+                                    move |app, _permit| {
+                                        app.status = match open_in_os(&path) {
+                                            Ok(()) => "已保存 PDF 附件并用系统程序打开。".into(),
+                                            Err(error) => {
+                                                format!("PDF 已保存，但系统打开失败：{error}")
+                                            }
+                                        };
+                                    },
+                                );
+                            }
+                        },
+                    );
                 }
             }
         }
@@ -593,32 +558,27 @@ impl GongwenApp {
                     version_number,
                 } => self.load_manuscript_version(manuscript_id, version_number),
                 DraftAction::Persist => self.persist(),
-                DraftAction::ConfirmPlaintextOutput {
-                    operation,
-                    warning,
-                    marking,
-                    action,
-                } => match marking {
-                    // 有密级的文档出口按密级分流：涉密件加密，内部与未标密走明文确认。
-                    Some(marking) => {
-                        self.request_document_output_for([marking.as_str()], operation, action)
-                    }
-                    None => self.request_output_with_warning(operation, warning, action),
-                },
-                DraftAction::ChooseDraftDelivery {
+                DraftAction::OpenDraftExport {
                     key,
                     selection,
                     open,
-                    copy,
                 } => {
-                    self.choose_draft_delivery(ctx, key, selection, open, copy);
+                    self.open_draft_export(ctx, key, selection, open);
+                }
+                DraftAction::OpenRedlineExport {
+                    key,
+                    doc,
+                    input,
+                    formats,
+                } => {
+                    self.open_redline_export(ctx, key, *doc, *input, formats);
                 }
                 DraftAction::CopyFile { path } => {
                     let wake = ctx.clone();
-                    self.request_output_with_warning(
+                    self.open_export_risk_confirm(
                         "复制导出文件到系统剪贴板",
-                        super::output_guard::CLIPBOARD_WARNING,
-                        move |app| app.start_file_copy(path, wake),
+                        RiskFlags::CLIPBOARD,
+                        move |app, _permit| app.start_file_copy(path, wake),
                     );
                 }
 
@@ -655,70 +615,34 @@ impl GongwenApp {
                 }
                 #[cfg(feature = "ai-workbench")]
                 DraftAction::ExportWritingArtifact { key, name, text } => {
-                    // 写作成果按所属稿件实际生效的密级走（研究报告看 research.security）：
-                    // 涉密件加密，「内部」、公开与未标密明文。
+                    // 写作成果按所属稿件实际生效的密级走（研究报告看 research.security）。
                     let marking = self
                         .doc_index_of_key(key)
                         .map(|index| self.docs[index].draft.security_marking().0.to_owned());
-                    let file_marking = marking.clone();
-                    let save = move |app: &mut Self| {
-                        let credential = app.export_credential();
-                        let guard = match file_marking.as_deref() {
-                            Some(marking) => {
-                                crate::export::protection::DocumentGuard::for_marking_with(
-                                    marking,
-                                    &credential,
-                                )
-                            }
-                            None => crate::export::protection::DocumentGuard::classified_with(
-                                &credential,
-                            ),
-                        };
-                        let guard = match guard {
-                            Ok(guard) => guard,
-                            Err(error) => {
-                                app.status = format!("无法导出：{error:#}");
-                                return;
-                            }
-                        };
-                        let encrypted = guard.encrypts();
-                        let name = if encrypted {
-                            std::path::Path::new(&name)
-                                .with_extension("7z")
-                                .to_string_lossy()
-                                .into_owned()
-                        } else {
-                            name
-                        };
-                        let spec = super::file_dialog::FileDialogSpec::save_file()
-                            .file_name(name)
-                            .filter(
-                                if encrypted { "加密 7z" } else { "Markdown" },
-                                &[if encrypted { "7z" } else { "md" }],
-                            );
-                        app.request_file(spec, move |app, path| {
-                            if let Some(path) = path {
-                                // 加密按逻辑名的扩展名决定做法：先折回明文的 .md。
-                                let target = if encrypted {
-                                    path.with_extension("md")
-                                } else {
-                                    path.clone()
-                                };
-                                app.status = match guard.write(&target, text.as_bytes()) {
-                                    Ok(target) => format!("写作成果已导出到 {}", target.display()),
-                                    Err(error) => format!("导出写作成果失败：{error}"),
-                                };
-                            }
-                        });
+                    let sensitivity = marking
+                        .as_deref()
+                        .map_or(Sensitivity::Classified, |m| Sensitivity::from_markings([m]));
+                    let default_mode = if sensitivity.is_classified() {
+                        SealMode::NativeFile
+                    } else {
+                        SealMode::Plaintext
                     };
-                    match marking.as_deref() {
-                        Some(marking) => self.request_document_output_for(
-                            [marking],
-                            "导出写作成果 Markdown",
-                            save,
-                        ),
-                        None => self.request_document_output("导出写作成果 Markdown", save),
-                    }
+                    let file_name = if name.ends_with(".md") {
+                        name.clone()
+                    } else {
+                        format!("{name}.md")
+                    };
+                    let stem = file_name.trim_end_matches(".md").to_owned();
+                    let mut request = ExportRequest::new(
+                        "导出写作成果",
+                        "导出写作成果 Markdown",
+                        sensitivity,
+                        stem,
+                    )
+                    .with_memory_job(move |_, _| Ok(vec![(file_name, text.into_bytes())]));
+                    request.native_ext = "md";
+                    request.expected_single = true;
+                    self.open_export_request_with(ctx, request, default_mode, false, |_, _| {});
                 }
                 DraftAction::InsertImages { key } => {
                     self.request_files(crate::images::pick_files_spec(), move |app, files| {
@@ -734,53 +658,7 @@ impl GongwenApp {
                     self.start_draft_image_import(key, items, ctx);
                 }
                 DraftAction::SaveExportCopy { key, kind, name } => {
-                    let referenced_vocabulary = self.config.export.referenced_vocabulary;
-                    let save: super::output_guard::OutputAction = Box::new(move |app| {
-                        let Some(index) = app.doc_index_of_key(key) else {
-                            app.status = "稿件已关闭，已取消导出。".into();
-                            return;
-                        };
-                        // 密级决定加密还是明文；保存框的默认文件名跟着落盘扩展名走。
-                        // 研究报告的密级在 research.security，不能读通用的 profile 默认值。
-                        let credential = app.export_credential();
-                        let guard = match crate::export::protection::DocumentGuard::for_marking_with(
-                            app.docs[index].draft.security_marking().0,
-                            &credential,
-                        ) {
-                            Ok(guard) => guard,
-                            Err(error) => {
-                                app.status = format!("无法导出：{error:#}");
-                                return;
-                            }
-                        };
-                        let (name, extension) = save_copy_name(guard.encrypts(), &name, kind);
-                        let spec = super::file_dialog::FileDialogSpec::save_file()
-                            .file_name(name)
-                            .filter(kind.label(), &[extension]);
-                        app.request_file(spec, move |app, target| {
-                            let Some(target) = target else { return };
-                            if let Some(index) = app.doc_index_of_key(key) {
-                                app.draft_page_at(index).export_current_to(
-                                    kind,
-                                    target,
-                                    referenced_vocabulary,
-                                    guard,
-                                );
-                            }
-                        });
-                    });
-                    let mut selection = kind.selection(true, false);
-                    selection.referenced_vocabulary = referenced_vocabulary;
-                    if crate::vault::key_handle().is_some() {
-                        self.choose_draft_delivery(ctx, key, selection, None, Some(save));
-                    } else {
-                        let operation = if selection.referenced_vocabulary {
-                            "按当前正文和表单重新导出，并附引用词库 Excel"
-                        } else {
-                            "按当前正文和表单重新导出到所选位置"
-                        };
-                        self.request_document_output(operation, save);
-                    }
+                    self.open_draft_save_copy(ctx, key, kind, name);
                 }
                 DraftAction::ImportBibliography { key } => {
                     self.request_file(
@@ -800,21 +678,533 @@ impl GongwenApp {
             }
         }
     }
+
+    /// 统一补齐 ExportRequest 的封装与回调字段并打开会话。
+    fn open_export_request_with(
+        &mut self,
+        ctx: &egui::Context,
+        mut request: ExportRequest,
+        default_mode: SealMode,
+        external_open_after: bool,
+        on_done: impl FnOnce(&mut GongwenApp, &FlowOutcome) + Send + 'static,
+    ) {
+        request.seal_offer = SealOffer::Choose {
+            default: default_mode,
+            allow_native: true,
+            allow_archive7z: true,
+        };
+        request.external_open_after = external_open_after;
+        request.on_done = Some(Box::new(on_done));
+        self.open_export_session(ctx, request);
+    }
+
+    /// 起草页定稿多格式导出：走统一导出会话，介质与本机共用同一套内存产物。
+    pub(crate) fn open_draft_export(
+        &mut self,
+        ctx: &egui::Context,
+        key: DocKey,
+        selection: crate::models::ExportSelection,
+        open: Option<ExportKind>,
+    ) {
+        let Some(index) = self.doc_index_of_key(key) else {
+            self.status = "稿件已关闭，已取消导出。".into();
+            return;
+        };
+        if self.docs[index].busy
+            || self.docs[index].generated_markdown.trim().is_empty()
+            || !selection.any()
+        {
+            self.status = "当前稿件没有可导出的内容或格式。".into();
+            return;
+        }
+        let input = self.docs[index].draft.clone();
+        let markdown = self.docs[index].generated_markdown.clone();
+        let sensitivity = Sensitivity::from_markings([input.security_marking().0]);
+        let default_mode = if sensitivity.is_classified() {
+            SealMode::NativeFile
+        } else {
+            SealMode::Plaintext
+        };
+        let title = crate::export::document_title(&input, &markdown);
+        let safe_stem = crate::export::safe_filename(&title);
+        let archive_stem = if safe_stem.trim().is_empty() {
+            "公文导出".to_owned()
+        } else {
+            safe_stem
+        };
+        let mut config = self.config.clone();
+        if self.docs[index].record_status == ManuscriptStatus::Archived {
+            config.vocabulary.clear();
+        }
+        let default_dir = PathBuf::from(&self.config.output_dir);
+        let external_open_after = open.is_some_and(|kind| {
+            matches!(kind, ExportKind::Word | ExportKind::Wps | ExportKind::Ofd)
+        });
+
+        self.docs[index].output_files.clear();
+        self.docs[index].export_error = None;
+
+        let meta_slot: Arc<Mutex<Option<DraftExportMeta>>> = Arc::new(Mutex::new(None));
+        let producer_slot = Arc::clone(&meta_slot);
+        let mut request = ExportRequest::new(
+            "导出当前稿件",
+            format!(
+                "导出当前稿件\n默认位置：{}\n介质刻录默认原生加密；本机非涉密可选明文（需风险确认）",
+                default_dir.display()
+            ),
+            sensitivity,
+            archive_stem,
+        )
+        .with_memory_job(move |_, progress| {
+            let (entries, meta) = produce_draft_entries(
+                &input,
+                &markdown,
+                &selection,
+                &config,
+                &mut |m: &str| progress(m),
+            )?;
+            if let Ok(mut slot) = producer_slot.lock() {
+                *slot = Some(meta);
+            }
+            Ok(entries)
+        });
+        request.native_ext = "pdf";
+        request.expected_single = false;
+        request.destination_offer = DestinationOffer::LocalAndMedium;
+        request.default_dir = Some(default_dir);
+        request.prefer_default_dir = true;
+        request.busy_doc = Some(key);
+        self.open_export_request_with(
+            ctx,
+            request,
+            default_mode,
+            external_open_after,
+            move |app, outcome| {
+                let Some(index) = app.doc_index_of_key(key) else {
+                    return;
+                };
+                let meta = meta_slot
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take())
+                    .unwrap_or_default();
+                if outcome.is_medium {
+                    app.draft_page_at(index).revalidate();
+                    return;
+                }
+                let complete_export = meta.compile_error.is_none();
+                app.docs[index].output_files = outcome.files.clone();
+                app.docs[index].export_error = meta.compile_error;
+                if meta.proof_measured {
+                    app.docs[index].proof_markdown = app.docs[index].generated_markdown.clone();
+                    app.docs[index].proof_warnings = meta.proof_warnings;
+                }
+                app.draft_page_at(index).revalidate();
+                app.docs[index].warnings.extend(
+                    meta.warnings
+                        .into_iter()
+                        .map(crate::models::ReviewNote::from),
+                );
+                app.docs[index]
+                    .warnings
+                    .sort_by(|a, b| a.message.cmp(&b.message));
+                app.docs[index]
+                    .warnings
+                    .dedup_by(|a, b| a.message == b.message);
+                app.export_links.invalidate();
+
+                let orphans = app.docs[index].proof_warnings.len();
+                let mustfix = crate::validator::mustfix_issues(
+                    &app.docs[index].draft,
+                    &app.docs[index].generated_markdown,
+                    &app.config.vocabulary,
+                    &app.config.security_rules,
+                )
+                .len();
+                if orphans > 0 || mustfix > 0 || app.docs[index].export_error.is_some() {
+                    app.docs[index].result_drawer_open = true;
+                }
+                if app.docs[index].export_error.is_some() {
+                    app.status
+                        .push_str("；有成品未能生成，请查看审校提示中的失败说明。");
+                } else if orphans > 0 {
+                    app.status
+                        .push_str(&format!("；实测发现 {orphans} 处排版问题，见审校提示。"));
+                }
+                if mustfix > 0 {
+                    app.status
+                        .push_str(&format!(" 仍有 {mustfix} 项要素问题待补齐，签发前请处理。"));
+                }
+                let sheets_tail = meta.sheets.describe();
+                if !sheets_tail.is_empty() {
+                    app.status.push_str(&format!(" {sheets_tail}。"));
+                }
+
+                if !outcome.files.is_empty() {
+                    let input_snapshot = app.docs[index].draft.clone();
+                    let markdown_snapshot = app.docs[index].generated_markdown.clone();
+                    if let Err(error) = crate::export::record_draft_export_manifest(
+                        &input_snapshot,
+                        &markdown_snapshot,
+                        &outcome.mapping,
+                        app.config.export.receipt
+                            && input_snapshot.kind == crate::models::TemplateKind::OfficialLetter,
+                        complete_export,
+                    ) {
+                        app.status
+                            .push_str(&format!(" 更新导出清单失败：{error:#}"));
+                    }
+                }
+                if let Some(kind) = open {
+                    open_draft_kind_after_export(app, index, kind, outcome, meta.pdf_bytes, title);
+                }
+            },
+        );
+    }
+
+    /// 另存当前成品：按当前正文与要素重新生成所选格式及词库/单据，写入所选目录或 7z 包。
+    fn open_draft_save_copy(
+        &mut self,
+        ctx: &egui::Context,
+        key: DocKey,
+        kind: ExportKind,
+        name: String,
+    ) {
+        let Some(index) = self.doc_index_of_key(key) else {
+            self.status = "稿件已关闭，已取消导出。".into();
+            return;
+        };
+        if self.docs[index].busy || self.docs[index].generated_markdown.trim().is_empty() {
+            return;
+        }
+        let input = self.docs[index].draft.clone();
+        let markdown = self.docs[index].generated_markdown.clone();
+        let sensitivity = Sensitivity::from_markings([input.security_marking().0]);
+        let default_mode = if sensitivity.is_classified() {
+            SealMode::NativeFile
+        } else {
+            SealMode::Plaintext
+        };
+        let mut config = self.config.clone();
+        if self.docs[index].record_status == ManuscriptStatus::Archived {
+            config.vocabulary.clear();
+        }
+        let stem = Path::new(&name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("公文")
+            .to_owned();
+        let default_dir = PathBuf::from(&self.config.output_dir);
+        self.docs[index].export_error = None;
+
+        let mut request = ExportRequest::new(
+            format!("另存{}", kind.label()),
+            format!(
+                "按当前正文和表单重新导出 {}\n所选成品与词库/单据将写入所选目录（密码 7z 包则全部写入该压缩包）",
+                kind.label()
+            ),
+            sensitivity,
+            stem.clone(),
+        )
+        .with_memory_job(move |_, _| render_save_copy_entries(&input, &markdown, &config, kind));
+        request.native_ext = kind.extension();
+        request.file_stem = stem;
+        request.expected_single = false;
+        request.default_dir = Some(default_dir);
+        request.prefer_default_dir = false;
+        request.busy_doc = Some(key);
+        self.open_export_request_with(ctx, request, default_mode, false, move |app, outcome| {
+            if let Some(index) = app.doc_index_of_key(key) {
+                app.docs[index].output_files = outcome.files.clone();
+            }
+            app.export_links.invalidate();
+        });
+    }
+
+    /// 花脸稿本机导出：纯内存渲染后经统一会话加密/明文落盘，PDF 用内存字节直接预览。
+    fn open_redline_export(
+        &mut self,
+        ctx: &egui::Context,
+        key: DocKey,
+        doc: crate::redline::RedlineDoc,
+        input: crate::models::DraftInput,
+        formats: crate::redline::RedlineFormats,
+    ) {
+        if self.doc_index_of_key(key).is_none() {
+            self.status = "稿件已关闭，已取消花脸稿导出。".into();
+            return;
+        }
+        let sensitivity = Sensitivity::from_markings([input.security_marking().0]);
+        let default_dir = PathBuf::from(&self.config.output_dir);
+        let fonts = self.config.fonts.clone();
+        let numbering = self.config.numbering;
+        let vocabulary = self.config.vocabulary.clone();
+        let pdf_slot: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let producer_slot = Arc::clone(&pdf_slot);
+
+        let mut request = ExportRequest::new(
+            "导出花脸稿",
+            format!(
+                "导出花脸稿（含删除和新增的内容）\n默认位置：{}",
+                default_dir.display()
+            ),
+            sensitivity,
+            "花脸稿导出",
+        )
+        .with_memory_job(move |_, _| {
+            let display = crate::units::UnitDisplay::new(&vocabulary);
+            let (fonts, _warnings) = crate::system_fonts::resolve(&fonts);
+            let entries =
+                crate::redline::render_files(&input, &doc, formats, &display, &fonts, &numbering)?;
+            if let Some((_, bytes)) = entries
+                .iter()
+                .find(|(name, _)| name.to_ascii_lowercase().ends_with(".pdf"))
+                && let Ok(mut slot) = producer_slot.lock()
+            {
+                *slot = Some(bytes.clone());
+            }
+            Ok(entries)
+        });
+        request.native_ext = "pdf";
+        request.expected_single = false;
+        request.destination_offer = DestinationOffer::Local;
+        request.default_dir = Some(default_dir);
+        request.prefer_default_dir = true;
+        request.busy_doc = Some(key);
+        self.open_export_request_with(
+            ctx,
+            request,
+            SealMode::NativeFile,
+            false,
+            move |app, outcome| {
+                if outcome.is_medium {
+                    return;
+                }
+                let pdf_bytes = pdf_slot.lock().ok().and_then(|mut slot| slot.take());
+                if let Some(bytes) = pdf_bytes {
+                    app.status = outcome.message.clone();
+                    let pdf_key = -(app.next_pdf_key as i64) - 1;
+                    app.open_pdf_memory(pdf_key, "花脸稿".into(), bytes);
+                    app.status = format!("{} 已在应用内打开花脸稿 PDF。", outcome.message);
+                } else if let Some(first) = outcome.files.first() {
+                    app.status = format!(
+                        "花脸稿已导出到 {}。",
+                        first.parent().unwrap_or(first).display()
+                    );
+                }
+            },
+        );
+    }
 }
 
-/// 保存框里的默认文件名与扩展名：加密时 Typst 包与 OFD 的落盘扩展名会变
-/// （见 `protection::encode`），明文沿用成品自己的扩展名。
-fn save_copy_name(
-    encrypted: bool,
-    name: &str,
-    kind: crate::draft_page::ExportKind,
-) -> (String, &'static str) {
-    if encrypted && kind == crate::draft_page::ExportKind::Typst {
-        (name.trim_end_matches(".zip").to_owned() + ".7z", "7z")
-    } else if encrypted && kind == crate::draft_page::ExportKind::Ofd {
-        (name.trim_end_matches(".ofd").to_owned() + ".ofd.7z", "7z")
-    } else {
-        (name.to_owned(), kind.extension())
+/// 导出完成后的元数据快照（`ExportOutcome` 不 Clone，只摘收尾需要的字段）。
+#[derive(Default)]
+struct DraftExportMeta {
+    compile_error: Option<String>,
+    warnings: Vec<String>,
+    proof_warnings: Vec<crate::models::ReviewNote>,
+    proof_measured: bool,
+    sheets: crate::export::SheetOutputs,
+    pdf_bytes: Option<Vec<u8>>,
+}
+
+/// 在后台内存中渲染勾选的导出格式，返回逻辑文件名列表与收尾元数据，不做加密。
+type DraftEntriesOutput = (Vec<(String, Vec<u8>)>, DraftExportMeta);
+
+fn produce_draft_entries(
+    input: &crate::models::DraftInput,
+    markdown: &str,
+    selection: &crate::models::ExportSelection,
+    config: &crate::models::AppConfig,
+    progress: &mut dyn FnMut(&str),
+) -> anyhow::Result<DraftEntriesOutput> {
+    let (result, captured) = mdx::memory_files::capture_outputs(|| {
+        crate::app::widgets::export_and_compile(
+            Path::new("memory-export"),
+            input,
+            markdown,
+            selection,
+            &config.vocabulary,
+            &config.fonts,
+            &config.numbering,
+            &config.transmit_defaults,
+            None,
+            |m: &str| progress(m),
+        )
+    });
+    let outcome = result?;
+    let pdf_bytes = ExportKind::Pdf
+        .find_in(&outcome.files)
+        .and_then(|path| captured.get(path).cloned());
+    let mut names = std::collections::HashSet::new();
+    let mut entries = Vec::with_capacity(captured.len());
+    for (path, bytes) in captured {
+        // 虚拟根是 "memory-export"，剥离后保留 `文稿目录/文件名` 层级，避免平铺到 output_dir 根下。
+        let relative = path
+            .strip_prefix(Path::new("memory-export"))
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|_| path.clone());
+        let name = relative.to_string_lossy().replace('\\', "/");
+        anyhow::ensure!(!name.is_empty(), "导出文件名无效：{}", path.display());
+        anyhow::ensure!(names.insert(name.clone()), "导出文件重名：{name}");
+        entries.push((name, bytes));
+    }
+    if entries.is_empty() && outcome.compile_error.is_some() {
+        anyhow::bail!(outcome.compile_error.clone().unwrap_or_default());
+    }
+    // 上面 entries 已收集；此处 meta 不含路径，逻辑名保持带 export_stem 子目录。
+    let meta = DraftExportMeta {
+        compile_error: outcome.compile_error,
+        warnings: outcome.warnings,
+        proof_warnings: outcome.proof_warnings,
+        proof_measured: outcome.proof_measured,
+        sheets: outcome.sheets,
+        pdf_bytes,
+    };
+    Ok((entries, meta))
+}
+
+/// 另存单一格式：主成品用原始明文扩展名逻辑名，附勾选词库 Excel 与随行单据。
+fn render_save_copy_entries(
+    input: &crate::models::DraftInput,
+    markdown: &str,
+    config: &crate::models::AppConfig,
+    kind: ExportKind,
+) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+    let mut selection = kind.selection(true, config.export.receipt);
+    selection.print_trace = config.export.print_trace.clone();
+    selection.referenced_vocabulary = !selection.markdown && config.export.referenced_vocabulary;
+    let (result, mut files) = mdx::memory_files::capture_outputs(|| {
+        crate::app::widgets::export_and_compile(
+            Path::new("memory-export"),
+            input,
+            markdown,
+            &selection,
+            &config.vocabulary,
+            &config.fonts,
+            &config.numbering,
+            &config.transmit_defaults,
+            None,
+            |_| {},
+        )
+    });
+    let outcome = result?;
+    if let Some(error) = &outcome.compile_error {
+        anyhow::bail!("{error}");
+    }
+    let source = kind
+        .find_in(&outcome.files)
+        .ok_or_else(|| anyhow::anyhow!("未生成导出文件"))?;
+    let main_name = source
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| anyhow::anyhow!("主成品文件名无效"))?;
+    let main_stem = Path::new(&main_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("公文")
+        .to_owned();
+    let main_bytes = files
+        .remove(source)
+        .ok_or_else(|| anyhow::anyhow!("内存中未生成所选格式"))?;
+    let mut entries = vec![(main_name.clone(), main_bytes)];
+    for (path, bytes) in files {
+        let is_workbook = selection.referenced_vocabulary
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"));
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let is_receipt = selection.receipt
+            && (file_name.contains("_签收记录单.") || file_name.starts_with("传发任务单-"));
+        let name = if is_workbook {
+            format!("{main_stem}{}", crate::export::vocabulary::FILE_SUFFIX)
+        } else if is_receipt {
+            file_name
+        } else {
+            continue;
+        };
+        anyhow::ensure!(
+            !entries.iter().any(|(existing, _)| existing == &name),
+            "导出附加项文件名与主成品或其它输出重名（{name}）"
+        );
+        entries.push((name, bytes));
+    }
+    Ok(entries)
+}
+
+/// 本机导出完成后按格式打开成品：PDF 用内存字节预览，Typst/OFD 7z 定位，其余按需外部打开。
+fn open_draft_kind_after_export(
+    app: &mut GongwenApp,
+    index: usize,
+    kind: ExportKind,
+    outcome: &FlowOutcome,
+    pdf_bytes: Option<Vec<u8>>,
+    title: String,
+) {
+    let Some(path) = kind.find_in(&outcome.files).cloned() else {
+        if outcome.files.iter().any(|p| {
+            p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("7z"))
+        }) {
+            app.status
+                .push_str(" 成品已封装在 7z 压缩包内，请解压后再打开。");
+        } else {
+            app.status
+                .push_str(&format!(" 没有生成 {}，无法自动打开。", kind.label()));
+        }
+        return;
+    };
+    match kind {
+        ExportKind::Pdf => {
+            if let Some(bytes) = pdf_bytes {
+                let id = -(app.next_pdf_key as i64) - 1;
+                app.open_pdf_memory(id, title, bytes);
+                app.status.push_str(" 已在应用内打开 PDF 预览。");
+            } else {
+                let hints = crate::print::PrintHints {
+                    duplex_typeset: app.docs[index].draft.profile.duplex_printing,
+                    send_package: false,
+                    numbered_copies_pdf: app.docs[index].draft.profile.number_copies,
+                };
+                app.reopen_exported_pdf(path, hints);
+            }
+        }
+        ExportKind::Typst => match reveal_in_os(&path) {
+            Ok(()) => app.status.push_str(" 已在文件管理器里定位 Typst 包。"),
+            Err(error) => app.status.push_str(&format!(" 定位失败：{error}")),
+        },
+        ExportKind::Word | ExportKind::Wps | ExportKind::Ofd => {
+            if kind == ExportKind::Ofd
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("7z"))
+            {
+                match reveal_in_os(&path) {
+                    Ok(()) => app
+                        .status
+                        .push_str(" 已在文件管理器里定位（OFD 在密码 7z 内，请解压后打开）。"),
+                    Err(error) => app.status.push_str(&format!(" 定位失败：{error}")),
+                }
+            } else if !outcome.is_encrypted {
+                match open_in_os(&path) {
+                    Ok(()) => app.status.push_str(" 已用系统程序打开。"),
+                    Err(error) => app.status.push_str(&format!(" 打开失败：{error}")),
+                }
+            } else {
+                let label = kind.label();
+                app.open_export_risk_confirm(
+                    format!("用系统程序打开 {label}：{}", path.display()),
+                    RiskFlags::EXTERNAL_OPEN,
+                    move |app, _permit| match open_in_os(&path) {
+                        Ok(()) => app.status.push_str(" 已用系统程序打开。"),
+                        Err(error) => app.status.push_str(&format!(" 打开失败：{error}")),
+                    },
+                );
+            }
+        }
     }
 }
 
@@ -991,6 +1381,39 @@ impl GongwenApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read as _;
+
+    #[test]
+    fn save_copy_entries_keep_plaintext_logical_name_and_current_content() {
+        let mut input = crate::models::DraftInput {
+            kind: crate::models::TemplateKind::OfficialLetter,
+            ..Default::default()
+        };
+        input.profile.department_code = "某办函".into();
+        let config = crate::models::AppConfig::default();
+        let entries = render_save_copy_entries(
+            &input,
+            "# 另存标题\n\n另存时按最新正文生成。",
+            &config,
+            ExportKind::Word,
+        )
+        .expect("另存渲染应成功");
+        assert_eq!(entries.len(), 1, "未勾选词库与单据时只出主成品");
+        assert!(
+            entries[0].0.ends_with(".docx"),
+            "逻辑名保留 docx 扩展名：{}",
+            entries[0].0
+        );
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&entries[0].1))
+            .expect("明文 docx 可直接解包");
+        let mut xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        assert!(xml.contains("另存时按最新正文生成。"));
+    }
 
     /// 会话恢复靠 `key` ↔ `from_key` 对上号。漏登记一个页面，关掉重开时
     /// 那格标签就静默消失了——不会报错，只是没了。

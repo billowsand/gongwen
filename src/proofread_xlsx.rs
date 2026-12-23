@@ -12,11 +12,16 @@
 
 use crate::models::{ProofreadConfig, ProofreadRule};
 use crate::proofread;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use calamine::{Data, Reader, Xlsx};
 use rust_xlsxwriter::{Format, FormatAlign, Workbook};
+use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fs::File;
+#[cfg(test)]
 use std::io::BufReader;
+use std::io::{Cursor, Read, Seek};
+#[cfg(test)]
 use std::path::Path;
 
 #[cfg(test)]
@@ -60,7 +65,8 @@ impl ImportReport {
     }
 }
 
-/// 把当前生效的词表导出成 xlsx。
+/// 把当前生效的词表导出成 xlsx（供基准测试与兼容调用使用；业务导出用 [`to_xlsx_bytes`]）。
+#[cfg(test)]
 pub fn to_xlsx(config: &ProofreadConfig, path: &Path) -> Result<()> {
     build_xlsx(config)?
         .save(path)
@@ -68,7 +74,8 @@ pub fn to_xlsx(config: &ProofreadConfig, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn xlsx_bytes(config: &ProofreadConfig) -> Result<Vec<u8>> {
+/// 在内存中生成未加密的 xlsx 字节，保护封装交给统一导出会话。
+pub(crate) fn to_xlsx_bytes(config: &ProofreadConfig) -> Result<Vec<u8>> {
     Ok(build_xlsx(config)?.save_to_buffer()?)
 }
 
@@ -106,10 +113,45 @@ fn build_xlsx(config: &ProofreadConfig) -> Result<Workbook> {
 }
 
 /// 读 xlsx，解析成规则行。格式问题逐行记进 warnings，不中断整份导入。
+#[cfg(test)]
 pub fn parse(path: &Path) -> Result<(Vec<ProofreadRule>, Vec<String>)> {
     let file = File::open(path).with_context(|| format!("无法打开 {}", path.display()))?;
-    let mut workbook: Xlsx<BufReader<File>> =
+    let workbook: Xlsx<BufReader<File>> =
         Xlsx::new(BufReader::new(file)).context("这不是一个可读的 xlsx 文件")?;
+    parse_workbook(workbook)
+}
+
+/// 直接从内存字节解析 xlsx（解密 Office 或从 7z 解出后无需落盘）。
+pub(crate) fn parse_bytes(bytes: &[u8]) -> Result<(Vec<ProofreadRule>, Vec<String>)> {
+    let workbook: Xlsx<Cursor<&[u8]>> =
+        Xlsx::new(Cursor::new(bytes)).context("这不是一个可读的 xlsx 文件")?;
+    parse_workbook(workbook)
+}
+
+/// 从 7z 内存条目里挑出唯一的 `.xlsx` 词表。
+pub(crate) fn pick_xlsx_from_entries(entries: BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>> {
+    let mut matches: Vec<Vec<u8>> = entries
+        .into_iter()
+        .filter(|(name, _)| {
+            let base = std::path::Path::new(name)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            name.to_ascii_lowercase().ends_with(".xlsx") && !base.starts_with("~$")
+        })
+        .map(|(_, bytes)| bytes)
+        .collect();
+    ensure!(
+        matches.len() == 1,
+        "压缩包里应恰好有一份 .xlsx 校对词表，实际有 {} 份",
+        matches.len()
+    );
+    Ok(matches.remove(0))
+}
+
+fn parse_workbook<RS: Read + Seek>(
+    mut workbook: Xlsx<RS>,
+) -> Result<(Vec<ProofreadRule>, Vec<String>)> {
     let range = workbook
         .worksheet_range(SHEET)
         .or_else(|_| {
@@ -358,5 +400,54 @@ mod tests {
         assert!(warnings.iter().any(|w| w.contains("缺少条目编号")));
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].id, "USR-011");
+    }
+
+    #[test]
+    fn in_memory_encrypted_office_and_7z_roundtrip_directly() {
+        use crate::export::pipeline::inbound::{
+            InboundLimits, decrypt_office_bytes, is_office_encrypted, read_7z_entries,
+        };
+        use crate::export::pipeline::seal::encode_entry;
+
+        let config = ProofreadConfig::default();
+        let bytes = to_xlsx_bytes(&config).expect("生成内存 xlsx");
+        let password = "River!Proofread2026";
+        let (_out_path, office_cipher) =
+            encode_entry(Path::new("公文助手校对词表.xlsx"), &bytes, password)
+                .expect("原生加密 Office");
+        assert!(is_office_encrypted(&office_cipher), "应为 CFB 加密 Office");
+        assert!(
+            decrypt_office_bytes(&office_cipher, "Wrong!Password9").is_err(),
+            "错误 Office 密码必须被拒绝"
+        );
+        let plain = decrypt_office_bytes(&office_cipher, password).expect("解密 Office");
+        let (rules, warnings) = parse_bytes(&plain).expect("从解密内存解析 xlsx");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut merged_config = ProofreadConfig::default();
+        assert_eq!(
+            merge(&mut merged_config, rules),
+            ImportReport::default(),
+            "回导应为空操作"
+        );
+
+        let archive = crate::export::pipeline::archive7z::encode_archive_memory(
+            vec![("公文助手校对词表.xlsx".to_owned(), bytes.clone())],
+            password,
+        )
+        .expect("打包密码 7z");
+        assert!(
+            read_7z_entries(&archive, "Wrong!Password9", &InboundLimits::default()).is_err(),
+            "错误 7z 密码必须被拒绝"
+        );
+        let entries =
+            read_7z_entries(&archive, password, &InboundLimits::default()).expect("解开密码 7z");
+        let inner_xlsx = pick_xlsx_from_entries(entries).expect("取出唯一 xlsx 条目");
+        let (from_7z_rules, warnings7z) = parse_bytes(&inner_xlsx).expect("解析 7z 内 xlsx 字节");
+        assert!(warnings7z.is_empty());
+        assert_eq!(from_7z_rules.len(), rules_len_of_builtin());
+    }
+
+    fn rules_len_of_builtin() -> usize {
+        proofread::builtin_lexicon().entries.len()
     }
 }

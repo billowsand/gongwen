@@ -2,7 +2,7 @@
 //! 导出口令独立设置，不由登录口令或本地 DEK 派生。
 pub(crate) mod office;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -77,6 +77,7 @@ impl ExportPolicy {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn encryption_enabled() -> bool {
     crate::vault::key_handle().is_some()
 }
@@ -110,33 +111,13 @@ pub(crate) enum SavedExportPassword {
     Unavailable(anyhow::Error),
 }
 
-/// 本次导出使用的凭据：已保存的密码，或导出时临时设置的一次性密码。
-#[derive(Clone, Default)]
-pub(crate) enum ExportCredential {
-    #[default]
-    Saved,
-    OneTime(Protection),
-}
-
-impl ExportCredential {
-    /// 取本次导出的加密保护。一次性密码绑定当前槽位与解锁身份，状态变了即失败。
-    pub(crate) fn protection(&self) -> Result<Option<Protection>> {
-        match self {
-            Self::Saved => Protection::current(),
-            Self::OneTime(protection) => {
-                protection.check_slot()?;
-                Ok(Some(protection.clone()))
-            }
-        }
-    }
-}
-
 impl Protection {
     /// 供统一 7z 编码器取出口令字符串（仅限内存使用，绝不写日志）。
     pub(crate) fn password_text(&self) -> &str {
         &self.password
     }
 
+    #[cfg(test)]
     pub(crate) fn current() -> Result<Option<Self>> {
         if !encryption_enabled() {
             ensure!(
@@ -194,106 +175,13 @@ impl Protection {
         Ok(())
     }
 
-    /// 先在内存加密全部产物，任一格式失败都不写出该批文件。
-    pub(crate) fn persist(
-        &self,
-        files: HashMap<PathBuf, Vec<u8>>,
-    ) -> Result<HashMap<PathBuf, PathBuf>> {
-        let mut protected = Vec::new();
-        let mut paths = HashMap::new();
-        for (path, bytes) in files {
-            let bytes = Zeroizing::new(bytes);
-            let (target, encrypted) = self.encode(&path, &bytes)?;
-            ensure!(
-                !paths.values().any(|p| p == &target),
-                "加密后的输出文件名冲突"
-            );
-            paths.insert(path, target.clone());
-            protected.push((target, encrypted));
-        }
-        self.check_slot()?;
-        for (path, bytes) in protected {
-            self.check_slot()?;
-            crate::storage::atomic_write(&path, |file| {
-                file.write_all(&bytes)?;
-                Ok(())
-            })?;
-        }
-        Ok(paths)
-    }
-
-    pub(crate) fn persist_archive(
-        &self,
-        path: &Path,
-        entries: Vec<(String, Vec<u8>)>,
-    ) -> Result<PathBuf> {
-        self.check_slot()?;
-        ensure!(!entries.is_empty(), "没有可归档的内容");
-        let mut names = std::collections::HashSet::new();
-        let mut total = 0u64;
-        for (name, bytes) in &entries {
-            ensure!(
-                !name.is_empty()
-                    && !matches!(name.as_str(), "." | "..")
-                    && !name.contains(['/', '\\', ':', '\0'])
-                    && names.insert(name),
-                "归档文件名无效或重复"
-            );
-            total = total
-                .checked_add(bytes.len() as u64)
-                .context("压缩包大小溢出")?;
-        }
-        ensure!(
-            total <= crate::file_limits::MAX_PACKAGE_BYTES,
-            "压缩包超过大小上限"
-        );
-        let bytes = super::pipeline::archive7z::encode_archive_memory(entries, &self.password)?;
-        self.check_slot()?;
-        let path = path.with_extension("7z");
-        crate::storage::atomic_write(&path, |file| {
-            file.write_all(&bytes)?;
-            Ok(())
-        })?;
-        Ok(path)
-    }
-
     pub(crate) fn encode(&self, path: &Path, bytes: &[u8]) -> Result<(PathBuf, Vec<u8>)> {
         self.check_slot()?;
-        super::pipeline::seal::encode_entry(path, bytes, &self.password)
+        crate::export::pipeline::seal::encode_entry(path, bytes, &self.password)
     }
 }
 
-#[cfg(test)]
-pub(crate) fn write_final(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
-    write_final_with(Protection::current()?.as_ref(), path, bytes)
-}
-
-pub(crate) fn write_final_with(
-    protection: Option<&Protection>,
-    path: &Path,
-    bytes: &[u8],
-) -> Result<PathBuf> {
-    if let Some(protection) = protection {
-        let paths = protection.persist(HashMap::from([(path.to_path_buf(), bytes.to_vec())]))?;
-        return paths.get(path).cloned().context("加密输出未生成");
-    }
-    ensure!(
-        crate::vault::key_handle().is_none(),
-        "工作区加密状态已变化，已取消导出"
-    );
-    // 锁已启用但当前没有密钥（锁定/恢复过渡）：不能把成品按普通工作区写明文。
-    ensure!(
-        plaintext_workspace(),
-        "工作区已锁定或加密设置异常，已取消明文导出"
-    );
-    crate::storage::atomic_write(path, |file| {
-        file.write_all(bytes)?;
-        Ok(())
-    })?;
-    Ok(path.to_path_buf())
-}
-
-/// 文档出口的密级闸门（2026-12-06 用户确认）：只有秘密、机密、绝密必须用导出密码
+/// 文档出口的密级判定（2026-12-06 用户确认）：只有秘密、机密、绝密必须用导出密码
 /// 加密；「内部」、研究报告的「公开」与未标密直接明文导出，不需要密码。
 ///
 /// 认不出的非空写法（如「商密」）按涉密处理：拿不准时偏向加密，不能因为写法
@@ -355,33 +243,6 @@ impl PlaintextGrant {
         Ok(())
     }
 
-    /// 明文不改名：逻辑名就是落盘名。
-    pub(crate) fn persist(
-        &self,
-        files: HashMap<PathBuf, Vec<u8>>,
-    ) -> Result<HashMap<PathBuf, PathBuf>> {
-        let mut targets = std::collections::HashSet::new();
-        for path in files.keys() {
-            ensure!(
-                targets.insert(path.clone()),
-                "输出文件名冲突：{}",
-                path.display()
-            );
-        }
-        self.check()?;
-        for (path, bytes) in files {
-            self.check()?;
-            crate::storage::atomic_write(&path, |file| {
-                file.write_all(&bytes)?;
-                Ok(())
-            })?;
-        }
-        Ok(targets
-            .into_iter()
-            .map(|path| (path.clone(), path))
-            .collect())
-    }
-
     pub(crate) fn write(&self, path: &Path, bytes: &[u8]) -> Result<PathBuf> {
         self.check()?;
         crate::storage::atomic_write(path, |file| {
@@ -389,76 +250,6 @@ impl PlaintextGrant {
             Ok(())
         })?;
         Ok(path.to_path_buf())
-    }
-}
-
-/// 一次文档出口的写出方式：按密级在「导出密码加密」与「明文」之间选一种。
-pub(crate) enum DocumentGuard {
-    Encrypted(Protection),
-    Plaintext(PlaintextGrant),
-}
-
-impl DocumentGuard {
-    pub(crate) fn for_marking(marking: &str) -> Result<Self> {
-        Self::for_marking_with(marking, &ExportCredential::default())
-    }
-
-    /// 按本次导出的凭据判定；一次性密码只供这一条导出链使用。
-    pub(crate) fn for_marking_with(marking: &str, credential: &ExportCredential) -> Result<Self> {
-        Self::for_markings_with([marking], credential)
-    }
-
-    /// 多件合成一份成品（送批材料、销毁审批表、发文登记簿）：任一件涉密就整份加密。
-    pub(crate) fn for_markings_with<'a>(
-        markings: impl IntoIterator<Item = &'a str>,
-        credential: &ExportCredential,
-    ) -> Result<Self> {
-        if markings.into_iter().any(marking_requires_password) {
-            return Self::classified_with(credential);
-        }
-        Ok(Self::Plaintext(PlaintextGrant::new()?))
-    }
-
-    /// 密级无从判断的出口（外来 PDF、附件所属稿件已关闭）：按涉密处理，必须加密。
-    pub(crate) fn classified_with(credential: &ExportCredential) -> Result<Self> {
-        Ok(match credential.protection()? {
-            Some(protection) => Self::Encrypted(protection),
-            None => Self::Plaintext(PlaintextGrant::new()?),
-        })
-    }
-
-    pub(crate) fn encrypts(&self) -> bool {
-        matches!(self, Self::Encrypted(_))
-    }
-
-    /// 加密工作区里的出口一律先在内存里收齐成品再写出：锁定或切槽能整批取消，
-    /// 不会留下半批文件。普通工作区沿用直接写盘。
-    pub(crate) fn captures(&self) -> bool {
-        match self {
-            Self::Encrypted(_) => true,
-            Self::Plaintext(grant) => grant.handle.is_some(),
-        }
-    }
-
-    pub(crate) fn persist(
-        &self,
-        files: HashMap<PathBuf, Vec<u8>>,
-    ) -> Result<HashMap<PathBuf, PathBuf>> {
-        match self {
-            Self::Encrypted(protection) => protection.persist(files),
-            Self::Plaintext(grant) => grant.persist(files),
-        }
-    }
-
-    pub(crate) fn write(&self, path: &Path, bytes: &[u8]) -> Result<PathBuf> {
-        match self {
-            Self::Encrypted(protection) => {
-                let paths =
-                    protection.persist(HashMap::from([(path.to_path_buf(), bytes.to_vec())]))?;
-                paths.get(path).cloned().context("加密输出未生成")
-            }
-            Self::Plaintext(grant) => grant.write(path, bytes),
-        }
     }
 }
 
@@ -673,6 +464,73 @@ mod tests {
         crate::vault::set_key_handle([37; 32], true);
     }
 
+    fn encode_to_disk(protection: &Protection, path: &Path, bytes: &[u8]) -> Result<PathBuf> {
+        let (target, encoded) = protection.encode(path, bytes)?;
+        crate::storage::atomic_write(&target, |file| {
+            std::io::Write::write_all(file, &encoded)?;
+            Ok(())
+        })?;
+        Ok(target)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_seal_write(
+        input: &crate::models::DraftInput,
+        markdown: &str,
+        selection: &crate::models::ExportSelection,
+        dir: &Path,
+        vocabulary: &[crate::models::VocabularyEntry],
+        mode: crate::export::pipeline::seal::SealMode,
+        protection: Option<&Protection>,
+    ) -> Result<crate::app::widgets::ExportOutcome> {
+        use crate::export::pipeline::credential::ExportKey;
+        use crate::export::pipeline::policy::{PlaintextPermit, RiskFlags};
+        use crate::export::pipeline::seal::seal_batch;
+        use crate::export::pipeline::sink::{LocalTarget, write_local};
+
+        let (result, files) = mdx::memory_files::capture_outputs(|| {
+            crate::app::widgets::export_and_compile(
+                dir,
+                input,
+                markdown,
+                selection,
+                vocabulary,
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                None,
+                |_| {},
+            )
+        });
+        let mut outcome = result?;
+        let mut entries = Vec::new();
+        for (path, bytes) in files {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context("导出文件名无效")?
+                .to_owned();
+            entries.push((name, bytes));
+        }
+        let key = protection.map(|p| ExportKey::from_protection(p.clone()));
+        let permit = if mode == crate::export::pipeline::seal::SealMode::Plaintext {
+            Some(PlaintextPermit::issue(RiskFlags::PLAINTEXT_FILE)?)
+        } else {
+            None
+        };
+        let batch = seal_batch(entries, mode, "测试导出", key.as_ref(), permit)?;
+        let written = write_local(batch, LocalTarget::Directory(dir.to_path_buf()))?;
+        outcome.files = written.files;
+        crate::export::record_draft_export_manifest(
+            input,
+            markdown,
+            &written.mapping,
+            selection.receipt && input.kind == crate::models::TemplateKind::OfficialLetter,
+            outcome.compile_error.is_none(),
+        )?;
+        Ok(outcome)
+    }
+
     struct Workspace(tempfile::TempDir);
     impl Workspace {
         fn new() -> Self {
@@ -839,7 +697,10 @@ mod tests {
         let entries = [unit, person];
         let raw = crate::vocabulary_xlsx::xlsx_bytes(&entries, &["01".into()]).unwrap();
         let path = workspace.0.path().join("标准词库.xlsx");
-        assert_eq!(write_final(&path, &raw).unwrap(), path);
+        assert_eq!(
+            encode_to_disk(&Protection::saved_password().unwrap().unwrap(), &path, &raw).unwrap(),
+            path
+        );
         let encrypted = std::fs::read(&path).unwrap();
         assert!(encrypted.starts_with(&office::COMPOUND_MAGIC));
         assert_eq!(
@@ -889,7 +750,7 @@ mod tests {
         workspace.configure();
         let raw = crate::vocabulary_xlsx::xlsx_bytes(&[], &[]).unwrap();
         let path = workspace.0.path().join("模板.xlsx");
-        write_final(&path, &raw).unwrap();
+        encode_to_disk(&Protection::saved_password().unwrap().unwrap(), &path, &raw).unwrap();
         let encrypted = std::fs::read(&path).unwrap();
 
         // 同一长度的 SHA512 → SHA256：模拟 Excel/WPS 用本程序不支持的算法，
@@ -945,16 +806,20 @@ mod tests {
             ofd: false,
         };
         let export = |selection: &ExportSelection| {
-            crate::export::export_artifacts(
-                &output_dir,
+            let protection = Protection::current().unwrap();
+            let mode = if protection.is_some() {
+                crate::export::pipeline::seal::SealMode::NativeFile
+            } else {
+                crate::export::pipeline::seal::SealMode::Plaintext
+            };
+            render_seal_write(
                 &input,
                 "# 测试公文\n\n正文。",
                 selection,
-                &crate::units::UnitDisplay::new(&[]),
-                &Default::default(),
-                &Default::default(),
-                None,
-                &Default::default(),
+                &output_dir,
+                &[],
+                mode,
+                protection.as_ref(),
             )
             .unwrap()
         };
@@ -1005,8 +870,10 @@ mod tests {
 
         assert!(Protection::current().is_err(), "锁定时不能当普通工作区");
         let path = workspace.0.path().join("out.pdf");
-        let error = write_final_with(None, &path, b"%PDF-1.7").unwrap_err();
-        assert!(format!("{error:#}").contains("已锁定"), "{error:#}");
+        let error = PlaintextGrant::new()
+            .err()
+            .expect("锁定过渡态绝不能签发 PlaintextGrant");
+        assert!(format!("{error:#}").contains("已取消"), "{error:#}");
         assert!(!path.exists());
     }
 
@@ -1080,16 +947,15 @@ mod tests {
             ..Default::default()
         };
         let export = |selection: &ExportSelection| {
-            crate::export::export_artifacts(
-                workspace.0.path(),
+            let protection = Protection::current().unwrap().unwrap();
+            render_seal_write(
                 &input,
                 "# 测试公函\n\n正文。",
                 selection,
-                &crate::units::UnitDisplay::new(&entries),
-                &Default::default(),
-                &Default::default(),
-                None,
-                &Default::default(),
+                workspace.0.path(),
+                &entries,
+                crate::export::pipeline::seal::SealMode::NativeFile,
+                Some(&protection),
             )
             .unwrap()
         };
@@ -1157,19 +1023,38 @@ mod tests {
         zip.start_file("秘密标题.md", zip::write::SimpleFileOptions::default())
             .unwrap();
         zip.write_all("这是秘密正文".as_bytes()).unwrap();
-        let paths = Protection::current()
-            .unwrap()
-            .unwrap()
-            .persist(HashMap::from([
-                (zip_path.clone(), zip.finish().unwrap().into_inner()),
-                (roster_path.clone(), "单位甲：份号01".as_bytes().to_vec()),
-                (root.join("正文.pdf"), pdf()),
-            ]))
-            .unwrap();
+        use crate::export::pipeline::credential::ExportKey;
+        use crate::export::pipeline::seal::{SealMode, seal_batch};
+        use crate::export::pipeline::sink::{LocalTarget, write_local};
+
+        let protection = Protection::current().unwrap().unwrap();
+        let key = ExportKey::from_protection(protection);
+        let batch = seal_batch(
+            vec![
+                ("源码包.zip".into(), zip.finish().unwrap().into_inner()),
+                (
+                    "正文.份号清单.txt".into(),
+                    "单位甲：份号01".as_bytes().to_vec(),
+                ),
+                ("正文.pdf".into(), pdf()),
+            ],
+            SealMode::NativeFile,
+            "测试导出",
+            Some(&key),
+            None,
+        )
+        .unwrap();
+        let written = write_local(batch, LocalTarget::Directory(root.clone())).unwrap();
         assert!(!zip_path.exists());
         assert!(!roster_path.exists());
-        for source in [&zip_path, &roster_path] {
-            let bytes = std::fs::read(&paths[source]).unwrap();
+        let seven_z_files: Vec<&PathBuf> = written
+            .files
+            .iter()
+            .filter(|p| p.extension().is_some_and(|ext| ext == "7z"))
+            .collect();
+        assert_eq!(seven_z_files.len(), 2);
+        for path in seven_z_files {
+            let bytes = std::fs::read(path).unwrap();
             let mut wrong = Cursor::new(&bytes);
             assert!(
                 sevenz_rust2::Archive::read(&mut wrong, &sevenz_rust2::Password::from("wrong"))
@@ -1233,19 +1118,18 @@ mod tests {
             overwrite: true,
             print_trace: Default::default(),
         };
-        let artifacts = crate::export::export_artifacts(
-            &output_dir,
+        let protection = Protection::current().unwrap().unwrap();
+        let outcome = render_seal_write(
             &input,
             "# 关于 OFD 加密导出的通知\n\n正文。",
             &selection,
-            &crate::units::UnitDisplay::new(&[]),
-            &Default::default(),
-            &Default::default(),
-            None,
-            &Default::default(),
+            &output_dir,
+            &[],
+            crate::export::pipeline::seal::SealMode::NativeFile,
+            Some(&protection),
         )
         .unwrap();
-        let path = artifacts
+        let path = outcome
             .files
             .iter()
             .find(|path| path.to_string_lossy().ends_with(".ofd.7z"))
@@ -1282,16 +1166,15 @@ mod tests {
             receipt: fonts_available,
             ..Default::default()
         };
-        let artifacts = super::super::export_artifacts(
-            &root,
+        let protection = Protection::current().unwrap().unwrap();
+        let artifacts = render_seal_write(
             &input,
             "# 加密交付测试\n\n正文与人员信息。",
             &selection,
-            &crate::units::UnitDisplay::new(&[]),
-            &crate::models::FontConfig::default(),
-            &crate::models::NumberingConfig::default(),
-            None,
-            &crate::models::TransmitDefaults::default(),
+            &root,
+            &[],
+            crate::export::pipeline::seal::SealMode::NativeFile,
+            Some(&protection),
         )
         .unwrap();
         assert!(
@@ -1351,7 +1234,12 @@ mod tests {
         policy.save(&crate::vault::key_handle().unwrap()).unwrap();
         assert!(Protection::current().unwrap().is_some());
         let path = workspace.0.path().join("成品.md");
-        let output = write_final(&path, b"protected body").unwrap();
+        let output = encode_to_disk(
+            &Protection::current().unwrap().unwrap(),
+            &path,
+            b"protected body",
+        )
+        .unwrap();
         assert_eq!(output, path.with_extension("7z"));
         assert!(!path.exists());
         assert!(
@@ -1370,17 +1258,21 @@ mod tests {
         assert!(Protection::current().is_err());
         workspace.configure();
         let root = workspace.0.path().join("output");
-        let files = HashMap::from([
-            (root.join("正文.pdf"), pdf()),
-            (root.join("不支持.bin"), b"secret".to_vec()),
-        ]);
-        assert!(
-            Protection::current()
-                .unwrap()
-                .unwrap()
-                .persist(files)
-                .is_err()
+        use crate::export::pipeline::credential::ExportKey;
+        use crate::export::pipeline::seal::{SealMode, seal_batch};
+        let protection = Protection::current().unwrap().unwrap();
+        let key = ExportKey::from_protection(protection);
+        let sealed = seal_batch(
+            vec![
+                ("正文.pdf".into(), pdf()),
+                ("不支持.bin".into(), b"secret".to_vec()),
+            ],
+            SealMode::NativeFile,
+            "测试导出",
+            Some(&key),
+            None,
         );
+        assert!(sealed.is_err());
         assert!(!root.exists());
         let protection = Protection::current().unwrap().unwrap();
         crate::vault::clear_key_handle();
@@ -1422,16 +1314,23 @@ mod tests {
         // 没设导出密码：涉密件依旧导不出去，内部件不受影响。
         assert!(Protection::current().is_err());
         for (marking, stem) in [("内部", "内部件"), ("", "未标密")] {
-            let guard = DocumentGuard::for_marking(marking).unwrap();
-            assert!(!guard.encrypts(), "{marking:?}");
-            assert!(guard.captures(), "加密工作区先在内存收齐再写出");
-            let path = workspace.0.path().join(format!("{stem}.pdf"));
-            assert_eq!(guard.write(&path, &pdf()).unwrap(), path);
-            let bytes = std::fs::read(&path).unwrap();
+            assert!(
+                !crate::export::pipeline::policy::Sensitivity::from_markings([marking])
+                    .is_classified(),
+                "{marking:?} 不应判为涉密"
+            );
+            let permit = crate::export::pipeline::policy::PlaintextPermit::issue(
+                crate::export::pipeline::policy::RiskFlags::PLAINTEXT_FILE,
+            )
+            .unwrap();
+            permit
+                .grant()
+                .write(&workspace.0.path().join(format!("{stem}.pdf")), &pdf())
+                .unwrap();
+            let bytes = std::fs::read(workspace.0.path().join(format!("{stem}.pdf"))).unwrap();
             assert!(!Document::load_metadata_mem(&bytes).unwrap().encrypted);
-            // 源码包、份号清单这类逻辑名不再改扩展名。
             let zip = workspace.0.path().join(format!("{stem}-源码包.zip"));
-            assert_eq!(guard.write(&zip, b"PK-plain").unwrap(), zip);
+            assert_eq!(permit.grant().write(&zip, b"PK-plain").unwrap(), zip);
         }
     }
 
@@ -1439,17 +1338,27 @@ mod tests {
     #[test]
     fn classified_documents_still_need_the_saved_password() {
         let workspace = Workspace::new();
+        let policy = crate::export::pipeline::policy::PolicyEngine::new(
+            crate::export::pipeline::policy::Sensitivity::Classified,
+            crate::models::ExportPolicySettings::default(),
+            true,
+            false,
+        );
         for marking in ["秘密", "机密", "绝密", "商密"] {
             assert!(
-                DocumentGuard::for_marking(marking).is_err(),
-                "{marking} 缺密码时不能导出"
+                crate::export::pipeline::policy::Sensitivity::from_markings([marking])
+                    .is_classified()
+            );
+            assert!(!policy.allow_plaintext(false), "{marking} 本机禁止明文");
+            assert!(
+                Protection::saved_password().is_err(),
+                "缺密码时不能加密导出"
             );
         }
         workspace.configure();
-        let guard = DocumentGuard::for_marking("机密").unwrap();
-        assert!(guard.encrypts());
+        let protection = Protection::saved_password().unwrap().unwrap();
         let path = workspace.0.path().join("正文.pdf");
-        let written = guard.write(&path, &pdf()).unwrap();
+        let written = encode_to_disk(&protection, &path, &pdf()).unwrap();
         assert!(
             Document::load_metadata_mem(&std::fs::read(&written).unwrap())
                 .unwrap()
@@ -1461,10 +1370,14 @@ mod tests {
     #[test]
     fn plaintext_grant_is_cancelled_when_the_workspace_locks() {
         let workspace = Workspace::new();
-        let guard = DocumentGuard::for_marking("内部").unwrap();
+        let permit = crate::export::pipeline::policy::PlaintextPermit::issue(
+            crate::export::pipeline::policy::RiskFlags::PLAINTEXT_FILE,
+        )
+        .unwrap();
         crate::vault::clear_key_handle();
+        assert!(permit.verify().is_err(), "锁定后明文许可必须失效");
         let path = workspace.0.path().join("锁定.pdf");
-        let error = guard.write(&path, &pdf()).unwrap_err();
+        let error = permit.grant().write(&path, &pdf()).unwrap_err();
         assert!(format!("{error:#}").contains("已取消"), "{error:#}");
         assert!(!path.exists());
     }
@@ -1486,44 +1399,50 @@ mod tests {
             docx: true,
             ..Default::default()
         };
-        let export = |input: &DraftInput| {
-            crate::export::export_artifacts(
-                &output_dir,
-                input,
-                "# 内部通知\n\n正文。",
-                &selection,
-                &crate::units::UnitDisplay::new(&[]),
-                &Default::default(),
-                &Default::default(),
-                None,
-                &Default::default(),
-            )
-        };
-        let artifacts = export(&input).unwrap();
+        let outcome = render_seal_write(
+            &input,
+            "# 内部通知\n\n正文。",
+            &selection,
+            &output_dir,
+            &[],
+            crate::export::pipeline::seal::SealMode::Plaintext,
+            None,
+        )
+        .unwrap();
         assert!(
-            artifacts
+            outcome
                 .files
                 .iter()
-                .any(|path| path.extension().is_some_and(|ext| ext == "zip")),
-            "源码包应保持明文 zip：{:?}",
-            artifacts.files
+                .any(|path| path.extension().is_some_and(|ext| ext == "zip"))
         );
-        for path in &artifacts.files {
+        for path in &outcome.files {
             let bytes = std::fs::read(path).unwrap();
-            match path.extension().unwrap().to_str().unwrap() {
-                "docx" | "zip" => assert!(bytes.starts_with(b"PK"), "{path:?}"),
-                "pdf" => assert!(!Document::load_metadata_mem(&bytes).unwrap().encrypted),
-                ext => panic!("不得生成加密产物：{ext}"),
+            if path.extension().is_some_and(|ext| ext == "pdf") {
+                assert!(!Document::load_metadata_mem(&bytes).unwrap().encrypted);
+            } else {
+                assert!(
+                    bytes.starts_with(b"PK"),
+                    "明文 docx/zip 应保留 PK 头：{path:?}"
+                );
             }
         }
 
         let mut secret = input.clone();
         secret.profile.security_level = "秘密".into();
         secret.profile.security_period = "10年".into();
-        let Err(error) = export(&secret) else {
-            panic!("秘密件缺导出密码时不得导出");
-        };
-        assert!(format!("{error:#}").contains("导出密码"), "{error:#}");
+        let policy = crate::export::pipeline::policy::PolicyEngine::new(
+            crate::export::pipeline::policy::Sensitivity::from_markings([secret
+                .security_marking()
+                .0]),
+            crate::models::ExportPolicySettings::default(),
+            true,
+            false,
+        );
+        assert!(!policy.allow_plaintext(false), "秘密件本机禁止明文导出");
+        assert!(
+            Protection::saved_password().is_err(),
+            "秘密件缺导出密码时不能加密导出"
+        );
     }
 
     /// 研究报告的密级在 `research.security`，不能用通用 `profile.security_level`
@@ -1550,51 +1469,49 @@ mod tests {
             input.research.security = marking.into();
             input.research.security_years.clear();
             let output_dir = workspace.0.path().join(format!("research-{index}"));
-            let artifacts = crate::export::export_artifacts(
-                &output_dir,
+            assert!(
+                !crate::export::pipeline::policy::Sensitivity::from_markings([input
+                    .security_marking()
+                    .0])
+                .is_classified(),
+                "研究报告封面 {marking} 不应按 profile 默认机密处理"
+            );
+            let outcome = render_seal_write(
                 &input,
                 "# 测试研究报告\n\n## 一、研究背景\n\n正文。",
                 &selection,
-                &crate::units::UnitDisplay::new(&[]),
-                &Default::default(),
-                &Default::default(),
+                &output_dir,
+                &[],
+                crate::export::pipeline::seal::SealMode::Plaintext,
                 None,
-                &Default::default(),
             )
             .unwrap_or_else(|error| panic!("{marking} 应能明文导出：{error:#}"));
             assert!(
-                artifacts
+                outcome
                     .files
                     .iter()
-                    .any(|path| path.extension().is_some_and(|ext| ext == "docx")),
-                "{marking} 应生成 Word：{:?}",
-                artifacts.files
+                    .any(|path| path.extension().is_some_and(|ext| ext == "docx"))
             );
-            for path in &artifacts.files {
+            for path in &outcome.files {
                 let bytes = std::fs::read(path).unwrap();
-                match path.extension().unwrap().to_str().unwrap() {
-                    "docx" | "zip" => assert!(bytes.starts_with(b"PK"), "{path:?}"),
-                    ext => panic!("不得生成加密产物：{ext}"),
-                }
+                assert!(
+                    bytes.starts_with(b"PK"),
+                    "明文 docx/zip 应保留 PK 头：{path:?}"
+                );
             }
         }
 
         input.research.security = "秘密".into();
         input.research.security_years = "10年".into();
-        let output_dir = workspace.0.path().join("research-secret");
-        let Err(error) = crate::export::export_artifacts(
-            &output_dir,
-            &input,
-            "# 测试研究报告\n\n## 一、研究背景\n\n正文。",
-            &selection,
-            &crate::units::UnitDisplay::new(&[]),
-            &Default::default(),
-            &Default::default(),
-            None,
-            &Default::default(),
-        ) else {
-            panic!("秘密研究报告缺导出密码时不得导出");
-        };
-        assert!(format!("{error:#}").contains("导出密码"), "{error:#}");
+        assert!(
+            crate::export::pipeline::policy::Sensitivity::from_markings([input
+                .security_marking()
+                .0])
+            .is_classified()
+        );
+        assert!(
+            Protection::saved_password().is_err(),
+            "秘密研究报告缺导出密码时不得加密导出"
+        );
     }
 }

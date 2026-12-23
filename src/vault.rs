@@ -615,6 +615,13 @@ pub(crate) fn set_key_handle(dek: [u8; DEK_LEN], db_active: bool) {
     }
 }
 
+/// 仅测试用：把主线程的完整句柄原样装进工作线程（保留 unlock_id），
+/// 使测试线程局部句柄下的 `same_unlock` / `check_slot` 与生产一致。
+#[cfg(test)]
+pub(crate) fn set_thread_key_handle(handle: Option<KeyHandle>) {
+    TEST_KEY_HANDLE.with(|cell| *cell.borrow_mut() = handle);
+}
+
 /// 显式绑定槽位的句柄创建：生产路径一律用它，避免「先设句柄、后切槽位」时
 /// 句柄记错槽位（诱饵密码解锁会拿到 Real 句柄，所有 alt-* 资源全部读写失败）。
 pub(crate) fn set_key_handle_for_slot(dek: [u8; DEK_LEN], db_active: bool, slot: DataSlot) {

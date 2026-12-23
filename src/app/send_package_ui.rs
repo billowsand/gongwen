@@ -7,12 +7,9 @@
 //! 合并导出分两步：点「导出合并 PDF…」先生成导出计划（每件用哪一版、哪件不能进包）
 //! 给人确认；确认后整份计划交给后台线程逐件编译、合并，确认之后再提交的版本不会混进来。
 
-use super::file_dialog::FileDialogSpec;
-use super::media_export::{Medium, require_workspace};
 use crate::app::{
     GongwenApp, VersionDiffState, VersionScope, WorkerResult, short_date, status_color, summarize,
 };
-use crate::export::protection::DocumentGuard;
 use crate::manuscript::send_package::{
     AddBlock, ExportRecord, ManuscriptBrief, PackageItemState, SendPackagePlan,
 };
@@ -20,7 +17,6 @@ use crate::manuscript::{ManuscriptFilter, ManuscriptRow, ManuscriptStore, Manusc
 use crate::manuscript_io::send_package::SendPackageOutcome;
 use crate::models::{ManuscriptStatus, TemplateKind};
 use crate::theme;
-use crate::vault::KeyHandle;
 use anyhow::Context as _;
 use eframe::egui;
 use std::path::PathBuf;
@@ -81,11 +77,6 @@ struct CommitForm {
 struct SortUndo {
     before: Vec<String>,
     after: Vec<String>,
-}
-
-enum Destination {
-    File(PathBuf, DocumentGuard),
-    Medium(Medium, KeyHandle),
 }
 
 pub(crate) enum DeliveryReceipt {
@@ -1515,178 +1506,163 @@ impl GongwenApp {
         if confirm.with_vocabulary {
             operation.push_str("，并附引用词库 Excel");
         }
-        let file_confirm = confirm.clone();
-        let wake = ctx.clone();
-        let file = Box::new(move |app: &mut Self| app.choose_send_package_file(file_confirm, wake));
-        // 任一件涉密就整份加密；全是「内部」或未标密时按明文导出。
-        let markings = send_package_markings(&confirm.plan);
-        let file_label = super::media_export::delivery_file_label(markings.as_deref());
-        if crate::export::protection::encryption_enabled() {
-            self.choose_document_delivery(
-                ctx,
-                markings.map(|markings| (markings, false)),
-                operation,
-                file,
-                move |app, medium, key, _encrypt, wake| {
-                    app.run_confirmed_send_package_export(
-                        confirm,
-                        Destination::Medium(medium, key),
-                        wake,
-                    );
-                },
-                super::media_export::DeliveryOptions {
-                    file_label,
-                    ..super::media_export::DeliveryOptions::default()
-                },
-            );
-        } else {
-            self.request_document_output(operation, file);
-        }
-    }
-
-    fn choose_send_package_file(&mut self, confirm: ExportConfirm, wake: egui::Context) {
-        let credential = self.export_credential();
-        let guard = match send_package_guard(&confirm.plan, &credential) {
-            Ok(guard) => guard,
-            Err(error) => {
-                self.status = format!("无法导出：{error:#}");
-                return;
+        // 任一件涉密则整体按涉密；取不到版本的件或认不出密级也按涉密处理。
+        let sensitivity = match send_package_markings(&confirm.plan) {
+            Some(markings) if !markings.is_empty() => {
+                crate::export::pipeline::policy::Sensitivity::from_markings(
+                    markings.iter().map(String::as_str),
+                )
             }
+            _ => crate::export::pipeline::policy::Sensitivity::Classified,
         };
-        self.request_file(
-            FileDialogSpec::save_file()
-                .filter("PDF", &["pdf"])
-                .file_name(send_package_filename(&confirm.plan)),
-            move |app, path| {
-                if let Some(path) = path {
-                    let path = if path
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
-                    {
-                        path
-                    } else {
-                        path.with_extension("pdf")
-                    };
-                    app.run_confirmed_send_package_export(
-                        confirm,
-                        Destination::File(path, guard),
-                        wake,
-                    );
-                }
-            },
-        );
-    }
-
-    /// 保存框或介质选择期间若重新检查了计划，须由用户按新清单重发。
-    fn run_confirmed_send_package_export(
-        &mut self,
-        confirm: ExportConfirm,
-        destination: Destination,
-        wake: egui::Context,
-    ) {
-        if self.send_package_export.is_some() {
-            self.status = "已有送批材料正在导出，请稍候。".into();
-            return;
-        }
-        let Some(panel) = self.send_package.as_mut().filter(|panel| {
-            panel.confirm.as_ref().is_some_and(|current| {
-                Arc::ptr_eq(&current.plan, &confirm.plan)
-                    && current.with_toc == confirm.with_toc
-                    && current.with_vocabulary == confirm.with_vocabulary
-            })
-        }) else {
-            self.status = "导出计划已失效，请重新发起导出。".into();
-            return;
-        };
-        panel.confirm = None;
-        panel.export_error = None;
-        let owner_id = panel.owner_id;
-        let ExportConfirm {
-            plan,
-            with_toc,
-            with_vocabulary,
-        } = confirm;
+        let owner_id = self
+            .send_package
+            .as_ref()
+            .map(|panel| panel.owner_id)
+            .unwrap_or(confirm.plan.owner_id);
+        let stem = send_package_stem(&confirm.plan);
+        let title = confirm.plan.owner_title().to_owned();
+        let with_toc = confirm.with_toc;
+        let with_vocabulary = confirm.with_vocabulary;
         let vocabulary = self.config.vocabulary.clone();
         let fonts = self.config.fonts.clone();
         let numbering = self.config.numbering;
         let tx = self.sender.clone();
-        self.send_package_export = Some(SendPackageExportJob {
-            owner_id,
-            progress: "正在准备导出…".into(),
-        });
-        self.status = format!("正在导出《{}》的送批材料…", plan.owner_title());
-        std::thread::spawn(move || {
-            let mut vocabulary_warning = None;
-            let result = (|| {
-                if let Destination::Medium(_, workspace) = &destination {
-                    require_workspace(workspace)?;
-                }
-                let display = crate::units::UnitDisplay::new(&vocabulary);
-                use crate::export::vocabulary as references;
-                let workbook = if with_vocabulary {
-                    let (workbook, warning) = send_package_workbook(&plan, &display);
-                    vocabulary_warning = warning;
-                    workbook
-                } else {
-                    None
-                };
-                let (fonts, _warnings) = crate::system_fonts::resolve(&fonts);
-                let progress = |text: &str| {
-                    let _ = tx.send(WorkerResult::SendPackage(SendPackageEvent::Progress {
-                        text: text.to_string(),
-                    }));
-                    wake.request_repaint();
-                };
-                crate::manuscript_io::send_package::export_send_package(
-                    &plan,
-                    with_toc,
-                    |snapshot, markdown, _stem| {
-                        crate::units::identity::ensure_historical_references(snapshot)?;
-                        crate::manuscript_io::compile_snapshot_pdf(
-                            snapshot, markdown, &display, &fonts, &numbering,
-                        )
-                    },
-                    progress,
-                    |pdf| {
-                        Ok(match destination {
-                            Destination::File(path, guard) => {
-                                let (document, workbook) =
-                                    references::write_document_with_workbook(
-                                        &guard, &path, pdf, workbook,
-                                    )?;
-                                DeliveryReceipt::File(document, workbook)
-                            }
-                            Destination::Medium(medium, workspace) => {
-                                let name = send_package_filename(&plan);
-                                let mut files = std::collections::BTreeMap::from([(name, pdf)]);
-                                if let Some(workbook) = workbook {
-                                    let name = send_package_stem(&plan);
-                                    files.insert(
-                                        format!("{name}{}", references::FILE_SUFFIX),
-                                        workbook,
-                                    );
-                                }
-                                progress("正在读取光盘并刻录校验…");
-                                let report = medium.burn_files(&workspace, files)?;
-                                DeliveryReceipt::Medium(format!(
-                                    "{}（{} 个文件{}）",
-                                    medium.label(),
-                                    report.file_count,
-                                    report.renamed_note()
-                                ))
-                            }
-                        })
-                    },
-                )
-            })();
-            let _ = tx.send(WorkerResult::SendPackage(SendPackageEvent::Done {
-                owner_id,
+
+        let outcome_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let warning_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let produce_outcome = std::sync::Arc::clone(&outcome_slot);
+        let produce_warning = std::sync::Arc::clone(&warning_slot);
+
+        let check_plan = std::sync::Arc::clone(&confirm.plan);
+        let run_plan = std::sync::Arc::clone(&confirm.plan);
+        let file_stem = stem.clone();
+        let mut request = crate::app::export_flow::ExportRequest::new(
+            "导出送批材料",
+            operation,
+            sensitivity,
+            stem,
+        )
+        .with_memory_job(move |_input, progress| {
+            let display = crate::units::UnitDisplay::new(&vocabulary);
+            let (workbook, warning) = if with_vocabulary {
+                let (workbook, warning) = send_package_workbook(&run_plan, &display);
+                (workbook, warning)
+            } else {
+                (None, None)
+            };
+            let (fonts, _warnings) = crate::system_fonts::resolve(&fonts);
+            let progress = |text: &str| {
+                let _ = tx.send(WorkerResult::SendPackage(SendPackageEvent::Progress {
+                    text: text.to_string(),
+                }));
+                progress(text);
+            };
+            // 只负责在内存里渲染合并 PDF（与可选词库），加密/落盘/刻录统一交给会话。
+            let (outcome, pdf) = crate::manuscript_io::send_package::export_send_package(
+                &run_plan,
                 with_toc,
-                result: result.map_err(|error| format!("{error:#}")),
-                vocabulary_warning,
-            }));
-            wake.request_repaint();
+                |snapshot, markdown, _stem| {
+                    crate::units::identity::ensure_historical_references(snapshot)?;
+                    crate::manuscript_io::compile_snapshot_pdf(
+                        snapshot, markdown, &display, &fonts, &numbering,
+                    )
+                },
+                progress,
+                Ok,
+            )?;
+            let mut entries = vec![(send_package_filename(&run_plan), pdf)];
+            if let Some(workbook) = workbook {
+                entries.push((
+                    format!(
+                        "{}{}",
+                        send_package_stem(&run_plan),
+                        crate::export::vocabulary::FILE_SUFFIX
+                    ),
+                    workbook,
+                ));
+            }
+            if let Ok(mut slot) = produce_outcome.lock() {
+                *slot = Some(outcome);
+            }
+            if let Ok(mut slot) = produce_warning.lock() {
+                *slot = warning;
+            }
+            Ok(entries)
         });
+        request.native_ext = "pdf";
+        request.archive_stem = file_stem;
+        request.expected_single = false;
+        request.destination_offer = crate::app::export_flow::DestinationOffer::LocalAndMedium;
+        request.password_offer = crate::app::export_flow::PasswordOffer::Export;
+        request.seal_offer = crate::app::export_flow::SealOffer::Choose {
+            default: crate::export::pipeline::seal::SealMode::NativeFile,
+            allow_native: true,
+            allow_archive7z: true,
+        };
+        request.before_run = Some(Box::new(move |app| {
+            let Some(panel) = app.send_package.as_mut().filter(|panel| {
+                panel.confirm.as_ref().is_some_and(|current| {
+                    Arc::ptr_eq(&current.plan, &check_plan)
+                        && current.with_toc == with_toc
+                        && current.with_vocabulary == with_vocabulary
+                })
+            }) else {
+                anyhow::bail!("导出计划已失效，请重新发起导出。");
+            };
+            panel.confirm = None;
+            panel.export_error = None;
+            app.send_package_export = Some(SendPackageExportJob {
+                owner_id: panel.owner_id,
+                progress: "正在准备导出…".into(),
+            });
+            app.status = format!("正在导出《{title}》的送批材料…");
+            Ok(())
+        }));
+        request.on_done = Some(Box::new(move |app, flow| {
+            let outcome = outcome_slot.lock().ok().and_then(|mut slot| slot.take());
+            let vocabulary_warning = warning_slot.lock().ok().and_then(|mut slot| slot.take());
+            match outcome {
+                Some(send_outcome) => {
+                    let receipt = if flow.is_medium {
+                        DeliveryReceipt::Medium(flow.message.clone())
+                    } else {
+                        let pdf_path = flow.files.iter().find(|path| {
+                            path.extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+                        });
+                        let xlsx_path = flow.files.iter().find(|path| {
+                            path.extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"))
+                        });
+                        match pdf_path {
+                            Some(pdf) => DeliveryReceipt::File(pdf.clone(), xlsx_path.cloned()),
+                            None => DeliveryReceipt::Medium(flow.message.clone()),
+                        }
+                    };
+                    app.handle_send_package_event(SendPackageEvent::Done {
+                        owner_id,
+                        with_toc,
+                        result: Ok((send_outcome, receipt)),
+                        vocabulary_warning,
+                    });
+                }
+                None => {
+                    app.send_package_export = None;
+                    app.status = "送批材料导出结果已丢失，请查看已写出的文件。".into();
+                }
+            }
+        }));
+        request.on_error = Some(Box::new(move |app, error| {
+            app.send_package_export = None;
+            app.status = format!("送批材料导出失败：{error}");
+            if let Some(panel) = app.send_package.as_mut()
+                && panel.owner_id == owner_id
+            {
+                panel.export_error = Some(error.to_string());
+            }
+        }));
+        self.open_export_session(ctx, request);
     }
 
     /// 后台导出线程的消息：更新进度，或收尾——写导出记录、在应用内打开成品。
@@ -1802,19 +1778,6 @@ fn send_package_markings(plan: &SendPackagePlan) -> Option<Vec<String>> {
                 .map(|revision| revision.snapshot.security_marking().0.to_owned())
         })
         .collect()
-}
-
-/// 送批材料的写出方式：任一件涉密就整份用导出密码加密。
-fn send_package_guard(
-    plan: &SendPackagePlan,
-    credential: &crate::export::protection::ExportCredential,
-) -> anyhow::Result<DocumentGuard> {
-    match send_package_markings(plan) {
-        Some(markings) => {
-            DocumentGuard::for_markings_with(markings.iter().map(String::as_str), credential)
-        }
-        None => DocumentGuard::classified_with(credential),
-    }
 }
 
 fn send_package_filename(plan: &SendPackagePlan) -> String {

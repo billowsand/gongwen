@@ -13,7 +13,14 @@
 //! 哪儿，否则用户写完规则心里没底，就不会写第二条。
 
 use super::file_dialog::FileDialogSpec;
+use super::lexicon_jobs::{deliver_main, start_inbound_decrypt};
 use crate::app::GongwenApp;
+use crate::app::export_flow::{DestinationOffer, ExportRequest, SealOffer};
+use crate::export::pipeline::inbound::{
+    InboundLimits, decrypt_office_bytes, is_7z, is_office_encrypted, read_7z_entries,
+};
+use crate::export::pipeline::policy::Sensitivity;
+use crate::export::pipeline::seal::SealMode;
 use crate::models::ProofreadRule;
 use crate::proofread::{self, Entry, Level};
 use crate::theme;
@@ -281,62 +288,117 @@ impl GongwenApp {
 
     fn export_proofread_xlsx(&mut self) {
         const FILE_NAME: &str = "公文助手校对词表.xlsx";
-        if self.auxiliary_requires_protection() {
-            let config = self.config.proofread.clone();
-            self.request_protected_archive("导出校对词表 Excel", FILE_NAME, move || {
-                let bytes = crate::proofread_xlsx::xlsx_bytes(&config)?;
-                Ok(vec![(FILE_NAME.into(), bytes)])
-            });
-            return;
+        let config = self.config.proofread.clone();
+        let request = ExportRequest {
+            native_ext: "xlsx",
+            expected_single: true,
+            seal_offer: SealOffer::Choose {
+                default: SealMode::NativeFile,
+                allow_native: true,
+                allow_archive7z: true,
+            },
+            destination_offer: DestinationOffer::Local,
+            ..ExportRequest::new(
+                "导出校对词表 Excel",
+                "导出校对词表 Excel（默认原生加密 xlsx，也可选密码 7z 包；含从稿件派生的用语）",
+                Sensitivity::AuxiliarySensitive,
+                "公文助手校对词表",
+            )
         }
-        let spec = FileDialogSpec::save_file()
-            .filter("Excel", &["xlsx"])
-            .file_name(FILE_NAME);
-        // 校对词表含稿件派生的用语与人名单位，加密工作区里导出成普通表格要先确认风险。
-        self.request_output_with_warning(
-            "导出校对词表 Excel（含从稿件派生的用语）",
-            super::output_guard::PII_EXPORT_WARNING,
-            move |app| {
-                app.request_file(spec, |app, path| {
-                    let Some(path) = path else {
-                        return;
+        .with_memory_job(move |_input, _progress| {
+            let bytes = crate::proofread_xlsx::to_xlsx_bytes(&config)?;
+            Ok(vec![(FILE_NAME.into(), bytes)])
+        });
+        self.open_export_session(&egui::Context::default(), request);
+    }
+
+    fn import_proofread_xlsx(&mut self) {
+        self.request_file_with_context(
+            FileDialogSpec::pick_file().filter("Excel 词表", &["xlsx", "7z"]),
+            |app, path, ctx| {
+                let Some(path) = path else {
+                    return;
+                };
+                let sender = app.sender.clone();
+                app.status = "正在读取校对词表…".into();
+                std::thread::spawn(move || {
+                    let bytes = match crate::file_limits::read_bytes(
+                        &path,
+                        crate::vocabulary_xlsx::MAX_WORKBOOK_BYTES,
+                        "校对词表",
+                    ) {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            deliver_main(&sender, &ctx, move |app| {
+                                app.status = format!("读取校对词表失败：{error}");
+                            });
+                            return;
+                        }
                     };
-                    match crate::proofread_xlsx::to_xlsx(&app.config.proofread, &path) {
-                        Ok(()) => app.status = format!("校对词表已导出到 {}。", path.display()),
-                        Err(error) => app.status = format!("导出校对词表失败：{error:#}"),
+                    if is_7z(&bytes) || is_office_encrypted(&bytes) {
+                        let extract = std::sync::Arc::new(
+                            |bytes: &[u8], password: &str| -> anyhow::Result<Vec<u8>> {
+                                if is_7z(bytes) {
+                                    let entries = read_7z_entries(
+                                        bytes,
+                                        password,
+                                        &InboundLimits::default(),
+                                    )?;
+                                    crate::proofread_xlsx::pick_xlsx_from_entries(entries)
+                                } else {
+                                    Ok(decrypt_office_bytes(bytes, password)?.to_vec())
+                                }
+                            },
+                        );
+                        let on_done = std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(
+                            |app: &mut GongwenApp, xlsx_bytes: Vec<u8>| {
+                                let result = crate::proofread_xlsx::parse_bytes(&xlsx_bytes);
+                                app.apply_proofread_xlsx_result(result);
+                            },
+                        )
+                            as Box<dyn FnOnce(&mut GongwenApp, Vec<u8>) + Send>)));
+                        start_inbound_decrypt(
+                            sender,
+                            ctx,
+                            bytes.into(),
+                            "输入校对词表密码".into(),
+                            "支持导入本软件导出的密码 7z 或原生加密 Excel。".into(),
+                            extract,
+                            on_done,
+                        );
+                    } else {
+                        let result = crate::proofread_xlsx::parse_bytes(&bytes);
+                        deliver_main(&sender, &ctx, move |app| {
+                            app.apply_proofread_xlsx_result(result);
+                        });
                     }
                 });
             },
         );
     }
 
-    fn import_proofread_xlsx(&mut self) {
-        self.request_file(
-            FileDialogSpec::pick_file().filter("Excel 词表", &["xlsx"]),
-            |app, path| {
-                let Some(path) = path else {
-                    return;
+    fn apply_proofread_xlsx_result(
+        &mut self,
+        result: anyhow::Result<(Vec<ProofreadRule>, Vec<String>)>,
+    ) {
+        match result {
+            Ok((rules, warnings)) => {
+                let report = crate::proofread_xlsx::merge(&mut self.config.proofread, rules);
+                self.persist();
+                // 坏行数量要说出来。只报"导入成功"，用户不会知道有几条被丢了。
+                self.status = if warnings.is_empty() {
+                    format!("校对词表已导入：{}。", report.summary())
+                } else {
+                    format!(
+                        "校对词表已导入：{}；{} 行有问题被跳过（{}）。",
+                        report.summary(),
+                        warnings.len(),
+                        warnings.join("；")
+                    )
                 };
-                match crate::proofread_xlsx::parse(&path) {
-                    Ok((rules, warnings)) => {
-                        let report = crate::proofread_xlsx::merge(&mut app.config.proofread, rules);
-                        app.persist();
-                        // 坏行数量要说出来。只报"导入成功"，用户不会知道有几条被丢了。
-                        app.status = if warnings.is_empty() {
-                            format!("校对词表已导入：{}。", report.summary())
-                        } else {
-                            format!(
-                                "校对词表已导入：{}；{} 行有问题被跳过（{}）。",
-                                report.summary(),
-                                warnings.len(),
-                                warnings.join("；")
-                            )
-                        };
-                    }
-                    Err(error) => app.status = format!("导入校对词表失败：{error:#}"),
-                }
-            },
-        );
+            }
+            Err(error) => self.status = format!("导入校对词表失败：{error:#}"),
+        }
     }
 
     /// 搜索 + 分组 + 级别三个筛选，外加整组启停。

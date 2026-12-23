@@ -11,7 +11,7 @@ pub(super) fn directory() -> anyhow::Result<PathBuf> {
 
 /// 同目录临时文件替换，避免失败时把已有词表截断。写入与替换交给
 /// [`crate::storage::atomic_write`]：同目录暂存 + 刷盘 + 原子改名，Unix 下文件是 0600。
-/// 用户显式选择的导出位置：始终写明文，由应用层先做明文输出确认。
+#[cfg(test)]
 pub(super) fn save_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     crate::storage::atomic_write(path, |file| {
         use std::io::Write as _;
@@ -36,10 +36,6 @@ pub(super) fn load_internal_bytes(path: &Path) -> anyhow::Result<Vec<u8>> {
 pub(super) fn load_internal_text(path: &Path) -> anyhow::Result<String> {
     let bytes = load_internal_bytes(path)?;
     String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("{} 不是 UTF-8 文本", path.display()))
-}
-
-pub(super) fn save_json(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
-    save_bytes(path, &serde_json::to_vec_pretty(value)?)
 }
 
 /// 基础词表来源：项目自维护的 `quan.txt`（所有平台统一随包），`mabiao.txt` 只作旧机后备。

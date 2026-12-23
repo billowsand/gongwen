@@ -326,10 +326,10 @@ impl GongwenApp {
     }
 
     pub(super) fn request_clipboard_export(&mut self, command: egui::OutputCommand) {
-        self.request_output_with_warning(
+        self.open_export_risk_confirm(
             "复制内容到系统剪贴板",
-            super::output_guard::CLIPBOARD_WARNING,
-            move |app| app.clipboard.approved_copy = Some(command),
+            crate::export::pipeline::policy::RiskFlags::CLIPBOARD,
+            move |app, _permit| app.clipboard.approved_copy = Some(command),
         );
     }
 
@@ -394,7 +394,7 @@ mod tests {
                     .contains(&egui::Event::Paste("应用内  原文".into()))
             }));
         });
-        assert!(app.pending_output.is_none());
+        assert!(app.export_quick_risk.is_none());
         // 锁定会重置插件、清掉尚未收取的内容，然后重建整个工作区。
         configure(&ctx);
         let mut app = super::super::management_samples::fixture();
@@ -429,7 +429,7 @@ mod tests {
         let pending = crate::test_support::run_ui(&ctx, egui::RawInput::default(), |_| {
             app.handle_clipboard_input(&ctx);
         });
-        assert!(app.pending_output.is_some());
+        assert!(app.export_quick_risk.is_some());
         assert!(pending.platform_output.commands.is_empty());
         assert!(app.clipboard.text.is_none());
     }

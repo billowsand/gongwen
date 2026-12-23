@@ -53,20 +53,18 @@ pub(crate) enum DraftAction {
     },
     /// 把当前版式记进配置并落盘。
     Persist,
-    /// 内容离开加密工作区前，由外壳统一显示风险确认。
-    ConfirmPlaintextOutput {
-        operation: String,
-        /// 与本次操作匹配的风险文案（打印前导出用合并文案，普通导出用默认明文文案）。
-        warning: &'static str,
-        /// 本次文档出口的密级；有值时按密级决定加密还是明文（见 `output_guard`）。
-        marking: Option<String>,
-        action: super::output_guard::OutputAction,
-    },
-    ChooseDraftDelivery {
+    /// 打开起草页定稿多格式统一导出会话。
+    OpenDraftExport {
         key: DocKey,
         selection: crate::models::ExportSelection,
         open: Option<crate::draft_page::ExportKind>,
-        copy: Option<super::output_guard::OutputAction>,
+    },
+    /// 打开花脸稿本机统一导出会话。
+    OpenRedlineExport {
+        key: DocKey,
+        doc: Box<crate::redline::RedlineDoc>,
+        input: Box<crate::models::DraftInput>,
+        formats: crate::redline::RedlineFormats,
     },
     /// 后台把已有成品放进系统剪贴板；Linux 的外部剪贴板工具不在主线程等待。
     CopyFile { path: PathBuf },

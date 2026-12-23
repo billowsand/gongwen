@@ -5,7 +5,7 @@
 
 #[cfg(feature = "ai-workbench")]
 use crate::ai_panel::TurnState;
-use crate::app::{ExportOutcome, GongwenApp, TabRef};
+use crate::app::{GongwenApp, TabRef};
 #[cfg(feature = "ai-workbench")]
 use crate::app::{KnowledgeImportDraft, KnowledgePreviewState};
 #[cfg(feature = "ai-workbench")]
@@ -18,6 +18,7 @@ use crate::knowledge;
 #[cfg(feature = "ai-workbench")]
 use crate::lmstudio;
 use crate::manuscript_io;
+#[cfg(feature = "ai-workbench")]
 use crate::models::ReviewNote;
 #[cfg(feature = "ai-workbench")]
 use crate::models::{DraftInput, GeneratedDraft, ModelKind, RerankMode, TemplateKind};
@@ -43,16 +44,17 @@ use std::thread;
 pub(crate) enum WorkerResult {
     /// 启动时发现正文索引缺篇，后台补建的结果（补建篇数）。
     ManuscriptSearchIndexed(Result<usize, String>),
-    /// 通讯录 Excel 导出结果（成功时是落盘路径说明）。
-    AddressBookExported(Result<String, String>),
-    /// 发文登记簿 Excel 导出结果。
-    IssueRegisterExported(Result<String, String>),
     /// 发文登记簿从稿件库重建自动行的结果（同步篇数）。
     IssueLedgerSynced(Result<usize, String>),
     /// 文件汇编：编译合并后的内存 PDF。
     CompilationMerged(Result<Vec<u8>, String>),
-    AuxiliaryArchiveExported(Result<PathBuf, String>),
-    VocabularyWorkbookExported(Result<String, String>),
+    /// 风格档案密码 7z 后台解密与文本读取结果（Err 为字符串错误描述）。
+    #[cfg(feature = "ai-workbench")]
+    StyleImportDecoded {
+        path: PathBuf,
+        password: Option<String>,
+        result: Result<String, String>,
+    },
     /// 外部程序把文件放进系统剪贴板的结果，后台线程执行。
     FileCopied {
         path: PathBuf,
@@ -132,11 +134,6 @@ pub(crate) enum WorkerResult {
     /// 关于窗的更新检查结果。非 AI 版没有检查更新入口。
     #[cfg(feature = "ai-workbench")]
     UpdateChecked(Result<crate::update_check::ReleaseInfo, String>),
-    /// 导出全量备份：目标路径与文件字节数。
-    BackupExported {
-        path: PathBuf,
-        result: Result<u64, String>,
-    },
     /// 校验备份文件：ZIP 路径与条目概要。
     BackupInspected {
         path: PathBuf,
@@ -149,12 +146,6 @@ pub(crate) enum WorkerResult {
     },
     /// 送批材料合并导出的进度与结果。
     SendPackage(crate::app::SendPackageEvent),
-    /// 固定快照的稿件包完成加密；只有成功后才持久化用户选择记住的密码。
-    ManuscriptPackageExport {
-        path: PathBuf,
-        result: Result<manuscript_io::ExportSummary, String>,
-        remembered_password: Option<String>,
-    },
     /// 确认导入在后台完成；预览仍留在界面状态里，失败可恢复。
     ManuscriptImportDone {
         manifest_hash: String,
@@ -165,13 +156,6 @@ pub(crate) enum WorkerResult {
         job: crate::app::manuscript_ui::AttachmentReadJob,
         result: Result<Vec<(String, Vec<u8>)>, String>,
     },
-    /// 稿件 PDF 批量导出的结果。`path` 是保存的 7z 路径。
-    ManuscriptPdfExport {
-        path: PathBuf,
-        result: Result<manuscript_io::PdfExportSummary, String>,
-    },
-    /// 稿件管理刻录 PDF 到光盘 / IS903 的结果（成功消息或失败原因）。
-    ManuscriptMediaPdfExported(Result<String, String>),
     /// 统一导出会话的进度文本与完成结果。
     ExportFlowProgress {
         session_id: u64,
@@ -182,7 +166,6 @@ pub(crate) enum WorkerResult {
         result: Result<crate::app::export_flow::FlowOutcome, String>,
     },
     DisposalFormsPrepared(Result<crate::manuscript::disposal::DisposalBatch, String>),
-    DisposalFormsExported(Result<PathBuf, (crate::app::manuscript_ui::DisposalReview, String)>),
     /// PDF 渲染线程的消息：打开完成、某一页光栅化完成或失败。
     /// 纹理在主线程收到后创建。
     Pdf {
@@ -385,15 +368,11 @@ pub(crate) enum DocJob {
     /// 按回答修订的结果：AI 把缺口题的回答写进了所在段落（或闸门不过、直接替换）。
     #[cfg(feature = "ai-workbench")]
     GapRevised(Box<crate::ai_panel::GapRevision>),
+    #[cfg(feature = "ai-workbench")]
     ExportProgress(String),
-    Exported(Result<ExportOutcome, String>),
-    /// 花脸稿导出结果。与定稿导出分开：花脸稿不是成品，不该顶掉工具栏上
-    /// 「打开最近导出」指向的定稿文件。
-    RedlineExported(Result<Vec<std::path::PathBuf>, String>),
     /// 花脸稿打印预览：只出 PDF、落在临时目录，编完在内置查看器里打开。
     RedlinePrintPreview(Result<Vec<u8>, String>),
     MemoryPrintPdf(Result<Vec<u8>, String>),
-    MediaExported(Result<crate::app::media_export::BurnReport, String>),
     /// 小模型逐句文字复核的结果。只产出待确认的建议，不碰正文。
     #[cfg(feature = "ai-workbench")]
     Reviewed(Result<crate::revise_model::ReviewOutcome, String>),
@@ -409,11 +388,8 @@ impl DocJob {
             | Self::AiCompactDone(_)
             | Self::GapRevised(_)
             | Self::Reviewed(_) => true,
-            Self::Exported(_)
-            | Self::RedlineExported(_)
-            | Self::RedlinePrintPreview(_)
-            | Self::MemoryPrintPdf(_)
-            | Self::MediaExported(_) => true,
+            Self::RedlinePrintPreview(_) | Self::MemoryPrintPdf(_) => true,
+            #[cfg(feature = "ai-workbench")]
             _ => false,
         }
     }
@@ -642,10 +618,6 @@ impl GongwenApp {
                 WorkerResult::WritingModelHealth { revision, result } => {
                     self.model_health.complete(revision, result);
                 }
-                WorkerResult::VocabularyWorkbookExported(result) => {
-                    self.vocabulary_export_busy = false;
-                    self.status = result.unwrap_or_else(|error| format!("Excel 导出失败：{error}"));
-                }
                 WorkerResult::ManuscriptSearchIndexed(result) => match result {
                     Ok(count) => {
                         self.status = format!("正文索引已补建 {count} 篇，可以按正文检索。");
@@ -662,10 +634,6 @@ impl GongwenApp {
                     }
                     Err(error) => self.status = format!("合并失败：{error}"),
                 },
-                WorkerResult::IssueRegisterExported(result) => match result {
-                    Ok(message) => self.status = message,
-                    Err(error) => self.status = format!("发文登记簿导出失败：{error}"),
-                },
                 WorkerResult::IssueLedgerSynced(result) => {
                     self.issue_ledger.syncing = false;
                     match result {
@@ -681,15 +649,17 @@ impl GongwenApp {
                     }
                     ctx.request_repaint();
                 }
-                WorkerResult::AddressBookExported(result) => match result {
-                    Ok(message) => self.status = message,
-                    Err(error) => self.status = format!("通讯录导出失败：{error}"),
-                },
-                WorkerResult::AuxiliaryArchiveExported(result) => {
-                    self.status = match result {
-                        Ok(path) => format!("已导出加密文件：{}", path.display()),
-                        Err(error) => format!("导出失败：{error}"),
-                    };
+                #[cfg(feature = "ai-workbench")]
+                WorkerResult::StyleImportDecoded {
+                    path,
+                    password,
+                    result,
+                } => {
+                    self.apply_style_import_decode(
+                        path,
+                        password,
+                        result.map_err(|e| anyhow::anyhow!(e)),
+                    );
                 }
                 WorkerResult::FileCopied { path, result } => {
                     let name = path
@@ -830,17 +800,6 @@ impl GongwenApp {
                         Err(error) => crate::update_check::UpdateCheckState::Failed(error),
                     };
                 }
-                WorkerResult::BackupExported { path, result } => {
-                    self.backup_busy = false;
-                    self.status = match result {
-                        Ok(bytes) => format!(
-                            "备份完成：{}（{}）。",
-                            path.display(),
-                            crate::data_backup::format_bytes(bytes)
-                        ),
-                        Err(error) => format!("导出备份失败：{error}"),
-                    };
-                }
                 WorkerResult::BackupInspected { path, result } => {
                     self.backup_busy = false;
                     match result {
@@ -907,73 +866,12 @@ impl GongwenApp {
                     }
                 }
                 WorkerResult::SendPackage(event) => self.handle_send_package_event(event),
-                WorkerResult::ManuscriptPackageExport {
-                    path,
-                    result,
-                    remembered_password,
-                } => {
-                    self.manuscript_package_export_busy = false;
-                    match result {
-                        Ok(summary) => {
-                            self.status = format!(
-                                "已导出 {} 篇稿件、{} 个 PDF 附件及标准词库（{} 个单位、{} 名人员）到 {}。",
-                                summary.records,
-                                summary.pdfs,
-                                summary.vocabulary_units,
-                                summary.vocabulary_people,
-                                path.display()
-                            );
-                            self.update_remembered_zip_password(remembered_password);
-                        }
-                        Err(error) => self.status = format!("导出稿件包失败：{error}"),
-                    }
-                }
                 WorkerResult::ManuscriptImportDone {
                     manifest_hash,
                     result,
                 } => self.apply_manuscript_import_done(manifest_hash, result),
                 WorkerResult::ManuscriptAttachmentsRead { job, result } => {
                     self.apply_attachment_read(job, result);
-                }
-                WorkerResult::ManuscriptPdfExport { path, result } => {
-                    self.manuscript_pdf_export_busy = false;
-                    match result {
-                        Ok(summary) => {
-                            let mut message = format!(
-                                "已导出 {} 篇稿件的 {} 个 PDF 到 {}。",
-                                summary.records,
-                                summary.pdfs,
-                                path.display()
-                            );
-                            if !summary.failed.is_empty() {
-                                let detail = summary
-                                    .failed
-                                    .iter()
-                                    .take(5)
-                                    .map(|(title, reason)| format!("{title}：{reason}"))
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                let more = summary.failed.len().saturating_sub(5);
-                                if more > 0 {
-                                    message.push_str(&format!("\n另有 {more} 篇失败原因略。"));
-                                }
-                                message.push_str(&format!("\n以下稿件未导出：\n{detail}"));
-                            }
-                            self.status = message;
-                        }
-                        Err(error) => {
-                            self.status =
-                                format!("导出 PDF 失败：{error}（未生成 {}）", path.display());
-                        }
-                    }
-                }
-                WorkerResult::ManuscriptMediaPdfExported(result) => {
-                    self.manuscript_pdf_export_busy = false;
-                    self.status = match result {
-                        Ok(message) => message,
-                        // 写入介质中途失败时盘内可能已有部分数据，沿用「未完成」口径。
-                        Err(error) => format!("刻录未完成：{error}"),
-                    };
                 }
                 WorkerResult::ExportFlowProgress {
                     session_id,
@@ -986,9 +884,6 @@ impl GongwenApp {
                 }
                 WorkerResult::DisposalFormsPrepared(result) => {
                     self.disposal_forms_prepared(result);
-                }
-                WorkerResult::DisposalFormsExported(result) => {
-                    self.disposal_forms_exported(result);
                 }
                 WorkerResult::Pdf { key, message } => {
                     if let Some(index) = self.pdf_index_of_key(key) {
@@ -2036,7 +1931,7 @@ impl GongwenApp {
             self.docs[index].busy = false;
         }
         #[cfg(not(feature = "ai-workbench"))]
-        if !matches!(job, DocJob::ExportProgress(_)) {
+        {
             self.docs[index].busy = false;
         }
         // 后台跑完的未必是当前显示的那篇，状态栏要点名是谁。
@@ -2288,136 +2183,11 @@ impl GongwenApp {
             DocJob::AiFieldSuggestions(list) => {
                 self.docs[index].ai_panel.offer_field_suggestions(list);
             }
+            #[cfg(feature = "ai-workbench")]
             DocJob::ExportProgress(message) => {
                 #[cfg(feature = "ai-workbench")]
                 self.docs[index].ai_panel.set_phase(&message);
                 self.status = format!("{prefix}{message}");
-            }
-            DocJob::Exported(Ok(outcome)) => {
-                self.docs[index].output_files = outcome.files;
-                // 排版 / 转换失败也走 export_error：审校抽屉顶部的红色框会高亮显示，
-                // 区别于审校提示里的样式警告。其余格式仍然成功导出，只缺失败的那一种。
-                self.docs[index].export_error = outcome.compile_error;
-                // 先落孤行实测结果，再 revalidate——它会把这批提示并进审校列表。
-                if outcome.proof_measured {
-                    self.docs[index].proof_markdown = self.docs[index].generated_markdown.clone();
-                    self.docs[index].proof_warnings = outcome.proof_warnings;
-                }
-                self.draft_page_at(index).revalidate();
-                self.docs[index]
-                    .warnings
-                    .extend(outcome.warnings.into_iter().map(ReviewNote::from));
-                self.docs[index]
-                    .warnings
-                    .sort_by(|a, b| a.message.cmp(&b.message));
-                self.docs[index]
-                    .warnings
-                    .dedup_by(|a, b| a.message == b.message);
-                // 成品不再进抽屉：让「输出」分区的格式按钮重新扫盘即可。
-                self.export_links.invalidate();
-                let orphans = self.docs[index].proof_warnings.len();
-                // 要素问题不挡导出，但导出成功不等于这稿子能签发。数出来缀在状态栏
-                // 末尾，免得「已导出 N 个文件」被读成「这份可以发了」。
-                let mustfix = crate::validator::mustfix_issues(
-                    &self.docs[index].draft,
-                    &self.docs[index].generated_markdown,
-                    &self.config.vocabulary,
-                    &self.config.security_rules,
-                )
-                .len();
-                let mustfix_tail = if mustfix > 0 {
-                    format!("；仍有 {mustfix} 项要素问题待补齐，签发前请处理")
-                } else {
-                    String::new()
-                };
-                // 公函两类随行单据出了几份，一并说出来：光看文件数不知道签收单与
-                // 传发任务单是不是真的出来了。
-                let sheets_tail = outcome.sheets.describe();
-                // 孤行、编译失败、要素未齐都是这一下才摆到眼前的，弹抽屉把它们顶出来，
-                // 别让提示躺在折叠面板里看不见。
-                if orphans > 0 || mustfix > 0 || self.docs[index].export_error.is_some() {
-                    self.docs[index].result_drawer_open = true;
-                }
-                self.status = if self.docs[index].export_error.is_some() {
-                    // 失败的可能不只是 PDF：OFD 转换失败也走这里，所以不点名格式。
-                    format!(
-                        "{prefix}当前审校稿已导出 {} 个文件{sheets_tail}；有成品未能生成，请查看审校提示。",
-                        self.docs[index].output_files.len()
-                    )
-                } else if orphans > 0 {
-                    format!(
-                        "{prefix}当前审校稿已导出 {} 个文件{sheets_tail}；实测发现 {orphans} 处排版问题，见审校提示{mustfix_tail}。",
-                        self.docs[index].output_files.len()
-                    )
-                } else {
-                    format!(
-                        "{prefix}当前审校稿已导出 {} 个文件{sheets_tail}{mustfix_tail}。",
-                        self.docs[index].output_files.len()
-                    )
-                };
-                if let Some(path) = self.docs[index].output_files.first() {
-                    self.status.push_str(&format!(
-                        " 输出位置：{}",
-                        path.parent().unwrap_or(path).display()
-                    ));
-                }
-                // 起草页「打印…」：PDF 排好就打开它，打开完自动弹打印对话框。
-                // 标记取一次就清；排版失败或没出 PDF 就不打印。
-                if self.docs[index].take_print_after_export() {
-                    let pdf = super::printing::exported_pdf_to_print(
-                        &self.docs[index].output_files,
-                        self.docs[index].export_error.as_deref(),
-                    );
-                    match pdf {
-                        Some(path) => {
-                            let hints = crate::print::PrintHints {
-                                duplex_typeset: self.docs[index].draft.profile.duplex_printing,
-                                send_package: false,
-                                numbered_copies_pdf: self.docs[index].draft.profile.number_copies,
-                            };
-                            self.open_pdf_for_printing(path, hints);
-                            self.status.push_str(" 正在打开打印对话框…");
-                        }
-                        None => self.status.push_str(" PDF 没有排出来，无法打印。"),
-                    }
-                }
-                // 「输出」分区的成品图标：导完直接打开这份成品，不必再去翻目录。
-                if let Some((kind, external_confirmed)) = self.docs[index].take_open_after_export()
-                {
-                    self.open_exported(index, kind, external_confirmed);
-                }
-            }
-            DocJob::RedlineExported(Ok(files)) => {
-                let pdf = files
-                    .iter()
-                    .find(|file| file.extension().is_some_and(|ext| ext == "pdf"))
-                    .cloned();
-                self.status = match files.first() {
-                    Some(first) => format!(
-                        "{prefix}花脸稿已导出到 {}。",
-                        first.parent().unwrap_or(first).display()
-                    ),
-                    None => format!("{prefix}花脸稿没有产生任何文件。"),
-                };
-                // 出了 PDF 就直接在应用内打开，省得再去翻目录。
-                if let Some(pdf) = pdf {
-                    self.open_pdf(pdf, Some("花脸稿".to_string()));
-                }
-            }
-            DocJob::RedlineExported(Err(error)) => {
-                self.status = format!("{prefix}花脸稿导出失败：{error}");
-            }
-            DocJob::MediaExported(result) => {
-                self.status = match result {
-                    Ok(report) => format!(
-                        "{prefix}已刻录并回读校验 {} 个文件{}。",
-                        report.file_count,
-                        report.renamed_note()
-                    ),
-                    // 写入已经开始后失败，介质里可能已有数据；用「未完成」而不是
-                    // 简单的「失败」，避免把已经写好的盘误报成没写。
-                    Err(error) => format!("{prefix}刻录未完成：{error}"),
-                };
             }
             DocJob::MemoryPrintPdf(result) => match result {
                 Ok(bytes) => {
@@ -2452,96 +2222,6 @@ impl GongwenApp {
             DocJob::RedlinePrintPreview(Err(error)) => {
                 self.status = format!("{prefix}花脸稿打印预览编译失败：{error}");
             }
-            DocJob::Exported(Err(error)) => {
-                self.status = format!("{prefix}导出失败：{error}");
-                let doc = &mut self.docs[index];
-                doc.export_error = Some(error);
-                // 失败原因全文挂在审校抽屉顶上，弹出来让人看见。
-                doc.result_drawer_open = true;
-                // 「打印…」等的那份 PDF 没出来：清掉标记，说明不能打印。
-                if doc.take_print_after_export() {
-                    self.status.push_str(" PDF 没有排出来，无法打印。");
-                }
-                doc.take_open_after_export();
-            }
-        }
-    }
-
-    /// 打开刚导出的一种成品：PDF 在应用内、Word 用系统程序、Typst 包在文件管理器里
-    /// 定位。结果缀在导出状态后面。
-    pub(crate) fn open_exported(
-        &mut self,
-        index: usize,
-        kind: crate::draft_page::ExportKind,
-        external_open_confirmed: bool,
-    ) {
-        use crate::draft_page::ExportKind;
-        let Some(path) = kind.find_in(&self.docs[index].output_files).cloned() else {
-            self.status
-                .push_str(&format!(" 没有生成 {}，无法打开。", kind.label()));
-            return;
-        };
-        let result = match kind {
-            ExportKind::Pdf => {
-                let hints = crate::print::PrintHints {
-                    duplex_typeset: self.docs[index].draft.profile.duplex_printing,
-                    send_package: false,
-                    numbered_copies_pdf: self.docs[index].draft.profile.number_copies,
-                };
-                self.reopen_exported_pdf(path, hints);
-                Ok("已在应用内打开。")
-            }
-            ExportKind::Word | ExportKind::Wps => {
-                if external_open_confirmed {
-                    match crate::app::open_in_os(&path) {
-                        Ok(()) => self.status.push_str(" 已用系统程序打开。"),
-                        Err(error) => self.status.push_str(&format!(" 打开失败：{error}")),
-                    }
-                    return;
-                }
-                self.request_output_with_warning(
-                    format!("用系统程序打开 {}：{}", kind.label(), path.display()),
-                    super::output_guard::EXTERNAL_OPEN_WARNING,
-                    move |app| match crate::app::open_in_os(&path) {
-                        Ok(()) => app.status.push_str(" 已用系统程序打开。"),
-                        Err(error) => app.status.push_str(&format!(" 打开失败：{error}")),
-                    },
-                );
-                return;
-            }
-            // 加密工作区把 OFD 收在独立密码 7z 里，系统程序只会打开归档工具，
-            // 不是文档本身；改为在文件管理器定位，用户解压后自行打开。
-            ExportKind::Ofd
-                if path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("7z")) =>
-            {
-                crate::app::reveal_in_os(&path)
-                    .map(|()| "已在文件管理器里定位（OFD 在独立密码 7z 内，请解压后打开）。")
-            }
-            ExportKind::Ofd => {
-                if external_open_confirmed {
-                    match crate::app::open_in_os(&path) {
-                        Ok(()) => self.status.push_str(" 已用系统程序打开。"),
-                        Err(error) => self.status.push_str(&format!(" 打开失败：{error}")),
-                    }
-                    return;
-                }
-                self.request_output_with_warning(
-                    format!("用系统程序打开 {}：{}", kind.label(), path.display()),
-                    super::output_guard::EXTERNAL_OPEN_WARNING,
-                    move |app| match crate::app::open_in_os(&path) {
-                        Ok(()) => app.status.push_str(" 已用系统程序打开。"),
-                        Err(error) => app.status.push_str(&format!(" 打开失败：{error}")),
-                    },
-                );
-                return;
-            }
-            ExportKind::Typst => crate::app::reveal_in_os(&path).map(|()| "已在文件管理器里定位。"),
-        };
-        match result {
-            Ok(done) => self.status.push_str(&format!(" {done}")),
-            Err(error) => self.status.push_str(&format!(" 打开失败：{error}")),
         }
     }
 }

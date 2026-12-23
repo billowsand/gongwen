@@ -864,14 +864,10 @@ impl GongwenApp {
         let Some(dialog) = self.manuscript_zip_password.as_mut() else {
             return;
         };
-        let validation = if dialog.purpose.is_import() {
-            (!dialog.password.is_empty())
-                .then_some(())
-                .ok_or_else(|| anyhow::anyhow!("请输入稿件包密码"))
-        } else if dialog.password != dialog.confirmation {
-            Err(anyhow::anyhow!("两次输入的密码不一致"))
+        let validation = if !dialog.password.is_empty() {
+            Ok(())
         } else {
-            manuscript_io::validate_export_password(&dialog.password)
+            Err(anyhow::anyhow!("请输入压缩包密码"))
         };
         if let Err(error) = validation {
             dialog.error = Some(format!("{error:#}"));
@@ -880,12 +876,7 @@ impl GongwenApp {
         let Some(dialog) = self.manuscript_zip_password.take() else {
             return;
         };
-        self.run_zip_password_action(
-            dialog.purpose,
-            dialog.password,
-            dialog.remember,
-            dialog.include_send_package,
-        );
+        self.run_zip_password_action(dialog.purpose, dialog.password, dialog.remember);
     }
 
     pub(crate) fn reload_detail(&mut self) {

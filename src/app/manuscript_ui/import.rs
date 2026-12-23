@@ -287,13 +287,9 @@ pub(crate) fn pending_merge_form(
 }
 
 /// ZIP 密码框的表单部分。点了提交按钮返回 `true`，校验与执行由调用方做。
-pub(crate) fn zip_password_form(
-    ui: &mut egui::Ui,
-    dialog: &mut ZipPasswordDialog,
-    importing: bool,
-) -> bool {
+pub(crate) fn zip_password_form(ui: &mut egui::Ui, dialog: &mut ZipPasswordDialog) -> bool {
     match &dialog.purpose {
-        ZipPasswordPurpose::BackupExport | ZipPasswordPurpose::BackupImport(_) => {
+        ZipPasswordPurpose::BackupImport(_) => {
             ui.label("全量备份使用独立密码加密内容与文件名。恢复需要备份密码，以及备份当时的应用锁密码。备份密码不在本机保存；仅支持新版 7z 备份。");
         }
         ZipPasswordPurpose::Import(path) => {
@@ -302,13 +298,6 @@ pub(crate) fn zip_password_form(
                 ui.label(egui::RichText::new(name.to_string_lossy()).strong());
             }
             ui.label("必须输入正确密码后才能读取和导入稿件包。");
-        }
-        ZipPasswordPurpose::PdfExport(..) => {
-            ui.label("本次导出为 7z 压缩包，文件内容与文件名均使用密码加密；解压前须输入密码。");
-        }
-        _ => {
-            ui.label("本次导出的稿件包使用 7z AES-256 加密，文件内容与文件名均受密码保护。");
-            ui.weak("新版仍可导入旧稿件包；新包需要新版公文助手才能导入，改后缀不能供旧版读取。");
         }
     }
     ui.add_space(4.0);
@@ -323,19 +312,6 @@ pub(crate) fn zip_password_form(
             ),
         );
     });
-    if !importing {
-        ui.horizontal(|ui| {
-            ui.label("确认");
-            crate::ime::exempt(
-                ui.add(
-                    egui::TextEdit::singleline(&mut dialog.confirmation)
-                        .password(!dialog.show_password)
-                        .desired_width(260.0),
-                ),
-            );
-        });
-        ui.weak(crate::password_policy::EXPORT_HINT);
-    }
     ui.horizontal(|ui| {
         let can_remember = matches!(&dialog.purpose, ZipPasswordPurpose::Import(_))
             && crate::vault::key_handle().is_some();
@@ -349,18 +325,6 @@ pub(crate) fn zip_password_form(
         .on_hover_text("仅启用应用锁后可用；密码加密保存在本机，下次仍显示确认窗口");
         ui.checkbox(&mut dialog.show_password, "显示密码");
     });
-    if matches!(
-        dialog.purpose,
-        ZipPasswordPurpose::FilteredExport(_) | ZipPasswordPurpose::SelectedExport(_)
-    ) {
-        ui.checkbox(
-            &mut dialog.include_send_package,
-            "连同呈批件的送批材料一起导出",
-        )
-        .on_hover_text(
-            "把所选呈批件挂着的函稿、研究报告等随行件也打进包里；不勾时只带清单，对方本机没有这些稿件时显示为「本机未找到」",
-        );
-    }
     if let Some(error) = &dialog.error {
         ui.colored_label(warn(), error);
     }
@@ -370,18 +334,7 @@ pub(crate) fn zip_password_form(
         if ui
             .add_enabled(
                 !dialog.password.is_empty(),
-                theme::icon_text_button(
-                    if importing {
-                        theme::Icon::PackageOpen
-                    } else {
-                        theme::Icon::Package
-                    },
-                    if importing {
-                        "解密并预览"
-                    } else {
-                        "继续导出"
-                    },
-                ),
+                theme::icon_text_button(theme::Icon::PackageOpen, "解密并预览"),
             )
             .clicked()
         {
@@ -402,21 +355,18 @@ impl crate::app::GongwenApp {
         let Some(password) = self.manuscript_zip_password.as_mut() else {
             return;
         };
-        let importing = password.purpose.is_import();
         // 有输入的表单：点遮罩不关，免得误点丢掉已经敲好的密码；Esc 与「取消」照常关。
         let dialog = modal::dialog(
             ctx,
             egui::Id::unique("manuscript_zip_password"),
             if matches!(password.purpose, ZipPasswordPurpose::BackupImport(_)) {
                 "输入备份密码"
-            } else if importing {
-                "输入稿件包密码"
             } else {
-                "设置加密密码"
+                "输入稿件包密码"
             },
             420.0,
             Dismiss::EscOnly,
-            |ui| zip_password_form(ui, password, importing),
+            |ui| zip_password_form(ui, password),
         );
         if dialog.inner {
             self.submit_zip_password();
