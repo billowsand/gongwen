@@ -140,6 +140,30 @@ impl SealedBatch {
     }
 }
 
+/// 自身已经是密码 7z 加密的单容器文件（如 `.gwx` 稿件包、全量备份 `.7z`），
+/// 校验密码凭据的作用域后包装为已加密批次，可直接刻录到介质而不被当成明文。
+pub(crate) fn sealed_container_file(
+    file_name: String,
+    bytes: Vec<u8>,
+    key: &ExportKey,
+) -> Result<SealedBatch> {
+    key.check_scope()?;
+    ensure!(
+        !file_name.is_empty() && !file_name.contains(['/', '\\', '\0']),
+        "容器文件名无效"
+    );
+    ensure!(!bytes.is_empty(), "导出的加密容器为空");
+    let mut files = BTreeMap::new();
+    files.insert(file_name.clone(), bytes);
+    let origins = [(file_name.clone(), file_name)].into_iter().collect();
+    Ok(SealedBatch {
+        files,
+        origins,
+        permit: None,
+        pre_encrypted: Vec::new(),
+    })
+}
+
 /// 后台批量封装：先做作用域与凭据校验，再在内存里完成全部加密（或凭许可确认明文），
 /// 任一条目失败都不产生部分密文结果。调用方随后把 `SealedBatch` 交给 Sink 写出。
 pub(crate) fn seal_batch(

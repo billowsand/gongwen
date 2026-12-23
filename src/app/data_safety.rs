@@ -361,7 +361,7 @@ impl GongwenApp {
         };
         let mut request = crate::app::export_flow::ExportRequest::new(
             "导出全量备份",
-            "导出加密 7z 全量备份（数据库、配置、图片与风格档案，须使用独立备份密码）",
+            "导出加密 7z 全量备份（须使用独立备份密码；可保存到本机或刻录到光盘 / IS903）",
             crate::export::pipeline::policy::Sensitivity::DisasterBackup,
             stem,
         )
@@ -381,7 +381,7 @@ impl GongwenApp {
         request.native_ext = "7z";
         request.expected_single = true;
         request.seal_offer = crate::app::export_flow::SealOffer::ArchiveOnly;
-        request.destination_offer = crate::app::export_flow::DestinationOffer::Local;
+        request.destination_offer = crate::app::export_flow::DestinationOffer::LocalAndMedium;
         request.password_offer = crate::app::export_flow::PasswordOffer::Backup;
         request.default_dir = output_dir;
         request.before_run = Some(Box::new(|app| {
@@ -392,9 +392,9 @@ impl GongwenApp {
         request.on_done = Some(Box::new(|app, _outcome| {
             app.backup_busy = false;
         }));
-        request.on_error = Some(Box::new(|app, error| {
+        request.on_error = Some(Box::new(|app, _error| {
+            // 具体原因（含「刻录未完成」）已由统一会话写入状态栏，这里只复位忙碌标志。
             app.backup_busy = false;
-            app.status = format!("导出备份失败：{error}");
         }));
         self.open_export_session(&egui::Context::default(), request);
     }

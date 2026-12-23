@@ -347,6 +347,34 @@ enum SessionUiAction {
     Rescan,
 }
 
+/// 把只支持流式落盘的加密容器任务（`.gwx`、全量备份）先写进临时目录的加密文件，
+/// 回读字节包装为 `SealedBatch`；离开函数时临时目录自动清理，介质上刻的是容器文件本身。
+fn produce_stream_container_for_medium(
+    stream_fn: StreamFileProduceFn,
+    key: &ExportKey,
+    options: &ProduceInput,
+    archive_stem: &str,
+    native_ext: &str,
+    progress: &mut ProgressCallback<'_>,
+) -> anyhow::Result<crate::export::pipeline::seal::SealedBatch> {
+    let tmp = tempfile::Builder::new()
+        .prefix("gongwen-medium-container-")
+        .tempdir()
+        .context("创建临时容器目录失败")?;
+    let target = tmp.path().join(format!("{archive_stem}.{native_ext}"));
+    let (written_path, _summary) = stream_fn(&target, key.password_text(), options, progress)?;
+    let bytes = crate::file_limits::read_bytes(
+        &written_path,
+        crate::file_limits::MAX_PACKAGE_BYTES,
+        "待刻录加密容器",
+    )?;
+    let file_name = written_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .context("容器文件名无效")?;
+    crate::export::pipeline::seal::sealed_container_file(file_name, bytes, key)
+}
+
 impl GongwenApp {
     /// 打开统一导出向导。若已有导出会话或处于锁定过渡态则拒绝并说明。
     pub(crate) fn open_export_session(
@@ -988,11 +1016,16 @@ impl GongwenApp {
             return;
         }
         let is_local_single = matches!(dest, DeliveryDest::Local(LocalTarget::SingleFile(_)));
-        let use_stream = session.request.password_offer == PasswordOffer::Backup
-            || (is_local_single
-                && session.mode == SealMode::Archive7z
-                && session.request.job.stream_file.is_some());
-        let use_stream = use_stream && session.request.job.stream_file.is_some();
+        let is_medium_dest = matches!(dest, DeliveryDest::Medium(_, _));
+        // 介质目标只在容器没有内存条目生成器（如 .gwx 稿件包、全量备份）时走流式容器刻录；
+        // 本机目标沿用原逻辑（备份或 Archive7z 单文件走流式 7z）。
+        let use_stream = if is_medium_dest {
+            session.request.job.stream_file.is_some() && session.request.job.memory.is_none()
+        } else {
+            (session.request.password_offer == PasswordOffer::Backup
+                || (is_local_single && session.mode == SealMode::Archive7z))
+                && session.request.job.stream_file.is_some()
+        };
 
         let options = ProduceInput {
             pdf_options: manuscript_io::PdfExportOptions {
@@ -1003,6 +1036,7 @@ impl GongwenApp {
         };
         let mode = session.mode;
         let archive_stem = session.request.archive_stem.clone();
+        let native_ext = session.request.native_ext;
         let key = session.key.take();
         let permit = session.permit.take();
         let scope = session.scope.clone();
@@ -1015,12 +1049,12 @@ impl GongwenApp {
         };
         let is_medium = medium_target.is_some();
 
-        if use_stream && is_medium {
-            self.status = "流式容器导出只能保存到本机文件。".into();
-            return;
-        }
         if !use_stream && memory_fn.is_none() {
-            self.status = "当前导出组合不支持生成所选格式的文件。".into();
+            let message = "当前导出组合不支持生成所选格式的文件。".to_owned();
+            self.status = message.clone();
+            if let Some(on_error) = session.request.on_error.take() {
+                on_error(self, &message);
+            }
             return;
         }
 
@@ -1052,31 +1086,49 @@ impl GongwenApp {
             };
             let result: anyhow::Result<FlowOutcome> = (|| {
                 scope.verify()?;
+                let mut stream_medium_batch = None;
                 if use_stream {
-                    let target_path = match &local_target {
-                        Some(LocalTarget::SingleFile(path)) => path.clone(),
-                        _ => anyhow::bail!("流式导出缺少单文件目标路径"),
-                    };
                     let key = key.as_ref().context("导出缺少密码凭据")?;
-                    key.check_scope()?;
                     let stream_fn = stream_fn.expect("use_stream 已检查存在");
-                    let (written, summary) =
-                        stream_fn(&target_path, key.password_text(), &options, &mut progress)?;
-                    scope.verify()?;
-                    return Ok(FlowOutcome {
-                        message: summary,
-                        files: vec![written],
-                        is_medium: false,
-                        is_encrypted: true,
-                        mapping: Vec::new(),
-                    });
+                    if is_medium {
+                        // 流式加密容器先在临时目录写成完整加密文件，再读回封装为已加密批次刻录。
+                        stream_medium_batch = Some(produce_stream_container_for_medium(
+                            stream_fn,
+                            key,
+                            &options,
+                            &archive_stem,
+                            native_ext,
+                            &mut progress,
+                        )?);
+                        scope.verify()?;
+                    } else {
+                        let target_path = match &local_target {
+                            Some(LocalTarget::SingleFile(path)) => path.clone(),
+                            _ => anyhow::bail!("流式导出缺少单文件目标路径"),
+                        };
+                        key.check_scope()?;
+                        let (written, summary) =
+                            stream_fn(&target_path, key.password_text(), &options, &mut progress)?;
+                        scope.verify()?;
+                        return Ok(FlowOutcome {
+                            message: summary,
+                            files: vec![written],
+                            is_medium: false,
+                            is_encrypted: true,
+                            mapping: Vec::new(),
+                        });
+                    }
                 }
-                let memory_fn = memory_fn.expect("已检查 memory_fn 存在");
-                let entries = memory_fn(&options, &mut progress)?;
-                if mode != SealMode::Plaintext {
-                    progress("正在加密导出文件…");
-                }
-                let batch = seal_batch(entries, mode, &archive_stem, key.as_ref(), permit)?;
+                let batch = if let Some(batch) = stream_medium_batch {
+                    batch
+                } else {
+                    let memory_fn = memory_fn.expect("已检查 memory_fn 存在");
+                    let entries = memory_fn(&options, &mut progress)?;
+                    if mode != SealMode::Plaintext {
+                        progress("正在加密导出文件…");
+                    }
+                    seal_batch(entries, mode, &archive_stem, key.as_ref(), permit)?
+                };
                 let extra_note = batch.extra_note();
                 let is_encrypted = batch.is_encrypted();
                 if let Some((medium, medium_key)) = medium_target {
@@ -1722,6 +1774,100 @@ mod tests {
         )
         .unwrap();
         assert_eq!(map.get("机密说明.txt").unwrap(), "敏感正文".as_bytes());
+    }
+
+    #[test]
+    fn stream_container_for_medium_keeps_extension_and_cleans_temp_files() {
+        use crate::export::pipeline::credential::ExportKey;
+        let tmp_root = tempfile::tempdir().unwrap();
+        let captured_parent = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured_for_job = captured_parent.clone();
+        let stream_job: StreamFileProduceFn = Box::new(
+            move |target: &Path,
+                  password: &str,
+                  _input: &ProduceInput,
+                  _progress|
+                  -> anyhow::Result<(PathBuf, String)> {
+                assert_eq!(password, "Container!Pw9");
+                *captured_for_job.lock().unwrap() = target.parent().map(|p| p.to_path_buf());
+                let path = target.with_extension("gwx");
+                std::fs::write(&path, b"encrypted-gwx-payload")?;
+                Ok((path, "done".into()))
+            },
+        );
+        let scope = WorkspaceScope::capture();
+        let key = ExportKey::custom_archive(Zeroizing::new("Container!Pw9".to_owned()), scope);
+        let options = ProduceInput {
+            pdf_options: manuscript_io::PdfExportOptions {
+                stamped: true,
+                compiled: true,
+            },
+            include_send_package: true,
+        };
+        let batch = produce_stream_container_for_medium(
+            stream_job,
+            &key,
+            &options,
+            "稿件包-demo",
+            "gwx",
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(batch.is_encrypted(), "已加密容器不得标记为明文");
+        assert_eq!(batch.len(), 1);
+        let files = batch.into_files();
+        assert!(files.contains_key("稿件包-demo.gwx"));
+        assert_eq!(
+            files.get("稿件包-demo.gwx").map(Vec::as_slice),
+            Some(b"encrypted-gwx-payload".as_slice())
+        );
+        let parent = captured_parent.lock().unwrap().clone().unwrap();
+        assert!(parent.starts_with(tmp_root.path().parent().unwrap_or(Path::new("/"))));
+        assert!(!parent.exists(), "临时容器目录在返回后必须已被清理");
+    }
+
+    #[test]
+    fn archive_only_session_shows_medium_radio_without_plaintext_option() {
+        let (_dir, _reset) = plain_workspace();
+        crate::vault::set_key_handle([73; 32], true);
+        let mut app = crate::app::management_samples::fixture();
+        app.vault_locked = true;
+        let request = ExportRequest {
+            seal_offer: SealOffer::ArchiveOnly,
+            destination_offer: DestinationOffer::LocalAndMedium,
+            expected_single: true,
+            native_ext: "gwx",
+            ..ExportRequest::new(
+                "导出稿件包",
+                "测试容器介质交付",
+                Sensitivity::Classified,
+                "pkg",
+            )
+        }
+        .with_stream_file_job(|path, _pw, _input, _progress| Ok((path.to_path_buf(), "ok".into())));
+        assert!(app.open_export_session(&egui::Context::default(), request));
+        {
+            let mut session = app.export_session.take().unwrap();
+            session.scan_rx = None;
+            session.medium_scan = Some(MediaScan::default());
+            app.export_session = Some(session);
+        }
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_session_window(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(3);
+            assert!(
+                harness.query_by_label("光盘 / IS903 设备").is_some(),
+                "ArchiveOnly 会话在 LocalAndMedium 下应显示光盘 / IS903 选项"
+            );
+            assert!(
+                harness.query_by_label("不加密（明文文件）").is_none(),
+                "ArchiveOnly 不得提供明文封装选项"
+            );
+        }
+        crate::vault::clear_key_handle();
     }
 
     #[test]

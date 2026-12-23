@@ -225,7 +225,7 @@ impl GongwenApp {
         request.file_stem = stem;
         request.expected_single = true;
         request.seal_offer = SealOffer::ArchiveOnly;
-        request.destination_offer = DestinationOffer::Local;
+        request.destination_offer = DestinationOffer::LocalAndMedium;
         request.password_offer = PasswordOffer::Export;
         request.package_send_option = true;
         request.before_run = Some(Box::new(|app| {
@@ -236,9 +236,9 @@ impl GongwenApp {
         request.on_done = Some(Box::new(|app, _outcome| {
             app.manuscript_package_export_busy = false;
         }));
-        request.on_error = Some(Box::new(|app, error| {
+        request.on_error = Some(Box::new(|app, _error| {
+            // 具体原因（含「刻录未完成」）已由统一会话写入状态栏，这里只复位忙碌标志。
             app.manuscript_package_export_busy = false;
-            app.status = format!("导出稿件包失败：{error}");
         }));
         self.open_export_session(&egui::Context::default(), request);
     }
