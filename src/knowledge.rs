@@ -10,9 +10,8 @@ use crate::manuscript::{ensure_knowledge_schema, kind_to_str, str_to_kind};
 use crate::models::{RagConfig, TemplateKind};
 use crate::rag::{self, vector};
 use crate::time_util::Local;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -311,17 +310,10 @@ pub struct KnowledgeStore {
 impl KnowledgeStore {
     /// 打开（必要时创建）知识库所在的同一数据库文件，并确保知识库表已就绪。
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).context("创建知识库目录失败")?;
-        }
-        let conn =
-            Connection::open(path).with_context(|| format!("无法打开知识库 {}", path.display()))?;
-        crate::storage::apply_db_key(&conn)?;
-        // 索引线程可能正持有写事务，读连接要肯等；2 秒对本地库偏短。
-        conn.busy_timeout(Duration::from_millis(10_000))?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        let conn = crate::platform::db::open_connection(
+            path,
+            &crate::platform::db::DbOpenOptions::read_write(),
+        )?;
         // 知识库表幂等建立/补列；不依赖 ManuscriptStore 是否已迁移到 v5。
         ensure_knowledge_schema(&conn)?;
         Ok(Self { conn })

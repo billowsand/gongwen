@@ -192,7 +192,6 @@ impl SkillSnapshot {
                 .map_err(|e| e.to_string())?;
             return crate::vault::write_path(
                 &workspace.join(INDEX_FILE),
-                "pi",
                 self.index_json().as_bytes(),
             )
             .map_err(|e| e.to_string());
@@ -213,13 +212,13 @@ impl SkillSnapshot {
                         format!("建不了工作区技能目录（{}）：{error}", parent.display())
                     })?;
                 }
-                crate::vault::write_path(&path, "pi", bytes).map_err(|error| {
+                crate::vault::write_path(&path, bytes).map_err(|error| {
                     format!("写不出工作区技能文件（{}）：{error:#}", path.display())
                 })?;
             }
         }
         let index = workspace.join(INDEX_FILE);
-        crate::vault::write_path(&index, "pi", self.index_json().as_bytes())
+        crate::vault::write_path(&index, self.index_json().as_bytes())
             .map_err(|error| format!("写不出本轮技能索引（{}）：{error:#}", index.display()))
     }
 

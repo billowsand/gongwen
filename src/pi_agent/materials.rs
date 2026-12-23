@@ -119,7 +119,7 @@ pub(crate) fn write_all(
         let name = format!("{:02}.md", index + 1);
         let relative = format!("input/materials/{name}");
         let path = dir.join(&name);
-        crate::vault::write_path(&path, "pi", material.text.as_bytes())
+        crate::vault::write_path(&path, material.text.as_bytes())
             .map_err(|error| format!("写不出材料《{}》：{error:#}", material.title))?;
         metas.push(PiMaterialMeta {
             file: relative,
@@ -133,7 +133,7 @@ pub(crate) fn write_all(
     let index =
         serde_json::to_vec_pretty(&metas).map_err(|error| format!("组装材料索引失败：{error}"))?;
     let path = dir.join("index.json");
-    crate::vault::write_path(&path, "pi", &index)
+    crate::vault::write_path(&path, &index)
         .map_err(|error| format!("写不出材料索引（{}）：{error:#}", path.display()))?;
     Ok(metas)
 }

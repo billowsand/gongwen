@@ -242,6 +242,7 @@ pub(crate) enum KnowledgeJob {
         failed: Vec<(String, String)>,
         auto_enabled: bool,
         auto_materials: Vec<(String, String, String)>,
+        guard: crate::app::import_flow::WorkspaceGuard,
     },
     /// 索引整批完成。`failed` 是 (标题, 错误)。
     IndexFinished {
@@ -968,7 +969,12 @@ impl GongwenApp {
                 failed,
                 auto_enabled,
                 auto_materials,
+                guard,
             } => {
+                // 迟到结果不属于当前工作区/解锁会话：不把旧槽材料塞进新工作区任务整理。
+                if guard.verify().is_err() {
+                    return;
+                }
                 self.knowledge_busy = false;
                 self.knowledge_index_progress = None;
                 self.knowledge_dirty = true;
@@ -1178,6 +1184,7 @@ impl GongwenApp {
         self.knowledge_index_progress = Some((0, total, String::new()));
         let workspace_slot = storage::current_slot();
         let workspace_unlock = crate::vault::key_handle();
+        let worker_ctx = crate::app::import_flow::WorkerContextSnapshot::capture();
         let tx = self.sender.clone();
         crate::app::import_flow::collect_document_bytes_batch(
             self,
@@ -1192,16 +1199,10 @@ impl GongwenApp {
                 }
                 let total = decoded_files.len();
                 app.knowledge_index_progress = Some((0, total, String::new()));
+                let import_guard = crate::app::import_flow::WorkspaceGuard::capture();
                 thread::spawn(move || {
-                    // 测试构建的句柄是线程局部的：与稿件包导入一样，把父线程这份带进线程。
-                    #[cfg(test)]
-                    if let Some(handle) = workspace_unlock.as_ref() {
-                        crate::vault::set_key_handle_for_slot(
-                            *handle.dek(),
-                            handle.db_active(),
-                            handle.slot(),
-                        );
-                    }
+                    // 把父线程的完整句柄（保留 unlock_id）与测试目录带进 worker。
+                    let _worker_scope = worker_ctx.enter();
                     let mut ok = 0usize;
                     let mut failed: Vec<(String, String)> = Vec::new();
                     let mut auto_materials = Vec::new();
@@ -1215,6 +1216,7 @@ impl GongwenApp {
                                     failed,
                                     auto_enabled,
                                     auto_materials,
+                                    guard: import_guard.clone(),
                                 }));
                             return;
                         }
@@ -1288,6 +1290,7 @@ impl GongwenApp {
                         failed,
                         auto_enabled,
                         auto_materials,
+                        guard: import_guard.clone(),
                     }));
                 });
             },
@@ -1342,6 +1345,7 @@ impl GongwenApp {
         self.knowledge_progress_verb = "正在导入并建立全文索引";
         self.knowledge_index_progress = Some((0, items.len(), String::new()));
         let tx = self.sender.clone();
+        let import_guard = crate::app::import_flow::WorkspaceGuard::capture();
         thread::spawn(move || {
             let mut ok = 0usize;
             let mut auto_materials = Vec::new();
@@ -1354,6 +1358,7 @@ impl GongwenApp {
                         failed,
                         auto_enabled,
                         auto_materials,
+                        guard: import_guard.clone(),
                     }));
                     return;
                 }
@@ -1398,6 +1403,7 @@ impl GongwenApp {
                 failed,
                 auto_enabled,
                 auto_materials,
+                guard: import_guard.clone(),
             }));
         });
     }

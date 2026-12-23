@@ -195,7 +195,7 @@ pub(crate) fn learn(
     )?;
     let guide = serde_json::json!({"stats": stats, "candidates": candidates});
     let guide = serde_json::to_vec(&guide).map_err(|e| e.to_string())?;
-    crate::vault::write_path(&workspace.root.join("input/style-guide.json"), "pi", &guide)
+    crate::vault::write_path(&workspace.root.join("input/style-guide.json"), &guide)
         .map_err(|e| format!("保存风格学习数据失败：{e:#}"))?;
     let label = workspace.label.clone();
     let run_id = uuid::Uuid::new_v4().to_string();

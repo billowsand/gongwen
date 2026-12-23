@@ -29,11 +29,11 @@ use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-/// 崩溃日志目录，只在当前机器上有意义。
-const LOG_DIR: &str = "logs";
-/// 诱饵槽位的崩溃日志目录（`crash_log::log_dir` 按槽位映射成 `alt-logs`），
-/// 与真实槽一样只在本机有意义，不进备份。
-const DECOY_LOG_DIR: &str = "alt-logs";
+use crate::storage::slot_catalog;
+use crate::storage::{DECOY_PREFIX, DataSlot};
+
+/// 崩溃日志目录（逻辑名；诱饵槽经 `slot_catalog` 前缀规则映射为 `alt-logs`），只在当前机器上有意义。
+const LOG_DIR: &str = slot_catalog::LOGS_DIR_NAME;
 /// 上次崩溃的提示标记，恢复后不该再提示一次。
 const UNSEEN_CRASH_MARKER: &str = ".unseen-crash";
 /// 损坏配置留底文件的标记（`config.json.损坏-时间戳`）。
@@ -146,12 +146,18 @@ pub(crate) fn export_backup(target_zip: &Path, password: &str) -> Result<()> {
 /// 备份包里装的是密文（等于自带加密的备份），无句柄（未启用应用锁）时
 /// 两端都退化为明文，与磁盘形态一致。
 fn snapshot_database(source: &Path, destination: &Path) -> Result<()> {
-    // 只读权限打开源库即可满足「快照绝不写源库」；但 ATTACH 新库要可写
-    // （只读连接会把附库也按只读开，建新快照文件直接打不开）。
-    let connection =
-        rusqlite::Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .context("无法打开稿件库以生成备份快照")?;
-    crate::storage::apply_db_key(&connection)?;
+    // 快照连接只负责带当前槽位密钥读源库，不改源库 journal mode、不建目录；
+    // 目标库的可写与加密由 vault::export_database 内部 ATTACH 处理。
+    let connection = crate::platform::db::open_connection(
+        source,
+        &crate::platform::db::DbOpenOptions {
+            journal_wal: false,
+            foreign_keys: false,
+            create_parent_dir: false,
+            ..crate::platform::db::DbOpenOptions::read_write()
+        },
+    )
+    .context("无法打开稿件库以生成备份快照")?;
     // 备份快照与磁盘同形态：句柄已激活（库是密文）则快照也带密钥导出，
     // 无句柄或本会话还没迁移时两端都明文。SQLCipher 不支持在线备份 API，
     // 迁移与快照共用 vault::export_database（sqlcipher_export）。
@@ -246,7 +252,7 @@ pub(crate) fn export_from(config_dir: &Path, target_zip: &Path, password: &str) 
     // 期间用户仍可改主密码或设置 / 清除第二密码（都会重写 vault.dat，第二密码
     // 还会换一把新 DEK 并擦掉旧诱饵文件）。不比对的话，备份可能装进「旧密文 +
     // 新锁封套」，恢复后那部分数据永远解不开。这里只做本机锁文件的前后比对。
-    let vault_path = config_dir.join("vault.dat");
+    let vault_path = config_dir.join(slot_catalog::VAULT_FILE_NAME);
     let vault_before = read_vault_snapshot(&vault_path)?;
 
     let snapshot_dir = tempfile::Builder::new()
@@ -259,8 +265,9 @@ pub(crate) fn export_from(config_dir: &Path, target_zip: &Path, password: &str) 
     let current_db = crate::storage::manuscript_db_path().ok();
     let has_key_handle = crate::vault::key_handle().is_some();
     let mut snapshot_names = std::collections::HashSet::new();
-    for name in ["manuscripts.db", "alt-manuscripts.db"] {
-        let source = config_dir.join(name);
+    for slot in [DataSlot::Real, DataSlot::Decoy] {
+        let name = slot_catalog::slot_physical_name(slot, slot_catalog::DB_FILE_NAME);
+        let source = config_dir.join(&name);
         if !source.is_file() {
             continue;
         }
@@ -271,13 +278,13 @@ pub(crate) fn export_from(config_dir: &Path, target_zip: &Path, password: &str) 
             "存在尚未加密的槽位数据库，请先解锁对应槽位完成加密"
         );
         let is_current = current_db.as_deref() == Some(source.as_path());
-        let snapshot = snapshot_dir.path().join(name);
+        let snapshot = snapshot_dir.path().join(&name);
         if !has_key_handle || is_current {
             snapshot_database(&source, &snapshot)?;
         } else {
             copy_quiescent_database(&source, &snapshot)?;
         }
-        snapshot_names.insert(name.to_string());
+        snapshot_names.insert(name);
     }
     let files = collect_files(config_dir)?;
     // 先把每个条目的来源与字节数定下来：数据库用一致快照，其余用磁盘文件。
@@ -290,8 +297,7 @@ pub(crate) fn export_from(config_dir: &Path, target_zip: &Path, password: &str) 
         } else {
             config_dir.join(rel)
         };
-        let snapshot_required =
-            rel == Path::new("manuscripts.db") || rel == Path::new("alt-manuscripts.db");
+        let snapshot_required = slot_catalog::is_slot_db_rel_path(rel);
         let size = match fs::metadata(&source) {
             Ok(metadata) => metadata.len(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && !snapshot_required => {
@@ -499,7 +505,7 @@ pub(crate) fn inspect_backup(zip_path: &Path, password: &str) -> Result<BackupIn
         info.file_count += 1;
         info.total_bytes += size;
         info.has_config |= rel == Path::new("config.json");
-        info.has_manuscripts |= rel == Path::new("manuscripts.db");
+        info.has_manuscripts |= rel == Path::new(slot_catalog::DB_FILE_NAME);
         let mut parts = rel.components();
         let name = parts
             .next()
@@ -525,7 +531,7 @@ pub(crate) fn inspect_backup(zip_path: &Path, password: &str) -> Result<BackupIn
     info.groups.sort_by_key(|group| {
         let rank = match group.name.as_str() {
             "config.json" => 0,
-            "manuscripts.db" => 1,
+            slot_catalog::DB_FILE_NAME => 1,
             _ => 2,
         };
         (rank, group.name.clone())
@@ -685,7 +691,7 @@ impl BackupVaultSlot {
 }
 
 fn load_backup_vault(root: &Path) -> Result<Option<BackupVault>> {
-    let path = root.join("vault.dat");
+    let path = root.join(slot_catalog::VAULT_FILE_NAME);
     if !path.is_file() {
         return Ok(None);
     }
@@ -716,8 +722,16 @@ fn require_slot_key(vault: Option<&BackupVault>, slot: usize, name: &str) -> Res
 /// 明文库可以在隔离目录里真正打开并做完整性检查；旧包的 WAL 也在这里由
 /// SQLite 自己恢复、合并。连接关闭后仍留有非空日志则拒绝换入。
 fn validate_plain_database(path: &Path, name: &str) -> Result<()> {
-    let connection = rusqlite::Connection::open(path)
-        .with_context(|| format!("无法打开备份里的明文数据库 {name}"))?;
+    // 显式明文模式：即使当前进程持有解锁密钥，也不能给备份解出的明文库上 key。
+    let connection = crate::platform::db::open_connection(
+        path,
+        &crate::platform::db::DbOpenOptions {
+            foreign_keys: false,
+            create_parent_dir: false,
+            ..crate::platform::db::DbOpenOptions::plain_read_write()
+        },
+    )
+    .with_context(|| format!("无法打开备份里的明文数据库 {name}"))?;
     connection
         .query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
         .with_context(|| format!("备份数据库 {name} 不可读"))?;
@@ -755,8 +769,9 @@ fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 fn validate_staged_backup(root: &Path) -> Result<()> {
     let vault = load_backup_vault(root)?;
-    for (name, slot) in [("manuscripts.db", 0), ("alt-manuscripts.db", 1)] {
-        let path = root.join(name);
+    for (slot_kind, slot) in [(DataSlot::Real, 0), (DataSlot::Decoy, 1)] {
+        let name = slot_catalog::slot_physical_name(slot_kind, slot_catalog::DB_FILE_NAME);
+        let path = root.join(&name);
         if !path.is_file() {
             continue;
         }
@@ -765,10 +780,10 @@ fn validate_staged_backup(root: &Path) -> Result<()> {
         let read = file.read(&mut head)?;
         let plaintext = read == 0 || (read == head.len() && head == *b"SQLite format 3\0");
         if plaintext {
-            validate_plain_database(&path, name)?;
+            validate_plain_database(&path, &name)?;
             continue;
         }
-        require_slot_key(vault.as_ref(), slot, name)?;
+        require_slot_key(vault.as_ref(), slot, &name)?;
         // 没有备份密码就不能解释密文 WAL；直接换入会把未经证明的一致集当真。
         for suffix in ["-wal", "-journal"] {
             let sidecar = sibling_with_suffix(&path, suffix);
@@ -780,16 +795,15 @@ fn validate_staged_backup(root: &Path) -> Result<()> {
         }
     }
 
-    for slot in 0..2 {
-        let prefix = if slot == 0 { "" } else { "alt-" };
-        for base in crate::storage::SEALED_FILE_NAMES {
-            let name = format!("{prefix}{base}");
+    for slot_kind in [DataSlot::Real, DataSlot::Decoy] {
+        for base in slot_catalog::sealed_file_names() {
+            let name = slot_catalog::slot_physical_name(slot_kind, base);
             let path = root.join(&name);
             if !path.is_file() {
                 continue;
             }
             let raw = fs::read(&path)?;
-            if !crate::vault::is_sealed_file(&raw) && base == "config.json" {
+            if !crate::vault::is_sealed_file(&raw) && base == slot_catalog::CONFIG_FILE_NAME {
                 let value: serde_json::Value = serde_json::from_slice(&raw)
                     .with_context(|| format!("明文配置 {name} 不是有效 JSON"))?;
                 if !value.is_object() {
@@ -816,12 +830,10 @@ fn validate_staged_backup(root: &Path) -> Result<()> {
             if fs::metadata(&path)?.len() < crate::vault::SEALED_FILE_OVERHEAD as u64 {
                 bail!("密封文件 {} 长度不足，认证数据不完整", relative.display());
             }
-            let slot = usize::from(
-                relative
-                    .components()
-                    .next()
-                    .is_some_and(|part| part.as_os_str().to_string_lossy().starts_with("alt-")),
-            );
+            let slot =
+                usize::from(relative.components().next().is_some_and(|part| {
+                    part.as_os_str().to_string_lossy().starts_with(DECOY_PREFIX)
+                }));
             require_slot_key(vault.as_ref(), slot, &relative.to_string_lossy())?;
         }
     }
@@ -931,33 +943,19 @@ fn collect_validation_files(root: &Path) -> Result<Vec<PathBuf>> {
 
 /// 数据库的日志 / 共享内存文件：不是内容，由数据库校验逻辑自己处理。
 fn is_database_sidecar(rel: &Path) -> bool {
-    matches!(
-        rel.to_str(),
-        Some(
-            "manuscripts.db-wal"
-                | "manuscripts.db-shm"
-                | "manuscripts.db-journal"
-                | "alt-manuscripts.db-wal"
-                | "alt-manuscripts.db-shm"
-                | "alt-manuscripts.db-journal"
-        )
-    )
+    rel.components().count() == 1 && rel.to_str().is_some_and(slot_catalog::is_db_sidecar_name)
 }
 
 /// 瞬态 / 诊断文件不进入备份（**只用于导出**；恢复校验用
 /// [`collect_validation_files`]，不继承这份清单）。
 fn is_excluded(rel: &Path) -> bool {
     if rel.components().next().is_some_and(|c| {
-        matches!(
-            c.as_os_str().to_str(),
-            Some(
-                "inbox"
-                    | "instance.lock"
-                    | "instance.endpoint"
-                    | ".export-devices"
-                    | "alt-.export-devices"
-            )
-        )
+        c.as_os_str().to_str().is_some_and(|name| {
+            matches!(
+                name,
+                "inbox" | "instance.lock" | "instance.endpoint" | ".export-devices"
+            ) || name.strip_prefix(DECOY_PREFIX) == Some(".export-devices")
+        })
     }) || crate::vault::is_transient_private_file(rel)
     {
         return true;
@@ -973,7 +971,7 @@ fn is_excluded(rel: &Path) -> bool {
         // 新版已改放缓存目录，但用户机器上可能留着旧的明文 PDF，不排除就会让
         // 整份备份被「未加密文件」拒绝。
         name.eq_ignore_ascii_case(LOG_DIR)
-            || name.eq_ignore_ascii_case(DECOY_LOG_DIR)
+            || name.strip_prefix(DECOY_PREFIX) == Some(LOG_DIR)
             || name.eq_ignore_ascii_case("help")
             // 恢复留证是绑定旧路径、当前密钥通常解不开的原始密文，只用于
             // 本机人工排查；带进备份既不能恢复工作区，也会让备份多出一份
@@ -991,8 +989,7 @@ fn is_excluded(rel: &Path) -> bool {
         || matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini")
         || name.starts_with("._")
         // 停用加密的待办标记：带着它恢复，下次解锁会自动把数据解成明文并删锁。
-        || name == "vault.pending-disable"
-        || name.ends_with("-vault.pending-disable")
+        || slot_catalog::strip_slot_prefix(name) == crate::vault::DISABLE_PENDING_FILE
         || name.contains(CORRUPT_MARK)
         // config.json 的副本（身份迁移前备份）里可能是明文配置与 API 密钥；
         // 恢复旧备份时不该把它带回来绕过现有加密。
@@ -1048,11 +1045,20 @@ fn safe_relative_path(name: &str) -> Result<PathBuf> {
 ///
 /// 帮助功能已下线，但旧备份里可能仍带这些明文截图；按内容判定，避免合法旧备份
 /// 被「未加密文件」检查永久拒绝。
+/// `parent` 是槽位根下的 `images` 或 `alt-images`（单层目录）。
+fn is_slot_images_root(parent: &Path) -> bool {
+    parent.parent() == Some(Path::new(""))
+        && parent
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| slot_catalog::strip_slot_prefix(name) == crate::images::IMAGE_DIR)
+}
+
 fn public_help_image(rel: &Path, bytes: &[u8]) -> bool {
     let Some(parent) = rel.parent() else {
         return false;
     };
-    if parent != Path::new("images") && parent != Path::new("alt-images") {
+    if !is_slot_images_root(parent) {
         return false;
     }
     let Some(name) = rel.file_name().and_then(|name| name.to_str()) else {
@@ -1064,7 +1070,7 @@ fn public_help_image(rel: &Path, bytes: &[u8]) -> bool {
 /// 这份文件最多先读多少字节才能判定是不是旧版公开帮助截图。
 fn public_help_head_len(rel: &Path) -> Option<u64> {
     let parent = rel.parent()?;
-    if parent != Path::new("images") && parent != Path::new("alt-images") {
+    if !is_slot_images_root(parent) {
         return None;
     }
     let name = rel.file_name()?.to_str()?;
@@ -1073,11 +1079,11 @@ fn public_help_head_len(rel: &Path) -> Option<u64> {
 
 /// 还原前仅接受本机加密后的载荷；绝不把归档解密后的业务明文写入隔离目录。
 fn ensure_encrypted_payload(rel: &Path, bytes: &[u8]) -> Result<()> {
-    if rel == Path::new("vault.dat") {
+    if rel == Path::new(slot_catalog::VAULT_FILE_NAME) {
         return Ok(());
     }
     let name = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if name.ends_with("manuscripts.db") {
+    if slot_catalog::strip_slot_prefix(name) == slot_catalog::DB_FILE_NAME {
         anyhow::ensure!(
             bytes.len() >= 16 && !bytes.starts_with(b"SQLite format 3"),
             "备份包含未加密数据库，请先完成应用锁迁移"
@@ -1140,22 +1146,6 @@ fn extract_all(archive: &mut archive::Reader, target: &Path) -> Result<usize> {
     Ok(files)
 }
 
-#[cfg(unix)]
-const PRIVATE_RESOURCE_DIRS: [&str; 12] = [
-    "images",
-    "alt-images",
-    "mermaid-cache",
-    "alt-mermaid-cache",
-    "pi",
-    "alt-pi",
-    "ime",
-    "alt-ime",
-    "skills",
-    "alt-skills",
-    "apis",
-    "alt-apis",
-];
-
 /// 配置与密钥文件、以及用户资源目录里的文件恢复后仍只给当前用户读写。ZIP 里的
 /// 权限位不跨平台可信，这里按文件名 / 所在目录重新收紧，和 [`crate::storage::save`]
 /// 的口径一致。目录一律 0700。
@@ -1166,15 +1156,15 @@ fn restrict_permissions(path: &Path) {
         return;
     };
     // 恢复包里可能同时有真实槽与诱饵槽的文件；两份都要按同一份敏感名单收紧。
-    let plain_name = name.strip_prefix("alt-").unwrap_or(name);
+    let plain_name = slot_catalog::strip_slot_prefix(name);
     // 资源目录按「路径里任一段是它」判断：文件本身叫什么都算（`images/图.png`）。
     let in_resource_dir = path.components().any(|component| {
         component
             .as_os_str()
             .to_str()
-            .is_some_and(|part| PRIVATE_RESOURCE_DIRS.contains(&part))
+            .is_some_and(slot_catalog::is_backup_tighten_dir_part)
     });
-    if crate::storage::SEALED_FILE_NAMES.contains(&plain_name)
+    if slot_catalog::is_sealed_file_name(plain_name)
         || name.ends_with("身份迁移前备份")
         || in_resource_dir
     {
@@ -1282,7 +1272,6 @@ mod tests {
         crate::vault::set_key_handle(*unlocked.unwrap().dek, true);
         crate::vault::write_path(
             &config.join("config.json"),
-            "config",
             b"{\"organization\":\"sensitive-marker\"}",
         )
         .unwrap();
@@ -1369,7 +1358,7 @@ mod tests {
         crate::storage::set_test_config_dir(Some(config.clone()));
         let (_, unlocked) = crate::vault::Vault::create("Strong!Pass802", None, false).unwrap();
         crate::vault::set_key_handle(*unlocked.unwrap().dek, true);
-        crate::vault::write_path(&config.join("config.json"), "config", b"{}").unwrap();
+        crate::vault::write_path(&config.join("config.json"), b"{}").unwrap();
         write(&config, "help/公文助手使用帮助-old.pdf", b"%PDF-public");
         let out = root.path().join("backup.7z");
         export_from(&config, &out, PASSWORD).unwrap();

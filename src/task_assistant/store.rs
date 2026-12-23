@@ -60,25 +60,26 @@ pub struct HistoryEntry {
 }
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let conn = Connection::open(path).context("打开任务助手数据库失败")?;
-        crate::storage::apply_db_key(&conn)?;
-        conn.busy_timeout(std::time::Duration::from_millis(10_000))
-            .context("设置任务数据库等待时间失败")?;
-        conn.execute_batch("PRAGMA foreign_keys=ON;")
-            .context("启用任务助手外键失败")?;
-        conn.execute_batch(DDL).context("初始化任务助手表失败")?;
-        migrate_task_columns(&conn)?;
-        migrate_source_columns(&conn)?;
+        let conn = crate::platform::db::open_connection(
+            path.as_ref(),
+            &crate::platform::db::DbOpenOptions::read_write(),
+        )?;
+        crate::platform::db::with_transaction(&conn, |conn| -> Result<()> {
+            conn.execute_batch(DDL).context("初始化任务助手表失败")?;
+            migrate_task_columns(conn)?;
+            migrate_source_columns(conn)?;
+            Ok(())
+        })?;
         Ok(Self::wrap(conn))
     }
     /// 只读打开（Pi 任务检索用）：不建表、不补列，避免把只读查询变成写事务。
     #[cfg(feature = "ai-workbench")]
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
-        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .context("只读打开任务助手数据库失败")?;
-        crate::storage::apply_db_key(&conn)?;
-        conn.busy_timeout(std::time::Duration::from_millis(10_000))
-            .context("设置任务数据库等待时间失败")?;
+        let conn = crate::platform::db::open_connection(
+            path.as_ref(),
+            &crate::platform::db::DbOpenOptions::read_only(),
+        )
+        .context("只读打开任务助手数据库失败")?;
         Ok(Self::wrap(conn))
     }
     fn wrap(conn: Connection) -> Self {
@@ -270,33 +271,22 @@ impl Store {
     }
 }
 fn migrate_source_columns(conn: &Connection) -> Result<()> {
-    let has_hidden: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_sources') WHERE name='hidden')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !has_hidden {
-        conn.execute_batch(
-            "ALTER TABLE task_sources ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0",
-        )?;
-    }
-    Ok(())
+    crate::platform::db::ensure_column(
+        conn,
+        "task_sources",
+        "hidden",
+        "hidden INTEGER NOT NULL DEFAULT 0",
+    )
 }
 fn migrate_task_columns(conn: &Connection) -> Result<()> {
-    let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
-    let columns = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
-    for (name, ddl) in [
-        ("owner_id", "INTEGER"),
-        ("owner_identity", "TEXT NOT NULL DEFAULT ''"),
-        ("owner_name", "TEXT NOT NULL DEFAULT ''"),
-        ("progress", "TEXT NOT NULL DEFAULT ''"),
-        ("risks", "TEXT NOT NULL DEFAULT ''"),
+    for (name, def) in [
+        ("owner_id", "owner_id INTEGER"),
+        ("owner_identity", "owner_identity TEXT NOT NULL DEFAULT ''"),
+        ("owner_name", "owner_name TEXT NOT NULL DEFAULT ''"),
+        ("progress", "progress TEXT NOT NULL DEFAULT ''"),
+        ("risks", "risks TEXT NOT NULL DEFAULT ''"),
     ] {
-        if !columns.contains(name) {
-            conn.execute_batch(&format!("ALTER TABLE tasks ADD COLUMN {name} {ddl}"))?;
-        }
+        crate::platform::db::ensure_column(conn, "tasks", name, def)?;
     }
     Ok(())
 }

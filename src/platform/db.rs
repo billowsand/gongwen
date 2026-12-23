@@ -8,11 +8,170 @@
 //! `Migration` 列表，版本只增不减。
 
 use crate::storage;
-use anyhow::{Context, Result};
-use rusqlite::Connection;
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OpenFlags, params};
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
+
+/// 用原始 32 字节数据密钥（DEK）设置 SQLCipher key：统一为
+/// `PRAGMA key = "x'<hex>'"` 原始密钥字面量，避免 `hexkey` 或绑定参数
+/// 触发 PBKDF2 口令派生。`storage::apply_db_key` 与 `vault::apply_key_with` 共用。
+pub(crate) fn apply_raw_dek(conn: &Connection, dek: &[u8; 32]) -> Result<()> {
+    let hex = zeroize::Zeroizing::new(hex_encode_lower(dek));
+    conn.pragma_update(None, "key", format!("x'{}'", hex.as_str()))
+        .context("数据库密钥应用失败")?;
+    Ok(())
+}
+
+fn hex_encode_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// 连接以读写还是只读权限打开。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DbAccess {
+    ReadWrite,
+    ReadOnly,
+}
+
+/// 密钥来源：当前槽位数据密钥（`apply_db_key`），或明文库（不设 key）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DbKeyMode {
+    CurrentSlot,
+    Plain,
+}
+
+/// 统一开库参数。顺序固定：建父目录 → open → key → busy_timeout → FK → WAL。
+pub(crate) struct DbOpenOptions {
+    pub access: DbAccess,
+    pub busy_timeout_ms: u32,
+    pub journal_wal: bool,
+    pub foreign_keys: bool,
+    pub key_mode: DbKeyMode,
+    pub create_parent_dir: bool,
+}
+
+impl Default for DbOpenOptions {
+    fn default() -> Self {
+        Self {
+            access: DbAccess::ReadWrite,
+            busy_timeout_ms: 10_000,
+            journal_wal: true,
+            foreign_keys: true,
+            key_mode: DbKeyMode::CurrentSlot,
+            create_parent_dir: true,
+        }
+    }
+}
+
+impl DbOpenOptions {
+    pub(crate) fn read_write() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn read_only() -> Self {
+        Self {
+            access: DbAccess::ReadOnly,
+            journal_wal: false,
+            create_parent_dir: false,
+            ..Self::default()
+        }
+    }
+
+    /// 明文库读写打开（如备份恢复时校验明文库），绝不设置数据密钥、不开 WAL。
+    pub(crate) fn plain_read_write() -> Self {
+        Self {
+            key_mode: DbKeyMode::Plain,
+            journal_wal: false,
+            ..Self::default()
+        }
+    }
+}
+
+/// 统一开库入口：各 Store 共用目录创建、SQLCipher 密钥、busy_timeout、外键与 WAL 设置。
+pub(crate) fn open_connection(path: &Path, options: &DbOpenOptions) -> Result<Connection> {
+    if options.create_parent_dir
+        && path != Path::new(":memory:")
+        && let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).context("创建数据库目录失败")?;
+    }
+    let conn = match options.access {
+        DbAccess::ReadWrite => Connection::open(path),
+        DbAccess::ReadOnly => Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY),
+    }
+    .with_context(|| format!("无法打开数据库 {}", path.display()))?;
+    // SQLCipher 密钥必须在任何 PRAGMA / 读写之前设置。
+    if options.key_mode == DbKeyMode::CurrentSlot {
+        storage::apply_db_key(&conn)?;
+    }
+    conn.busy_timeout(Duration::from_millis(u64::from(options.busy_timeout_ms)))?;
+    if options.foreign_keys {
+        conn.execute_batch("PRAGMA foreign_keys = ON")?;
+    }
+    if options.access == DbAccess::ReadWrite && options.journal_wal {
+        conn.execute_batch("PRAGMA journal_mode = WAL")?;
+    }
+    Ok(conn)
+}
+
+/// 参数绑定查询列是否存在（不拼表名进 SQL，也不限表名白名单）。
+pub(crate) fn column_exists(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        params![table, column],
+        |row| row.get::<_, i64>(0).map(|n| n != 0),
+    )
+}
+
+/// 缺列时执行 `ALTER TABLE {table} ADD COLUMN {column_def}`。
+/// `table`/`column` 只接受 ASCII 字母数字下划线，`column_def` 由调用方给常量字面量。
+pub(crate) fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    column_def: &str,
+) -> Result<()> {
+    let valid_ident =
+        |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid_ident(table) || !valid_ident(column) || column_def.trim().is_empty() {
+        bail!("非法的补列标识或定义：{table}.{column}");
+    }
+    if !column_exists(conn, table, column)? {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column_def}"))?;
+    }
+    Ok(())
+}
+
+/// 可重入事务：不在事务里时开 `unchecked_transaction` 并提交；已在外层事务里直接执行。
+pub(crate) fn with_transaction<T, E>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> Result<T, E>,
+) -> Result<T, E>
+where
+    E: From<rusqlite::Error>,
+{
+    if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction()?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    } else {
+        f(conn)
+    }
+}
 
 pub(crate) struct Db {
     conn: Connection,
@@ -20,16 +179,7 @@ pub(crate) struct Db {
 
 impl Db {
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).context("创建数据库目录失败")?;
-        }
-        let conn =
-            Connection::open(path).with_context(|| format!("无法打开数据库 {}", path.display()))?;
-        storage::apply_db_key(&conn)?;
-        conn.busy_timeout(Duration::from_millis(2000))?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        let conn = open_connection(path, &DbOpenOptions::read_write())?;
         Ok(Self { conn })
     }
 
@@ -117,5 +267,95 @@ mod tests {
             })
             .unwrap();
         assert_eq!(columns, 2);
+    }
+
+    #[test]
+    fn open_connection_read_only_does_not_create_or_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join("sample.db");
+        // 只读打开不建父目录、不建库文件
+        assert!(open_connection(&path, &DbOpenOptions::read_only()).is_err());
+        assert!(!path.exists());
+
+        {
+            let rw = open_connection(&path, &DbOpenOptions::read_write()).unwrap();
+            rw.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES(1);")
+                .unwrap();
+        }
+        let ro = open_connection(&path, &DbOpenOptions::read_only()).unwrap();
+        assert!(ro.execute("INSERT INTO t VALUES(2)", []).is_err());
+        let journal: String = ro
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal, "wal", "只读打开不应改变源库 journal mode");
+    }
+
+    #[test]
+    fn plain_key_mode_does_not_set_key_on_encrypted_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("enc.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(
+                None,
+                "key",
+                "x'000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20'",
+            )
+            .unwrap();
+            conn.execute_batch("CREATE TABLE secret(v); INSERT INTO secret VALUES(1);")
+                .unwrap();
+        }
+        let plain = open_connection(&path, &DbOpenOptions::plain_read_write()).unwrap();
+        assert!(
+            plain
+                .query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+                .is_err(),
+            "Plain 模式绝不能给加密库设置密钥"
+        );
+    }
+
+    #[test]
+    fn ensure_column_checks_identifier_and_is_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE items(id INTEGER);")
+            .unwrap();
+        ensure_column(&conn, "items", "note", "note TEXT NOT NULL DEFAULT ''").unwrap();
+        ensure_column(&conn, "items", "note", "note TEXT NOT NULL DEFAULT ''").unwrap();
+        assert!(column_exists(&conn, "items", "note").unwrap());
+        assert!(ensure_column(&conn, "items; DROP TABLE items", "x", "INTEGER").is_err());
+        assert!(ensure_column(&conn, "items", "bad-col", "INTEGER").is_err());
+        assert!(ensure_column(&conn, "items", "x", "").is_err());
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn with_transaction_rolls_back_and_reenters() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t(x INTEGER);").unwrap();
+        let failed: anyhow::Result<()> = with_transaction(&conn, |c| {
+            c.execute("INSERT INTO t VALUES(1)", [])?;
+            anyhow::bail!("故意失败");
+        });
+        assert!(failed.is_err());
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "闭包失败必须整体回滚");
+
+        // 外层事务内再调 with_transaction 不应报嵌套 BEGIN
+        let tx = conn.transaction().unwrap();
+        with_transaction(&tx, |c| {
+            c.execute("INSERT INTO t VALUES(2)", [])?;
+            Ok::<(), rusqlite::Error>(())
+        })
+        .unwrap();
+        tx.commit().unwrap();
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }

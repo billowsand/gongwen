@@ -1,6 +1,7 @@
 //! 离线稿件同步的身份与不可变版本图。
-use super::{ManuscriptStore, column_exists};
+use super::ManuscriptStore;
 use crate::models::DraftInput;
+use crate::platform::db::column_exists;
 use crate::time_util::Local;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};

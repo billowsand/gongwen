@@ -1169,29 +1169,15 @@ impl GongwenApp {
     pub(crate) fn start_research_folder_import(&mut self, ctx: &egui::Context, folder: PathBuf) {
         let label = folder.display().to_string();
         self.status = format!("正在后台合并研究报告文件夹 {label}…");
-        let guard = crate::app::import_flow::WorkspaceGuard::capture();
-        self.spawn_background_task(
+        self.spawn_guarded_task(
             ctx,
-            move || {
-                #[cfg(test)]
-                if let Some(handle) = crate::vault::key_handle().as_ref() {
-                    crate::vault::set_key_handle_for_slot(
-                        *handle.dek(),
-                        handle.db_active(),
-                        handle.slot(),
-                    );
+            move || doc_import::import_research_folder(&folder),
+            |app, result| app.apply_research_folder_result(result),
+            |app, result| {
+                if let Ok(imported) = &result {
+                    crate::images::discard_refs(&imported.created_images);
                 }
-                doc_import::import_research_folder(&folder)
-            },
-            move |app, result| {
-                if guard.verify().is_err() {
-                    if let Ok(imported) = &result {
-                        crate::images::discard_refs(&imported.created_images);
-                    }
-                    app.status = "工作区已切换或锁定，已放弃研究报告文件夹导入。".into();
-                    return;
-                }
-                app.apply_research_folder_result(result);
+                app.status = "工作区已切换或锁定，已放弃研究报告文件夹导入。".into();
             },
         );
     }

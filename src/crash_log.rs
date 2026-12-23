@@ -27,7 +27,7 @@ const REPORT_PREFIX: &str = "crash-";
 static WRITTEN: AtomicBool = AtomicBool::new(false);
 
 /// 日志目录名（相对配置目录）；诱饵槽位会映射成 `alt-logs`。
-const LOG_DIR_NAME: &str = "logs";
+const LOG_DIR_NAME: &str = crate::storage::slot_catalog::LOGS_DIR_NAME;
 
 /// 崩溃日志所在目录：当前槽位的配置目录下 `logs/`。
 ///
@@ -92,13 +92,13 @@ pub fn take_unseen_report() -> Option<PathBuf> {
 /// 读出当前槽位的去敏诊断；GWA2 只在已解锁的应用内解密，绝不回退成
 /// 「解不开就把密文当 UTF-8 显示」。
 pub fn read_report(path: &Path) -> anyhow::Result<String> {
-    let bytes = crate::vault::read_path(path, "log", 64 * 1024)?;
+    let bytes = crate::vault::read_path(path, 64 * 1024)?;
     String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("诊断日志不是 UTF-8 文本"))
 }
 
 fn take_unseen_in(dir: &Path) -> Option<PathBuf> {
     let marker = dir.join(UNSEEN_MARKER);
-    let raw = crate::vault::read_path(&marker, "log", 4096).ok()?;
+    let raw = crate::vault::read_path(&marker, 4096).ok()?;
     let marker_text = String::from_utf8(raw).ok()?;
     let marker_text = marker_text.trim();
     // 新格式只记文件名；旧版的绝对路径仅在仍指向同一日志目录时兼容。
@@ -159,9 +159,9 @@ fn write_report_in(
     let text = render_report_mode(kind, detail, &now, !must_reduce);
     // 有密钥时日志与提示标记都是 GWA2；尚未解锁的加密工作区只写不含
     // panic 原文、路径与环境变量的最小诊断，绝不完整明文降级。
-    crate::vault::write_path(&path, "log", text.as_bytes()).ok()?;
+    crate::vault::write_path(&path, text.as_bytes()).ok()?;
     let name = path.file_name()?.to_string_lossy();
-    let _ = crate::vault::write_path(&dir.join(UNSEEN_MARKER), "log", name.as_bytes());
+    let _ = crate::vault::write_path(&dir.join(UNSEEN_MARKER), name.as_bytes());
     prune(dir);
     Some(path)
 }
@@ -345,7 +345,7 @@ mod tests {
         crate::vault::clear_key_handle();
         let marker = dir.join(UNSEEN_MARKER);
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        crate::vault::write_path(&marker, "log", name.as_bytes()).unwrap_err();
+        crate::vault::write_path(&marker, name.as_bytes()).unwrap_err();
         assert!(!marker.exists(), "未解锁不能补写明文提示标记");
         assert_eq!(take_unseen_in(&dir), None, "未解锁不能消耗密文提示");
         crate::vault::clear_key_handle();

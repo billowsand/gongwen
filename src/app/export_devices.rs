@@ -1,6 +1,5 @@
 //! 当前加密工作区批准的 IS903 虚拟光盘设备。
 use std::collections::BTreeSet;
-use std::io::Write;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -32,28 +31,18 @@ impl From<&Device> for Identity {
 type Approvals = BTreeSet<Identity>;
 
 fn approvals(key: &crate::vault::KeyHandle) -> Result<Approvals> {
-    let path = crate::storage::slot_file_for(key.slot(), FILE)?;
-    let sealed = match crate::file_limits::read_bytes(&path, MAX_BYTES, "设备认证记录") {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
-        Err(error) => return Err(error.into()),
-    };
-    ensure!(crate::vault::is_sealed_file(&sealed), "设备认证记录未加密");
-    let bytes = crate::vault::open_path_bytes(key, &path, "config", &sealed)?;
-    serde_json::from_slice(&bytes).context("设备认证记录损坏")
+    let storage = crate::storage::SlotStorage::for_handle(key.clone());
+    let path = storage.file(FILE)?;
+    match storage.read_sealed(&path, MAX_BYTES)? {
+        Some(bytes) => serde_json::from_slice(&bytes).context("设备认证记录损坏"),
+        None => Ok(BTreeSet::new()),
+    }
 }
 
 fn save(key: &crate::vault::KeyHandle, approvals: &Approvals) -> Result<()> {
-    let current = crate::vault::key_handle().context("当前已锁定")?;
-    ensure!(current.same_unlock(key), "工作区已变化");
-    let path = crate::storage::slot_file_for(key.slot(), FILE)?;
-    let sealed =
-        crate::vault::seal_path_bytes(key, &path, "config", &serde_json::to_vec(approvals)?)?;
-    ensure!(sealed.len() as u64 <= MAX_BYTES, "设备认证记录已满");
-    crate::storage::atomic_write(&path, |file| {
-        file.write_all(&sealed)?;
-        Ok(())
-    })
+    let storage = crate::storage::SlotStorage::for_handle(key.clone());
+    let path = storage.file(FILE)?;
+    storage.write_sealed(&path, &serde_json::to_vec(approvals)?, Some(MAX_BYTES))
 }
 
 enum Scan {

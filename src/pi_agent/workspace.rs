@@ -405,7 +405,7 @@ fn build_run(
         &request_file.join("\n"),
     )?;
     crate::skill_pack::write_directory_with(&root.join("skills"), |path, bytes| {
-        crate::vault::write_path(path, "pi", bytes)
+        crate::vault::write_path(path, bytes)
     })
     .map_err(|error| format!("写不出随包技能：{error:#}"))?;
     std::fs::create_dir_all(state_dir)
@@ -424,7 +424,7 @@ fn short_uuid() -> String {
 }
 
 fn write_text(path: &Path, text: &str) -> Result<(), String> {
-    crate::vault::write_path(path, "pi", text.as_bytes())
+    crate::vault::write_path(path, text.as_bytes())
         .map_err(|error| format!("写工作区输入文件失败（{}）：{error:#}", path.display()))
 }
 

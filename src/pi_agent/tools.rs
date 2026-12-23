@@ -557,7 +557,6 @@ impl ApiResultCache {
                 let file = path.join(format!("{id}.json"));
                 let _ = crate::vault::write_path(
                     &file,
-                    "pi",
                     &serde_json::to_vec(&result.json()).unwrap_or_default(),
                 );
             }
@@ -590,7 +589,6 @@ impl ApiResultCache {
         let dir = self.dir.as_ref()?;
         let raw = crate::vault::read_path(
             &dir.join(API_CACHE_DIR).join(format!("{id}.json")),
-            "pi",
             MAX_CACHED_API_BYTES as u64,
         )
         .ok()?;

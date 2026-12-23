@@ -7,40 +7,14 @@ use std::sync::atomic::{AtomicU8, Ordering};
 const ZIP_PASSWORD_FILE: &str = ".zip-password";
 const MAX_REMEMBERED_PASSWORD_BYTES: u64 = 1024;
 
-/// 应用锁启用后必须整份 AEAD 密封的文件。**这是唯一一份名单**：解锁迁移
-/// （`vault::ensure_slot_encrypted` / `slot_needs_encryption` / `decrypt_slot_files`）、
-/// 擦除（[`wipe_slot_files`]）与读写侧（`ai_services::persistence`）都从这里派生。
-/// 名单漏一项的后果是「启用加密后该文件永久明文」——二期曾漏掉 `api-envs.json`
-/// 与 `api-tests.json`，`styles.json` 里还有样稿原文片段，所以统一放这里。
-pub(crate) const SEALED_FILE_NAMES: [&str; 10] = [
-    "config.json",
-    // 旧版（v0.8 之前）数据接口配置曾写在根目录 `apis.json`；新版只在打开
-    // 「数据接口」页时才把它迁成 `apis/services.json`。它含内网地址、请求头与
-    // 参数说明，必须和应用锁一样受保护，否则升级后可能永久留在磁盘上明文。
-    "apis.json",
-    ZIP_PASSWORD_FILE,
-    ".export-password",
-    ".export-devices",
-    "api-secrets.json",
-    "api-envs.json",
-    "api-tests.json",
-    "styles.json",
-    "metrics.json",
-];
+pub(crate) mod slot_catalog;
+pub(crate) mod slot_storage;
+pub(crate) use slot_catalog::MERMAID_CACHE_DIR;
+pub(crate) use slot_storage::SlotStorage;
 
-/// GUI Mermaid 缓存目录名（相对配置目录）。目录内的图与警告 sidecar 都是用户正文
-/// 派生物，按槽位隔离并随资源一起加密。
-pub(crate) const MERMAID_CACHE_DIR: &str = "mermaid-cache";
-
-/// [`SEALED_FILE_NAMES`] 里的 JSON 子集：`ai_services::persistence` 的读写名单。
-pub(crate) const SEALED_JSON_NAMES: [&str; 6] = [
-    "apis.json",
-    "api-secrets.json",
-    "api-envs.json",
-    "api-tests.json",
-    "styles.json",
-    "metrics.json",
-];
+// 密封文件总名单、JSON 子集、擦除名单与应用自管名单统一由
+// `slot_catalog::SLOT_CATALOG` 派生（漏一项的后果是「启用加密后该文件永久明文」，
+// 二期曾漏掉 `api-envs.json` 与 `api-tests.json`）。
 
 /// 数据槽位：真实系统与诱饵系统（第二密码进入的空白系统）各有一套独立文件。
 /// 解锁时由闸门设置；默认值是真实槽位，测试与未启用应用锁的环境不受影响。
@@ -84,10 +58,7 @@ pub(crate) const DECOY_PREFIX: &str = "alt-";
 /// 按指定槽位映射配置目录里的文件名。`slot_file` 用当前槽位，本函数
 /// 让「擦除另一个槽位」这类跨槽位操作不依赖进程状态。
 pub fn slot_file_for(slot: DataSlot, name: &str) -> Result<PathBuf> {
-    let name = match slot {
-        DataSlot::Real => name.to_string(),
-        DataSlot::Decoy => format!("{DECOY_PREFIX}{name}"),
-    };
+    let name = slot_catalog::slot_physical_name(slot, name);
     Ok(config_dir()?.join(name))
 }
 
@@ -119,54 +90,22 @@ pub fn slot_subdir_for(slot: DataSlot, name: &str) -> Result<PathBuf> {
 /// 用于「清除第二密码」「启用时重置诱饵」：旧 DEK 已丢弃的文件本来就
 /// 不可读，物理删除不留残留。目录整棵删掉；删不掉的单个文件尽力而为。
 pub(crate) fn wipe_slot_files(slot: DataSlot) {
-    // 单文件和库的 WAL/SHM 一起删；`manuscripts.db` 另有 `-wal/-shm` 后缀。
-    const FILES: [&str; 11] = [
-        "manuscripts.db",
-        "config.json",
-        "apis.json",
-        ".zip-password",
-        ".export-password",
-        ".export-devices",
-        "api-secrets.json",
-        "api-envs.json",
-        "api-tests.json",
-        "styles.json",
-        "metrics.json",
-    ];
-    // 目录列表必须与 vault 的迁移/停用解密/锁文件丢失探测保持一致；`images` 在
-    // B 阶段前仍是共享目录（`alt-images` 现在才成为诱饵槽的图片目录）。
-    // **`logs` 不能漏**：诱饵槽的崩溃日志同样由旧 DEK 加密，漏删会在停用应用锁
-    // 后留下「没有密钥的密文」，重启即被判成锁文件丢失。
-    const DIRS: [&str; 7] = [
-        "pi",
-        "apis",
-        "images",
-        "mermaid-cache",
-        "skills",
-        "ime",
-        "logs",
-    ];
     if let Ok(dir) = config_dir() {
-        for name in FILES {
+        for name in slot_catalog::wipe_root_file_names() {
+            let physical = slot_catalog::slot_physical_name(slot, name);
             for suffix in ["", "-wal", "-shm"] {
-                let _ = fs::remove_file(dir.join(format!(
-                    "{}{suffix}",
-                    match slot {
-                        DataSlot::Real => name.to_string(),
-                        DataSlot::Decoy => format!("{DECOY_PREFIX}{name}"),
-                    }
-                )));
+                let _ = fs::remove_file(dir.join(format!("{physical}{suffix}")));
             }
         }
-        // 「身份迁移前备份」「损坏配置留底」是 config.json 的副本，同样属于槽位数据，
-        // 不能让它们在清除诱饵时活下来（副本里可能是明文或旧密钥能解的配置）。
+        // 「身份迁移前备份」「损坏配置留底」与 `apis.json.bak` 是配置/旧接口副本，
+        // 同样属于槽位数据，不能让它们在清除槽位时活下来（副本里可能是明文或旧密钥能解的配置）。
+        // 副本判定与 vault 迁移/探测/解封共用同一谓词（`.ends_with("apis.json.bak")`）。
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
                 if slot_relative_name(&name, slot).is_some_and(|name| {
-                    name.starts_with("config.json.")
-                        || name == "apis.json.bak"
+                    slot_catalog::is_config_or_api_copy_name(name)
                         // 数据库迁移中断留下的旧库/临时库（`manuscripts.db.迁移-*`）：
                         // 旧 DEK 的密文残留同样会让停用残留检查失败。
                         || name.contains(".迁移-")
@@ -175,11 +114,10 @@ pub(crate) fn wipe_slot_files(slot: DataSlot) {
                 }
             }
         }
-        for name in DIRS {
-            let path = match slot {
-                DataSlot::Real => dir.join(name),
-                DataSlot::Decoy => dir.join(format!("{DECOY_PREFIX}{name}")),
-            };
+        // 目录列表与 vault 迁移/停用解密/锁文件丢失探测同源（含 `logs`，漏删会留下
+        // 没有密钥的密文日志，重启即被判成锁文件丢失）。
+        for name in slot_catalog::managed_dir_names() {
+            let path = dir.join(slot_catalog::slot_physical_name(slot, name));
             if path.is_dir() {
                 let _ = fs::remove_dir_all(&path);
             }
@@ -499,37 +437,6 @@ pub(crate) fn migrate_legacy_recovery_evidence() -> Result<()> {
     Ok(())
 }
 
-/// 应用自己创建、内容由程序管理的工作目录（比较前会抹掉 `alt-` 槽位前缀）。
-///
-/// 普通模式跑过一次就会留下 `images/`、`ime/` 这些目录（旧版本还会留下空的
-/// `images/`），它们不代表「已有工作区数据」。若把它们当成既有数据，首次设置
-/// 密码时会跳过补默认配置，加密后环境闸门又以「配置文件缺失」永久阻断，用户
-/// 再也进不去。真实数据（稿件库、配置副本、留证、未知目录）仍按既有数据处理。
-const APP_MANAGED_DIRS: [&str; 7] = [
-    "apis",
-    "images",
-    "ime",
-    "logs",
-    "mermaid-cache",
-    "pi",
-    "skills",
-];
-
-/// 应用自己管理、会随解锁迁移一起密封的根目录文件。它们不是「配置丢失的旧
-/// 工作区」的证据：普通模式里用一次文字复核就可能只留下 `metrics.json`。
-/// `config.json` 不在此列——它存在时本来就不该补默认配置（会被误判为需恢复）。
-const APP_MANAGED_FILES: [&str; 9] = [
-    "apis.json",
-    ZIP_PASSWORD_FILE,
-    ".export-password",
-    ".export-devices",
-    "api-secrets.json",
-    "api-envs.json",
-    "api-tests.json",
-    "styles.json",
-    "metrics.json",
-];
-
 /// 是否已有可确认的工作区数据。首次设置密码只允许在真正的空白目录里补默认
 /// 配置；已有稿件库、配置副本、恢复留证或未知文件/目录时，缺配置必须继续走
 /// 恢复阻断。应用自己管理的目录与文件不算既有数据（否则会因一次普通模式运行
@@ -567,17 +474,17 @@ pub(crate) fn workspace_has_existing_data() -> bool {
             // 目录（图片、词表、Pi、技能、接口定义）也不算——它们的内容会随
             // 迁移一起加密，不需要也不应该阻止补默认配置。其余目录（尤其是
             // 恢复留证 `recovery/`）只要存在就按既有数据处理。
-            let base = name.strip_prefix(DECOY_PREFIX).unwrap_or(&name);
-            if matches!(base, "help" | "inbox") || APP_MANAGED_DIRS.contains(&base) {
+            let base = slot_catalog::strip_slot_prefix(&name);
+            if matches!(base, "help" | "inbox") || slot_catalog::is_app_managed_dir(base) {
                 continue;
             }
             return true;
         }
         if meta.is_file() {
             // 应用自己管理的密钥/统计/样式文件同样不是「丢失配置的旧工作区」：
-            // 它们的内容由迁移密封保留，补默认配置不会覆盖它们。
-            let base = name.strip_prefix(DECOY_PREFIX).unwrap_or(&name);
-            if APP_MANAGED_FILES.contains(&base) {
+            // 它们的内容由迁移密封保留，补默认配置不会覆盖它们（`config.json` 除外）。
+            let base = slot_catalog::strip_slot_prefix(&name);
+            if slot_catalog::is_app_managed_file(base) {
                 continue;
             }
             return true;
@@ -622,7 +529,7 @@ pub fn peek_shell_theme() -> Option<(crate::models::ThemeName, bool)> {
 /// 稿件库 SQLite 文件，与 config.json 同目录，仅保存在本机。
 /// 槽位感知：真实系统用 manuscripts.db，诱饵系统用 alt-manuscripts.db。
 pub fn manuscript_db_path() -> Result<PathBuf> {
-    slot_file("manuscripts.db")
+    slot_file(slot_catalog::DB_FILE_NAME)
 }
 
 /// 读取用户明确选择“记住”的 ZIP 密码。密码单独存放，避免进入 config.json、
@@ -674,7 +581,7 @@ pub fn save_remembered_zip_password(password: Option<&str>) -> Result<()> {
         if password.len() as u64 > MAX_REMEMBERED_PASSWORD_BYTES {
             anyhow::bail!("ZIP 密码过长，无法记住");
         }
-        crate::vault::write_path(&path, "config", password.as_bytes())?;
+        crate::vault::write_path(&path, password.as_bytes())?;
     } else if path.exists() {
         fs::remove_file(&path)?;
     }
@@ -809,15 +716,7 @@ pub(crate) fn harden_permissions() {
     };
     harden_dir(&dir);
     // 槽位目录两套都要收紧：诱饵槽的 `alt-*` 目录同样含用户内容。
-    for name in [
-        "apis",
-        "images",
-        "pi",
-        "mermaid-cache",
-        "skills",
-        "ime",
-        "logs",
-    ] {
+    for name in slot_catalog::managed_dir_names() {
         for slot in [DataSlot::Real, DataSlot::Decoy] {
             if let Ok(path) = slot_subdir_for(slot, name)
                 && path.is_dir()
@@ -896,7 +795,7 @@ pub fn load() -> Result<(AppConfig, Option<PathBuf>)> {
                 let moved = if sealed_input {
                     // AAD 绑定逻辑路径，不能直接把密文改名；先用已验证的明文
                     // 在留底路径重新密封，再删除原文件，保证留底仍可解密。
-                    crate::vault::write_path(&backup, "config", &bytes)
+                    crate::vault::write_path(&backup, &bytes)
                         .with_context(|| format!("损坏配置留底失败：{error:#}"))?;
                     fs::remove_file(&path).is_ok()
                 } else {
@@ -929,7 +828,7 @@ pub fn load() -> Result<(AppConfig, Option<PathBuf>)> {
                 current
             };
             // 副本按自己的逻辑路径重新密封，不能复制绑定原路径的 GWA2 密文。
-            crate::vault::write_path(&backup, "config", &backup_bytes)?;
+            crate::vault::write_path(&backup, &backup_bytes)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -980,7 +879,7 @@ fn unreadable_config_path(path: &std::path::Path) -> PathBuf {
 /// 已启用时绝不能把明文写回磁盘——那等于把刚锁好的门又打开。
 fn write_config(path: &std::path::Path, config: &AppConfig) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(config).context("配置序列化失败")?;
-    crate::vault::write_path(path, "config", &bytes)
+    crate::vault::write_path(path, &bytes)
 }
 
 /// 每成功写盘一次就加一。界面靠它判断「这一帧里的改动是不是已经落盘」，
@@ -1086,9 +985,7 @@ pub(crate) fn apply_db_key(conn: &rusqlite::Connection) -> Result<()> {
     if !handle.db_active() {
         return Ok(());
     }
-    conn.pragma_update(None, "key", format!("x'{}'", handle.dek_hex().as_str()))
-        .context("数据库密钥应用失败")?;
-    Ok(())
+    crate::platform::db::apply_raw_dek(conn, handle.dek())
 }
 
 #[cfg(test)]

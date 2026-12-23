@@ -68,8 +68,7 @@ fn bundle_path() -> Result<PathBuf, String> {
 fn read_bundles() -> Result<Bundles, String> {
     let path = bundle_path()?;
     let mut bundles: Bundles = if path.try_exists().map_err(|e| e.to_string())? {
-        let raw =
-            crate::vault::read_path(&path, "pi", 128 * 1024 * 1024).map_err(|e| e.to_string())?;
+        let raw = crate::vault::read_path(&path, 128 * 1024 * 1024).map_err(|e| e.to_string())?;
         serde_json::from_slice(&raw).map_err(|e| format!("用户技能容器损坏：{e}"))?
     } else {
         BTreeMap::new()
@@ -89,7 +88,7 @@ fn read_bundles() -> Result<Bundles, String> {
             continue;
         }
         let package = Package::read_dir_with_reader(&entry.path(), LIMITS, |file| {
-            crate::vault::read_path(file, "pi", LIMITS.max_file)
+            crate::vault::read_path(file, LIMITS.max_file)
         })
         .map_err(|e| e.to_string())?;
         if let Some(previous) = bundles.get(&name) {
@@ -133,7 +132,7 @@ fn write_bundles(bundles: &Bundles) -> Result<(), String> {
     if bytes.len() > 128 * 1024 * 1024 {
         return Err("用户技能总量超过容器上限".into());
     }
-    crate::vault::write_path(&bundle_path()?, "pi", &bytes).map_err(|e| e.to_string())
+    crate::vault::write_path(&bundle_path()?, &bytes).map_err(|e| e.to_string())
 }
 
 pub(crate) fn has_user_copy(name: &str) -> bool {
@@ -370,7 +369,7 @@ fn read_disabled_parts() -> (Vec<String>, Vec<String>) {
     if !path.is_file() {
         return (Vec::new(), Vec::new());
     }
-    let bytes = match crate::vault::read_path(&path, "pi", MAX_DISABLED_BYTES) {
+    let bytes = match crate::vault::read_path(&path, MAX_DISABLED_BYTES) {
         Ok(bytes) => bytes,
         Err(error) => {
             return (
@@ -405,7 +404,7 @@ fn write_disabled(ids: &[String]) -> Result<(), String> {
     ids.dedup();
     let path = disabled_path()?;
     let bytes = serde_json::to_vec_pretty(&ids).map_err(|error| error.to_string())?;
-    crate::vault::write_path(&path, "pi", &bytes)
+    crate::vault::write_path(&path, &bytes)
         .map_err(|error| format!("写不出技能停用清单（{}）：{error:#}", path.display()))
 }
 

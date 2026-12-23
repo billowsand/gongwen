@@ -22,7 +22,7 @@ pub(super) fn save_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 
 /// 配置目录内的个人词表：解锁后写 GWA2，不能沿用显式导出的明文出口。
 pub(super) fn save_internal_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    crate::vault::write_path(path, "ime", bytes)
+    crate::vault::write_path(path, bytes)
 }
 
 pub(super) fn save_internal_json(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
@@ -30,7 +30,7 @@ pub(super) fn save_internal_json(path: &Path, value: &impl Serialize) -> anyhow:
 }
 
 pub(super) fn load_internal_bytes(path: &Path) -> anyhow::Result<Vec<u8>> {
-    crate::vault::read_path(path, "ime", crate::file_limits::MAX_TEXT_BYTES)
+    crate::vault::read_path(path, crate::file_limits::MAX_TEXT_BYTES)
 }
 
 pub(super) fn load_internal_text(path: &Path) -> anyhow::Result<String> {

@@ -32,7 +32,7 @@ use std::sync::RwLock;
 use zeroize::Zeroizing;
 
 /// 锁文件在配置目录里的名字：中性，不带语义。
-const VAULT_FILE: &str = "vault.dat";
+const VAULT_FILE: &str = storage::slot_catalog::VAULT_FILE_NAME;
 /// 当前格式版本。读到的 `v` 不认识就按损坏处理，不许猜。
 const FORMAT_V: u32 = 2;
 /// 第一期开发期格式（v1，槽里只有验证器、没有包裹 DEK）。只在开发期存在过、
@@ -507,6 +507,7 @@ impl KeyHandle {
 
     /// SQLCipher `PRAGMA hexkey` 用的 hex 串（不带引号）。用 `Zeroizing` 包住，
     /// 临时副本在进程内尽量短命；不要把它写日志、错误串或持久文件。
+    #[cfg(feature = "ai-workbench")]
     pub(crate) fn dek_hex(&self) -> Zeroizing<String> {
         Zeroizing::new(hex_encode(&self.dek[..]))
     }
@@ -538,7 +539,7 @@ pub(crate) fn workspace_matches(
     if crate::storage::writes_blocked() || crate::storage::current_slot() != slot {
         return false;
     }
-    match (expected, key_handle()) {
+    match (expected, session_key_handle()) {
         (Some(expected), Some(current)) => {
             expected.slot() == current.slot() && expected.same_unlock(&current)
         }
@@ -557,6 +558,28 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+// 后台工作线程绑定的句柄覆盖（全构建生效，线程局部）：worker 开工时从父线程
+// 捕获完整 KeyHandle（保留 unlock_id）装入本线程，避免运行期间全局句柄被
+// 锁定/换槽清掉或替换后，worker 内读写落进错误密钥上下文。
+thread_local! {
+    static WORKER_KEY_HANDLE: std::cell::RefCell<Option<KeyHandle>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII 守卫：作用域内当前线程 `key_handle()` 优先返回捕获的句柄，Drop 自动清除。
+pub(crate) struct WorkerHandleGuard;
+
+impl Drop for WorkerHandleGuard {
+    fn drop(&mut self) {
+        WORKER_KEY_HANDLE.with(|cell| *cell.borrow_mut() = None);
+    }
+}
+
+pub(crate) fn enter_worker_handle(handle: Option<KeyHandle>) -> WorkerHandleGuard {
+    WORKER_KEY_HANDLE.with(|cell| *cell.borrow_mut() = handle);
+    WorkerHandleGuard
+}
+
 fn clone_handle(handle: &KeyHandle) -> KeyHandle {
     KeyHandle {
         dek: Zeroizing::new(*handle.dek),
@@ -567,9 +590,28 @@ fn clone_handle(handle: &KeyHandle) -> KeyHandle {
 }
 
 pub(crate) fn key_handle() -> Option<KeyHandle> {
-    #[cfg(test)]
-    if let Some(handle) = TEST_KEY_HANDLE.with(|cell| cell.borrow().as_ref().map(clone_handle)) {
+    if let Some(handle) = WORKER_KEY_HANDLE.with(|cell| cell.borrow().as_ref().map(clone_handle)) {
         return Some(handle);
+    }
+    session_key_handle()
+}
+
+/// 工作区会话句柄：测试构建下 `WORKER_KEY_HANDLE` 与 `TEST_KEY_HANDLE` 都在本线程
+/// 内优先于全局；生产构建只读全局 `KEY_HANDLE`，不被 worker 绑定的
+/// `WORKER_KEY_HANDLE` 遮蔽，以便 `workspace_matches` 仍能在锁定后重新解锁
+/// （全局 `unlock_id` 更换）时把旧 worker 判为过期。
+fn session_key_handle() -> Option<KeyHandle> {
+    #[cfg(test)]
+    {
+        if let Some(handle) =
+            WORKER_KEY_HANDLE.with(|cell| cell.borrow().as_ref().map(clone_handle))
+        {
+            return Some(handle);
+        }
+        if let Some(handle) = TEST_KEY_HANDLE.with(|cell| cell.borrow().as_ref().map(clone_handle))
+        {
+            return Some(handle);
+        }
     }
     KEY_HANDLE
         .read()
@@ -579,6 +621,14 @@ pub(crate) fn key_handle() -> Option<KeyHandle> {
 
 /// 高频状态检查只读取布尔字段，不克隆包含 DEK 的句柄。
 pub(crate) fn current_db_key_active() -> bool {
+    let worker_active = WORKER_KEY_HANDLE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|handle| handle.db_active && handle.slot == storage::current_slot())
+    });
+    if let Some(active) = worker_active {
+        return active;
+    }
     #[cfg(test)]
     if let Some(active) = TEST_KEY_HANDLE.with(|cell| {
         cell.borrow()
@@ -615,15 +665,9 @@ pub(crate) fn set_key_handle(dek: [u8; DEK_LEN], db_active: bool) {
     }
 }
 
-/// 仅测试用：把主线程的完整句柄原样装进工作线程（保留 unlock_id），
-/// 使测试线程局部句柄下的 `same_unlock` / `check_slot` 与生产一致。
-#[cfg(test)]
-pub(crate) fn set_thread_key_handle(handle: Option<KeyHandle>) {
-    TEST_KEY_HANDLE.with(|cell| *cell.borrow_mut() = handle);
-}
-
-/// 显式绑定槽位的句柄创建：生产路径一律用它，避免「先设句柄、后切槽位」时
-/// 句柄记错槽位（诱饵密码解锁会拿到 Real 句柄，所有 alt-* 资源全部读写失败）。
+/// 显式绑定槽位的句柄创建：供主线程解锁/启用流程设置句柄。
+/// 注意：本函数每次生成新的 `unlock_id`；后台工作线程复制父线程句柄请改用
+/// [`enter_worker_handle`]（保留原 `unlock_id` 且不触碰全局句柄）。
 pub(crate) fn set_key_handle_for_slot(dek: [u8; DEK_LEN], db_active: bool, slot: DataSlot) {
     let handle = Some(KeyHandle {
         dek: Zeroizing::new(dek),
@@ -824,25 +868,23 @@ pub(crate) fn open_path_bytes(
 }
 
 /// 应用管理文件统一写入口：有句柄写 GWA2；无句柄只允许普通工作区。
-/// 目标存在但读不出时同样拒绝，避免把「权限错误」误判成可以明文覆盖。
-pub(crate) fn write_path(path: &Path, kind: &str, plain: &[u8]) -> Result<()> {
-    write_path_impl(path, kind, plain, true)
+/// AAD 的 kind 一律由 [`resource_kind_for_path`] 按路径内部推导，调用方不传
+/// 字符串，杜绝手传 kind 与路径不匹配导致停用/迁移解不开。
+pub(crate) fn write_path(path: &Path, plain: &[u8]) -> Result<()> {
+    write_path_with_handle(path, plain, key_handle().as_ref(), true)
 }
 
-/// 可丢弃缓存（Mermaid 图/警告等）的写入：同样密封，但允许覆盖「当前密钥解不开」
-/// 的旧密文——缓存命中判定会把它当未命中重新渲染，错误密钥下的旧缓存必须能替换。
-pub(crate) fn write_path_replacing(path: &Path, kind: &str, plain: &[u8]) -> Result<()> {
-    write_path_impl(path, kind, plain, false)
-}
-
-fn write_path_impl(
+/// 绑定显式句柄（`None` 表示未解锁明文模式）的写入实现，供 `SlotStorage` 与
+/// `write_path` 共用；kind 内部推导，落盘仍走原子写与 0600/0700 权限收紧。
+pub(crate) fn write_path_with_handle(
     path: &Path,
-    kind: &str,
     plain: &[u8],
+    handle: Option<&KeyHandle>,
     verify_existing_ciphertext: bool,
 ) -> Result<()> {
-    let bytes = match key_handle() {
+    let bytes = match handle {
         Some(handle) => {
+            let kind = resource_kind_for_path(path)?;
             // 目标已存在且是密文时，先用当前密钥试解一次：解不开说明是另一代次 /
             // 另一槽 / 已损坏的密文，覆盖会毁掉唯一副本（配置解密失败后回落默认
             // 配置再保存就会走到这里）。大文件跳过这项检查，避免每次写都整份解密。
@@ -853,7 +895,7 @@ fn write_path_impl(
                 let raw = std::fs::read(path)
                     .with_context(|| format!("无法确认 {} 是否可解密", path.display()))?;
                 if is_sealed_file(&raw) {
-                    open_path_bytes(&handle, path, kind, &raw).with_context(|| {
+                    open_path_bytes(handle, path, kind, &raw).with_context(|| {
                         format!(
                             "{} 已加密但当前密钥无法解开，拒绝覆盖（请先从备份恢复或确认锁设置）",
                             path.display()
@@ -861,7 +903,7 @@ fn write_path_impl(
                     })?;
                 }
             }
-            seal_path_bytes(&handle, path, kind, plain)?
+            seal_path_bytes(handle, path, kind, plain)?
         }
         None => {
             // 与启动闸门使用同一判定：只有明确的普通工作区可以写明文；
@@ -898,15 +940,26 @@ fn write_path_impl(
 }
 
 /// 应用管理文件统一读入口；`max_bytes` 限制解密后的明文，而非封套大小。
-pub(crate) fn read_path(path: &Path, kind: &str, max_bytes: u64) -> Result<Vec<u8>> {
+pub(crate) fn read_path(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    read_path_with_handle(path, max_bytes, key_handle().as_ref())
+}
+
+/// 绑定显式句柄的读实现：解密用传入句柄（不受全局句柄后续变化影响），
+/// kind 内部推导，兼容 GWA1；明文原样返回以兼容加密迁移窗口。
+pub(crate) fn read_path_with_handle(
+    path: &Path,
+    max_bytes: u64,
+    handle: Option<&KeyHandle>,
+) -> Result<Vec<u8>> {
     let raw = crate::file_limits::read_bytes(
         path,
         max_bytes.saturating_add(SEALED_FILE_OVERHEAD as u64),
         "受保护文件",
     )?;
     let plain = if is_sealed_file(&raw) {
-        let handle = key_handle().context("文件已加密，尚未解锁")?;
-        open_path_bytes(&handle, path, kind, &raw)?
+        let handle = handle.context("文件已加密，尚未解锁")?;
+        let kind = resource_kind_for_path(path)?;
+        open_path_bytes(handle, path, kind, &raw)?
     } else {
         raw
     };
@@ -916,12 +969,8 @@ pub(crate) fn read_path(path: &Path, kind: &str, max_bytes: u64) -> Result<Vec<u
     Ok(plain)
 }
 
-/// 应用锁启用后必须整份密封的文件名单。唯一来源是 [`crate::storage::SEALED_FILE_NAMES`]，
-/// 这里只做转出：解锁迁移、明文嗅探、解封、擦除都必须用同一份，漏一项就是永久明文。
-/// 数据库不在这份名单里（走 SQLCipher 迁移）。
-pub(crate) const SEALED_FILE_NAMES: [&str; 10] = crate::storage::SEALED_FILE_NAMES;
-
 // ── 明文 ⇄ 密文迁移 ─────────────────────────────────────────────────
+// 密封文件名单与托管目录名单统一来自 `storage::slot_catalog`（SLOT_CATALOG 单表派生）。
 
 /// 目录不存在表示没有待迁移内容；其他错误必须上抛，不能把「没读到」当成「已迁完」。
 fn read_dir_if_exists(path: &Path) -> Result<Option<std::fs::ReadDir>> {
@@ -941,26 +990,10 @@ pub(crate) fn ensure_slot_encrypted() -> Result<()> {
     crate::storage::migrate_legacy_recovery_evidence()?;
     recover_database_migration(&storage::manuscript_db_path()?)?;
     migrate_database(&storage::manuscript_db_path()?, Migration::ToEncrypted)?;
-    for name in SEALED_FILE_NAMES {
+    for name in storage::slot_catalog::sealed_file_names() {
         let path = storage::slot_file(name)?;
         if path.is_file() {
             seal_plaintext_file(&path, &key)?;
-        }
-    }
-    // 接口定义目录（apis/*.openapi.json）与旧接口迁移兜底文件同样是敏感明文：
-    // 里有内网地址与参数说明。目录不在 SEALED_FILE_NAMES（是动态文件名），
-    // 逐文件密封；启用加密前留下的明文在这里一次迁完。
-    if let Some(entries) = read_dir_if_exists(&storage::slot_subdir("apis")?)? {
-        for entry in entries {
-            let entry = entry.context("读取接口定义目录条目失败")?;
-            let path = entry.path();
-            if entry
-                .metadata()
-                .with_context(|| format!("读取 {} 元数据失败", path.display()))?
-                .is_file()
-            {
-                seal_plaintext_file(&path, &key)?;
-            }
         }
     }
     // `config.json` 的副本（身份迁移前备份）与旧接口 `apis.json.bak`：都在槽位根下。
@@ -971,21 +1004,24 @@ pub(crate) fn ensure_slot_encrypted() -> Result<()> {
             let entry = entry.context("读取配置目录条目失败")?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if storage::slot_relative_name(&name, slot).is_some_and(|name| {
-                name.starts_with("config.json.") || name.ends_with("apis.json.bak")
-            }) {
+            if storage::slot_relative_name(&name, slot)
+                .is_some_and(storage::slot_catalog::is_config_or_api_copy_name)
+            {
                 seal_plaintext_file(&entry.path(), &key)?;
             }
         }
     }
-    // 用户资源：图片、PDF 插图与 Mermaid 缓存整文件 AEAD。旧版「使用帮助」截图
-    // 若还是随包公开字节则保持明文（诱饵槽缺图时还要按字节比对回落），其余照常加密。
-    seal_resource_dirs(&key)?;
-    // Pi（工作区、Durable JSONL、来源、接口缓存、用户技能）、个人词表与诊断日志
-    // 都是逐文件 GWA2，不在退出时打包，也不允许 host 运行期间写明文。
-    for name in ["pi", "ime", "skills", "logs"] {
+    // 目录内容（apis、pi/ime/skills/logs、图片与 Mermaid 缓存）全部走同一递归遍历：
+    // 不跟随符号链接、跳过瞬时锁文件、跳过旧版随包公开帮助截图。统一遍历保证
+    // 「探测、迁移、解封」覆盖完全对称，不会出现嵌套子目录漏迁导致反复进入迁移。
+    for (name, skip_public) in storage::slot_catalog::vault_managed_dirs() {
         let dir = storage::slot_subdir(name)?;
-        for_each_regular_file(&dir, |path| seal_plaintext_file(path, &key))?;
+        for_each_regular_file(&dir, |path| {
+            if skip_public && crate::images::is_retired_help_image(path) {
+                return Ok(());
+            }
+            seal_plaintext_file(path, &key)
+        })?;
     }
     #[cfg(feature = "ai-workbench")]
     crate::pi_agent::sealed_tree::migrate()?;
@@ -1059,107 +1095,6 @@ fn for_each_regular_file(root: &Path, visit: impl Fn(&Path) -> Result<()>) -> Re
         }
     }
     Ok(())
-}
-
-/// 用户资源目录（图片 / Mermaid 缓存）。两处都按槽位命名，随稿件长期保留。
-fn resource_dirs() -> [(String, bool); 2] {
-    [
-        (crate::images::IMAGE_DIR.to_string(), true),
-        (storage::MERMAID_CACHE_DIR.to_string(), false),
-    ]
-}
-
-/// 把当前槽位资源目录里的明文文件封成密文；已是密文的跳过。旧版公开帮助截图跳过。
-fn seal_resource_dirs(key: &[u8; DEK_LEN]) -> Result<()> {
-    for (name, skip_public) in resource_dirs() {
-        let dir = storage::slot_subdir(&name)?;
-        let Some(entries) = read_dir_if_exists(&dir)? else {
-            continue;
-        };
-        for entry in entries {
-            let entry = entry.with_context(|| format!("读取 {} 目录条目失败", dir.display()))?;
-            let path = entry.path();
-            // 不跟随符号链接：否则会把链接目标读进加密库、再把链接替换成普通文件。
-            let meta = std::fs::symlink_metadata(&path)
-                .with_context(|| format!("读取 {} 元数据失败", path.display()))?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                continue;
-            }
-            if skip_public && crate::images::is_retired_help_image(&path) {
-                continue;
-            }
-            seal_plaintext_file(&path, key)?;
-        }
-    }
-    Ok(())
-}
-
-/// 停用加密时把当前槽位资源目录解回明文。
-fn unseal_resource_dirs() -> Result<()> {
-    let handle = key_handle().context("停用加密需要当前槽位密钥")?;
-    for (name, _) in resource_dirs() {
-        let dir = storage::slot_subdir(&name)?;
-        let Some(entries) = read_dir_if_exists(&dir)? else {
-            continue;
-        };
-        for entry in entries {
-            let entry = entry.with_context(|| format!("读取 {} 目录条目失败", dir.display()))?;
-            let path = entry.path();
-            let meta = std::fs::symlink_metadata(&path)
-                .with_context(|| format!("读取 {} 元数据失败", path.display()))?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                continue;
-            }
-            let raw =
-                std::fs::read(&path).with_context(|| format!("读取 {} 失败", path.display()))?;
-            if !is_sealed_file(&raw) {
-                continue;
-            }
-            let plain = open_path_bytes(&handle, &path, resource_kind_for_path(&path)?, &raw)?;
-            storage::atomic_write(&path, |file| {
-                use std::io::Write as _;
-                file.write_all(&plain)?;
-                Ok(())
-            })?;
-        }
-    }
-    Ok(())
-}
-
-/// 资源目录里是否还有明文文件（旧版公开帮助截图除外）。只读文件头，不整文件解密。
-/// 这个探测接口只能返回 bool，所以任何 I/O 错误都按「仍需迁移」处理；真正的
-/// 迁移会再次读取并向用户报告具体错误，而不是把目录跳过并宣称加密完成。
-fn resource_dirs_need_encryption(slot: DataSlot) -> bool {
-    for (name, skip_public) in resource_dirs() {
-        let dir = match storage::slot_subdir_for(slot, &name) {
-            Ok(dir) => dir,
-            Err(_) => return true,
-        };
-        let entries = match read_dir_if_exists(&dir) {
-            Ok(Some(entries)) => entries,
-            Ok(None) => continue,
-            Err(_) => return true,
-        };
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(_) => return true,
-            };
-            let path = entry.path();
-            match entry.metadata() {
-                Ok(meta) if meta.is_file() => {}
-                Ok(_) => continue,
-                Err(_) => return true,
-            }
-            if skip_public && crate::images::is_retired_help_image(&path) {
-                continue;
-            }
-            if file_head_is_not_sealed(&path) {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// 按逻辑路径给出 AAD 的资源用途。用途与路径都绑定，不能用「图片」密文替换
@@ -1300,23 +1235,22 @@ pub(crate) fn slot_has_encrypted_data(slot: DataSlot) -> bool {
     }
     // 先看「明确的密文证据」：密封的配置/密钥文件、密封的动态目录（apis/pi/ime/
     // skills/logs 与图片/图表缓存）。
-    let sealed_names = SEALED_FILE_NAMES
-        .iter()
-        .skip(1)
+    let sealed_names = storage::slot_catalog::sealed_file_names()
+        .into_iter()
+        .filter(|name| *name != storage::slot_catalog::CONFIG_FILE_NAME)
         .any(|name| storage::slot_file_for(slot, name).is_ok_and(|path| sealed_header_at(&path)));
-    let sealed_dirs = ["apis", "pi", "ime", "skills", "logs"]
+    let sealed_dirs = storage::slot_catalog::managed_dir_names()
         .into_iter()
         .any(|name| storage::slot_subdir_for(slot, name).is_ok_and(directory_has_encrypted_data));
-    let sealed_resources = resource_dirs().into_iter().any(|(name, _)| {
-        storage::slot_subdir_for(slot, &name).is_ok_and(directory_has_encrypted_data)
-    });
     let vault_file_exists = storage::config_dir()
         .map(|dir| dir.join(VAULT_FILE).exists())
         .unwrap_or(false);
-    if sealed_names || sealed_dirs || sealed_resources {
+    if sealed_names || sealed_dirs {
         return true;
     }
-    if storage::slot_file_for(slot, "config.json").is_ok_and(|path| sealed_header_at(&path)) {
+    if storage::slot_file_for(slot, storage::slot_catalog::CONFIG_FILE_NAME)
+        .is_ok_and(|path| sealed_header_at(&path))
+    {
         return true;
     }
     // 库文件「读不出明文头」本身不足以证明是加密库：普通模式下坏块/第三方工具
@@ -1324,7 +1258,7 @@ pub(crate) fn slot_has_encrypted_data(slot: DataSlot) -> bool {
     // 才把非明文库算作加密数据；库证据单独出现时按损坏处理，仍走普通启动并
     // 如实报「稿件库打开失败」。
     if vault_file_exists
-        && let Ok(path) = storage::slot_file_for(slot, "manuscripts.db")
+        && let Ok(path) = storage::slot_file_for(slot, storage::slot_catalog::DB_FILE_NAME)
         && std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 0)
         && !file_head_is_plaintext_db(&path)
     {
@@ -1350,47 +1284,28 @@ pub(crate) fn slot_needs_encryption(slot: DataSlot) -> bool {
     {
         return true;
     }
-    if storage::slot_file_for(slot, "manuscripts.db")
+    if storage::slot_file_for(slot, storage::slot_catalog::DB_FILE_NAME)
         .is_ok_and(|p| migration_artifacts(&p).map_or(true, |v| !v.is_empty()))
     {
         return true;
     }
-    if let Ok(path) = storage::slot_file_for(slot, "manuscripts.db")
+    if let Ok(path) = storage::slot_file_for(slot, storage::slot_catalog::DB_FILE_NAME)
         && path.is_file()
         && file_head_is_plaintext_db(&path)
     {
         return true;
     }
-    let sealed_names_pending = SEALED_FILE_NAMES.iter().any(|name| {
-        storage::slot_file_for(slot, name)
-            .map(|path| path.is_file() && file_head_is_not_sealed(&path))
-            .unwrap_or(false)
-    });
+    let sealed_names_pending = storage::slot_catalog::sealed_file_names()
+        .into_iter()
+        .any(|name| {
+            storage::slot_file_for(slot, name)
+                .map(|path| path.is_file() && file_head_is_not_sealed(&path))
+                .unwrap_or(false)
+        });
     if sealed_names_pending {
         return true;
     }
-    // 接口定义目录与旧接口/配置副本：文件名是动态的，逐个嗅探文件头。
-    if let Ok(dir) = storage::slot_file_for(slot, "apis") {
-        match read_dir_if_exists(&dir) {
-            Ok(Some(entries)) => {
-                for entry in entries {
-                    let Ok(entry) = entry else {
-                        return true;
-                    };
-                    let path = entry.path();
-                    match entry.metadata() {
-                        Ok(meta) if meta.is_file() && file_head_is_not_sealed(&path) => {
-                            return true;
-                        }
-                        Ok(_) => {}
-                        Err(_) => return true,
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(_) => return true,
-        }
-    }
+    // 根目录旧接口 / 配置副本：文件名是动态的，逐个嗅探文件头。
     if let Ok(dir) = storage::config_dir() {
         match read_dir_if_exists(&dir) {
             Ok(Some(entries)) => {
@@ -1400,9 +1315,9 @@ pub(crate) fn slot_needs_encryption(slot: DataSlot) -> bool {
                     };
                     let name = entry.file_name();
                     let name = name.to_string_lossy();
-                    if storage::slot_relative_name(&name, slot).is_some_and(|name| {
-                        name.starts_with("config.json.") || name.ends_with("apis.json.bak")
-                    }) && file_head_is_not_sealed(&entry.path())
+                    if storage::slot_relative_name(&name, slot)
+                        .is_some_and(storage::slot_catalog::is_config_or_api_copy_name)
+                        && file_head_is_not_sealed(&entry.path())
                     {
                         return true;
                     }
@@ -1412,18 +1327,20 @@ pub(crate) fn slot_needs_encryption(slot: DataSlot) -> bool {
             Err(_) => return true,
         }
     }
-    if resource_dirs_need_encryption(slot) {
-        return true;
+    // 托管目录（apis、私有树、图片/缓存）与迁移共用同一覆盖清单与递归范围。
+    for (name, skip_public) in storage::slot_catalog::vault_managed_dirs() {
+        let pending = storage::slot_subdir_for(slot, name)
+            .map(|dir| tree_needs_migration(&dir, skip_public))
+            .unwrap_or(true);
+        if pending {
+            return true;
+        }
     }
-    ["pi", "ime", "skills", "logs"].into_iter().any(|name| {
-        storage::slot_subdir_for(slot, name)
-            .map(|dir| tree_needs_migration(&dir))
-            .unwrap_or(true)
-    })
+    false
 }
 
-/// 保守探测私有目录：明文、GWA1、读取错误都意味着必须进入迁移流程。
-fn tree_needs_migration(root: &Path) -> bool {
+/// 保守探测私有/资源目录：明文、GWA1、读取错误都意味着必须进入迁移流程。
+fn tree_needs_migration(root: &Path, skip_public_images: bool) -> bool {
     if !root.exists() {
         return false;
     }
@@ -1451,6 +1368,7 @@ fn tree_needs_migration(root: &Path) -> bool {
                 pending.push(path);
             } else if meta.is_file()
                 && !is_transient_private_file(&path)
+                && !(skip_public_images && crate::images::is_retired_help_image(&path))
                 && file_head_is_not_sealed(&path)
             {
                 return true;
@@ -1503,29 +1421,13 @@ pub(crate) fn decrypt_slot_files() -> Result<()> {
     // 另一代密钥。先迁走，停用扫描才不会把它当可正常解开的配置。
     crate::storage::migrate_legacy_recovery_evidence()?;
     migrate_database(&storage::manuscript_db_path()?, Migration::ToPlain)?;
-    unseal_resource_dirs()?;
     let handle = key_handle().context("停用加密需要当前槽位密钥")?;
-    // 与 ensure_slot_encrypted 的覆盖面必须对称：pi/ime/skills/logs、
-    // apis/*.openapi.json、根目录的 config.json 副本与 apis.json.bak。
+    // 与 ensure_slot_encrypted 的覆盖面完全对称：同一批托管目录（递归、跳过链接与
+    // 瞬时文件）、根目录 config.json 副本与 apis.json.bak、同一份密封文件名单。
     // 少解一类，停用后就会留下「没有 DEK 的密文」并在下次启动进入锁丢失死局。
-    for name in ["pi", "ime", "skills", "logs"] {
+    for (name, _) in storage::slot_catalog::vault_managed_dirs() {
         let dir = storage::slot_subdir(name)?;
         for_each_regular_file(&dir, |path| unseal_plaintext_file(&handle, path))?;
-    }
-    if let Ok(dir) = storage::slot_subdir("apis")
-        && let Some(entries) = read_dir_if_exists(&dir)?
-    {
-        for entry in entries {
-            let entry = entry.context("读取接口定义目录条目失败")?;
-            let path = entry.path();
-            if entry
-                .metadata()
-                .with_context(|| format!("读取 {} 元数据失败", path.display()))?
-                .is_file()
-            {
-                unseal_plaintext_file(&handle, &path)?;
-            }
-        }
     }
     if let Ok(dir) = storage::config_dir()
         && let Some(entries) = read_dir_if_exists(&dir)?
@@ -1535,18 +1437,15 @@ pub(crate) fn decrypt_slot_files() -> Result<()> {
             let entry = entry.context("读取配置目录条目失败")?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if storage::slot_relative_name(&name, slot).is_some_and(|name| {
-                name.starts_with("config.json.") || name.ends_with("apis.json.bak")
-            }) {
+            if storage::slot_relative_name(&name, slot)
+                .is_some_and(storage::slot_catalog::is_config_or_api_copy_name)
+            {
                 unseal_plaintext_file(&handle, &entry.path())?;
             }
         }
     }
-    for name in SEALED_FILE_NAMES {
-        if matches!(
-            name,
-            ".zip-password" | ".export-password" | ".export-devices"
-        ) {
+    for name in storage::slot_catalog::sealed_file_names() {
+        if storage::slot_catalog::is_disable_erased_name(name) {
             let password = storage::slot_file(name)?;
             if password.is_file() {
                 erase_file_checked(&password)?;
@@ -1628,7 +1527,7 @@ fn migrate_database(path: &Path, direction: Migration) -> Result<()> {
         "{}.{}.tmp",
         path.file_name()
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "manuscripts.db".into()),
+            .unwrap_or_else(|| storage::slot_catalog::DB_FILE_NAME.to_string()),
         stamp
     ));
     let _ = std::fs::remove_file(&temp);
@@ -1660,7 +1559,7 @@ fn migrate_database(path: &Path, direction: Migration) -> Result<()> {
         "{}.{}.old",
         path.file_name()
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "manuscripts.db".into()),
+            .unwrap_or_else(|| storage::slot_catalog::DB_FILE_NAME.to_string()),
         stamp
     ));
     std::fs::rename(path, &leftover).context("挪走旧库失败")?;
@@ -1836,9 +1735,7 @@ fn apply_key_with(conn: &rusqlite::Connection, key: &[u8; DEK_LEN], active: bool
     if !active {
         return Ok(());
     }
-    conn.pragma_update(None, "key", format!("x'{}'", hex_encode(key)))
-        .context("数据库密钥应用失败")?;
-    Ok(())
+    crate::platform::db::apply_raw_dek(conn, key)
 }
 
 /// 覆写一遍再删：明文库文件直接 delete 会被恢复工具捞回来。
@@ -1875,7 +1772,7 @@ pub(crate) fn overwrite_then_delete(path: &Path) {
 /// 停用是两条退路的合流：本会话内由设置页触发（静态标记 + 请求锁定），
 /// 锁定后闸门输入一次密码完成解密；若其间重启，靠这个标记文件在下次启动
 /// 重新进入「输密码完成停用」的闸门形态。
-const DISABLE_PENDING_FILE: &str = "vault.pending-disable";
+pub(crate) const DISABLE_PENDING_FILE: &str = "vault.pending-disable";
 /// 标记明文格式：版本 + 当前真实槽 `wrapped` 指纹。指纹绑住「这一代锁封套」，
 /// 改密后旧标记自动失效，避免把旧请求（或备份里翻出来的旧标记）当新请求重放。
 const DISABLE_MARKER_VERSION: &str = "gongwen-vault-disable-v1";
@@ -2082,12 +1979,12 @@ mod tests {
         let path = dir
             .path()
             .join("pi/workspaces/doc-1/run-1/input/current.md");
-        assert!(write_path(&path, "pi", "敏感正文".as_bytes()).is_err());
+        assert!(write_path(&path, "敏感正文".as_bytes()).is_err());
         assert!(!path.exists());
 
         // 用户明确选择过普通模式时仍保持原行为。
         Vault::create("", None, true).unwrap();
-        write_path(&path, "pi", "普通模式".as_bytes()).unwrap();
+        write_path(&path, "普通模式".as_bytes()).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), "普通模式".as_bytes());
         drop(dir);
         reset();
@@ -2331,18 +2228,18 @@ mod tests {
             .unwrap()
             .join("pi/workspaces/doc-1/run-1/workspace/work/final.md");
         let plain = "机密正文：不得明文落盘".as_bytes();
-        write_path(&path, "pi", plain).unwrap();
+        write_path(&path, plain).unwrap();
         let sealed = std::fs::read(&path).unwrap();
         assert!(sealed.starts_with(RESOURCE_MAGIC));
         assert!(!sealed.windows(plain.len()).any(|part| part == plain));
-        assert_eq!(read_path(&path, "pi", 1024).unwrap(), plain);
+        assert_eq!(read_path(&path, 1024).unwrap(), plain);
         let other = path.with_file_name("other.md");
         assert!(open_path_bytes(&handle, &other, "pi", &sealed).is_err());
         assert!(open_path_bytes(&handle, &path, "log", &sealed).is_err());
 
         // GWA1 只读兼容；下一次解锁迁移会升级为 GWA2。
         std::fs::write(&other, seal_bytes(handle.dek(), plain).unwrap()).unwrap();
-        assert_eq!(read_path(&other, "pi", 1024).unwrap(), plain);
+        assert_eq!(read_path(&other, 1024).unwrap(), plain);
         seal_plaintext_file(&other, handle.dek()).unwrap();
         assert!(std::fs::read(&other).unwrap().starts_with(RESOURCE_MAGIC));
 
@@ -2351,8 +2248,8 @@ mod tests {
         // 避免并行测试里的全局槽位切换干扰其他迁移用例。
         assert!(seal_path_bytes(&handle, &decoy, "pi", plain).is_err());
         set_key_handle_for_slot([8; DEK_LEN], true, DataSlot::Decoy);
-        write_path(&decoy, "pi", plain).unwrap();
-        assert_eq!(read_path(&decoy, "pi", 1024).unwrap(), plain);
+        write_path(&decoy, plain).unwrap();
+        assert_eq!(read_path(&decoy, 1024).unwrap(), plain);
         drop(dir);
         reset();
     }
@@ -2365,12 +2262,12 @@ mod tests {
         // 默认全局槽位是 Real；这里显式给诱饵槽句柄。
         set_key_handle_for_slot([3; DEK_LEN], true, DataSlot::Decoy);
         let alt = dir.path().join("alt-pi/workspaces/doc-1/run-1/record.json");
-        write_path(&alt, "pi", "诱饵内容".as_bytes()).unwrap();
+        write_path(&alt, "诱饵内容".as_bytes()).unwrap();
         assert!(std::fs::read(&alt).unwrap().starts_with(RESOURCE_MAGIC));
-        assert_eq!(read_path(&alt, "pi", 1024).unwrap(), "诱饵内容".as_bytes());
+        assert_eq!(read_path(&alt, 1024).unwrap(), "诱饵内容".as_bytes());
         // 同一句柄写真实槽路径必须拒绝（不能拿另一槽密钥封真槽文件）。
         let real = dir.path().join("pi/workspaces/doc-1/run-1/record.json");
-        assert!(write_path(&real, "pi", "真实内容".as_bytes()).is_err());
+        assert!(write_path(&real, "真实内容".as_bytes()).is_err());
         drop(dir);
         reset();
     }
@@ -2384,11 +2281,11 @@ mod tests {
         let api = crate::storage::slot_subdir("apis").unwrap();
         std::fs::create_dir_all(&api).unwrap();
         let api_file = api.join("服务.openapi.json");
-        write_path(&api_file, "api", br#"{"openapi":"3.0.0"}"#).unwrap();
+        write_path(&api_file, br#"{"openapi":"3.0.0"}"#).unwrap();
         let copy = crate::storage::config_dir()
             .unwrap()
             .join("config.json.损坏-20260101-000000");
-        write_path(&copy, "config", b"{}").unwrap();
+        write_path(&copy, b"{}").unwrap();
         assert!(is_sealed_file(&std::fs::read(&api_file).unwrap()));
         assert!(is_sealed_file(&std::fs::read(&copy).unwrap()));
         assert!(slot_has_encrypted_data(DataSlot::Real));
@@ -2440,11 +2337,11 @@ mod tests {
         crate::storage::set_test_config_dir(Some(link.clone()));
         set_key_handle([12; DEK_LEN], true);
         let via_link = link.join("pi/workspaces/doc-1/run-1/run.json");
-        write_path(&via_link, "pi", b"hello").unwrap();
-        assert_eq!(read_path(&via_link, "pi", 1024).unwrap(), b"hello");
+        write_path(&via_link, b"hello").unwrap();
+        assert_eq!(read_path(&via_link, 1024).unwrap(), b"hello");
         // 用真实路径读同一份密文也必须能解开（AAD 相同）。
         let via_real = real.path().join("pi/workspaces/doc-1/run-1/run.json");
-        assert_eq!(read_path(&via_real, "pi", 1024).unwrap(), b"hello");
+        assert_eq!(read_path(&via_real, 1024).unwrap(), b"hello");
         crate::storage::set_test_config_dir(None);
         reset();
     }
@@ -2471,10 +2368,10 @@ mod tests {
             .unwrap()
             .join("crash-test.log");
         let plain = vec![b'x'; 1024];
-        write_path(&path, "log", &plain).unwrap();
+        write_path(&path, &plain).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 1056);
-        assert_eq!(read_path(&path, "log", 1024).unwrap(), plain);
-        assert!(read_path(&path, "log", 1023).is_err());
+        assert_eq!(read_path(&path, 1024).unwrap(), plain);
+        assert!(read_path(&path, 1023).is_err());
         drop(dir);
         reset();
     }
@@ -2711,6 +2608,54 @@ mod tests {
         reset();
     }
 
+    /// 托管目录的子目录嵌套文件同样必须「密封 → 探测无需再迁 → 停用解回明文」
+    /// 闭环对称，不能出现递归探测判有明文而迁移只扫顶层（或反之）的循环。
+    #[test]
+    fn nested_managed_dir_files_seal_probe_and_unseal_symmetrically() {
+        let dir = use_temp_dir();
+        set_key_handle([5u8; DEK_LEN], true);
+        let root = crate::storage::config_dir().unwrap();
+        let mut files = Vec::new();
+        for (rel_dir, name) in [
+            ("apis/nested/deep", "svc.openapi.json"),
+            ("images/nested", "pic.png"),
+            ("mermaid-cache/nested", "diagram.svg"),
+            ("pi/nested", "note.json"),
+            ("ime/nested", "user.txt"),
+            ("skills/nested", "skill.md"),
+            ("logs/nested", "app.log"),
+        ] {
+            let sub = root.join(rel_dir);
+            std::fs::create_dir_all(&sub).unwrap();
+            let path = sub.join(name);
+            std::fs::write(&path, format!("payload-{rel_dir}").as_bytes()).unwrap();
+            files.push((path, format!("payload-{rel_dir}").into_bytes()));
+        }
+
+        assert!(slot_needs_encryption(DataSlot::Real));
+        ensure_slot_encrypted().unwrap();
+        for (path, _) in &files {
+            assert!(
+                is_sealed_file(&std::fs::read(path).unwrap()),
+                "{} 应密封",
+                path.display()
+            );
+        }
+        assert!(!slot_needs_encryption(DataSlot::Real));
+
+        decrypt_slot_files().unwrap();
+        for (path, expected) in &files {
+            assert_eq!(
+                &std::fs::read(path).unwrap(),
+                expected,
+                "{} 应解回明文",
+                path.display()
+            );
+        }
+        drop(dir);
+        reset();
+    }
+
     /// 启用加密时把用户图片、PDF 插图与 Mermaid 缓存一起密封。旧版公开帮助截图
     /// 由 [`crate::retired_help`] 按字节识别，不在新数据里生成。
     #[test]
@@ -2845,5 +2790,46 @@ mod tests {
         assert!(workspace_matches(Some(&second), slot));
 
         crate::vault::clear_key_handle();
+    }
+
+    #[test]
+    fn worker_handle_scope_preserves_unlock_id_without_touching_global() {
+        let slot = crate::storage::current_slot();
+        // 直接构造一个带固定 unlock_id 的全局句柄，验证 worker 覆盖不影响全局
+        let global = KeyHandle {
+            dek: Zeroizing::new([77; DEK_LEN]),
+            db_active: true,
+            unlock_id: 0x1234_5678_9abc_def0,
+            slot,
+        };
+        {
+            let mut guard = KEY_HANDLE.write().unwrap();
+            *guard = Some(clone_handle(&global));
+        }
+        // 测试线程可能有残留的 TEST_KEY_HANDLE，先清掉以便观察全局句柄
+        TEST_KEY_HANDLE.with(|cell| *cell.borrow_mut() = None);
+        let captured = key_handle().expect("全局句柄可读");
+        assert_eq!(captured.unlock_id, global.unlock_id);
+
+        let expected = clone_handle(&captured);
+        let handle = std::thread::spawn(move || {
+            let _scope = enter_worker_handle(Some(expected.clone()));
+            let inside = key_handle().expect("worker 内可见绑定句柄");
+            assert_eq!(inside.unlock_id, expected.unlock_id);
+            assert!(inside.same_unlock(&expected));
+            // worker 内 workspace_matches 读会话句柄而非被遮蔽的 worker 覆盖
+            assert!(workspace_matches(Some(&expected), slot));
+            drop(_scope);
+            // 离开作用域后回落全局句柄（本测试主线程未设 TEST_KEY_HANDLE）
+            let after = key_handle().expect("作用域外仍回落全局句柄");
+            assert_eq!(after.unlock_id, global.unlock_id);
+        });
+        handle.join().unwrap();
+
+        let after_all = session_key_handle().expect("全局句柄未被覆盖");
+        assert_eq!(after_all.unlock_id, global.unlock_id);
+        assert!(after_all.same_unlock(&global));
+        *KEY_HANDLE.write().unwrap() = None;
+        crate::storage::set_writes_blocked(false);
     }
 }

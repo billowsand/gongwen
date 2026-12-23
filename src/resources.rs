@@ -28,7 +28,6 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(not(test))]
 use std::sync::Mutex;
-use std::time::Duration;
 
 /// 建表语句。`IF NOT EXISTS` 幂等，每次打开稿件库都跑一遍。
 pub(crate) const RESOURCE_DDL: &str = r#"
@@ -286,13 +285,11 @@ pub(crate) fn init() -> Result<()> {
 
 /// [`init`] 的显式路径入口，供测试与显式数据库路径复用。
 pub(crate) fn init_at(path: &Path) -> Result<()> {
-    let conn =
-        Connection::open(path).with_context(|| format!("无法打开资源库 {}", path.display()))?;
-    crate::storage::apply_db_key(&conn)?;
-    conn.busy_timeout(Duration::from_millis(5000))?;
-    conn.execute_batch("PRAGMA foreign_keys = ON;")
-        .context("设置资源库参数失败")?;
-    ensure_schema(&conn)?;
+    let conn = crate::platform::db::open_connection(
+        path,
+        &crate::platform::db::DbOpenOptions::read_write(),
+    )?;
+    crate::platform::db::with_transaction(&conn, ensure_schema)?;
     with_global(|slot| {
         #[cfg(test)]
         {

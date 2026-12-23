@@ -117,16 +117,13 @@ pub(crate) fn save_at(path: &Path, manuscript_id: i64, task: &WritingTask) -> Re
 }
 
 fn connect(path: &Path) -> Result<Connection> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).context("创建稿件库目录失败")?;
-    }
-    let conn =
-        Connection::open(path).with_context(|| format!("打开稿件库失败：{}", path.display()))?;
-    crate::storage::apply_db_key(&conn)?;
-    conn.busy_timeout(std::time::Duration::from_secs(2))?;
-    conn.execute_batch(
-        "PRAGMA foreign_keys=ON;
-        CREATE TABLE IF NOT EXISTS staged_writing_tasks (
+    let conn = crate::platform::db::open_connection(
+        path,
+        &crate::platform::db::DbOpenOptions::read_write(),
+    )?;
+    crate::platform::db::with_transaction(&conn, |conn| -> Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS staged_writing_tasks (
           manuscript_id INTEGER PRIMARY KEY REFERENCES manuscripts(id) ON DELETE CASCADE,
           task_json TEXT NOT NULL,
           updated_at TEXT NOT NULL
@@ -138,7 +135,9 @@ fn connect(path: &Path) -> Result<Connection> {
           source_text TEXT NOT NULL,
           PRIMARY KEY(manuscript_id,source_id)
         );",
-    )?;
+        )?;
+        Ok(())
+    })?;
     Ok(conn)
 }
 

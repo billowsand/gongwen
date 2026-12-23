@@ -190,6 +190,7 @@ pub(crate) struct ImportPreparation {
     pub(super) password: String,
     pub(super) remember: bool,
     pub(super) rx: std::sync::mpsc::Receiver<anyhow::Result<ImportPreview>>,
+    pub(super) workspace_guard: crate::app::import_flow::WorkspaceGuard,
 }
 
 /// 导入稿件包前在后台自动尝试已保存导出密码 / 记住密码的结果。

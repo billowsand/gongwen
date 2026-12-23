@@ -294,7 +294,7 @@ fn encrypted_legacy_backup_is_resealed_for_its_new_path() {
     };
     api::write_json("apis.json", &store).unwrap();
     let legacy = crate::storage::slot_file("apis.json").unwrap();
-    let original = crate::vault::read_path(&legacy, "config", 8 * 1024 * 1024).unwrap();
+    let original = crate::vault::read_path(&legacy, 8 * 1024 * 1024).unwrap();
 
     migrate(&legacy).unwrap();
 
@@ -306,7 +306,7 @@ fn encrypted_legacy_backup_is_resealed_for_its_new_path() {
             .windows(b"fire_stat".len())
             .any(|window| window == b"fire_stat")
     );
-    let restored = crate::vault::read_path(&backup, "config", 8 * 1024 * 1024).unwrap();
+    let restored = crate::vault::read_path(&backup, 8 * 1024 * 1024).unwrap();
     assert_eq!(restored, original, "留底换路径后仍须能解密");
     assert!(!legacy.exists());
     crate::vault::clear_key_handle();

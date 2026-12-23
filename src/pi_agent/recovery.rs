@@ -356,7 +356,7 @@ impl PiRunRecord {
         if bytes.len() as u64 > MAX_RECORD_BYTES {
             return Err("Pi 运行记录超过大小上限，已停止记录。".into());
         }
-        crate::vault::write_path(&run_dir.join("run.json"), "pi", &bytes)
+        crate::vault::write_path(&run_dir.join("run.json"), &bytes)
             .map_err(|error| format!("写不出 Pi 运行记录：{error:#}"))
     }
 
@@ -943,7 +943,7 @@ pub(crate) fn write_sources(run_dir: &Path, sources: &[String]) -> Result<String
         let hash = sha256_hex_bytes(bytes);
         let path = items.join(format!("{hash}.md"));
         if !path.exists() {
-            crate::vault::write_path(&path, "pi", bytes)
+            crate::vault::write_path(&path, bytes)
                 .map_err(|error| format!("写不出 Pi 事实来源：{error:#}"))?;
         }
         hashes.push(hash);
@@ -957,7 +957,7 @@ pub(crate) fn write_sources(run_dir: &Path, sources: &[String]) -> Result<String
     let hash = sha256_hex_bytes(&bytes);
     let path = dir.join(format!("index-{hash}.json"));
     if !path.exists() {
-        crate::vault::write_path(&path, "pi", &bytes)
+        crate::vault::write_path(&path, &bytes)
             .map_err(|error| format!("写不出 Pi 事实来源索引：{error:#}"))?;
     }
     // 只清理没有索引引用的项文件；索引本身等运行记录指针切换成功后再清
@@ -1127,7 +1127,7 @@ pub(crate) fn read_sources(run_dir: &Path, expected: &str) -> Result<Option<Stri
 
 /// 读有上限的文件；加密资源按明文长度限界，旧明文与 GWA1 仅作兼容读取。
 pub(crate) fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, String> {
-    crate::vault::read_path(path, "pi", max)
+    crate::vault::read_path(path, max)
         .map_err(|error| format!("读不到 {}：{error:#}", path.display()))
 }
 

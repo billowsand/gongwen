@@ -29,12 +29,10 @@ use crate::content_hash::content_hash;
 use crate::models::{VocabularyCategory, VocabularyEntry};
 use crate::proofread;
 use crate::time_util::Local;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
-use std::time::Duration;
 
 /// 词条能进词表的最短与最长字数。单字没有收益，超长词多半是分词事故。
 pub const MIN_TERM_CHARS: usize = 2;
@@ -308,17 +306,10 @@ pub struct LexiconStore {
 
 impl LexiconStore {
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).context("创建词表目录失败")?;
-        }
-        let conn =
-            Connection::open(path).with_context(|| format!("无法打开词表 {}", path.display()))?;
-        crate::storage::apply_db_key(&conn)?;
-        // 扫描线程可能正持有写事务，读连接要肯等。
-        conn.busy_timeout(Duration::from_millis(10_000))?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        let conn = crate::platform::db::open_connection(
+            path,
+            &crate::platform::db::DbOpenOptions::read_write(),
+        )?;
         ensure_lexicon_schema(&conn)?;
         Ok(Self { conn })
     }

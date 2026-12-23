@@ -23,7 +23,7 @@ pub(crate) fn write(path: &Path, tree: &Tree) -> Result<()> {
         bytes.len() as u64 <= MAX_TREE_BYTES,
         "加密文件树超过大小上限"
     );
-    crate::vault::write_path(path, "pi", &bytes)
+    crate::vault::write_path(path, &bytes)
 }
 
 fn roots(slot: crate::storage::DataSlot) -> Result<Vec<(PathBuf, PathBuf)>> {
@@ -68,7 +68,7 @@ pub(crate) fn pending(slot: crate::storage::DataSlot) -> bool {
 pub(crate) fn migrate() -> Result<()> {
     for (root, bundle) in roots(crate::storage::current_slot())? {
         let mut tree: Tree = if bundle.exists() {
-            serde_json::from_slice(&crate::vault::read_path(&bundle, "pi", MAX_TREE_BYTES)?)?
+            serde_json::from_slice(&crate::vault::read_path(&bundle, MAX_TREE_BYTES)?)?
         } else {
             BTreeMap::new()
         };
@@ -88,7 +88,7 @@ pub(crate) fn migrate() -> Result<()> {
                     pending.push(path);
                     continue;
                 }
-                let bytes = crate::vault::read_path(&path, "pi", 128 * 1024 * 1024)?;
+                let bytes = crate::vault::read_path(&path, 128 * 1024 * 1024)?;
                 total += bytes.len() as u64;
                 anyhow::ensure!(
                     total * 2 <= MAX_TREE_BYTES,
@@ -145,7 +145,7 @@ mod tests {
         let root = dir.path().join("pi/workspaces/doc-1/run-1/workspace/work");
         std::fs::create_dir_all(&root).unwrap();
         let old = root.join("关于某单位人事调整.md");
-        crate::vault::write_path(&old, "pi", "保密工作稿".as_bytes()).unwrap();
+        crate::vault::write_path(&old, "保密工作稿".as_bytes()).unwrap();
         assert!(pending(crate::storage::DataSlot::Real));
         migrate().unwrap();
         assert!(!pending(crate::storage::DataSlot::Real));
@@ -155,10 +155,9 @@ mod tests {
         for marker in ["关于某单位", "保密工作稿"] {
             assert!(!raw.windows(marker.len()).any(|v| v == marker.as_bytes()));
         }
-        let tree: Tree = serde_json::from_slice(
-            &crate::vault::read_path(&container, "pi", MAX_TREE_BYTES).unwrap(),
-        )
-        .unwrap();
+        let tree: Tree =
+            serde_json::from_slice(&crate::vault::read_path(&container, MAX_TREE_BYTES).unwrap())
+                .unwrap();
         assert_eq!(
             tree["关于某单位人事调整.md"],
             encode("保密工作稿".as_bytes())

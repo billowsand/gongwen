@@ -581,6 +581,7 @@ Markdown 标准的正文变成合规的正文」，所以按钮只有规范方�
 
 ## 约定
 
+- **存储与后台任务单一入口**（架构统一阶段 2，2026-12-24）：槽位密封/擦除/托管目录名单只改 `src/storage/slot_catalog.rs` 的 `SLOT_CATALOG`；GWA2 文件读写走 `SlotStorage` 或 `vault::read_path` / `write_path`（AAD kind 内部推导，禁手传）；业务库开库走 `platform::db::open_connection` 与 `with_transaction` / `ensure_column`（SQLCipher raw key 最先应用）；后台 worker 禁止调 `set_key_handle_for_slot`（会换 `unlock_id` 并污染全局句柄），改用 `WorkerContextSnapshot` 或 `spawn_guarded_task` 注入父线程句柄并在主线程过 `WorkspaceGuard`。详见 `docs/unified-storage-design.md`。
 - **安全写法**：内存安全、崩溃面、资源上限、注入与文件操作的约定见
   `docs/security-hardening.md`。要点：全 crate `#![deny(unsafe_code)]`，`unsafe`
   只允许出现在 `mod` 声明处 `#[allow(unsafe_code)]` 的 FFI 模块；每个 `unsafe` 块写 SAFETY 注释；句柄用 RAII 守卫；

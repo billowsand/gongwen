@@ -1267,8 +1267,9 @@ impl GongwenApp {
         let burn_started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let burn_started_worker = std::sync::Arc::clone(&burn_started);
         std::thread::spawn(move || {
-            #[cfg(test)]
-            crate::vault::set_thread_key_handle(scope.unlock.clone());
+            // worker 全程绑定提交时捕获的完整句柄（保留 unlock_id、不写全局），
+            // 且 `session_key_handle` 不受影响，`scope.verify()` 仍能探测重新解锁。
+            let _worker_handle = crate::vault::enter_worker_handle(scope.unlock.clone());
             let progress_tx = tx.clone();
             let progress_wake = wake.clone();
             let mut progress = move |message: &str| {

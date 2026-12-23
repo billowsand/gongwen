@@ -784,7 +784,7 @@ fn load_files() -> (Vec<Skill>, Vec<String>) {
         else {
             continue;
         };
-        let Ok(bytes) = crate::vault::read_path(&file, "skill", 16 * 1024 * 1024) else {
+        let Ok(bytes) = crate::vault::read_path(&file, 16 * 1024 * 1024) else {
             continue;
         };
         let Ok(text) = String::from_utf8(bytes) else {

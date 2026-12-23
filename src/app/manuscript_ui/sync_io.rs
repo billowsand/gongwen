@@ -569,6 +569,7 @@ impl GongwenApp {
         self.status = format!("正在从 {} 新建文档…", doc_import::file_label(&path));
         let workspace_slot = storage::current_slot();
         let workspace_unlock = crate::vault::key_handle();
+        let worker_ctx = crate::app::import_flow::WorkerContextSnapshot::capture();
         let tx = self.sender.clone();
         let ctx_for_retry = ctx.clone();
         crate::app::import_flow::collect_document_bytes_batch(
@@ -584,14 +585,7 @@ impl GongwenApp {
                     return;
                 };
                 thread::spawn(move || {
-                    #[cfg(test)]
-                    if let Some(handle) = workspace_unlock.as_ref() {
-                        crate::vault::set_key_handle_for_slot(
-                            *handle.dek(),
-                            handle.db_active(),
-                            handle.slot(),
-                        );
-                    }
+                    let _worker_scope = worker_ctx.enter();
                     let result = if crate::vault::workspace_matches(
                         workspace_unlock.as_ref(),
                         workspace_slot,
@@ -774,6 +768,7 @@ impl GongwenApp {
             password,
             remember,
             rx,
+            workspace_guard: crate::app::import_flow::WorkspaceGuard::capture(),
         });
         let path = self
             .import_preparation
@@ -782,16 +777,9 @@ impl GongwenApp {
             .path
             .clone();
         self.status = "正在解密并读取稿件包…".into();
+        let worker_ctx = crate::app::import_flow::WorkerContextSnapshot::capture();
         thread::spawn(move || {
-            // 导出任务也这样显式带密钥：测试构建的句柄是线程局部的。
-            #[cfg(test)]
-            if let Some(handle) = crate::vault::key_handle() {
-                crate::vault::set_key_handle_for_slot(
-                    *handle.dek(),
-                    handle.db_active(),
-                    handle.slot(),
-                );
-            }
+            let _worker_scope = worker_ctx.enter();
             let result: anyhow::Result<ImportPreview> = (|| {
                 manuscript_io::probe_package_for_import(&path, &worker_password)
                     .map_err(anyhow::Error::new)?;
@@ -907,6 +895,12 @@ impl GongwenApp {
                 Err(anyhow::anyhow!("稿件包读取任务意外退出"))
             }
         };
+        // 工作区已锁定/切槽/写入冻结：晚到的预览与密码错误都不再作用于当前工作区，
+        // 尤其不能写「记住密码」或弹密码框。
+        if pending.workspace_guard.verify().is_err() {
+            self.status = "工作区已切换或锁定，已放弃稿件包读取结果。".into();
+            return;
+        }
         match result {
             Ok(preview) => {
                 self.manuscript_import_preview = Some(preview);
@@ -1039,18 +1033,11 @@ impl GongwenApp {
         self.status = "正在导入稿件包，请稍候…".into();
         let workspace_slot = storage::current_slot();
         let workspace_unlock = crate::vault::key_handle();
+        let worker_ctx = crate::app::import_flow::WorkerContextSnapshot::capture();
         let tx = self.sender.clone();
         thread::spawn(move || {
-            // 测试构建的句柄是线程局部的：把父线程这份显式带进线程，
-            // 守卫才能用同一把 DEK / 槽位比对。
-            #[cfg(test)]
-            if let Some(handle) = workspace_unlock.as_ref() {
-                crate::vault::set_key_handle_for_slot(
-                    *handle.dek(),
-                    handle.db_active(),
-                    handle.slot(),
-                );
-            }
+            // 把父线程完整句柄带进本线程：DEK / slot 一致且 unlock_id 不变。
+            let _worker_scope = worker_ctx.enter();
             let ManuscriptImportJob {
                 zip_path,
                 password,
@@ -1817,6 +1804,42 @@ mod package_import_auto_password_tests {
         .save(&crate::vault::key_handle().unwrap())
         .unwrap();
         (dir, EnvGuard)
+    }
+
+    #[test]
+    fn stale_import_preparation_is_discarded_without_remembering_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        storage::set_test_config_dir(Some(cfg));
+        crate::vault::clear_key_handle();
+        crate::storage::set_writes_blocked(false);
+        let _env = EnvGuard;
+        let mut app = fixture();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.import_preparation = Some(crate::app::manuscript_ui::ImportPreparation {
+            path: dir.path().join("pkg.gwx"),
+            password: "secret".into(),
+            remember: true,
+            rx,
+            workspace_guard: crate::app::import_flow::WorkspaceGuard::capture(),
+        });
+        // 锁定前会先置写入冻结，使旧守卫 verify 失败；模拟晚到的错密码结果。
+        crate::storage::set_writes_blocked(true);
+        tx.send(Err(anyhow::anyhow!("密码错误"))).unwrap();
+        drop(tx);
+        app.poll_import_preparation();
+        assert!(app.import_preparation.is_none());
+        assert!(app.manuscript_import_preview.is_none());
+        assert!(
+            app.manuscript_zip_password.is_none(),
+            "过期结果不能再弹密码框"
+        );
+        assert!(
+            !crate::storage::slot_file(".zip-password").unwrap().exists(),
+            "过期结果不能写记住的密码"
+        );
+        crate::storage::set_writes_blocked(false);
     }
 
     fn wait_for_import_state(app: &mut crate::app::GongwenApp, timeout_ms: u64) {

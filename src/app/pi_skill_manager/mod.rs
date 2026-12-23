@@ -1122,27 +1122,23 @@ fn start_skill_package_import(app: &mut GongwenApp, ctx: &egui::Context, path: s
 }
 
 fn start_skill_folder_import(app: &mut GongwenApp, ctx: &egui::Context, path: std::path::PathBuf) {
-    use crate::app::import_flow::WorkspaceGuard;
-
     if app.agent_settings.skills.has_unsaved_buffers() {
         app.agent_settings.skills.message =
             Some((false, "请先保存或放弃未保存的修改，再导入技能。".into()));
         return;
     }
     let label = path.display().to_string();
-    let guard = WorkspaceGuard::capture();
     app.status = format!("正在后台解析技能目录 {label}…");
-    app.spawn_background_task(
+    app.spawn_guarded_task(
         ctx,
         move || pi_skills::store::prepare_import(&path),
         move |app, prepared| {
-            if guard.verify().is_err() {
-                app.agent_settings.skills.message =
-                    Some((false, "工作区已切换或锁定，已放弃本次技能目录导入。".into()));
-                return;
-            }
             let result = prepared.and_then(pi_skills::store::install_prepared);
             app.agent_settings.skills.apply_import_result(result);
+        },
+        |app, _prepared| {
+            app.agent_settings.skills.message =
+                Some((false, "工作区已切换或锁定，已放弃本次技能目录导入。".into()));
         },
     );
 }

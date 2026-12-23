@@ -62,8 +62,10 @@ impl RegisteredDocument {
 
 /// 幂等建表，与候选区一样不单开 `user_version` 档位。
 pub(crate) fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(DDL)?;
-    ensure_columns(conn)
+    crate::platform::db::with_transaction(conn, |conn| {
+        conn.execute_batch(DDL)?;
+        ensure_columns(conn)
+    })
 }
 
 /// 旧库补列；新库在 DDL 里已有，这里是空操作。
@@ -86,22 +88,11 @@ fn ensure_columns(conn: &Connection) -> rusqlite::Result<()> {
             "ALTER TABLE document_registry ADD COLUMN abolished_date TEXT NOT NULL DEFAULT ''",
         ),
     ] {
-        if !column_exists(conn, "document_registry", name)? {
+        if !crate::platform::db::column_exists(conn, "document_registry", name)? {
             conn.execute_batch(ddl)?;
         }
     }
     Ok(())
-}
-
-fn column_exists(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        if row.get::<_, String>(1)? == column {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 impl ManuscriptStore {

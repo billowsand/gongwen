@@ -225,7 +225,7 @@ pub(crate) fn load_store() -> anyhow::Result<ApiStore> {
     let dir = services_dir()?;
     let container = dir.join("services.json");
     if container.try_exists()? {
-        let bytes = crate::vault::read_path(&container, "api", crate::file_limits::MAX_TEXT_BYTES)?;
+        let bytes = crate::vault::read_path(&container, crate::file_limits::MAX_TEXT_BYTES)?;
         let mut store = ApiStore {
             services: serde_json::from_slice(&bytes)?,
             ..Default::default()
@@ -270,16 +270,10 @@ fn migrate(legacy: &Path) -> anyhow::Result<ApiStore> {
     absorb(&mut store);
     write_store(&store)?;
     let backup = legacy.with_extension("json.bak");
-    let raw = std::fs::read(legacy)?;
-    let plain = if crate::vault::is_sealed_file(&raw) {
-        let handle = crate::vault::key_handle()
-            .ok_or_else(|| anyhow::anyhow!("旧接口配置已加密，尚未解锁"))?;
-        crate::vault::open_path_bytes(&handle, legacy, "config", &raw)?
-    } else {
-        raw
-    };
+    let plain =
+        crate::storage::SlotStorage::current().read(legacy, crate::file_limits::MAX_TEXT_BYTES)?;
     // GWA2 绑定逻辑路径，不能直接 rename；留底必须按新路径重密封。
-    crate::vault::write_path(&backup, "config", &plain)?;
+    crate::vault::write_path(&backup, &plain)?;
     std::fs::remove_file(legacy).map_err(|e| anyhow::anyhow!("旧接口文件清理失败：{e}"))?;
     Ok(store)
 }
@@ -294,16 +288,9 @@ pub(crate) fn save_store(store: &mut ApiStore) -> anyhow::Result<()> {
 /// 读一份服务定义。启用应用锁后它是 AEAD 密文（与 api-envs/api-secrets 同等级：
 /// 里面有内网地址、路径与参数说明）；密文但不在解密状态直接报错，不回退明文。
 fn read_service_file(path: &Path) -> anyhow::Result<Value> {
-    let raw =
-        std::fs::read(path).map_err(|e| anyhow::anyhow!("读取 {} 失败：{e}", path.display()))?;
-    let bytes = if crate::vault::is_sealed_file(&raw) {
-        let handle = crate::vault::key_handle()
-            .ok_or_else(|| anyhow::anyhow!("{} 已加密，尚未解锁", path.display()))?;
-        crate::vault::open_path_bytes(&handle, path, "api", &raw)
-            .map_err(|e| anyhow::anyhow!("{} 解密失败：{e}", path.display()))?
-    } else {
-        raw
-    };
+    let bytes = crate::storage::SlotStorage::current()
+        .read(path, crate::file_limits::MAX_TEXT_BYTES)
+        .map_err(|e| anyhow::anyhow!("读取 {} 失败：{e:#}", path.display()))?;
     serde_json::from_slice(&bytes).map_err(|e| anyhow::anyhow!("{} 解析失败：{e}", path.display()))
 }
 
@@ -313,7 +300,7 @@ fn write_store(store: &ApiStore) -> anyhow::Result<()> {
     let dir = services_dir()?;
     std::fs::create_dir_all(&dir)?;
     let bytes = serde_json::to_vec(&store.services)?;
-    crate::vault::write_path(&dir.join("services.json"), "api", &bytes)?;
+    crate::vault::write_path(&dir.join("services.json"), &bytes)?;
     for (_, path) in service_files(&dir) {
         crate::vault::erase_file_checked(&path)?;
     }

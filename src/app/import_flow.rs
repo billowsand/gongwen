@@ -59,6 +59,49 @@ impl WorkspaceGuard {
     }
 }
 
+/// 后台工作线程上下文快照：在**父线程**捕获完整 `KeyHandle`（保留 `unlock_id`）
+/// 与当前配置目录（测试下为测试目录），worker 启动时通过 [`Self::enter`] 装入
+/// 本线程局部。绝不使用 `set_key_handle_for_slot`（那会重新生成 `unlock_id` 并在
+/// 非测试构建污染进程全局句柄，导致 worker 的 `same_unlock` 与 `workspace_matches`
+/// 误报失败、其它持旧句柄任务被打失效）。
+pub(crate) struct WorkerContextSnapshot {
+    unlock: Option<KeyHandle>,
+    #[cfg(test)]
+    config_dir: Option<std::path::PathBuf>,
+}
+
+impl WorkerContextSnapshot {
+    pub(crate) fn capture() -> Self {
+        Self {
+            unlock: vault::key_handle(),
+            #[cfg(test)]
+            config_dir: storage::config_dir().ok(),
+        }
+    }
+
+    pub(crate) fn enter(&self) -> WorkerContextScope {
+        #[cfg(test)]
+        if let Some(dir) = self.config_dir.clone() {
+            storage::set_test_config_dir_in_current_thread(dir);
+        }
+        WorkerContextScope {
+            _handle: vault::enter_worker_handle(self.unlock.clone()),
+        }
+    }
+}
+
+/// RAII 作用域：退出 worker 闭包时清除本线程句柄覆盖与测试配置目录覆盖。
+pub(crate) struct WorkerContextScope {
+    _handle: vault::WorkerHandleGuard,
+}
+
+impl Drop for WorkerContextScope {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        storage::set_test_config_dir(None);
+    }
+}
+
 /// 凭证策略：先尝试候选密码（显式初始密码 / 已保存导出密码 / 空密码探测），
 /// 都解不开才弹统一密码框；用户输入的密码直接精确重试，错了不预填。
 #[derive(Clone)]
@@ -854,14 +897,39 @@ impl GongwenApp {
         work: impl FnOnce() -> R + Send + 'static,
         on_done: impl FnOnce(&mut GongwenApp, R) + Send + 'static,
     ) {
+        let worker_ctx = WorkerContextSnapshot::capture();
         let (tx, rx) = std::sync::mpsc::channel::<BackgroundTaskMessage>();
         self.background_tasks.push(rx);
         let wake = ctx.clone();
         std::thread::spawn(move || {
-            let value = work();
+            let value = {
+                let _worker_scope = worker_ctx.enter();
+                work()
+            };
             let message: BackgroundTaskMessage = Box::new(move |app| on_done(app, value));
             if tx.send(message).is_ok() {
                 wake.request_repaint();
+            }
+        });
+    }
+
+    /// 强制 `WorkspaceGuard` 的后台任务助手：worker 自动绑定父线程句柄（保留
+    /// `unlock_id`）与测试配置目录；完成回到主线程时先校验工作区未切换/锁定，
+    /// 一致才调 `on_done`，否则调 `on_stale`（用于回滚图片引用或写中性提示），
+    /// 杜绝晚到结果写进新工作区。
+    pub(crate) fn spawn_guarded_task<R: Send + 'static>(
+        &mut self,
+        ctx: &egui::Context,
+        work: impl FnOnce() -> R + Send + 'static,
+        on_done: impl FnOnce(&mut GongwenApp, R) + Send + 'static,
+        on_stale: impl FnOnce(&mut GongwenApp, R) + Send + 'static,
+    ) {
+        let guard = WorkspaceGuard::capture();
+        self.spawn_background_task(ctx, work, move |app, value| {
+            if guard.verify().is_ok() {
+                on_done(app, value);
+            } else {
+                on_stale(app, value);
             }
         });
     }
@@ -1169,5 +1237,90 @@ mod tests {
         app.poll_import_sessions(&ctx);
         assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
         assert!(app.status.contains("工作区已切换或锁定"));
+    }
+
+    #[test]
+    fn guarded_task_injects_parent_handle_without_changing_unlock_id() {
+        let dir = tempfile::tempdir().unwrap();
+        storage::set_test_config_dir(Some(dir.path().to_path_buf()));
+        storage::set_current_slot(DataSlot::Real);
+        vault::set_key_handle([41; 32], true);
+        let parent = vault::key_handle().unwrap();
+        let parent_for_worker = parent.clone();
+
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        let outcome = Arc::new(std::sync::Mutex::new(None::<(bool, bool)>));
+        let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_in_closure = Arc::clone(&done_flag);
+        let outcome_in_done = Arc::clone(&outcome);
+        let done_in_stale = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stale_flag_in_stale = Arc::clone(&done_in_stale);
+
+        app.spawn_guarded_task(
+            &ctx,
+            move || {
+                let bound = vault::key_handle().expect("worker 内应有绑定句柄");
+                (bound.same_unlock(&parent_for_worker), bound.db_active())
+            },
+            move |_app, value: (bool, bool)| {
+                *outcome_in_done.lock().unwrap() = Some(value);
+                done_in_closure.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+            move |_app, _value| {
+                stale_flag_in_stale.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !done_flag.load(std::sync::atomic::Ordering::SeqCst)
+            && !done_in_stale.load(std::sync::atomic::Ordering::SeqCst)
+            && std::time::Instant::now() < deadline
+        {
+            app.poll_background_tasks(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        app.poll_background_tasks(&ctx);
+        let after = vault::key_handle().unwrap();
+
+        vault::clear_key_handle();
+        storage::set_test_config_dir(None);
+        assert!(done_flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!done_in_stale.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(*outcome.lock().unwrap(), Some((true, true)));
+        assert!(after.same_unlock(&parent), "父线程句柄不能被 worker 覆盖");
+    }
+
+    #[test]
+    fn guarded_task_calls_on_stale_when_slot_switched() {
+        storage::set_current_slot(DataSlot::Real);
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        let stale_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stale_in_closure = Arc::clone(&stale_flag);
+        let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_in_closure = Arc::clone(&done_flag);
+
+        app.spawn_guarded_task(
+            &ctx,
+            || 42usize,
+            move |_app, _value| {
+                done_in_closure.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+            move |_app, value| {
+                assert_eq!(value, 42);
+                stale_in_closure.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+        );
+        storage::set_current_slot(DataSlot::Decoy);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !stale_flag.load(std::sync::atomic::Ordering::SeqCst)
+            && std::time::Instant::now() < deadline
+        {
+            app.poll_background_tasks(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        storage::set_current_slot(DataSlot::Real);
+        assert!(stale_flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!done_flag.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

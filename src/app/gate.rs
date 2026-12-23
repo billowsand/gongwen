@@ -881,17 +881,11 @@ impl AppShell {
         // 迁移/停用任务要在槽位与密钥都明确之后写盘，放行配置目录写入。
         crate::storage::set_writes_blocked(false);
         let (tx, rx) = std::sync::mpsc::channel();
-        // 搬运线程要看到同一份配置目录与同一把密钥。生产构建里这两样都是
-        // 进程级的，外层那次设置就够；测试构建里它们是线程局部的（并行测试
-        // 互不干扰），后台线程看不到——所以显式带过去，两种构建都成立。
-        #[cfg(test)]
-        let worker_config_dir = crate::storage::config_dir().ok();
+        // 把刚设置好的同一份句柄（保留 unlock_id）与配置目录带进搬运线程，
+        // 不再用 set_key_handle_for_slot 在 worker 里重新生成 unlock_id。
+        let worker_ctx = crate::app::import_flow::WorkerContextSnapshot::capture();
         std::thread::spawn(move || {
-            #[cfg(test)]
-            if let Some(dir) = worker_config_dir {
-                crate::storage::set_test_config_dir_in_current_thread(dir);
-            }
-            crate::vault::set_key_handle_for_slot(dek, kind == WorkKind::Disable, slot);
+            let _worker_scope = worker_ctx.enter();
             let result = match kind {
                 WorkKind::Encrypt => crate::vault::ensure_slot_encrypted(),
                 WorkKind::Disable => crate::vault::decrypt_slot_files(),
@@ -3086,12 +3080,7 @@ mod lifecycle_tests {
             app.config.environment.enabled = true;
             app.persist();
             let path = storage::slot_file_for(DataSlot::Real, ".export-devices").unwrap();
-            crate::vault::write_path(
-                &path,
-                "config",
-                br#"[{"serial":"test-device","revision":1}]"#,
-            )
-            .unwrap();
+            crate::vault::write_path(&path, br#"[{"serial":"test-device","revision":1}]"#).unwrap();
 
             let (monitor, sender) = Monitor::test_channel();
             shell.environment = monitor;
@@ -3178,6 +3167,7 @@ mod lifecycle_tests {
                 password: String::new(),
                 remember: false,
                 rx,
+                workspace_guard: crate::app::import_flow::WorkspaceGuard::capture(),
             });
             drop(sender);
             let ctx = egui::Context::default();

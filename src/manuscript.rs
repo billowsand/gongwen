@@ -217,40 +217,25 @@ END;
 /// 老库上报 `no such column`。
 #[cfg(feature = "ai-workbench")]
 pub(crate) fn ensure_knowledge_schema(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(DDL_V5)?;
-    if !column_exists(conn, "knowledge_docs", "content_hash")? {
-        conn.execute_batch(
-            "ALTER TABLE knowledge_docs ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''",
-        )?;
-    }
-    // 用户手动改过的标题不再被导入标题修正覆盖。
-    if !column_exists(conn, "knowledge_docs", "title_manual")? {
-        conn.execute_batch(
-            "ALTER TABLE knowledge_docs ADD COLUMN title_manual INTEGER NOT NULL DEFAULT 0",
-        )?;
-    }
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_knowledge_docs_hash ON knowledge_docs(content_hash)",
-    )?;
-    Ok(())
-}
-
-/// 表里是否已有该列（`PRAGMA table_info` 的第 2 列是列名）。
-fn column_exists(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
-    // PRAGMA 的表名进不了参数化查询，只能拼进语句：只认白名单里的表名，
-    // 免得日后有人把用户输入塞进来。
-    const TABLES: [&str; 2] = ["manuscripts", "knowledge_docs"];
-    if !TABLES.contains(&table) {
-        return Err(rusqlite::Error::InvalidParameterName(table.to_string()));
-    }
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        if row.get::<_, String>(1)? == column {
-            return Ok(true);
+    use crate::platform::db::column_exists;
+    crate::platform::db::with_transaction(conn, |conn| {
+        conn.execute_batch(DDL_V5)?;
+        if !column_exists(conn, "knowledge_docs", "content_hash")? {
+            conn.execute_batch(
+                "ALTER TABLE knowledge_docs ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''",
+            )?;
         }
-    }
-    Ok(false)
+        // 用户手动改过的标题不再被导入标题修正覆盖。
+        if !column_exists(conn, "knowledge_docs", "title_manual")? {
+            conn.execute_batch(
+                "ALTER TABLE knowledge_docs ADD COLUMN title_manual INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_knowledge_docs_hash ON knowledge_docs(content_hash)",
+        )?;
+        Ok(())
+    })
 }
 
 /// 上次退出时的一格标签。
@@ -423,60 +408,83 @@ impl ManuscriptStore {
         let version: i64 = self
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        // 各版本档位独立事务提交，失败回滚不留半截 DDL，user_version 不前进。
         if version < 1 {
-            self.conn.execute_batch(DDL_V1)?;
-            self.conn.execute_batch("PRAGMA user_version = 1")?;
+            crate::platform::db::with_transaction(&self.conn, |conn| -> Result<()> {
+                conn.execute_batch(DDL_V1)?;
+                conn.execute_batch("PRAGMA user_version = 1")?;
+                Ok(())
+            })?;
         }
         // v2：取消“新建”状态，历史“新建”一律升为草稿。
         if version < 2 {
-            self.conn
-                .execute_batch("UPDATE manuscripts SET status='Draft' WHERE status='New'")?;
-            self.conn.execute_batch("PRAGMA user_version = 2")?;
+            crate::platform::db::with_transaction(&self.conn, |conn| -> Result<()> {
+                conn.execute_batch("UPDATE manuscripts SET status='Draft' WHERE status='New'")?;
+                conn.execute_batch("PRAGMA user_version = 2")?;
+                Ok(())
+            })?;
         }
         // v3：稿件版本链与全局配置版本链。
         if version < 3 {
-            self.conn.execute_batch(DDL_V3)?;
-            self.conn.execute_batch("PRAGMA user_version = 3")?;
+            crate::platform::db::with_transaction(&self.conn, |conn| -> Result<()> {
+                conn.execute_batch(DDL_V3)?;
+                conn.execute_batch("PRAGMA user_version = 3")?;
+                Ok(())
+            })?;
         }
         // v4：记住上次打开的标签。
         if version < 4 {
-            self.conn.execute_batch(DDL_V4)?;
-            self.conn.execute_batch("PRAGMA user_version = 4")?;
+            crate::platform::db::with_transaction(&self.conn, |conn| -> Result<()> {
+                conn.execute_batch(DDL_V4)?;
+                conn.execute_batch("PRAGMA user_version = 4")?;
+                Ok(())
+            })?;
         }
         // v5：知识库文档/块/全文索引。建表与补列都幂等，v5 之后的知识库
         // 列变更统一走 ensure_knowledge_schema，不再单开 user_version 档位。
-        #[cfg(feature = "ai-workbench")]
-        ensure_knowledge_schema(&self.conn)?;
-        if version < 5 {
-            self.conn.execute_batch("PRAGMA user_version = 5")?;
-        }
+        crate::platform::db::with_transaction(&self.conn, |conn| -> Result<()> {
+            #[cfg(feature = "ai-workbench")]
+            ensure_knowledge_schema(conn)?;
+            if version < 5 {
+                conn.execute_batch("PRAGMA user_version = 5")?;
+            }
+            Ok(())
+        })?;
         // v6：公文词表（词条 / 扫描记账 / 来源级词频明细）。同样幂等建表，
         // 与知识库一致地交给 ensure_lexicon_schema，不再单开档位。
-        crate::lexicon::ensure_lexicon_schema(&self.conn)?;
-        if version < 6 {
-            self.conn.execute_batch("PRAGMA user_version = 6")?;
-        }
-        // 起草页候选区：同样幂等建表，不单开档位。
-        candidates::ensure_schema(&self.conn)?;
-        // AI 侧栏会话：同样幂等建表，不单开档位。
-        #[cfg(feature = "ai-workbench")]
-        ai_sessions::ensure_schema(&self.conn)?;
-        // 公文登记簿：同样幂等建表，不单开档位。
-        registry::ensure_schema(&self.conn)?;
-        // 正文检索索引：同样幂等建表，不单开档位。
-        search::ensure_schema(&self.conn)?;
-        // 发文字号台账：同样幂等建表，不单开档位。
-        ledger::ensure_schema(&self.conn)?;
-        disposal::ensure_schema(&self.conn)?;
+        crate::platform::db::with_transaction(&self.conn, |conn| -> Result<()> {
+            crate::lexicon::ensure_lexicon_schema(conn)?;
+            if version < 6 {
+                conn.execute_batch("PRAGMA user_version = 6")?;
+            }
+            Ok(())
+        })?;
+        // 非版本化的幂等建表/补列统一包进一个事务；失败整批回滚。
+        crate::platform::db::with_transaction(&self.conn, |conn| -> Result<()> {
+            // 起草页候选区：同样幂等建表，不单开档位。
+            candidates::ensure_schema(conn)?;
+            // AI 侧栏会话：同样幂等建表，不单开档位。
+            #[cfg(feature = "ai-workbench")]
+            ai_sessions::ensure_schema(conn)?;
+            // 公文登记簿：同样幂等建表，不单开档位。
+            registry::ensure_schema(conn)?;
+            // 正文检索索引：同样幂等建表，不单开档位。
+            search::ensure_schema(conn)?;
+            // 发文字号台账：同样幂等建表，不单开档位。
+            ledger::ensure_schema(conn)?;
+            disposal::ensure_schema(conn)?;
+            // 送批材料：同样幂等建表，不单开档位。
+            send_package::ensure_schema(conn)?;
+            print_trace::ensure_schema(conn)?;
+            // 资源对象（图片/PDF 插图/图表缓存）与稿件同库；幂等建表，不单开档位。
+            crate::resources::ensure_schema(conn)?;
+            // 维基知识库（框架/页面/版本/链接/资料引用）：同样幂等建表。
+            #[cfg(feature = "ai-workbench")]
+            crate::wiki::ensure_schema(conn)?;
+            Ok(())
+        })?;
+        // sync::migrate 内部自己开 conn.transaction()，必须留在上述事务之外调用。
         sync::migrate(&mut self.conn)?;
-        // 送批材料：同样幂等建表，不单开档位。
-        send_package::ensure_schema(&self.conn)?;
-        print_trace::ensure_schema(&self.conn)?;
-        // 资源对象（图片/PDF 插图/图表缓存）与稿件同库；幂等建表，不单开档位。
-        crate::resources::ensure_schema(&self.conn)?;
-        // 维基知识库（框架/页面/版本/链接/资料引用）：同样幂等建表。
-        #[cfg(feature = "ai-workbench")]
-        crate::wiki::ensure_schema(&self.conn)?;
         Ok(())
     }
 

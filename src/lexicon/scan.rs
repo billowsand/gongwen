@@ -7,7 +7,6 @@
 use super::{LexiconStore, MAX_TERM_CHARS, MIN_TERM_CHARS, is_acceptable_term};
 use crate::proofread;
 use anyhow::{Context, Result};
-use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -180,10 +179,13 @@ pub fn run_scan_with<F: Fn(usize, usize, String)>(
 
 /// 读出待扫的正文。稿件与知识库同库不同表，这里一次性取全，扫描期间不再回查。
 fn collect_sources(db_path: &std::path::Path, options: &ScanOptions) -> Result<Vec<Source>> {
-    let conn = Connection::open(db_path)
-        .with_context(|| format!("无法打开稿件库 {}", db_path.display()))?;
-    crate::storage::apply_db_key(&conn)?;
-    conn.busy_timeout(std::time::Duration::from_millis(10_000))?;
+    let conn = crate::platform::db::open_connection(
+        db_path,
+        &crate::platform::db::DbOpenOptions {
+            foreign_keys: false,
+            ..crate::platform::db::DbOpenOptions::read_only()
+        },
+    )?;
     let mut sources = Vec::new();
 
     // 默认只认已发布与已归档：草稿是半成品，错字与临时措辞最多。

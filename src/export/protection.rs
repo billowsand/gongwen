@@ -40,24 +40,16 @@ impl Drop for ExportPolicy {
 impl ExportPolicy {
     pub(crate) fn load() -> Result<Self> {
         let handle = crate::vault::key_handle().context("请先解锁应用")?;
-        let path = crate::storage::slot_file_for(handle.slot(), PASSWORD_FILE)?;
-        let raw = match crate::file_limits::read_bytes(&path, 4096, "导出设置") {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) => return Err(e.into()),
+        let storage = crate::storage::SlotStorage::for_handle(handle);
+        let path = storage.file(PASSWORD_FILE)?;
+        let Some(bytes) = storage.read_sealed(&path, 4096)? else {
+            return Ok(Self::default());
         };
-        ensure!(
-            crate::vault::is_sealed_file(&raw),
-            "导出设置未加密，已拒绝读取"
-        );
-        let bytes = Zeroizing::new(crate::vault::open_path_bytes(
-            &handle, &path, "config", &raw,
-        )?);
         // 合法旧口令也可能以 { 开头，因此先按完整 JSON 解析，再兼容旧口令文本。
         if let Ok(policy) = serde_json::from_slice::<Self>(&bytes) {
             return Ok(policy);
         }
-        let password = String::from_utf8(bytes.to_vec()).context("导出设置损坏")?;
+        let password = String::from_utf8(bytes).context("导出设置损坏")?;
         validate_password(&password)?;
         Ok(Self {
             enabled: true,
@@ -65,15 +57,10 @@ impl ExportPolicy {
         })
     }
     pub(crate) fn save(&self, handle: &crate::vault::KeyHandle) -> Result<()> {
-        let current = crate::vault::key_handle().context("当前已锁定，未保存导出设置")?;
-        ensure!(current.same_unlock(handle), "工作区已变化，未保存导出设置");
-        let path = crate::storage::slot_file_for(handle.slot(), PASSWORD_FILE)?;
+        let storage = crate::storage::SlotStorage::for_handle(handle.clone());
+        let path = storage.file(PASSWORD_FILE)?;
         let bytes = Zeroizing::new(serde_json::to_vec(self)?);
-        let sealed = crate::vault::seal_path_bytes(handle, &path, "config", &bytes)?;
-        crate::storage::atomic_write(&path, |file| {
-            file.write_all(&sealed)?;
-            Ok(())
-        })
+        storage.write_sealed(&path, &bytes, None)
     }
 }
 
@@ -540,12 +527,8 @@ mod tests {
             Self(dir)
         }
         fn configure(&self) {
-            crate::vault::write_path(
-                &self.0.path().join(PASSWORD_FILE),
-                "config",
-                PASSWORD.as_bytes(),
-            )
-            .unwrap();
+            crate::vault::write_path(&self.0.path().join(PASSWORD_FILE), PASSWORD.as_bytes())
+                .unwrap();
         }
     }
     impl Drop for Workspace {

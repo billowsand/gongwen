@@ -282,7 +282,7 @@ pub fn log_line(line: &str) {
     };
     let path = dir.join("gl-boot.log");
     let mut text = if path.exists() {
-        let Ok(bytes) = crate::vault::read_path(&path, "log", 256 * 1024) else {
+        let Ok(bytes) = crate::vault::read_path(&path, 256 * 1024) else {
             return;
         };
         String::from_utf8(bytes).unwrap_or_default()
@@ -305,7 +305,7 @@ pub fn log_line(line: &str) {
             .map(|(_, rest)| rest.to_string())
             .unwrap_or(keep);
     }
-    let _ = crate::vault::write_path(&path, "log", text.as_bytes());
+    let _ = crate::vault::write_path(&path, text.as_bytes());
 }
 
 #[cfg(test)]

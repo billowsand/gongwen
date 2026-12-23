@@ -191,12 +191,7 @@ pub(crate) fn read_managed_file_limited(
 /// 迁移回滚与测试夹具。有句柄时密封，没有句柄时写明文（未启用应用锁的系统）；
 /// 若目标已是密文则拒绝写明文，避免静默降级。
 pub(crate) fn write_managed_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let kind = if crate::vault::key_handle().is_some() {
-        crate::vault::resource_kind_for_path(path)?
-    } else {
-        "image"
-    };
-    crate::vault::write_path(path, kind, bytes)
+    crate::storage::SlotStorage::current().write(path, bytes)
 }
 
 /// 旧版「使用帮助」的截图（名称与字节都与随包资源一致）：属于公开内容，不做槽位
@@ -210,12 +205,7 @@ pub(crate) fn is_retired_help_image(path: &Path) -> bool {
 /// 可丢弃文件的写入（旧图表缓存回退路径；新缓存进库）：有句柄时密封并允许覆盖
 /// 当前密钥解不开的旧密文，没有句柄时写明文。
 pub(crate) fn write_disposable_managed_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let kind = if crate::vault::key_handle().is_some() {
-        crate::vault::resource_kind_for_path(path)?
-    } else {
-        "image"
-    };
-    crate::vault::write_path_replacing(path, kind, bytes)
+    crate::storage::SlotStorage::current().write_replacing(path, bytes)
 }
 
 /// 读一份图片资源：先查资源库别名，没有别名再回退磁盘文件（旧数据/帮助图）。

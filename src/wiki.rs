@@ -226,22 +226,28 @@ pub(crate) struct WikiStore {
 impl WikiStore {
     /// 应用层打开持久库（与稿件库同一文件，SQLCipher 自动覆盖）；测试走内存库。
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)
-            .with_context(|| format!("无法打开维基知识库 {}", path.display()))?;
-        crate::storage::apply_db_key(&conn)?;
-        // 与知识库连接一致：写作侧可能正持有写事务，界面连接要肯等。
-        conn.busy_timeout(std::time::Duration::from_millis(10_000))?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL")?;
+        let conn = crate::platform::db::open_connection(
+            path,
+            &crate::platform::db::DbOpenOptions::read_write(),
+        )?;
         ensure_schema(&conn)?;
         Ok(Self { conn })
     }
 
     #[cfg(test)]
     fn open_in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch("PRAGMA foreign_keys = ON")?;
-        conn.execute_batch(crate::manuscript::DDL_V5)?;
-        ensure_schema(&conn)?;
+        let conn = crate::platform::db::open_connection(
+            Path::new(":memory:"),
+            &crate::platform::db::DbOpenOptions {
+                key_mode: crate::platform::db::DbKeyMode::Plain,
+                journal_wal: false,
+                ..crate::platform::db::DbOpenOptions::default()
+            },
+        )?;
+        crate::platform::db::with_transaction(&conn, |conn| {
+            conn.execute_batch(crate::manuscript::DDL_V5)?;
+            ensure_schema(conn)
+        })?;
         Ok(Self { conn })
     }
 

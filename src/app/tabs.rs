@@ -1325,10 +1325,9 @@ impl GongwenApp {
 
         let workspace_slot = crate::storage::current_slot();
         let workspace_unlock = crate::vault::key_handle();
+        let worker_ctx = crate::app::import_flow::WorkerContextSnapshot::capture();
         let tx = self.sender.clone();
         let wake = ctx.clone();
-        #[cfg(test)]
-        let worker_config_dir = crate::storage::config_dir().ok();
         crate::app::import_flow::collect_document_bytes_batch(
             self,
             ctx.clone(),
@@ -1341,17 +1340,7 @@ impl GongwenApp {
                 let tx = tx.clone();
                 let wake = wake.clone();
                 std::thread::spawn(move || {
-                    #[cfg(test)]
-                    if let Some(dir) = worker_config_dir {
-                        crate::storage::set_test_config_dir_in_current_thread(dir);
-                    }
-                    if let Some(handle) = workspace_unlock.as_ref() {
-                        crate::vault::set_key_handle_for_slot(
-                            *handle.dek(),
-                            handle.db_active(),
-                            handle.slot(),
-                        );
-                    }
+                    let _worker_scope = worker_ctx.enter();
                     let result = if crate::vault::workspace_matches(
                         workspace_unlock.as_ref(),
                         workspace_slot,
@@ -1412,22 +1401,11 @@ impl GongwenApp {
 
         let workspace_slot = crate::storage::current_slot();
         let workspace_unlock = crate::vault::key_handle();
+        let worker_ctx = crate::app::import_flow::WorkerContextSnapshot::capture();
         let tx = self.sender.clone();
         let wake = ctx.clone();
-        #[cfg(test)]
-        let worker_config_dir = crate::storage::config_dir().ok();
         std::thread::spawn(move || {
-            #[cfg(test)]
-            if let Some(dir) = worker_config_dir {
-                crate::storage::set_test_config_dir_in_current_thread(dir);
-            }
-            if let Some(handle) = workspace_unlock.as_ref() {
-                crate::vault::set_key_handle_for_slot(
-                    *handle.dek(),
-                    handle.db_active(),
-                    handle.slot(),
-                );
-            }
+            let _worker_scope = worker_ctx.enter();
             let result =
                 if crate::vault::workspace_matches(workspace_unlock.as_ref(), workspace_slot) {
                     crate::images::import_with_captions(&items).map_err(|e| format!("{e:#}"))

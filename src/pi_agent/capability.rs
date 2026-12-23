@@ -200,8 +200,7 @@ pub(crate) fn save_evidence(
         .collect::<String>();
     std::fs::create_dir_all(directory).map_err(|e| format!("创建校准证据目录失败：{e}"))?;
     let path = directory.join(format!("{digest}.json"));
-    crate::vault::write_path(&path, "pi", &bytes)
-        .map_err(|e| format!("保存校准原始证据失败：{e:#}"))?;
+    crate::vault::write_path(&path, &bytes).map_err(|e| format!("保存校准原始证据失败：{e:#}"))?;
     Ok(digest)
 }
 
@@ -216,7 +215,7 @@ pub(crate) fn verify_evidence(directory: &Path, digest: &str) -> bool {
     if metadata.len() > MAX_FILE_BYTES + crate::vault::SEALED_FILE_OVERHEAD as u64 {
         return false;
     }
-    let Ok(bytes) = crate::vault::read_path(&path, "pi", MAX_FILE_BYTES) else {
+    let Ok(bytes) = crate::vault::read_path(&path, MAX_FILE_BYTES) else {
         return false;
     };
     Sha256::digest(bytes)
@@ -324,7 +323,7 @@ pub(crate) fn load(path: &Path) -> Result<Vec<CapabilityProfile>, String> {
     if metadata.len() > MAX_FILE_BYTES + crate::vault::SEALED_FILE_OVERHEAD as u64 {
         return Err("Pi 能力档案超过 256 KiB 上限，已保守忽略。".into());
     }
-    let bytes = crate::vault::read_path(path, "pi", MAX_FILE_BYTES)
+    let bytes = crate::vault::read_path(path, MAX_FILE_BYTES)
         .map_err(|e| format!("读取 Pi 能力档案失败：{e:#}"))?;
     let file: CapabilityFile =
         serde_json::from_slice(&bytes).map_err(|e| format!("Pi 能力档案损坏，已保守忽略：{e}"))?;
@@ -350,7 +349,7 @@ pub(crate) fn save(path: &Path, entries: &[CapabilityProfile]) -> Result<(), Str
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建 Pi 能力目录失败：{e}"))?;
     }
-    crate::vault::write_path(path, "pi", &bytes).map_err(|e| format!("保存 Pi 能力档案失败：{e:#}"))
+    crate::vault::write_path(path, &bytes).map_err(|e| format!("保存 Pi 能力档案失败：{e:#}"))
 }
 
 /// 生产能力测试：所有写入都在系统临时目录，资料源是程序自造的 SQLite/FTS。
