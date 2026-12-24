@@ -981,7 +981,7 @@ struct MainEmitter {
     official_security: Option<String>,
     official_title_emitted: bool,
     /// 公文格式的标题编号样式，跟应用设置走；其他模板不读。
-    heading_numbering: crate::mdx::common::numbering::ResearchHeadingNumbering,
+    heading_numbering: crate::models::NumberingConfig,
     /// 目录已经排过：`<!-- [目录] -->` 写了多处时只认第一处
     toc_done: bool,
     /// 目录在 `docx.document.children` 里占的区间，[`paginate`] 据此分节
@@ -1030,7 +1030,7 @@ impl MainEmitter {
             official_title: None,
             official_security: None,
             official_title_emitted: false,
-            heading_numbering: crate::mdx::common::numbering::ResearchHeadingNumbering::default(),
+            heading_numbering: crate::models::NumberingConfig::default(),
             toc_done: false,
             toc_range: None,
         }
@@ -1432,22 +1432,30 @@ impl MainEmitter {
                 self.section = 0;
                 self.subsection = 0;
                 self.subsubsection = 0;
-                self.heading_numbering.render(2, self.chapter)
+                crate::research::numbering::render_heading(&self.heading_numbering, 2, self.chapter)
             }
             3 => {
                 self.section += 1;
                 self.subsection = 0;
                 self.subsubsection = 0;
-                self.heading_numbering.render(3, self.section)
+                crate::research::numbering::render_heading(&self.heading_numbering, 3, self.section)
             }
             4 => {
                 self.subsection += 1;
                 self.subsubsection = 0;
-                self.heading_numbering.render(4, self.subsection)
+                crate::research::numbering::render_heading(
+                    &self.heading_numbering,
+                    4,
+                    self.subsection,
+                )
             }
             _ => {
                 self.subsubsection += 1;
-                self.heading_numbering.render(5, self.subsubsection)
+                crate::research::numbering::render_heading(
+                    &self.heading_numbering,
+                    5,
+                    self.subsubsection,
+                )
             }
         }
     }
@@ -1458,16 +1466,24 @@ impl MainEmitter {
                 self.section += 1;
                 self.subsection = 0;
                 self.subsubsection = 0;
-                self.heading_numbering.render(3, self.section)
+                crate::research::numbering::render_heading(&self.heading_numbering, 3, self.section)
             }
             4 => {
                 self.subsection += 1;
                 self.subsubsection = 0;
-                self.heading_numbering.render(4, self.subsection)
+                crate::research::numbering::render_heading(
+                    &self.heading_numbering,
+                    4,
+                    self.subsection,
+                )
             }
             _ => {
                 self.subsubsection += 1;
-                self.heading_numbering.render(5, self.subsubsection)
+                crate::research::numbering::render_heading(
+                    &self.heading_numbering,
+                    5,
+                    self.subsubsection,
+                )
             }
         }
     }

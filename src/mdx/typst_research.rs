@@ -18,10 +18,10 @@ use crate::document::figure_size;
 use crate::document::table::{cell_lines, has_cell_break, span_at};
 use crate::mdx::common::ast::{Block, Inline, LineAlign, MarkerKind, QuoteItem, QuoteKind};
 use crate::mdx::common::front_matter;
-use crate::mdx::common::numbering::{ResearchHeadingNumbering, heading_anchor};
 use crate::mdx::common::table_layout::{
     ColumnAlignment, ColumnWidth, analyze_table, cell_alignment, is_group_cell,
 };
+use crate::research::numbering::ResearchNumbering;
 
 #[path = "research_text.rs"]
 mod research_text;
@@ -341,8 +341,10 @@ pub fn build_with_block_builder(
     )?;
 
     let mut builder = Builder::new(base_dir);
-    builder.official = official;
-    builder.heading_numbering = cover.heading_numbering.unwrap_or_default();
+    builder.numbering.set_official(official);
+    builder
+        .numbering
+        .set_styles(cover.heading_numbering.unwrap_or_default());
     builder.has_citations = citations.has_citations;
     builder.emit_all(&blocks);
     let (items, warnings) = builder.finish();
@@ -462,20 +464,6 @@ enum Mode {
     Part,
 }
 
-/// LaTeX 计数器的对应物。
-#[derive(Default)]
-struct Counters {
-    part: usize,
-    chapter: usize,
-    section: usize,
-    subsection: usize,
-    subsubsection: usize,
-    figure: usize,
-    table: usize,
-    /// 每种文框名称一对计数器：(随章, 全篇共用)。
-    boxes: Vec<(String, usize, usize)>,
-}
-
 struct Builder {
     base_dir: PathBuf,
     items: Vec<Item>,
@@ -489,13 +477,9 @@ struct Builder {
     abstract_skipped_heading: bool,
     abstract_numbered_apart: bool,
     toc_done: bool,
-    /// 已经输出过 `\appendix`：章号改用字母。
-    appendix: bool,
     appendix_saw_h1: bool,
-    /// 当前在不编号章里：文框用全篇共用的流水号。
-    free: bool,
     star_heading_done: bool,
-    counters: Counters,
+    numbering: ResearchNumbering,
     /// 正在攒的列表段，及其层级栈：(层级, 本层序号)。
     list: Vec<ListEntry>,
     list_stack: Vec<(u8, usize)>,
@@ -505,10 +489,6 @@ struct Builder {
     has_citations: bool,
     reference_open: bool,
     bib_done: bool,
-    /// 公文格式：标题使用公文层级编号（一、 （一） 1. （1））。
-    official: bool,
-    /// 公文格式的标题编号样式，跟应用设置走；其他模板不读。
-    heading_numbering: ResearchHeadingNumbering,
 }
 
 impl Builder {
@@ -525,11 +505,9 @@ impl Builder {
             abstract_skipped_heading: false,
             abstract_numbered_apart: false,
             toc_done: false,
-            appendix: false,
             appendix_saw_h1: false,
-            free: false,
             star_heading_done: false,
-            counters: Counters::default(),
+            numbering: ResearchNumbering::default(),
             list: Vec::new(),
             list_stack: Vec::new(),
             abstract_list: [0; 6],
@@ -537,8 +515,6 @@ impl Builder {
             has_citations: false,
             reference_open: false,
             bib_done: false,
-            official: false,
-            heading_numbering: ResearchHeadingNumbering::default(),
         }
     }
 
@@ -635,7 +611,7 @@ impl Builder {
     }
 
     fn marker(&mut self, kind: MarkerKind) {
-        self.free = false;
+        self.numbering.leave_free();
         if kind != MarkerKind::Abstract && self.in_abstract {
             self.finish_abstract();
         }
@@ -648,12 +624,8 @@ impl Builder {
             }
             MarkerKind::Appendix => {
                 self.mode = Mode::Appendix;
-                if !self.appendix {
-                    self.appendix = true;
-                    // \appendix：章号归零、改用字母。
-                    self.counters.chapter = 0;
-                    self.counters.section = 0;
-                }
+                // \appendix：章号归零、改用字母。
+                self.numbering.begin_appendix();
                 self.appendix_saw_h1 = false;
             }
             MarkerKind::Changelog => {
@@ -753,10 +725,7 @@ impl Builder {
         }
 
         if self.mode == Mode::Part && level == 1 {
-            let number = (!unnumbered).then(|| {
-                self.counters.part += 1;
-                crate::mdx::common::numbering::number_to_chinese(self.counters.part)
-            });
+            let number = (!unnumbered).then(|| self.numbering.open_part().1);
             self.items.push(Item::Part {
                 number,
                 text: text_runs,
@@ -775,17 +744,9 @@ impl Builder {
         }
     }
 
-    fn chapter_number(&self) -> String {
-        if self.appendix {
-            crate::mdx::common::numbering::number_to_uppercase_letter(self.counters.chapter)
-        } else {
-            self.counters.chapter.to_string()
-        }
-    }
-
     fn chapter(&mut self, text: Vec<Run>, label: Option<String>, unnumbered: bool, line: usize) {
         if unnumbered {
-            self.free = true;
+            self.numbering.begin_free();
             self.items.push(Item::Chapter {
                 number: None,
                 prefix: None,
@@ -796,27 +757,7 @@ impl Builder {
             });
             return;
         }
-        self.free = false;
-        let c = &mut self.counters;
-        c.chapter += 1;
-        c.section = 0;
-        c.subsection = 0;
-        c.subsubsection = 0;
-        for (_, chapter, _) in &mut c.boxes {
-            *chapter = 0;
-        }
-        let (number, prefix) = if self.official && !self.appendix {
-            let prefix = self.heading_numbering.render(2, self.counters.chapter);
-            (heading_anchor(&prefix), prefix)
-        } else {
-            let number = self.chapter_number();
-            let prefix = if self.appendix {
-                format!("附录{number}")
-            } else {
-                format!("第{number}章")
-            };
-            (number, prefix)
-        };
+        let (prefix, number) = self.numbering.open_chapter();
         self.items.push(Item::Chapter {
             number: Some(number),
             prefix: Some(prefix),
@@ -835,37 +776,7 @@ impl Builder {
         unnumbered: bool,
         line: usize,
     ) {
-        let number = (!unnumbered).then(|| {
-            let c = &mut self.counters;
-            match level {
-                1 => {
-                    c.section += 1;
-                    c.subsection = 0;
-                    c.subsubsection = 0;
-                }
-                2 => {
-                    c.subsection += 1;
-                    c.subsubsection = 0;
-                }
-                _ => c.subsubsection += 1,
-            }
-            if self.official {
-                let (markdown_level, count) = match level {
-                    1 => (3, c.section),
-                    2 => (4, c.subsection),
-                    _ => (5, c.subsubsection),
-                };
-                return self.heading_numbering.render(markdown_level, count);
-            }
-            let mut parts = vec![self.chapter_number(), self.counters.section.to_string()];
-            if level >= 2 {
-                parts.push(self.counters.subsection.to_string());
-            }
-            if level >= 3 {
-                parts.push(self.counters.subsubsection.to_string());
-            }
-            parts.join(".")
-        });
+        let number = (!unnumbered).then(|| self.numbering.open_section(level + 2));
         self.items.push(Item::Section {
             level,
             number,
@@ -940,32 +851,15 @@ impl Builder {
 
     /// 图、表各自全篇连续编号，不按章清零，也不拼章号 / 附录字母。
     fn step_figure(&mut self) -> String {
-        self.counters.figure += 1;
-        self.counters.figure.to_string()
+        self.numbering.open_figure()
     }
 
     fn step_table(&mut self) -> String {
-        self.counters.table += 1;
-        self.counters.table.to_string()
+        self.numbering.open_table()
     }
 
     fn step_box(&mut self, name: &str) -> String {
-        let index = match self.counters.boxes.iter().position(|(n, _, _)| n == name) {
-            Some(index) => index,
-            None => {
-                self.counters.boxes.push((name.to_string(), 0, 0));
-                self.counters.boxes.len() - 1
-            }
-        };
-        let chapter = self.chapter_number();
-        let entry = &mut self.counters.boxes[index];
-        if self.free {
-            entry.2 += 1;
-            entry.2.to_string()
-        } else {
-            entry.1 += 1;
-            format!("{chapter}.{}", entry.1)
-        }
+        self.numbering.open_box(name)
     }
 
     fn table(

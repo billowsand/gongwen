@@ -51,105 +51,6 @@ pub fn number_to_uppercase_letter(num: usize) -> String {
     result
 }
 
-/// 与宿主 `HeadingNumbering` 的 serde 名称一一对应。研究报告的公文格式
-/// 把用户设置经 front matter 传进来，PDF 数据和 Word 都按这一份编号。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum HeadingNumbering {
-    #[default]
-    Chinese,
-    ChineseParen,
-    FullDigitParen,
-    HalfDigitParen,
-    DecimalDot,
-    ChapterDigit,
-    ChapterChinese,
-    Part,
-    SectionDigit,
-}
-
-impl HeadingNumbering {
-    pub fn parse(value: &str) -> Option<Self> {
-        Some(match value.trim() {
-            "chinese" => Self::Chinese,
-            "chinese_paren" => Self::ChineseParen,
-            "full_digit_paren" => Self::FullDigitParen,
-            "half_digit_paren" => Self::HalfDigitParen,
-            "decimal_dot" => Self::DecimalDot,
-            "chapter_digit" => Self::ChapterDigit,
-            "chapter_chinese" => Self::ChapterChinese,
-            "part" => Self::Part,
-            "section_digit" => Self::SectionDigit,
-            _ => return None,
-        })
-    }
-
-    pub fn render(self, number: usize) -> String {
-        match self {
-            Self::Chinese => format!("{}、", number_to_chinese(number)),
-            Self::ChineseParen => format!("（{}）", number_to_chinese(number)),
-            Self::FullDigitParen => format!("（{number}）"),
-            Self::HalfDigitParen => format!("({number})"),
-            Self::DecimalDot => format!("{number}."),
-            Self::ChapterDigit => format!("第{number}章　"),
-            Self::ChapterChinese => format!("第{}章　", number_to_chinese(number)),
-            Self::Part => format!("第{}部分　", number_to_chinese(number)),
-            Self::SectionDigit => format!("第{number}节　"),
-        }
-    }
-}
-
-/// 研究报告四级标题的编号样式，顺序与宿主的 `NumberingConfig` 一致：
-/// `##`、`###`、`####`、`#####` 对应 `heading1`–`heading4`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResearchHeadingNumbering([HeadingNumbering; 4]);
-
-impl ResearchHeadingNumbering {
-    pub fn parse(value: &str) -> Option<Self> {
-        let styles: Vec<HeadingNumbering> = value
-            .split(',')
-            .map(|part| HeadingNumbering::parse(part.trim()))
-            .collect::<Option<Vec<_>>>()?;
-        if styles.len() != 4 {
-            return None;
-        }
-        let styles: [HeadingNumbering; 4] = styles.try_into().ok()?;
-        Some(Self(styles))
-    }
-
-    /// `level` 是 Markdown 的标题层级（`##` 为 2）。
-    pub fn style(self, level: u8) -> HeadingNumbering {
-        match level {
-            2 => self.0[0],
-            3 => self.0[1],
-            4 => self.0[2],
-            _ => self.0[3],
-        }
-    }
-
-    pub fn render(self, level: u8, number: usize) -> String {
-        self.style(level).render(number)
-    }
-}
-
-impl Default for ResearchHeadingNumbering {
-    fn default() -> Self {
-        Self([
-            HeadingNumbering::Chinese,
-            HeadingNumbering::ChineseParen,
-            HeadingNumbering::DecimalDot,
-            HeadingNumbering::HalfDigitParen,
-        ])
-    }
-}
-
-/// 章标题在交叉引用里用的编号：默认「一、」引作「一」，换成其他样式时
-/// 去掉尾部标点或间隔，保留括号等前缀。
-pub fn heading_anchor(prefix: &str) -> String {
-    prefix
-        .trim_end_matches(['、', '.', '．', '　', ' '])
-        .to_string()
-}
-
 /// 公文 6 级列表前缀循环：①②③ → ⑴⑵⑶ → a.b.c. → I.II.III. → (A)(B) → 1)2)
 ///
 /// 与 `ListState::next_prefix` 表达同一份循环表，但不依赖
@@ -226,21 +127,5 @@ mod tests {
         assert_eq!(list_prefix(4, 4), "IV.");
         assert_eq!(list_prefix(5, 1), "(A)");
         assert_eq!(list_prefix(6, 7), "7)");
-    }
-
-    #[test]
-    fn research_heading_numbering_round_trips_host_names() {
-        let styles = ResearchHeadingNumbering::parse(
-            "chapter_digit,full_digit_paren,chinese_paren,section_digit",
-        )
-        .unwrap();
-        assert_eq!(styles.render(2, 3), "第3章　");
-        assert_eq!(styles.render(3, 2), "（2）");
-        assert_eq!(styles.render(4, 4), "（四）");
-        assert_eq!(styles.render(5, 5), "第5节　");
-        assert_eq!(heading_anchor("第3章　"), "第3章");
-        assert_eq!(heading_anchor("（一）"), "（一）");
-        assert!(ResearchHeadingNumbering::parse("chinese").is_none());
-        assert!(ResearchHeadingNumbering::parse("unknown,x,y,z").is_none());
     }
 }

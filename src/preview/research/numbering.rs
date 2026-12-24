@@ -9,14 +9,12 @@ use crate::export::{
 };
 use crate::models::NumberingConfig;
 use crate::preview::research::{Caption, Kind, anchor_of, caption_text, table_captions};
-use std::collections::HashMap;
+use crate::research::numbering::ResearchNumbering;
 
-/// 走一遍块序列时的计数器与区段状态，规则全部照 mdx 的 `typst_research`。
+/// 走一遍块序列时的区段状态与不编号子树；计数器与编号样式在共享的
+/// [`ResearchNumbering`] 里。
 pub(crate) struct Walk {
     section: ResearchSection,
-    /// `\appendix` 发过没有。一旦发过，章号就一直是字母——后面再切回正文区段
-    /// 也回不去数字，LaTeX 就是这样。
-    appendix_started: bool,
     /// 附录段里是否已经用一级标题开过章：是则该段的 `##` 起整体下移一级。
     appendix_saw_h1: bool,
     /// 摘要里的首个标题已经跳过（摘要的标题由 `\begin{abstract}` 自己排）。
@@ -25,182 +23,57 @@ pub(crate) struct Walk {
     star_heading_done: bool,
     /// 摘要环境已经开过（"摘要"那行标题已经排过）。
     abstract_opened: bool,
-    chapter: usize,
-    section_no: usize,
-    subsection: usize,
-    subsubsection: usize,
-    figure: usize,
-    table: usize,
-    /// 文框序号，每种名称各编各的，与图表一样跟着章归零（md2tex.cls 的
-    /// `\mdxboxstep`）。
-    boxes: HashMap<String, usize>,
-    /// 部分序号：跨区段不清零，与 LaTeX 的 part 计数器一致。
-    part: usize,
     /// 刚读到不编号标记、还在等它的标题（mdx `parser::parse` 的同名状态）。
     unnumbered_pending: bool,
     /// 不编号子树的根标题层级（源码里的 `#` 数）。
     unnumbered_root: Option<u8>,
-    /// 当前在不编号章里：文框题注是不带章号的流水号（`\mdxfreenumbers`）。
-    free: bool,
-    free_boxes: HashMap<String, usize>,
     /// 公文格式：章→“一、”、节→“（一）”、小节→“1.”、四级→“(1)”。
-    official: bool,
-    /// 公文格式的标题编号设置（由调用方传入；研究报告格式不用）。
-    numbering: NumberingConfig,
+    numbering: ResearchNumbering,
 }
 
 impl Default for Walk {
     fn default() -> Self {
         Self {
             section: ResearchSection::Body,
-            appendix_started: false,
             appendix_saw_h1: false,
             abstract_skipped_heading: false,
             star_heading_done: false,
             abstract_opened: false,
-            chapter: 0,
-            section_no: 0,
-            subsection: 0,
-            subsubsection: 0,
-            figure: 0,
-            table: 0,
-            boxes: HashMap::new(),
-            part: 0,
             unnumbered_pending: false,
             unnumbered_root: None,
-            free: false,
-            free_boxes: HashMap::new(),
-            official: false,
-            numbering: NumberingConfig::default(),
+            numbering: ResearchNumbering::default(),
         }
     }
 }
 
 impl Walk {
-    /// `\thechapter`：正文是阿拉伯数字，附录是大写字母。
-    pub(crate) fn chapter_number(&self) -> String {
-        if self.appendix_started {
-            let index = u32::from(b'A') + self.chapter.saturating_sub(1) as u32;
-            char::from_u32(index).unwrap_or('A').to_string()
-        } else {
-            self.chapter.to_string()
-        }
-    }
-
     /// 开新章：节的计数器跟着归零，与 LaTeX 的 `\chapter` 一致。
     /// 返回（纸面前缀，`\thechapter`）。
     pub(crate) fn open_chapter(&mut self) -> (String, String) {
-        self.free = false;
-        self.chapter += 1;
-        self.section_no = 0;
-        self.subsection = 0;
-        self.subsubsection = 0;
-        self.boxes.clear();
-        if self.official && !self.appendix_started {
-            let heading = export::render_heading_number(self.numbering.heading1, self.chapter);
-            // 交叉引用沿用原来的语义：默认“一、”引作“一”；其他样式去掉尾部
-            // 标点或间隔，括号本身保留。PDF/Word 的锚点使用同一份前缀。
-            let number = heading
-                .trim_end_matches(['、', '.', '．', '　', ' '])
-                .to_string();
-            return (heading, number);
-        }
-        let number = self.chapter_number();
-        // ctex 的 `name = {第,章}` 是直接和 `\thechapter` 拼起来的，中间不插空格，
-        // 数字两侧一空排出来就比 PDF 宽半个字。
-        let heading = if self.appendix_started {
-            format!("附录{number}")
-        } else {
-            format!("第{number}章")
-        };
-        (heading, number)
+        self.numbering.open_chapter()
     }
 
     pub(crate) fn open_section(&mut self, level: u8) -> String {
-        if self.official {
-            let style = match level {
-                3 => self.numbering.heading2,
-                4 => self.numbering.heading3,
-                _ => self.numbering.heading4,
-            };
-            let number = match level {
-                3 => {
-                    self.section_no += 1;
-                    self.subsection = 0;
-                    self.subsubsection = 0;
-                    self.section_no
-                }
-                4 => {
-                    self.subsection += 1;
-                    self.subsubsection = 0;
-                    self.subsection
-                }
-                _ => {
-                    self.subsubsection += 1;
-                    self.subsubsection
-                }
-            };
-            return export::render_heading_number(style, number);
-        }
-        match level {
-            3 => {
-                self.section_no += 1;
-                self.subsection = 0;
-                self.subsubsection = 0;
-                format!("{}.{}", self.chapter_number(), self.section_no)
-            }
-            4 => {
-                self.subsection += 1;
-                self.subsubsection = 0;
-                format!(
-                    "{}.{}.{}",
-                    self.chapter_number(),
-                    self.section_no.max(1),
-                    self.subsection
-                )
-            }
-            _ => {
-                self.subsubsection += 1;
-                format!(
-                    "{}.{}.{}.{}",
-                    self.chapter_number(),
-                    self.section_no.max(1),
-                    self.subsection.max(1),
-                    self.subsubsection
-                )
-            }
-        }
+        self.numbering.open_section(level)
     }
 
     /// 图、表各自全篇连续编号，不按章清零，也不拼章号 / 附录字母。
     pub(crate) fn open_figure(&mut self) -> String {
-        self.figure += 1;
-        self.figure.to_string()
+        self.numbering.open_figure()
     }
 
     pub(crate) fn open_table(&mut self) -> String {
-        self.table += 1;
-        self.table.to_string()
+        self.numbering.open_table()
     }
 
     /// 文框编号：与图表同一口径，每种名称各编各的。
     pub(crate) fn open_box(&mut self, name: &str) -> String {
-        if self.free {
-            let counter = self.free_boxes.entry(name.to_string()).or_default();
-            *counter += 1;
-            return counter.to_string();
-        }
-        let counter = self.boxes.entry(name.to_string()).or_default();
-        *counter += 1;
-        let counter = *counter;
-        format!("{}.{}", self.chapter_number(), counter)
+        self.numbering.open_box(name)
     }
 
     /// 开新部分。返回（纸面前缀"第一部分"，`\thepart`"一"）。
     pub(crate) fn open_part(&mut self) -> (String, String) {
-        self.part += 1;
-        let number = export::number_to_chinese(self.part);
-        (format!("第{number}部分"), number)
+        self.numbering.open_part()
     }
 
     /// 这个标题是否落在不编号子树里，照 mdx `parser::parse` 的判定：标记交给
@@ -223,7 +96,7 @@ impl Walk {
         self.section = next;
         // 区段标记结束不编号子树，也把图表题注切回章号
         self.unnumbered_root = None;
-        self.free = false;
+        self.numbering.leave_free();
         match next {
             ResearchSection::Abstract => {
                 self.abstract_skipped_heading = false;
@@ -231,10 +104,7 @@ impl Walk {
             }
             ResearchSection::Appendix => {
                 // `\appendix` 只发一次；章号从这里开始改用字母，计数重新起算。
-                if !self.appendix_started {
-                    self.appendix_started = true;
-                    self.chapter = 0;
-                }
+                self.numbering.begin_appendix();
                 self.appendix_saw_h1 = false;
             }
             ResearchSection::ChangeLog | ResearchSection::References => {
@@ -273,8 +143,7 @@ pub(crate) fn walk_for<'a>(
     let captions = table_captions(blocks);
     let merged: std::collections::HashSet<usize> = captions.values().copied().collect();
     let mut walk = Walk {
-        official,
-        numbering: *numbering,
+        numbering: ResearchNumbering::new(official, *numbering),
         ..Walk::default()
     };
 
@@ -445,7 +314,7 @@ pub(crate) fn heading(walk: &mut Walk, level: u8, text: &str) -> Kind<'static> {
 
 /// 不编号章：不占章号，其中的图表题注切到不带章号的流水号。
 pub(crate) fn unnumbered_chapter(walk: &mut Walk, text: String) -> Kind<'static> {
-    walk.free = true;
+    walk.numbering.begin_free();
     Kind::ChapterStar(text)
 }
 
