@@ -150,6 +150,7 @@ pub fn parse(content: &str) -> Vec<Block> {
             blocks.push(Block::Heading {
                 level,
                 text: inline::unescape(&body),
+                line: i + 1,
             });
             i += 1;
             continue;
@@ -1335,7 +1336,7 @@ mod tests {
     fn heading_label_attr_becomes_label_block() {
         let blocks = parse("## 第一章 概述 {#chap:overview}\n");
         assert!(matches!(&blocks[0], Block::Label(id) if id == "chap:overview"));
-        assert!(matches!(&blocks[1], Block::Heading { level: 2, text } if text == "概述"));
+        assert!(matches!(&blocks[1], Block::Heading { level: 2, text, .. } if text == "概述"));
     }
 
     #[test]
@@ -1376,7 +1377,7 @@ mod atx_start_rule_tests {
         let headings: Vec<(&u8, &str)> = blocks
             .iter()
             .filter_map(|b| match b {
-                Block::Heading { level, text } => Some((level, text.as_str())),
+                Block::Heading { level, text, .. } => Some((level, text.as_str())),
                 _ => None,
             })
             .collect();

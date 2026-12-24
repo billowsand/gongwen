@@ -284,7 +284,7 @@ fn split_blocks(blocks: &[Block]) -> SplitBlocks {
             in_body = *kind == MarkerKind::Body;
         }
         match b {
-            Block::Heading { level: 1, text } if title.is_none() && in_body => {
+            Block::Heading { level: 1, text, .. } if title.is_none() && in_body => {
                 title = Some(text.clone());
             }
             Block::Marker(MarkerKind::Changelog) => {
@@ -929,7 +929,7 @@ fn add_changelog(mut docx: Docx, blocks: &[Block], image_base_dir: &Path) -> Doc
     let mut skipped_repeated_title = false;
     for b in blocks {
         if !skipped_repeated_title
-            && matches!(b, Block::Heading { level: 1, text } if text.trim() == "版本变更记录")
+            && matches!(b, Block::Heading { level: 1, text, .. } if text.trim() == "版本变更记录")
         {
             skipped_repeated_title = true;
             continue;
@@ -1090,7 +1090,7 @@ impl MainEmitter {
                 }
                 docx
             }
-            Block::Heading { level, text } => {
+            Block::Heading { level, text, .. } => {
                 self.list.reset();
                 // 无论这个标题是否匹配都先消费掉期望：只允许紧随区段标记的第一条
                 // 同名手写标题被跳过，不能让一个普通标题错过之后又把更晚的标题误吞。
@@ -1588,7 +1588,7 @@ impl ChangelogEmitter {
 
     fn emit(&mut self, docx: Docx, b: &Block) -> Docx {
         match b {
-            Block::Heading { level, text } => {
+            Block::Heading { level, text, .. } => {
                 self.list.reset();
                 let size = match level {
                     1 | 2 => SIZE_HEAD2,
@@ -2703,6 +2703,7 @@ mod tests {
     fn toc_only_where_marked_and_only_once() {
         let heading = Block::Heading {
             level: 2,
+            line: 1,
             text: "引言".into(),
         };
         let mut e = MainEmitter::new();
@@ -2749,6 +2750,7 @@ mod tests {
         let blocks = vec![
             Block::Heading {
                 level: 1,
+                line: 1,
                 text: "测试报告".into(),
             },
             Block::Marker(MarkerKind::Changelog),
@@ -2756,6 +2758,7 @@ mod tests {
             Block::Marker(MarkerKind::Body),
             Block::Heading {
                 level: 2,
+                line: 1,
                 text: "引言".into(),
             },
             Block::Paragraph(vec![Inline::Text("正文".into())]),
@@ -2818,6 +2821,7 @@ mod tests {
             docx,
             &Block::Heading {
                 level: 2,
+                line: 1,
                 text: "引言".into(),
             },
         );
@@ -2825,6 +2829,7 @@ mod tests {
             docx,
             &Block::Heading {
                 level: 3,
+                line: 1,
                 text: "背景".into(),
             },
         );
@@ -2832,6 +2837,7 @@ mod tests {
             docx,
             &Block::Heading {
                 level: 4,
+                line: 1,
                 text: "动机".into(),
             },
         );
@@ -2849,6 +2855,7 @@ mod tests {
             docx,
             &Block::Heading {
                 level: 2,
+                line: 1,
                 text: "数据集".into(),
             },
         );
@@ -2856,6 +2863,7 @@ mod tests {
             docx,
             &Block::Heading {
                 level: 2,
+                line: 1,
                 text: "代码".into(),
             },
         );
@@ -3121,7 +3129,7 @@ mod tests {
             split
                 .main
                 .iter()
-                .any(|b| matches!(b, Block::Heading { level: 1, text } if text == "现状分析"))
+                .any(|b| matches!(b, Block::Heading { level: 1, text, .. } if text == "现状分析"))
         );
 
         let blocks = parser::parse("<!-- [摘要] -->\n\n# 摘要\n\n<!-- [正文] -->\n\n# 某报告\n");

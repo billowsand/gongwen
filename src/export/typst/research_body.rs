@@ -15,17 +15,25 @@ use crate::models::NumberingConfig;
 pub(crate) fn blocks(markdown: &str, numbering: &NumberingConfig) -> Vec<Block> {
     let mut output = Vec::new();
     let mut structural = String::new();
+    let mut structural_start: Option<usize> = None;
     let mut ordinary = String::new();
     let mut code = false;
     let mut math = false;
     let mut aligned = false;
 
-    let flush_structural = |structural: &mut String, output: &mut Vec<Block>| {
-        if !structural.is_empty() {
-            output.extend(crate::mdx::parser::parse(structural));
-            structural.clear();
-        }
-    };
+    let flush_structural =
+        |structural: &mut String, structural_start: &mut Option<usize>, output: &mut Vec<Block>| {
+            if !structural.is_empty() {
+                let offset = structural_start.take().unwrap_or(1).saturating_sub(1);
+                for mut block in crate::mdx::parser::parse(structural) {
+                    if let Block::Heading { line, .. } = &mut block {
+                        *line += offset;
+                    }
+                    output.push(block);
+                }
+                structural.clear();
+            }
+        };
     let flush_ordinary = |ordinary: &mut String, output: &mut Vec<Block>| {
         if !ordinary.is_empty() {
             output.extend(ordinary_blocks(ordinary, numbering));
@@ -33,9 +41,13 @@ pub(crate) fn blocks(markdown: &str, numbering: &NumberingConfig) -> Vec<Block> 
         }
     };
 
-    for raw in markdown.lines() {
+    for (line_index, raw) in markdown.lines().enumerate() {
+        let line_no = line_index + 1;
         let line = raw.trim();
         if code || math || aligned {
+            if structural_start.is_none() {
+                structural_start = Some(line_no);
+            }
             structural.push_str(raw);
             structural.push('\n');
             if code && line.starts_with("```") {
@@ -59,12 +71,18 @@ pub(crate) fn blocks(markdown: &str, numbering: &NumberingConfig) -> Vec<Block> 
         if is_structural {
             if !ordinary.is_empty() {
                 if ordinary.trim().is_empty() {
+                    if structural_start.is_none() {
+                        structural_start = Some(line_no - ordinary.matches('\n').count());
+                    }
                     structural.push_str(&ordinary);
                 } else {
-                    flush_structural(&mut structural, &mut output);
+                    flush_structural(&mut structural, &mut structural_start, &mut output);
                     flush_ordinary(&mut ordinary, &mut output);
                 }
                 ordinary.clear();
+            }
+            if structural_start.is_none() {
+                structural_start = Some(line_no);
             }
             structural.push_str(raw);
             structural.push('\n');
@@ -73,14 +91,14 @@ pub(crate) fn blocks(markdown: &str, numbering: &NumberingConfig) -> Vec<Block> 
             aligned = crate::export::parse::parse_align_marker(line).is_some();
         } else {
             if !structural.is_empty() && !line.is_empty() {
-                flush_structural(&mut structural, &mut output);
+                flush_structural(&mut structural, &mut structural_start, &mut output);
             }
             ordinary.push_str(raw);
             ordinary.push('\n');
         }
     }
     flush_ordinary(&mut ordinary, &mut output);
-    flush_structural(&mut structural, &mut output);
+    flush_structural(&mut structural, &mut structural_start, &mut output);
     output
 }
 

@@ -64,71 +64,14 @@ fn ofd_font_table(song: &str, load: impl Fn(&str) -> Result<String>) -> Value {
 /// 模板数据（JSON）、只在内存里的文件（公式 SVG）与提示。
 type Prepared = (String, HashMap<String, Vec<u8>>, Vec<String>);
 
-/// 标题按原稿顺序、转换器的实际片段匹配；重复题名分别定位，不靠排版后的行号猜。
-fn attach_heading_lines(data: &mut Value, markdown: &str) {
-    // 封面题名在原文里的字节位置：排版时那一行不当作正文标题排第二遍。
-    // 位置由解析器给出，不用切片首地址相减反推。
-    let cover_offset = crate::export::research_report_title_span(markdown).map(|span| span.start);
-    let mut headings = Vec::new();
-    let mut code = false;
-    let mut math = false;
-    let mut offset = 0;
-    for (index, raw) in markdown.split_inclusive('\n').enumerate() {
-        let range = offset..offset + raw.len();
-        offset = range.end;
-        let line = raw.trim();
-        if line.starts_with("```") {
-            code = !code;
-            continue;
-        }
-        if code {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("$$") {
-            if math || rest.is_empty() || !rest.ends_with("$$") {
-                math = !math;
-            }
-            continue;
-        }
-        if math
-            || !line.starts_with('#')
-            || cover_offset.is_some_and(|offset| range.contains(&offset))
-        {
-            continue;
-        }
-        if let Some(runs) = crate::mdx::typst_research::source_heading_runs(line)
-            && let Ok(runs) = serde_json::to_value(runs)
-        {
-            headings.push((runs, index + 1));
-        }
-    }
-    let mut cursor = 0;
-    if let Some(blocks) = data["blocks"].as_array_mut() {
-        for block in blocks {
-            if !matches!(block["k"].as_str(), Some("chapter" | "section" | "part")) {
-                continue;
-            }
-            if let Some(index) = headings[cursor..]
-                .iter()
-                .position(|(runs, _)| *runs == block["text"])
-            {
-                cursor += index;
-                block["line"] = headings[cursor].1.into();
-                cursor += 1;
-            }
-        }
-    }
-}
-
 /// 生成模板数据与公式 SVG。`source` 是 mdx 源码目录里的 Markdown（插图、文献都在旁边）。
 /// `pub(crate)`：Typst 包导出也走这一条，只把字体表换掉，不另拼一份数据。
 pub(crate) fn document(
     source: &Path,
     input: &DraftInput,
     numbering: &NumberingConfig,
-    markdown: &str,
 ) -> Result<Prepared> {
-    document_with_fonts(source, input, numbering, markdown, fonts()?)
+    document_with_fonts(source, input, numbering, fonts()?)
 }
 
 /// 出包时直接注入便携字体表，避免先加载、校验本机内置字体。
@@ -136,7 +79,6 @@ pub(crate) fn document_with_fonts(
     source: &Path,
     input: &DraftInput,
     numbering: &NumberingConfig,
-    markdown: &str,
     fonts: Value,
 ) -> Result<Prepared> {
     let doc = crate::mdx::typst_research::build_with_block_builder(source, |body| {
@@ -145,7 +87,6 @@ pub(crate) fn document_with_fonts(
     .context("研究报告转换失败")?;
     let mut warnings = doc.warnings.clone();
     let mut data = serde_json::to_value(&doc).context("无法序列化研究报告排版数据")?;
-    attach_heading_lines(&mut data, markdown);
     let mut files = HashMap::new();
     // 花脸稿的哨兵先换成标注：公式源码里的哨兵剥掉才排得出来。
     super::research_redline::apply(&mut data);
@@ -210,8 +151,8 @@ fn compile_pdf_with_base_using(
         base_dir,
     )?;
     let (data, files, warnings) = bundle.with_mdx(|| match fonts {
-        Some(fonts) => document_with_fonts(&bundle.markdown, input, numbering, markdown, fonts),
-        None => document(&bundle.markdown, input, numbering, markdown),
+        Some(fonts) => document_with_fonts(&bundle.markdown, input, numbering, fonts),
+        None => document(&bundle.markdown, input, numbering),
     })?;
     let set = typst_engine::font_set(&crate::models::FontConfig::default())?;
     let mut outcome = typst_engine::compile(
@@ -276,8 +217,7 @@ fn page_count_with_base(
         crate::mermaid::Format::Pdf,
         base_dir,
     )?;
-    let (data, files, _) =
-        bundle.with_mdx(|| document(&bundle.markdown, input, numbering, markdown))?;
+    let (data, files, _) = bundle.with_mdx(|| document(&bundle.markdown, input, numbering))?;
     let set = typst_engine::font_set(&crate::models::FontConfig::default())?;
     typst_engine::page_count(
         &TypstJob {
@@ -307,7 +247,7 @@ pub(crate) fn document_json(
         base_dir,
     )?;
     Ok(bundle
-        .with_mdx(|| document(&bundle.markdown, input, numbering, markdown))?
+        .with_mdx(|| document(&bundle.markdown, input, numbering))?
         .0)
 }
 
@@ -346,22 +286,16 @@ mod tests {
     #[test]
     fn heading_source_lines_survive_cover_repeated_titles_and_code() {
         let markdown = "# 同名\n\n## 同名\n\n```text\n### 重复\n```\n\n### 重复 {#sec:a}\n\n正文。\n\n### 重复 {#sec:b}\n\n#### 数学 $x=1$";
-        let heading = |source: &str, kind: &str| {
-            serde_json::json!({
-                "k": kind, "text": crate::mdx::typst_research::source_heading_runs(source).unwrap()
-            })
-        };
-        let mut data = serde_json::json!({ "blocks": [
-            heading("## 同名", "chapter"),
-            heading("### 重复", "section"),
-            heading("### 重复", "section"),
-            heading("#### 数学 $x=1$", "section"),
-        ] });
-        attach_heading_lines(&mut data, markdown);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.md");
+        std::fs::write(&path, markdown).unwrap();
+        let doc = crate::mdx::typst_research::build(&path).unwrap();
+        let data = serde_json::to_value(&doc).unwrap();
         let lines: Vec<_> = data["blocks"]
             .as_array()
             .unwrap()
             .iter()
+            .filter(|block| matches!(block["k"].as_str(), Some("chapter" | "section" | "part")))
             .map(|block| block["line"].as_u64().unwrap())
             .collect();
         assert_eq!(lines, [3, 9, 13, 15]);
@@ -422,14 +356,7 @@ mod tests {
         )
         .unwrap();
         let (data, files, _) = bundle
-            .with_mdx(|| {
-                document(
-                    &bundle.markdown,
-                    &input,
-                    &NumberingConfig::default(),
-                    markdown,
-                )
-            })
+            .with_mdx(|| document(&bundle.markdown, &input, &NumberingConfig::default()))
             .unwrap();
         let set = typst_engine::font_set(&crate::models::FontConfig::default()).unwrap();
         let items = typst_engine::text_fonts_for_test(
@@ -545,14 +472,7 @@ mod tests {
         )
         .unwrap();
         let (data, files, _) = bundle
-            .with_mdx(|| {
-                document(
-                    &bundle.markdown,
-                    &input,
-                    &NumberingConfig::default(),
-                    markdown,
-                )
-            })
+            .with_mdx(|| document(&bundle.markdown, &input, &NumberingConfig::default()))
             .unwrap();
         let set = typst_engine::font_set(&crate::models::FontConfig::default()).unwrap();
         let items = typst_engine::text_fonts_for_test(
@@ -864,14 +784,7 @@ mod tests {
         )
         .unwrap();
         let (data, files, _) = bundle
-            .with_mdx(|| {
-                document(
-                    &bundle.markdown,
-                    &input,
-                    &NumberingConfig::default(),
-                    markdown,
-                )
-            })
+            .with_mdx(|| document(&bundle.markdown, &input, &NumberingConfig::default()))
             .unwrap();
         let set = typst_engine::font_set(&crate::models::FontConfig::default()).unwrap();
         let items = typst_engine::text_fonts_for_test(
@@ -933,14 +846,7 @@ mod tests {
             )
             .unwrap();
             let (data, files, _) = bundle
-                .with_mdx(|| {
-                    document(
-                        &bundle.markdown,
-                        &input,
-                        &NumberingConfig::default(),
-                        markdown,
-                    )
-                })
+                .with_mdx(|| document(&bundle.markdown, &input, &NumberingConfig::default()))
                 .unwrap();
             let set = typst_engine::font_set(&crate::models::FontConfig::default()).unwrap();
             let items = typst_engine::text_fonts_for_test(
@@ -1025,14 +931,7 @@ mod header_and_group_pdf_font_tests {
             )
             .unwrap();
             let (data, files, _) = bundle
-                .with_mdx(|| {
-                    document(
-                        &bundle.markdown,
-                        &input,
-                        &NumberingConfig::default(),
-                        markdown,
-                    )
-                })
+                .with_mdx(|| document(&bundle.markdown, &input, &NumberingConfig::default()))
                 .unwrap();
             let set = typst_engine::font_set(&crate::models::FontConfig::default()).unwrap();
             let items = typst_engine::text_fonts_for_test(

@@ -147,6 +147,8 @@ pub enum Item {
         number: Option<String>,
         text: Vec<Run>,
         label: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        line: Option<usize>,
     },
     /// 章。`number` 是 `\thechapter`（“1”“A”），`prefix` 是纸面上的“第1章”
     /// “附录A”；两者都为空是不编号章。`toc` 为假是版本变更记录、参考文献
@@ -157,6 +159,8 @@ pub enum Item {
         text: Vec<Run>,
         label: Option<String>,
         toc: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        line: Option<usize>,
     },
     /// 节：`level` 1–3 对应 section / subsection / subsubsection。
     Section {
@@ -165,6 +169,8 @@ pub enum Item {
         text: Vec<Run>,
         label: Option<String>,
         toc: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        line: Option<usize>,
     },
     Par {
         c: Vec<Run>,
@@ -294,6 +300,7 @@ pub fn build(input: &Path) -> Result<Doc> {
 }
 
 /// 宿主定位排版标题时使用与转换器相同的清理、锚点及公式解析规则。
+#[cfg(test)]
 pub fn source_heading_runs(source: &str) -> Option<Vec<Run>> {
     crate::mdx::parser::parse(source)
         .into_iter()
@@ -381,8 +388,7 @@ fn remove_report_title(content: &str) -> String {
     content
         .lines()
         .enumerate()
-        .filter(|(index, _)| Some(*index) != skip)
-        .map(|(_, line)| line)
+        .map(|(index, line)| if Some(index) == skip { "" } else { line })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -573,7 +579,7 @@ impl Builder {
             _ => self.flush_list(),
         }
         match block {
-            Block::Heading { level, text } => self.heading(*level, text),
+            Block::Heading { level, text, line } => self.heading(*level, text, *line),
             Block::Paragraph(inlines) => self.paragraph(inlines),
             Block::Aligned { align, content } => {
                 let c = runs(content);
@@ -692,7 +698,7 @@ impl Builder {
 
     // ---------------- 标题 ----------------
 
-    fn heading(&mut self, level: u8, text: &str) {
+    fn heading(&mut self, level: u8, text: &str, line: usize) {
         let unnumbered = std::mem::take(&mut self.pending_unnumbered);
         let label = self.pending_label.take().filter(|_| !unnumbered);
         let text_runs = heading_runs(text);
@@ -717,6 +723,7 @@ impl Builder {
                     text: text_runs,
                     label: None,
                     toc: false,
+                    line: Some(line),
                 });
             } else {
                 self.items.push(Item::Section {
@@ -725,6 +732,7 @@ impl Builder {
                     text: text_runs,
                     label: None,
                     toc: false,
+                    line: Some(line),
                 });
             }
             return;
@@ -736,10 +744,10 @@ impl Builder {
             }
             // 以 `#` 开章时整体下移一级：`#` 是章、`##` 是节。
             match level + u8::from(self.appendix_saw_h1) {
-                0..=2 => self.chapter(text_runs, label, unnumbered),
-                3 => self.section(1, text_runs, label, unnumbered),
-                4 => self.section(2, text_runs, label, unnumbered),
-                _ => self.section(3, text_runs, label, unnumbered),
+                0..=2 => self.chapter(text_runs, label, unnumbered, line),
+                3 => self.section(1, text_runs, label, unnumbered, line),
+                4 => self.section(2, text_runs, label, unnumbered, line),
+                _ => self.section(3, text_runs, label, unnumbered, line),
             }
             return;
         }
@@ -753,15 +761,16 @@ impl Builder {
                 number,
                 text: text_runs,
                 label,
+                line: Some(line),
             });
             return;
         }
 
         match level {
-            1 | 2 => self.chapter(text_runs, label, unnumbered),
-            3 => self.section(1, text_runs, label, unnumbered),
-            4 => self.section(2, text_runs, label, unnumbered),
-            5 => self.section(3, text_runs, label, unnumbered),
+            1 | 2 => self.chapter(text_runs, label, unnumbered, line),
+            3 => self.section(1, text_runs, label, unnumbered, line),
+            4 => self.section(2, text_runs, label, unnumbered, line),
+            5 => self.section(3, text_runs, label, unnumbered, line),
             _ => {}
         }
     }
@@ -774,7 +783,7 @@ impl Builder {
         }
     }
 
-    fn chapter(&mut self, text: Vec<Run>, label: Option<String>, unnumbered: bool) {
+    fn chapter(&mut self, text: Vec<Run>, label: Option<String>, unnumbered: bool, line: usize) {
         if unnumbered {
             self.free = true;
             self.items.push(Item::Chapter {
@@ -783,6 +792,7 @@ impl Builder {
                 text,
                 label: None,
                 toc: true,
+                line: Some(line),
             });
             return;
         }
@@ -813,10 +823,18 @@ impl Builder {
             text,
             label,
             toc: true,
+            line: Some(line),
         });
     }
 
-    fn section(&mut self, level: u8, text: Vec<Run>, label: Option<String>, unnumbered: bool) {
+    fn section(
+        &mut self,
+        level: u8,
+        text: Vec<Run>,
+        label: Option<String>,
+        unnumbered: bool,
+        line: usize,
+    ) {
         let number = (!unnumbered).then(|| {
             let c = &mut self.counters;
             match level {
@@ -854,6 +872,7 @@ impl Builder {
             text,
             label,
             toc: true,
+            line: Some(line),
         });
     }
 

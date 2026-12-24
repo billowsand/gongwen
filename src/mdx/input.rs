@@ -138,7 +138,7 @@ mod tests {
         let headings: Vec<(u8, String)> = crate::mdx::parser::parse(&raw)
             .into_iter()
             .filter_map(|block| match block {
-                crate::mdx::common::ast::Block::Heading { level, text } => Some((level, text)),
+                crate::mdx::common::ast::Block::Heading { level, text, .. } => Some((level, text)),
                 _ => None,
             })
             .collect();

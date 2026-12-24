@@ -10,7 +10,12 @@ pub use crate::document::table::TableSpan;
 pub enum Block {
     /// 标题。`level` 是原 markdown 中的 `#` 数量（1..=6）。
     /// `text` 为已去除旧编号、引号已正规化后的纯标题文本，未做行内格式拆分。
-    Heading { level: u8, text: String },
+    Heading {
+        level: u8,
+        text: String,
+        /// 标题在 Markdown 源码中的 1-based 物理行号（供预览/排版探针回查源码）。
+        line: usize,
+    },
 
     /// 普通段落。Inline 序列表示文本/粗体/斜体片段。
     Paragraph(Vec<Inline>),

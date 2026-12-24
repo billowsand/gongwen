@@ -244,7 +244,6 @@ fn prepare_research(
             &bundle.markdown,
             input,
             numbering,
-            markdown,
             portable_research_fonts(),
         )
     })?;
