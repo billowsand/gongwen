@@ -241,6 +241,7 @@ pub(crate) fn is_db_sidecar_name(name: &str) -> bool {
 }
 
 /// `part` 是否属于备份恢复后需要收紧 0600 权限的目录名（含 `alt-` 形式，不含 `logs`）。
+#[cfg(any(unix, test))]
 pub(crate) fn is_backup_tighten_dir_part(part: &str) -> bool {
     let logical = strip_slot_prefix(part);
     SLOT_CATALOG.iter().any(|entry| {

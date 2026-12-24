@@ -1437,7 +1437,7 @@ pub(crate) fn kind_switch_uncarried_fields(
 impl GongwenApp {
     /// 外壳（`app::gate::AppShell`）解锁后每帧调用；锁屏期间整个工作区
     /// 已被丢弃，本方法不运行。自动锁定在最前面检查，超时这一帧就不再往下走。
-    pub(crate) fn update_workspace(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    pub(crate) fn update_workspace(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.tick_vault_idle(&ctx);
         // 跟随系统明暗：窗口刚建好时首帧才拿到系统主题，这里校正一次配色与图标；
@@ -1494,7 +1494,7 @@ impl GongwenApp {
         #[cfg(target_os = "macos")]
         if self.macos_titlebar_metrics.is_some() {
             let origin_y = ctx.viewport_rect().top();
-            frame.set_traffic_lights_position(
+            _frame.set_traffic_lights_position(
                 &ctx,
                 egui::Rangef::new(
                     chrome_rect.top() - origin_y,

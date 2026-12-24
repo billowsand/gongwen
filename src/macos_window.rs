@@ -6,6 +6,7 @@ pub(crate) struct NativeTitlebarMetrics {
 
 /// 红绿灯关闭按钮左边沿到窗口左边缘的距离（原生点，egui 点在默认缩放比例下相同）。
 /// 系统默认约 9pt，取 10pt 使整组圆点与顶栏左内边距对齐；右侧避让在 `reserved_size` 里再加 10pt。
+#[cfg(target_os = "macos")]
 pub(crate) const TRAFFIC_LIGHT_LEFT_MARGIN: f32 = 10.0;
 
 impl NativeTitlebarMetrics {
