@@ -195,6 +195,145 @@ fn collect_marks_with_mode(
     marks
 }
 
+/// 把全文定号后的行内标记换到已切好的块文本上：只改块文本，源范围不动，
+/// 段落与列表的逐行来源映射跟着同步调整，不再逐行改写源码后重新切块。
+pub(crate) fn apply_to_blocks(blocks: &mut [LocatedBlock], marks: &ResearchMarks) {
+    for located in blocks {
+        match &mut located.block {
+            MarkdownBlock::Paragraph(text) | MarkdownBlock::OrderedListItem { text, .. } => {
+                apply_with_mapping(
+                    text,
+                    &mut located.source_segments,
+                    &mut located.generated_prefixes,
+                    marks,
+                );
+            }
+            MarkdownBlock::Title(text) | MarkdownBlock::Heading(_, text) => apply_text(text, marks),
+            MarkdownBlock::Table { rows, .. } => {
+                for cell in rows.iter_mut().flatten() {
+                    apply_text(cell, marks);
+                }
+            }
+            MarkdownBlock::Image { alt, .. } => apply_text(alt, marks),
+            MarkdownBlock::Diagram { caption, .. } => apply_text(caption, marks),
+            MarkdownBlock::Aligned { text, .. } => apply_text(text, marks),
+            MarkdownBlock::Quote { boxed, lines } => {
+                if let Some(boxed) = boxed {
+                    apply_text(&mut boxed.title, marks);
+                }
+                for line in lines {
+                    apply_text(&mut line.text, marks);
+                }
+            }
+            MarkdownBlock::Marker(_) | MarkdownBlock::Html(_) | MarkdownBlock::Code { .. } => {}
+        }
+    }
+}
+
+fn apply_text(text: &mut String, marks: &ResearchMarks) {
+    if let Cow::Owned(replaced) = marks.apply(text) {
+        *text = replaced;
+    }
+}
+
+fn char_byte_offsets(text: &str) -> Vec<usize> {
+    let mut offsets: Vec<usize> = text.char_indices().map(|(byte, _)| byte).collect();
+    offsets.push(text.len());
+    offsets
+}
+
+/// 段落/列表项有按物理行记录的来源范围：逐段换标记并重建可见文本，同步改写
+/// `source_segments` 与 `generated_prefixes` 的字符下标。
+fn apply_with_mapping(
+    text: &mut String,
+    source_segments: &mut Vec<crate::export::RenderedSourceSegment>,
+    generated_prefixes: &mut [Range<usize>],
+    marks: &ResearchMarks,
+) {
+    if source_segments.is_empty() {
+        apply_text(text, marks);
+        return;
+    }
+    let offsets = char_byte_offsets(text);
+    let char_count = offsets.len().saturating_sub(1);
+    let old: Vec<String> = source_segments
+        .iter()
+        .map(|segment| {
+            let start = offsets[segment.chars.start.min(char_count)];
+            let end = offsets[segment.chars.end.min(char_count)];
+            text[start..end].to_string()
+        })
+        .collect();
+    let marked: Vec<String> = old
+        .iter()
+        .map(|line| marks.apply(line).into_owned())
+        .collect();
+
+    // 逐段拼接新文本，记录每段在新文本里的字符起止。
+    let mut rebuilt = String::new();
+    let mut cursor_char = 0usize;
+    let mut new_rel: Vec<(usize, usize)> = Vec::with_capacity(old.len());
+    let mut new_segments: Vec<crate::export::RenderedSourceSegment> = Vec::with_capacity(old.len());
+    let mut old_seg_ranges: Vec<Range<usize>> = Vec::with_capacity(old.len());
+    for (index, segment) in source_segments.iter().enumerate() {
+        let seg_start = segment.chars.start.min(char_count);
+        let seg_end = segment.chars.end.min(char_count);
+        if cursor_char < seg_start {
+            let byte_start = offsets[cursor_char];
+            let byte_end = offsets[seg_start];
+            rebuilt.push_str(&text[byte_start..byte_end]);
+        }
+        let new_start = rebuilt.chars().count();
+        rebuilt.push_str(&marked[index]);
+        let new_end = rebuilt.chars().count();
+        let mut updated = segment.clone();
+        updated.chars = new_start..new_end;
+        new_segments.push(updated);
+        new_rel.push((new_start, seg_start));
+        old_seg_ranges.push(seg_start..seg_end);
+        cursor_char = seg_end;
+    }
+    if cursor_char < char_count {
+        let byte_start = offsets[cursor_char];
+        rebuilt.push_str(&text[byte_start..]);
+    }
+
+    let map_char = |old_char: usize| -> usize {
+        for (index, range) in old_seg_ranges.iter().enumerate() {
+            if range.contains(&old_char) && old_char != range.end {
+                let prefix_chars = old_char - range.start;
+                let prefix = if prefix_chars == 0 {
+                    Cow::Borrowed("")
+                } else {
+                    marks.apply(&old[index][..char_prefix_bytes(&old[index], prefix_chars)])
+                };
+                return new_rel[index].0 + prefix.chars().count();
+            }
+        }
+        // 落在段间缝隙或文本末尾：按前一段结尾定位。
+        for (index, range) in old_seg_ranges.iter().enumerate() {
+            if old_char < range.start {
+                return new_rel[index].0;
+            }
+        }
+        rebuilt.chars().count()
+    };
+
+    for prefix in generated_prefixes.iter_mut() {
+        let start = map_char(prefix.start);
+        let end = map_char(prefix.end);
+        *prefix = start..end;
+    }
+    *source_segments = new_segments;
+    *text = rebuilt;
+}
+
+fn char_prefix_bytes(text: &str, chars: usize) -> usize {
+    text.char_indices()
+        .nth(chars)
+        .map_or(text.len(), |(byte, _)| byte)
+}
+
 /// 交叉引用目标的分类，由锚点挂在哪一块上判定，不看 id 怎么起名。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LabelKind {
@@ -319,16 +458,10 @@ pub(crate) fn outline_for(
     numbering: &NumberingConfig,
 ) -> Vec<OutlineEntry> {
     let official = template.is_official();
-    // 大纲只看标题，不看文献库。
-    let marks = collect_marks_for(
-        &export::parse_markdown_located_report(markdown, numbering),
-        markdown,
-        "",
-        official,
-        numbering,
-    );
-    // 大纲只看标题，序号表的分组编号样式无关紧要。
-    let located = export::parse_markdown_located_research(markdown, &marks, numbering);
+    // 大纲只看标题，不看文献库。一次切块，再把定号后的行内标记换到块文本上。
+    let mut located = export::parse_markdown_located_report(markdown, numbering);
+    let marks = collect_marks_for(&located, markdown, "", official, numbering);
+    apply_to_blocks(&mut located, &marks);
     let mut entries = Vec::new();
     walk_for(
         &located,

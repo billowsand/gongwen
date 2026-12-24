@@ -290,9 +290,7 @@ pub struct Figure {
 /// 文件所在目录解析，校验（文献键、交叉引用）与 TeX 路径相同，不过就报错。
 #[cfg(test)]
 pub fn build(input: &Path) -> Result<Doc> {
-    build_with_block_builder(input, |body| {
-        crate::export::typst::research_body::blocks(body, &Default::default())
-    })
+    build_with_block_builder(input, crate::mdx::parser::parse)
 }
 
 /// 宿主定位排版标题时使用与转换器相同的清理、锚点及公式解析规则。

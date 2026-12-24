@@ -3,7 +3,6 @@
 //! 由 src/export/mod.rs 拆分而来：本文件是模块 `export::parse`，与其它子模块共享
 //! `export` 根模块的私有可见性（结构体与根模块类型/常量仍在根文件中）。
 
-use crate::export::crossref::ResearchMarks;
 use crate::export::{
     attachment_title_name, clean_heading_number, legacy_attachment_label, render_heading_number,
     render_list_number,
@@ -516,7 +515,7 @@ pub(crate) fn parse_markdown_located_with_numbering(
     markdown: &str,
     numbering: &NumberingConfig,
 ) -> Vec<LocatedBlock> {
-    parse_located(markdown, numbering, None, false)
+    parse_located(markdown, numbering, false)
 }
 
 /// 研究报告的源码切块：与 [`parse_markdown_located_with_numbering`] 相同，另认
@@ -526,23 +525,7 @@ pub(crate) fn parse_markdown_located_report(
     markdown: &str,
     numbering: &NumberingConfig,
 ) -> Vec<LocatedBlock> {
-    parse_located(markdown, numbering, None, true)
-}
-
-/// 研究报告预览专用：切块之前先把每行里的 `{#id}`、`{@id}`、`[@key]` 换成纸面
-/// 上的字面（见 [`ResearchMarks`]）。
-///
-/// 替换发生在切块之前而不是之后，块的源码范围仍按原文的行长算：这样点击版面
-/// 回跳、页边行号这些都还落在没动过的源码上，而排版拿到的已经是纸面文字。
-///
-/// 序号表照常生效，分组编号跟设置走：导出前 `research::markdown_with_frontmatter`
-/// 用同一套解析把编号写进交给 mdx 的源码，mdx 再按合并单元格排，预览与纸面一致。
-pub(crate) fn parse_markdown_located_research(
-    markdown: &str,
-    marks: &ResearchMarks,
-    numbering: &NumberingConfig,
-) -> Vec<LocatedBlock> {
-    parse_located(markdown, numbering, Some(marks), true)
+    parse_located(markdown, numbering, true)
 }
 
 /// 代码围栏的首行：```` ``` ```` 起头、不是 Mermaid，返回语言名（可为空）。
@@ -557,26 +540,20 @@ fn code_fence_open(line: &str) -> Option<&str> {
     (!crate::mermaid::is_open(line)).then_some(lang)
 }
 
-/// 源码里的一行：`len` 始终是原文的字节数，`text` 才可能被行内标记替换过。
+/// 源码里的一行：`len` 始终是原文的字节数。
 struct SourceLine<'a> {
     start: usize,
     len: usize,
     text: Cow<'a, str>,
 }
 
-fn prepared_lines<'a>(markdown: &'a str, marks: Option<&ResearchMarks>) -> Vec<SourceLine<'a>> {
+fn prepared_lines(markdown: &str) -> Vec<SourceLine<'_>> {
     source_lines(markdown)
         .into_iter()
-        .map(|(start, raw)| {
-            let text = match marks {
-                Some(marks) => Cow::Owned(marks.apply(raw).into_owned()),
-                None => Cow::Borrowed(raw),
-            };
-            SourceLine {
-                start,
-                len: raw.len(),
-                text,
-            }
+        .map(|(start, raw)| SourceLine {
+            start,
+            len: raw.len(),
+            text: Cow::Borrowed(raw),
         })
         .collect()
 }
@@ -584,7 +561,6 @@ fn prepared_lines<'a>(markdown: &'a str, marks: Option<&ResearchMarks>) -> Vec<S
 fn parse_located(
     markdown: &str,
     numbering: &NumberingConfig,
-    marks: Option<&ResearchMarks>,
     code_fences: bool,
 ) -> Vec<LocatedBlock> {
     let mut blocks: Vec<LocatedBlock> = Vec::new();
@@ -609,7 +585,7 @@ fn parse_located(
         }
     };
 
-    let lines = prepared_lines(markdown, marks);
+    let lines = prepared_lines(markdown);
     let mut index = 0usize;
     while index < lines.len() {
         let start = lines[index].start;

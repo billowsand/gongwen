@@ -66,24 +66,28 @@ fn draw_research(
         .with_bold_style(ui.ctx())
         .with_line_numbers(line_numbers);
     metrics.terminal = terminal;
-    // 两遍：先给锚点和文献定号，再按纸面字面重新切块。经典/终端的标题编号
-    // 不跟设置里的公文编号样式走；公文格式的标题编号与导出一样读取用户设置，
-    // 序号表的分组编号也跟设置。
-    // 两遍解析只取决于正文与编号样式，正文没动就复用上一次的结果（`preview::memo`）。
+    // 先切块并给全文锚点和文献定号，再把行内标记换到块文本上——不再逐行改写
+    // 源码后第二次切块。经典/终端的标题编号不跟设置里的公文编号样式走；公文格式
+    // 的标题编号与导出一样读取用户设置，序号表的分组编号也跟设置。
+    // 解析只取决于正文与编号样式；定号后的块还取决于文献库与模板，各自缓存。
     let bib = &input.research.bibliography_content;
+    let raw_parse = crate::preview::memo::memo(
+        ui.ctx(),
+        "research-parse-raw",
+        crate::preview::memo::key((markdown, numbering)),
+        || export::parse_markdown_located_report(markdown, numbering),
+    );
     let located = crate::preview::memo::memo(
         ui.ctx(),
         "research-parse",
         crate::preview::memo::key((markdown, numbering, bib, official)),
         || {
+            let mut blocks = (*raw_parse).clone();
             let marks = crate::preview::research::marks::collect_marks_for(
-                &export::parse_markdown_located_report(markdown, numbering),
-                markdown,
-                bib,
-                official,
-                numbering,
+                &blocks, markdown, bib, official, numbering,
             );
-            export::parse_markdown_located_research(markdown, &marks, numbering)
+            crate::preview::research::marks::apply_to_blocks(&mut blocks, &marks);
+            blocks
         },
     );
     let mut clicked = None;

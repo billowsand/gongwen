@@ -13,10 +13,6 @@ fn research_document_blocks_keep_formula_quote_image_and_diagram_structure() {
     let markdown = "# 研究报告\n\n## 方法\n\n行内公式 $a+b$ 保留。\n\n$$\nx^2+y^2=z^2\n$$\n\n> 引文第一行。\n> ——资料来源\n\n![示意图](images/example.png)\n\n```mermaid\nflowchart LR\n A[登记] --> B[办理]\n```\n";
     insta::assert_debug_snapshot!(
         "research_document_structure",
-        parse_markdown_located_research(
-            markdown,
-            &ResearchMarks::default(),
-            &NumberingConfig::default()
-        )
+        parse_markdown_located_report(markdown, &NumberingConfig::default())
     );
 }

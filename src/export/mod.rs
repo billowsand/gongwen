@@ -55,12 +55,12 @@ pub(crate) use headings::{
 #[allow(unused_imports)]
 pub(crate) use parse::{
     ColumnAlign, LineAlign, LocatedBlock, MarkdownBlock, MarkdownSection, QuoteBox, QuoteLine,
-    QuoteLineKind, ResearchSection, TableSpan, block_span_for_line, block_start_lines,
-    body_heading_max_level, circled_number, compact_heading_flags, flatten_quotes, indent_columns,
-    is_table_row, is_table_separator, list_item_number_ranges, normalize_ordered_list_punctuation,
-    parse_align_marker, parse_heading, parse_indented_ordered_item, parse_list_item,
-    parse_markdown, parse_markdown_located, parse_markdown_located_report,
-    parse_markdown_located_research, parse_markdown_located_with_numbering,
+    QuoteLineKind, RenderedSourceSegment, ResearchSection, TableSpan, block_span_for_line,
+    block_start_lines, body_heading_max_level, circled_number, compact_heading_flags,
+    flatten_quotes, indent_columns, is_table_row, is_table_separator, list_item_number_ranges,
+    normalize_ordered_list_punctuation, parse_align_marker, parse_heading,
+    parse_indented_ordered_item, parse_list_item, parse_markdown, parse_markdown_located,
+    parse_markdown_located_report, parse_markdown_located_with_numbering,
     parse_markdown_with_lines, parse_markdown_with_lines_and_prefixes,
     parse_markdown_with_lines_with_numbering, parse_markdown_with_numbering,
     parse_numbered_table_marker, parse_ordered_item, parse_research_marker, parse_section_marker,
@@ -1768,12 +1768,11 @@ mod tests {
 | --- | --- | --- |
 | 大标题一 |  |  |
 |  | 内容1 |  |";
-        let marks = crate::export::crossref::ResearchMarks::default();
         let numbering = NumberingConfig {
             table_group: crate::models::HeadingNumbering::Chinese,
             ..NumberingConfig::default()
         };
-        let blocks = parse_markdown_located_research(markdown, &marks, &numbering);
+        let blocks = parse_markdown_located_report(markdown, &numbering);
         let MarkdownBlock::Table {
             rows,
             spans,
