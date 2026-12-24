@@ -475,7 +475,7 @@ mod tests {
         use crate::export::pipeline::seal::seal_batch;
         use crate::export::pipeline::sink::{LocalTarget, write_local};
 
-        let (result, files) = mdx::memory_files::capture_outputs(|| {
+        let (result, files) = crate::memory_io::capture_outputs(|| {
             crate::app::widgets::export_and_compile(
                 dir,
                 input,

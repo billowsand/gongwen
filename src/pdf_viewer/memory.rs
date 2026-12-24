@@ -114,7 +114,7 @@ mod tests {
         // 页码 0 或越界都回落到第一页，不让一个笔误让 Word 导出失败。
         assert_eq!(crate::pdf_image::png_with_page(&pdf, 0).unwrap().1, 1);
         assert_eq!(crate::pdf_image::png_with_page(&pdf, 2).unwrap().1, 1);
-        let files = mdx::memory_files::MemoryFiles::new(
+        let files = crate::memory_io::MemoryFiles::new(
             std::collections::HashMap::from([
                 (
                     input.clone(),

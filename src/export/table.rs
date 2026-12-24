@@ -1,7 +1,7 @@
 //! 与 mdx official/research 共用思路的智能表格列宽分析。
 
 use super::{ColumnAlign, TableSpan, inline_segments, table_span_at};
-use mdx::table::{cell_lines, has_cell_break};
+use crate::document::table::{cell_lines, has_cell_break};
 use regex::Regex;
 use std::ops::Range;
 use std::sync::OnceLock;

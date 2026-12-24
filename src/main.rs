@@ -67,6 +67,8 @@ mod manuscript;
 mod manuscript_io;
 mod markdown_check;
 mod markdown_syntax;
+mod mdx;
+mod memory_io;
 mod mermaid;
 mod metafile;
 mod metrics;
@@ -105,6 +107,7 @@ mod rag;
 #[cfg(feature = "ai-workbench")]
 mod rag_client;
 mod redline;
+mod research;
 mod resources;
 mod retired_help;
 /// 文字复核回归集。纯测试资产：样例文件与解析器只在测试构建里存在，

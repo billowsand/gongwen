@@ -3,7 +3,7 @@
 //! 设计原则：尽量贴近 markdown 语义，不附加风格信息。具体编号、字体、章节
 //! 形态由 emitter 自行决定，common 不预设公文 / 研报。
 
-pub use super::table::TableSpan;
+pub use crate::document::table::TableSpan;
 
 #[derive(Debug, Clone)]
 #[allow(clippy::enum_variant_names)]
@@ -75,7 +75,7 @@ pub enum Block {
     /// 标记后面紧跟的不是标题时，parser 直接丢掉它。仅研究报告使用，公文忽略。
     Unnumbered,
 
-    /// 引用块：连续的 `>` 行（见 [`super::quote`]）。研究报告按 `kind` 排成
+    /// 引用块：连续的 `>` 行（见 [`crate::document::quote`]）。研究报告按 `kind` 排成
     /// 引文或文框（专栏、案例……）；公文没有这两种版式，按普通段落排。
     /// 文框标题行尾的 `{#id}` 锚点与表格一样，另起一个 `Block::Label` 放在本块之前。
     Quote {

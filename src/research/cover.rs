@@ -147,7 +147,6 @@ pub fn title_lines(title: &str, lines: Option<&[String]>) -> Vec<String> {
 /// 改这里必须同步 `resources/research/template.tex`。
 pub mod layout {
     pub const PAGE_WIDTH: f32 = 210.0;
-    pub const PAGE_HEIGHT: f32 = 297.0;
     /// 左右页边。
     pub const SIDE: f32 = 25.0;
     pub const TEXT_WIDTH: f32 = PAGE_WIDTH - 2.0 * SIDE;

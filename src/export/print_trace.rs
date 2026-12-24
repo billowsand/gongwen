@@ -193,7 +193,7 @@ pub(crate) fn stamp_outputs(
                     break code;
                 }
             };
-            let bytes = mdx::memory_files::read_output(path)?;
+            let bytes = crate::memory_io::read_output(path)?;
             let stamped = stamp_pdf(&bytes, config, &code)?;
             let record = TraceRecord {
                 code,
@@ -203,7 +203,7 @@ pub(crate) fn stamp_outputs(
                 source_hash: source_hash.clone(),
                 pdf_hash: sha256_hex(&stamped),
             };
-            mdx::memory_files::write_output(path, &stamped)?;
+            crate::memory_io::write_output(path, &stamped)?;
             store.register_print_trace(&record)?;
         }
         Ok(())

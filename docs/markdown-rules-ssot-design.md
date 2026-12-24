@@ -43,9 +43,10 @@
     跑全量 `proofread` 测试确认 `RULE-SEQ` 预期，必要时同步补测试断言而非放宽判据）；
   - `src/agent/tools/calc.rs` 的中文转换与解析在等价的前提下委托或交叉对拍测试（保留其
     符号/小数/万亿对外接口）。
-- **不合并**：`src/ime/encoder.rs`（输入法编码专用 `两` 与回退规则）；
-  `vendor/mdx/src/common/numbering.rs`（mdx 是独立 path crate，反向依赖根 crate 会成环，
-  只允许 mdx 本地小改并加测试）。
+- **不合并**：`src/ime/encoder.rs`（输入法编码专用 `两` 与回退规则）。
+- 注：`src/mdx/common/numbering.rs` 当时因 mdx 是独立 path crate、反向依赖根 crate 会成环
+  而只做本地小改；2026-12-24 mdx 已内化为 `src/mdx/` 内置模块，后续可再评估是否并入
+  `src/cn_num.rs`。
 
 ### `src/markdown_syntax.rs`（新建，`main.rs` 挂 `mod markdown_syntax;`）
 
@@ -57,7 +58,7 @@
   `markdown_check`/validator 判据处理）、`clean_heading_number`、**`has_manual_number`（纯检测，不剥除）**。
   - 手写编号模式表统一 10 条，带 `DECIMAL_TAILS` 保护：`3.2个百分点`、`2027 年度` 不被剥除或误判；
     `clean_heading_number` 循环剥除到不动点，修掉 `一、（一）标题` 剥一次剩 `（一）标题` 的残余。
-  - `vendor/mdx/src/common/heading.rs` 补同款 `DECIMAL_TAILS` 保护 + 测试矩阵（mdx 本地修改，
+  - `src/mdx/common/heading.rs` 补同款 `DECIMAL_TAILS` 保护 + 测试矩阵（mdx 本地修改，
     不引根 crate）。
 - 表格：`is_table_row`、`is_table_separator`（统一「忽略冒号与空格后每段 `-` >= 3」口径；
   导入清洗前的宽松识别如需 1 个 `-` 用显式命名的 `is_loose_table_separator` 区分，禁止同名不同义）、
@@ -74,7 +75,7 @@
     `mermaid::is_open` 委托它。
 - 标记：`OFFICIAL_MARKERS` / `RESEARCH_MARKERS` 常量表、`parse_section_marker`、
   `is_official_marker`、`parse_research_marker`；`last_char_orphan.rs` 的重复 marker 判断委托它。
-  - `parse_research_marker` 与 `vendor/mdx/src/common/markers.rs` 英文标记集合差异先核对
+  - `parse_research_marker` 与 `src/mdx/common/markers.rs` 英文标记集合差异先核对
     mdx 测试预期再定，不盲并导致研究报告标记失效。
 
 ## 三、分片 B：`DocTypeSpec`、字段矩阵与文号/密级行统一
@@ -227,7 +228,7 @@
   委托方：`export/text.rs`、`export/headings.rs`、`export/parse.rs`（`pub(crate) use` 保持旧路径）、
   `doc_import/structure/numbering.rs`、`doc_import/clean.rs`、`draft_page/format_clean.rs`、
   `draft_page/markdown.rs`、`mermaid.rs`、`highlight.rs`、`last_char_orphan.rs`、
-  `vendor/mdx/src/common/heading.rs`（本地 `DECIMAL_TAILS` 保护 + `^\d{1,3}\s+` 收紧，mdx lib 196 过）。
+  `src/mdx/common/heading.rs`（本地 `DECIMAL_TAILS` 保护 + `^\d{1,3}\s+` 收紧，mdx lib 196 过）。
 - `src/models/doc_type_spec.rs`：`DocTypeSpec` 静态 `SPECS` 覆盖全部 **9 个 `TemplateKind`**，
   `slug` 与 Python `KINDS` 9 个 slug 一一对应，`TemplateKind::spec()` / `FromStr`（按 slug）/
   `label()` 及 13 个文种能力方法全部改读 `spec()`。含 `list_policy`（`Allowed` / `ForbiddenInBody` /

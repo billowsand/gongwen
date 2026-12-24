@@ -309,7 +309,7 @@ B/C 应合并验收后才开放图片加密给正式用户，避免存成密文�
 - `ResearchSourceBundle` 改为不可变内存快照，不创建临时 Markdown、文献或图片目录。
   研究报告 PDF、Word、物理页数探针、花脸稿及 Typst 包均复用同一输入快照。
   Typst 包直接从快照写条目，不再递归扫描中间目录。
-- 新增 vendor 补丁 `mdx::memory_files`：同步、线程隔离、可嵌套的只读输入作用域；
+- 新增 vendor 补丁 `memory_io`：同步、线程隔离、可嵌套的只读输入作用域；
   panic 后恢复原作用域。正文、文献、图片及 PDF 尺寸探测均按受控资源读取，缺项不
   回落磁盘。旧文件 API 在作用域外保持兼容，宿主所有研究报告转换均进入内存作用域。
 - Typst 新增显式 `allow_filesystem` 作业标志，研究报告快照作业设为 false；
@@ -614,7 +614,7 @@ PDF 集合也改为 `.7z`。原始名称保留在加密头内，不需要套包�
 - Mermaid 缓存同样进库：引用 `mermaid-cache/<sha256>`（格式并入哈希，无扩展名），
   警告单独存为 `mermaid-cache/<sha256>.warning` 文本资源；旧缓存是可重建的，迁移时直接清掉；
   资源库里最多保留 512 条图表缓存，超出按新近程度裁剪并回收对象，避免主库无限增长。
-  研究报告的 Mermaid 仍按 `mermaid-cache/` 逻辑目录识别为满宽画布（`vendor/mdx` 的
+  研究报告的 Mermaid 仍按 `mermaid-cache/` 逻辑目录识别为满宽画布（`src/mdx` 的
   `figure_size` 同时认旧文件名前缀与逻辑目录，并按字节头探测 PDF 尺寸）。
 - 旧数据迁移（`images::migrate_legacy_files`，进入工作区时执行）：旧图片解密 → 插对象 +
   别名 `images/<原文件名>` → `PRAGMA wal_checkpoint(FULL)` 确认落盘 → 覆写删除原文件。

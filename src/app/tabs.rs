@@ -1104,7 +1104,7 @@ fn produce_draft_entries(
     config: &crate::models::AppConfig,
     progress: &mut dyn FnMut(&str),
 ) -> anyhow::Result<DraftEntriesOutput> {
-    let (result, captured) = mdx::memory_files::capture_outputs(|| {
+    let (result, captured) = crate::memory_io::capture_outputs(|| {
         crate::app::widgets::export_and_compile(
             Path::new("memory-export"),
             input,
@@ -1160,7 +1160,7 @@ fn render_save_copy_entries(
     let mut selection = kind.selection(true, config.export.receipt);
     selection.print_trace = config.export.print_trace.clone();
     selection.referenced_vocabulary = !selection.markdown && config.export.referenced_vocabulary;
-    let (result, mut files) = mdx::memory_files::capture_outputs(|| {
+    let (result, mut files) = crate::memory_io::capture_outputs(|| {
         crate::app::widgets::export_and_compile(
             Path::new("memory-export"),
             input,

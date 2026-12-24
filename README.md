@@ -309,7 +309,7 @@ src/                应用代码（约 38.2 万行 Rust；默认版 2439 项、A
 assets/             图标与界面资源
 examples/           示例公文
 skills/             gongwen-markdown 技能包（Agent Skill，随安装包分发）
-vendor/             随仓库分发的第三方源码（mdx、latex-rust、typst-layout）
+vendor/             随仓库分发的第三方源码（anydoc、latex-rust、typst-layout）
 scripts/            版本号更新、完整包与增量升级包构建脚本
 runtime/            随包字体（不进入 Git）
 config.example.json 示例配置

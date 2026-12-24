@@ -64,7 +64,7 @@ code-review-graph watch
 
 - 构建产物：`target/`、`dist/`、`output/`、`tmp/`、`*.aux` 等
 - 第三方代码：`vendor/qingjian/`（输入法内核，GPL，意义不大）、
-  `vendor/mdx/`（独立 workspace）
+  `src/mdx/`（原独立 path crate，2026-12-24 内化）
 - 用户/运行时资源：`config.json`、`.env`、`/font/`、
   `/runtime/{fonts,ime}/`
 - AI 工具技能包（外部）：`skills/`

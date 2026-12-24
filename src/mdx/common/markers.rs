@@ -1,7 +1,7 @@
 //! 区段切换标记的识别：HTML 注释 `<!-- [摘要] -->` 等。
 //!
 //! docx_research / tex_official / tex_research 等 emitter 用标记切换模式；
-//! docx_official 直接忽略标记块（公文不使用区段分段）。
+//! 公文导出直接忽略标记块（公文不使用区段分段）。
 
 use super::ast::{LineAlign, MarkerKind};
 

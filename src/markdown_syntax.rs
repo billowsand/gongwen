@@ -269,7 +269,7 @@ fn table_source_cells(line: &str) -> Vec<TableSourceCell> {
     value
         .split('|')
         .map(|cell| TableSourceCell {
-            text: mdx::table::normalize_cell_breaks(cell.trim()),
+            text: crate::document::table::normalize_cell_breaks(cell.trim()),
             join_left: cell.is_empty(),
         })
         .collect()

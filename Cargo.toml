@@ -78,7 +78,9 @@ encoding_rs = "0.8.41"
 # 版本钉在 typst 所用的 0.10.1，不多编一份。
 hayagriva = "0.10.1"
 hayro = { version = "0.10.0", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+# 研究报告插图的 PDF 页面尺寸（chapter/page 尺寸按宽高比定宽），原由 mdx 依赖引入。
+hayro-syntax = { version = "0.7.2", default-features = false, features = ["std"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 jieba-rs = "0.12.0"
 # 研究报告公式的预览渲染：纯 Rust 排版 + PNG 光栅化（STIX Two Math），不走 tectonic。
 # 只开 png feature；它的 egui feature 钉在 egui 0.28，与本项目的 0.37 不兼容。
@@ -86,9 +88,6 @@ latex-rust = { path = "vendor/latex-rust", features = ["png"] }
 # 送批材料合并导出：把逐件编译的 PDF 合成一个、补双面打印的空白页。
 # 只用读写与对象操作，关掉默认的 rayon / chrono-clock。
 lopdf = { version = "0.48.0", default-features = false }
-# 随仓库分发的副本，见 vendor/mdx/README.md：构建不依赖 GitHub 可达，
-# 离线也能从零编译。同步上游的办法写在那份 README 里。
-mdx = { path = "vendor/mdx" }
 merman = "0.12.4"
 # 只为实现 merman 的 TextMeasurer：它的 TextStyle / TextMetrics 没有经 merman 重导出。
 merman-render = "0.12.4"
@@ -136,6 +135,8 @@ typst-layout = "0.15.1"
 typst-pdf = "0.15.1"
 url = "2.5"
 uuid = { version = "1.24", features = ["v4"] }
+# 研究报告 Markdown 输入（目录输入按文件名合并 .md）。
+walkdir = "2"
 zip = "9.7"
 # 稿件包与 PDF 集合：7z AES-256 同时加密正文与文件名；旧 ZIP 仍由 zip 读取。
 sevenz-rust2 = { version = "0.28", default-features = false, features = ["aes256", "compress"] }

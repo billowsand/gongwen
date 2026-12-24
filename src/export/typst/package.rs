@@ -182,7 +182,7 @@ pub(crate) fn write_package_with_base(
         zip.write_all(bytes)?;
     }
     let bytes = zip.finish()?.into_inner();
-    mdx::memory_files::write_output(path, &bytes)?;
+    crate::memory_io::write_output(path, &bytes)?;
     Ok(prepared.warnings)
 }
 
@@ -454,7 +454,7 @@ mod tests {
                         | 区域 | 站点数 |\n| --- | ---: |\n| 东城区 | 120 |\n\n\
                         ![改造图](images/chart.png)\n";
         let path = base.path().join("pkg.zip");
-        let (result, captured) = mdx::memory_files::capture_outputs(|| {
+        let (result, captured) = crate::memory_io::capture_outputs(|| {
             write_package_with_base(
                 &path,
                 &official_input(),
@@ -524,7 +524,7 @@ mod tests {
                         ![总体架构](images/arch.png)\n\n\
                         <!-- [参考文献] -->\n\n## 参考文献\n";
         let path = base.path().join("pkg.zip");
-        let (result, captured) = mdx::memory_files::capture_outputs(|| {
+        let (result, captured) = crate::memory_io::capture_outputs(|| {
             write_package_with_base(
                 &path,
                 &research_input(),
@@ -619,7 +619,7 @@ mod tests {
             wps: false,
             ofd: false,
         };
-        let (result, captured) = mdx::memory_files::capture_outputs(|| {
+        let (result, captured) = crate::memory_io::capture_outputs(|| {
             crate::export::export_artifacts(
                 temp.path(),
                 &official_input(),

@@ -280,7 +280,7 @@ pub(crate) fn cover_title(input: &DraftInput, markdown: &str) -> Option<String> 
 }
 
 /// 生成研究报告的 Word：mdx research 转换器排封面、目录与正文，封面与 PDF
-/// 模板同一张网格（见 `mdx::cover`）。
+/// 模板同一张网格（见 `crate::research::cover`）。
 pub(crate) fn write_docx(
     path: &Path,
     input: &DraftInput,
@@ -298,7 +298,7 @@ pub(crate) fn write_docx(
     // 及其缩进子项、软换行），见 `typst::research_body::normalize`。
     source
         .with_mdx(|| {
-            mdx::convert_research_docx_with_body_normalizer(&source.markdown, path, |body| {
+            crate::mdx::convert_research_docx_with_body_normalizer(&source.markdown, path, |body| {
                 super::typst::research_body::normalize(body, numbering)
             })
         })
@@ -329,7 +329,7 @@ pub(crate) fn markdown_source(
 pub(crate) struct ResearchSourceBundle {
     root: PathBuf,
     pub(crate) markdown: PathBuf,
-    source: mdx::memory_files::MemoryFiles,
+    source: crate::memory_io::MemoryFiles,
     pub(crate) resources: HashMap<String, Arc<Vec<u8>>>,
 }
 
@@ -418,7 +418,7 @@ impl ResearchSourceBundle {
             .map(|(path, bytes)| (root.join(path), bytes.clone()))
             .collect();
         files.insert(path.clone(), Arc::new(document.into_bytes()));
-        let source = mdx::memory_files::MemoryFiles::new(files, crate::pdf_image::png);
+        let source = crate::memory_io::MemoryFiles::new(files, crate::pdf_image::png);
         Ok(Self {
             root,
             markdown: path,
@@ -474,7 +474,7 @@ mod tests {
         );
         assert!(!base.join("mermaid-cache").exists());
         let data = bundle
-            .with_mdx(|| mdx::typst_research::build(&bundle.markdown))
+            .with_mdx(|| crate::mdx::typst_research::build(&bundle.markdown))
             .unwrap();
         assert!(data.bibliography);
         let json = serde_json::to_string(&data).unwrap();
@@ -482,7 +482,7 @@ mod tests {
         let output = dir.path().join("report.docx");
         bundle
             .with_mdx(|| {
-                mdx::convert_research_docx_with_body_normalizer(
+                crate::mdx::convert_research_docx_with_body_normalizer(
                     &bundle.markdown,
                     &output,
                     str::to_owned,
@@ -506,7 +506,7 @@ mod tests {
         let path = dir.path().join("source.md");
         fs::write(&path, "# 磁盘报告\n\n正文。\n").unwrap();
         let memory = |title: &str| {
-            mdx::memory_files::MemoryFiles::new(
+            crate::memory_io::MemoryFiles::new(
                 HashMap::from([(
                     path.clone(),
                     Arc::new(format!("# {title}\n\n正文。\n").into_bytes()),
@@ -524,7 +524,7 @@ mod tests {
             assert!(title().contains("外层"));
             let missing = dir.path().join("exists-on-disk.md");
             fs::write(&missing, "# 不可越界读取\n\n正文。\n").unwrap();
-            assert!(mdx::typst_research::build(&missing).is_err());
+            assert!(crate::mdx::typst_research::build(&missing).is_err());
         });
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             outer.run(|| panic!("scope test"))
@@ -542,7 +542,7 @@ mod tests {
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     let path = PathBuf::from("same-virtual-name/report.md");
-                    let files = mdx::memory_files::MemoryFiles::new(
+                    let files = crate::memory_io::MemoryFiles::new(
                         HashMap::from([(
                             path.clone(),
                             Arc::new(format!("# {title}\n\n正文。\n").into_bytes()),
@@ -653,7 +653,7 @@ mod tests {
             .filter(|(index, _)| *index != 1)
             .map(|(_, line)| *line)
             .collect::<Vec<_>>();
-        let parsed = mdx::table::parse_cells(&source_rows, 1);
+        let parsed = crate::document::table::parse_cells(&source_rows, 1);
         assert_eq!(&parsed.rows, rows);
         let mdx_spans = parsed
             .spans
@@ -874,8 +874,8 @@ mod tests {
             );
         }
         assert!(
-            !xml.contains(mdx::typst_research::LIST_LABEL_OPEN)
-                && !xml.contains(mdx::typst_research::LIST_LABEL_CLOSE),
+            !xml.contains(crate::mdx::typst_research::LIST_LABEL_OPEN)
+                && !xml.contains(crate::mdx::typst_research::LIST_LABEL_CLOSE),
             "编号标记不许落到纸上"
         );
     }
@@ -942,7 +942,7 @@ mod tests {
         )
         .expect("源码目录");
         let doc = source
-            .with_mdx(|| mdx::typst_research::build(&source.markdown))
+            .with_mdx(|| crate::mdx::typst_research::build(&source.markdown))
             .expect("研究报告应转换成功");
         serde_json::to_value(&doc).unwrap()
     }
@@ -1485,7 +1485,7 @@ mod export_consistency_tests {
         )
         .expect("源码目录");
         let doc = source
-            .with_mdx(|| mdx::typst_research::build(&source.markdown))
+            .with_mdx(|| crate::mdx::typst_research::build(&source.markdown))
             .expect("研究报告应转换成功");
         serde_json::to_value(&doc).unwrap()
     }
@@ -1590,7 +1590,7 @@ mod export_consistency_tests {
             "### 标题*强调* $x$\n"
         );
         // mdx 公开入口直接验证标题 runs（含公式标题）无 i、公式仍为 math。
-        let direct = mdx::typst_research::source_heading_runs("## 标题*强调* $x$").unwrap();
+        let direct = crate::mdx::typst_research::source_heading_runs("## 标题*强调* $x$").unwrap();
         let direct_json = serde_json::to_value(&direct).unwrap();
         assert!(
             !direct_json.to_string().contains(r#""t":"i""#),

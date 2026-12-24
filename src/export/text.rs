@@ -1441,14 +1441,14 @@ mod source_mapping_tests {
             for end in (0..=full_text.len()).filter(|i| full_text.is_char_boundary(*i)) {
                 let prefix = &full_text[..end];
                 let _ = plain_text(prefix);
-                let _ = mdx::typst_research::visible_body_text(prefix);
+                let _ = crate::mdx::typst_research::visible_body_text(prefix);
             }
             assert_eq!(
                 plain_text(full_text),
                 full_text,
                 "{full_text} 公文侧字面保留"
             );
-            let mdx_visible = mdx::typst_research::visible_body_text(full_text);
+            let mdx_visible = crate::mdx::typst_research::visible_body_text(full_text);
             assert_eq!(
                 mdx_visible.trim(),
                 full_text,
@@ -1480,7 +1480,7 @@ mod source_mapping_tests {
             "详见报告_重点_.docx",
         ] {
             let ours = plain_text(source);
-            let theirs = mdx::visible_inline_text(source);
+            let theirs = crate::document::visible_inline_text(source);
             assert_eq!(
                 ours,
                 theirs.trim(),

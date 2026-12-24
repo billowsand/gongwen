@@ -61,7 +61,7 @@
 
 ### 2.3 根因归纳（为什么现在越补越碎）
 
-1. **渲染、捕获、加密、落盘四件事耦合在生成函数内部**：`export_artifacts`（`src/export/mod.rs:451-505`）与 `redline::export_files`（`src/redline.rs:107-125`）在函数内部检查 `!mdx::memory_files::output_is_captured()`，再自己构造默认 `DocumentGuard::for_marking` 递归调用并 `guard.persist` 写盘。外层 `draft_page/tasks.rs` 又包一层 `capture_outputs` + `guard.persist`。能不能被内存捕获取决于一个线程局部环境开关 `output_is_captured()`，调用者稍不注意就会写出一批明文文件。
+1. **渲染、捕获、加密、落盘四件事耦合在生成函数内部**：`export_artifacts`（`src/export/mod.rs:451-505`）与 `redline::export_files`（`src/redline.rs:107-125`）在函数内部检查 `!memory_io::output_is_captured()`，再自己构造默认 `DocumentGuard::for_marking` 递归调用并 `guard.persist` 写盘。外层 `draft_page/tasks.rs` 又包一层 `capture_outputs` + `guard.persist`。能不能被内存捕获取决于一个线程局部环境开关 `output_is_captured()`，调用者稍不注意就会写出一批明文文件。
 2. **凭据靠隐式全局/栈状态传递**：`active_export_credential` 只在 `run_output_action` 同步执行闭包期间有效（`output_guard.rs:79-83`）。一旦闭包里再开异步文件框或起后台线程，就必须人肉 `let credential = app.export_credential()` 抢救出来传下去；内层函数若再调 `DocumentGuard::for_marking`（不带 `_with`）就会丢了一次性密码去用 Saved。真实案例：`redline.rs:110` 的内层回退分支用的就是默认 `for_marking`；稿件 PDF 介质加密则被迫在 `sync_io.rs` 里手写一段 `Protection::encode` 循环绕过 `DocumentGuard`。
 3. **风险确认按文案字符串判断逻辑类别**：`warning_is_document` 比较两个常量字符串，`request_sensitive_output_with` 再比较三个归档常量决定是否跳过弹窗。新增一种出口就要发明一个新字符串常量并猜会不会命中特判，于是出现了「`.gwx` 和批量 7z 注释说不弹明文确认是因为有密码保护，代码直接放行；而明文刻录连一次弹窗确认也没有」的观感与安全不一致。
 4. **加密封装方式被扩展名和布尔开关代替**：`Protection::encode` 看到 `.ofd` 就改 `.ofd.7z`、看到 `.txt` 就改 `.7z`；`media_export.rs` 用 `file_manages_own_password` 决定要不要跳过导出密码门禁。于是同一批数据在本机走 7z 裸内容 + 独立密码，到了光盘又变成逐份 PDF 密码或全明文。
@@ -413,7 +413,7 @@ pub struct AuthorizedExport {
 
 - **格式与内容选择仍在起草页工具栏/菜单**：点击 PDF/Word 等按钮生成 `ExportIntent`（`purpose = DraftFormats`，冻结 `selection`、`draft`、正文、`marking`、是否附词库、是否附单据）。普通点「导出 PDF 并在应用内打开」属于高频轻操作：
   - 默认行为建议保持顺滑：当密级涉密（走默认导出密码加密）时，可继续「直接导出到默认输出目录 + 应用内内存预览」，或仍弹一次统一交付窗口？现状是加密工作区点导出会弹 `choose_document_delivery`（选择本机还是刻录）。为保持现有工作流不突兀，**迁移期保持入口触发统一向导但记住上次选择的目标类型（本机/介质）**，用户若选本机只需点一次主按钮；若选「本机文件夹」甚至可直接按默认输出目录一键完成（具体交互在第 3 期做 UI 原型时按用户习惯微调，不改安全门禁）。
-- **渲染纯化**：把 `draft_page/tasks.rs` 里三处重复的 `mdx::memory_files::capture_outputs(export_and_compile...)` + 文件名提取代码合并为一个领域函数 `render_draft_bundle(...) -> BTreeMap<String, Vec<u8>>`（只负责生成虚拟文件并拍平成唯一文件名集合，同名冲突显式报错）。`render_export_to`（另存）也调同一个 `render_draft_bundle`，区别只在 `SealPlan` 与 Sink 目标路径，不再维护两套捕获逻辑。
+- **渲染纯化**：把 `draft_page/tasks.rs` 里三处重复的 `memory_io::capture_outputs(export_and_compile...)` + 文件名提取代码合并为一个领域函数 `render_draft_bundle(...) -> BTreeMap<String, Vec<u8>>`（只负责生成虚拟文件并拍平成唯一文件名集合，同名冲突显式报错）。`render_export_to`（另存）也调同一个 `render_draft_bundle`，区别只在 `SealPlan` 与 Sink 目标路径，不再维护两套捕获逻辑。
 - **随行词库与单据**：同批条目交给同一个 `SealPlan`，加密时 PDF 用 PDF AES、词库 xlsx 用 Office Agile、单据 PDF 用 PDF AES；若用户显式选 `Archive7z` 整包模式，则可把整个批次（正文 + 词库 + 单据）打进一个 7z（新增的可选便利，不默认改变习惯）。
 - **花脸稿**：接入同一 `ExportIntent`（`purpose = Redline`），渲染函数改为 `render_redline_bundle -> BTreeMap<...>`；保留「花脸稿打印预览（纯内存）」不经过 SealPlan。
 - **打印与复制**：走 `RiskFlags` 快确认 + `PlaintextPermit` 对接打印/剪贴板，内存 PDF 字节复用同一渲染产物。
@@ -643,7 +643,7 @@ pub fn open_inbound(
   `Plaintext`（字节精确）与 `NativeFile` 下不压缩的原生加密格式（`.pdf`/`.docx`/`.xlsx`/`.wps`，按
   +1% + 32 KiB 上界）先 fail-fast；`Archive7z` 与转 7z 压缩的扩展名因压缩率未知跳过预估（避免误杀高
   压缩率文本），封装后 `ensure_capacity` 与刻录内终检原样保留。
-- 非捕获（`!mdx::memory_files::output_is_captured()`）直接写盘的遗留脚手架按「先证无非捕获生产调用方，
+- 非捕获（`!memory_io::output_is_captured()`）直接写盘的遗留脚手架按「先证无非捕获生产调用方，
   再纯化」原则逐函数清理（明细见本节末尾落地记录），过期注释（`seal.rs` 头部「第 3 期再接入」、
   `protection.rs` 引用已删除的 `DocumentGuard`）同步清理。
 
@@ -664,7 +664,7 @@ pub fn open_inbound(
      设置页 `can_change_export` 同时检查队列非空；锁定同时清空当前 QuickRisk 与队列。
 2. **纯内存渲染与非捕获脚手架清理面（先逐一核查非捕获生产调用点，确认在 `capture_outputs` 内再纯化）**：
    - `redline.rs::write_files`：删除非捕获 `create_dir_all` 分支，唯一调用方在 `capture_outputs` 内。
-   - `export/vocabulary.rs::write_workbook`：统一走 `mdx::memory_files::write_output`。
+   - `export/vocabulary.rs::write_workbook`：统一走 `memory_io::write_output`。
    - `export/typst/package.rs::write_package_with_base`：统一 `write_output`。
    - `export/print_trace.rs::stamp_outputs`：统一 `write_output`，删除非捕获失败删盘补偿（内存 map 整批失败即弃）。
    - `export/mod.rs::export_artifacts`：删除非捕获 `fs::create_dir_all` 与非捕获 `naming::record_outputs`

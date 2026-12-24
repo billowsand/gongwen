@@ -15,12 +15,12 @@
 - PDF 全部由 **Typst** 进程内排版（`typst` 0.15.1，World 在 `src/typst_engine.rs`；
   `typst-layout` vendor 在 `vendor/typst-layout/` 打了标点收缩补丁）。公文模板
   `assets/typst/gongwen.typ`、数据由 `src/export/typst/` 生成；研究报告模板
-  `assets/typst/research.typ`、数据由 mdx 的 `typst_research` 整理（`src/export/typst/research.rs`）；
+  `assets/typst/research.typ`、数据由内置研究报告模块 `src/mdx/typst_research.rs` 整理（`src/export/typst/research.rs`）；
   公函签收记录单模板 `assets/typst/receipt.typ`、数据由 `src/export/typst/receipt.rs` 生成
   （Word 侧同一份数据，见 `src/export/docx/receipt.rs`）。
   原 Tectonic / TeX 链路已移除。改版式前先读 `docs/typst-engine.md`，改完出样张
   （`cargo test --locked typst_samples -- --ignored`）目视检查。
-- 导出链：Markdown → DOCX（`docx-rs`；研究报告的 Word 由 vendor 的 mdx 生成）/ PDF（Typst）、
+- 导出链：Markdown → DOCX（`docx-rs`；研究报告的 Word 由内置研究报告模块 `src/mdx/docx_research.rs` 生成）/ PDF（Typst）、
   XLSX（`rust_xlsxwriter`）、稿件库与词表用 `rusqlite`。研究报告支持 LaTeX 写法的数学
   公式（`$...$` / `$$...$$`）：预览与导出都用 `latex-rust` 进程内排版（vendor 在
   `vendor/latex-rust/`，加了中文字形回退与数组行距 / 数学轴居中补丁；导出出 SVG 嵌进 PDF）。
@@ -113,7 +113,7 @@ Markdown 标准的正文变成合规的正文」，所以按钮只有规范方�
 
 **公文判据与文种规格单一事实源**（架构统一阶段 4，2026-12-24）：中文数字转换只改
 `src/cn_num.rs`；标题编号剥除、手写编号判定、代码围栏（`FenceTracker`）、表格行/单元格与列表/
-标记解析只改 `src/markdown_syntax.rs`（清洗、导入、导出、校对、mermaid、mdx 标题均委托这里）；
+标记解析只改 `src/markdown_syntax.rs`（清洗、导入、导出、校对、mermaid、研究报告标题均委托这里）；
 文种能力、列表策略（`ListPolicy`）、表单字段可见矩阵（`FormFieldVisibility`）与 slug 只改
 `src/models/doc_type_spec.rs`（`kind.spec()`），文号整行/函号尾/密级行与「指人专办」后缀统一在
 `src/export/element_display.rs` 与 `src/export/minutes.rs`。要素校验软硬级别由 `src/validator.rs`
@@ -390,7 +390,7 @@ Markdown 标准的正文变成合规的正文」，所以按钮只有规范方�
   `output_guard.rs` 与 `DocumentGuard` 已删除，统一由 `ExportSession` 与
   `src/export/pipeline/policy.rs` 的 `PolicyEngine` / `PlaintextPermit` 承接（见下文统一导出口径）。
   **2026-11-06 C 阶段前置（已实现、待真机验收）**：PDF 附件改为内存预览；
-  研究报告 Markdown/文献/插图/Mermaid 使用内存快照，mdx 与 Typst 均禁止磁盘回落；
+  研究报告 Markdown/文献/插图/Mermaid 使用内存快照，内置研究报告模块与 Typst 均禁止磁盘回落；
   Word PDF 插图进程内渲染，取消 Poppler 临时图。尚未开放图片密文写入/迁移，
   B/C 未整体完成；后续按 `docs/encrypted-resource-lifecycle.md` 末节继续。
   **2026-11-06 第二轮加固（已实现、待真机验收）**：对阶段 A 与二期加密做三路审计后

@@ -19,8 +19,6 @@ tmp/
 # --- vendor 第三方代码 ---
 # qingjian 是 vendor 自带的输入法内核(GPL-3.0),无 review 价值
 vendor/qingjian/
-# mdx 单独的工作区,不在主 graph 内
-vendor/mdx/
 
 # --- 用户数据 / 配置 / 缓存 ---
 config.json

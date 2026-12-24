@@ -1,6 +1,6 @@
 //! DOCX 图片读取、格式转换和等比缩放。
 
-use super::figure_size;
+use crate::document::figure_size;
 use anyhow::{Context, Result};
 use docx_rs::Pic;
 use image::GenericImageView;
@@ -50,7 +50,7 @@ fn decode(url: &str, base_dir: &Path) -> Result<(Pic, figure_size::FigureSource)
     let bytes = if pdf {
         rasterize_pdf_page(&path, pdf_page.unwrap_or(1))?
     } else {
-        crate::memory_files::read(&path)
+        crate::memory_io::read(&path)
             .with_context(|| format!("读取图片 {} 失败", path.display()))?
     };
     let image = image::load_from_memory(&bytes)
@@ -105,7 +105,7 @@ fn is_pdf(path: &Path) -> bool {
 /// 使用 Poppler 把指定 PDF 页面栅格化为 PNG。优先 pdftocairo，缺失或失败时
 /// 回退到 pdftoppm；命令参数独立传递，路径中的空格不会被 shell 重新解释。
 fn rasterize_pdf_page(path: &Path, page: u32) -> Result<Vec<u8>> {
-    if let Some(result) = crate::memory_files::rasterize_pdf(path, page) {
+    if let Some(result) = crate::memory_io::rasterize_pdf(path, page) {
         return result;
     }
     if !path.is_file() {

@@ -274,7 +274,7 @@ fn ensure_image_alt(element: &mut DocElement) {
 
 /// 文框首行在模型里的占位：`\u{FDD1}名称\u{FDD2}标题`。
 ///
-/// anydoc 渲染时会转义 `[`（`\[!专栏]`），`mdx::quote` 就认不出文框首行了；所以模型里
+/// anydoc 渲染时会转义 `[`（`\[!专栏]`），`crate::document::quote` 就认不出文框首行了；所以模型里
 /// 先放非字符占位，渲染完再由 [`restore_boxes`] 换成 `[!名称] 标题`。
 const BOX_NAME_MARK: char = '\u{FDD1}';
 const BOX_TITLE_MARK: char = '\u{FDD2}';

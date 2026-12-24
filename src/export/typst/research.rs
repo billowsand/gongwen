@@ -1,4 +1,4 @@
-//! 研究报告的 Typst 排版：mdx 整理出排版数据（`mdx::typst_research`），这里补上
+//! 研究报告的 Typst 排版：mdx 整理出排版数据（`crate::mdx::typst_research`），这里补上
 //! 字体家族名、把公式排成 SVG，交给 `assets/typst/research.typ`。
 //!
 //! 版式对照的是 mdx 的 `md2tex.cls` 与 `template.tex`；两者的对照与已知差异见
@@ -96,7 +96,7 @@ fn attach_heading_lines(data: &mut Value, markdown: &str) {
         {
             continue;
         }
-        if let Some(runs) = mdx::typst_research::source_heading_runs(line)
+        if let Some(runs) = crate::mdx::typst_research::source_heading_runs(line)
             && let Ok(runs) = serde_json::to_value(runs)
         {
             headings.push((runs, index + 1));
@@ -139,7 +139,7 @@ pub(crate) fn document_with_fonts(
     markdown: &str,
     fonts: Value,
 ) -> Result<Prepared> {
-    let doc = mdx::typst_research::build_with_body_normalizer(source, |body| {
+    let doc = crate::mdx::typst_research::build_with_body_normalizer(source, |body| {
         super::research_body::normalize(body, numbering)
     })
     .context("研究报告转换失败")?;
@@ -240,7 +240,7 @@ pub(crate) fn write_pdf_with_base(
     base_dir: &Path,
 ) -> Result<TypstOutcome> {
     let outcome = compile_pdf_with_base(input, markdown, numbering, base_dir)?;
-    mdx::memory_files::write_output(path, &outcome.pdf)
+    crate::memory_io::write_output(path, &outcome.pdf)
         .with_context(|| format!("无法写入 PDF：{}", path.display()))?;
     Ok(outcome)
 }
@@ -314,7 +314,7 @@ pub(crate) fn document_json(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mdx::typst_research::{Doc, Item, build};
+    use crate::mdx::typst_research::{Doc, Item, build};
 
     /// 研究报告排版数据里，序号表的分组行带 `kai`（整格换楷体），普通表格的
     /// 整行合并格不带——模板据此换字面，字号不变。
@@ -348,7 +348,7 @@ mod tests {
         let markdown = "# 同名\n\n## 同名\n\n```text\n### 重复\n```\n\n### 重复 {#sec:a}\n\n正文。\n\n### 重复 {#sec:b}\n\n#### 数学 $x=1$";
         let heading = |source: &str, kind: &str| {
             serde_json::json!({
-                "k": kind, "text": mdx::typst_research::source_heading_runs(source).unwrap()
+                "k": kind, "text": crate::mdx::typst_research::source_heading_runs(source).unwrap()
             })
         };
         let mut data = serde_json::json!({ "blocks": [

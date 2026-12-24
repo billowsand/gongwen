@@ -1868,7 +1868,7 @@ pub(crate) fn measure_table(
                 super::fit::table_cell(ui.ctx(), text, align, is_name, twips)
             } else {
                 super::fit::Fit {
-                    text: mdx::table::cell_lines(text).join("\n"),
+                    text: crate::document::table::cell_lines(text).join("\n"),
                     scale: 1.0,
                     plain_lines: false,
                 }

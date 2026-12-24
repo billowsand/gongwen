@@ -232,7 +232,7 @@ fn check_image_labels(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser;
+    use crate::mdx::parser;
 
     fn errors(md: &str, support: Support) -> Vec<String> {
         let blocks = parser::parse(md);

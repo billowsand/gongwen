@@ -110,7 +110,7 @@ mdx 的 `md2tex.cls`、`texcompile`、随包 Tectonic 与离线 TeX bundle 都�
 ### 研究报告
 
 - 2026-11-06 安全输入改造：`ResearchSourceBundle` 只保存内存快照，不创建临时目录。
-  `mdx::memory_files::MemoryFiles::run` 为同步转换提供线程隔离的只读输入；作用域内
+  `memory_io::MemoryFiles::run` 为同步转换提供线程隔离的只读输入；作用域内
   缺资源不回落磁盘，嵌套/异常恢复先前作用域。Typst 作业同时设置
   `allow_filesystem = false`，插图、文献与公式从 `files` 传入，缺资源直接报错。
   研究报告 Mermaid 直接渲染到快照，不写 `mermaid-cache/`；Word 中 PDF 插图由
@@ -128,7 +128,7 @@ mdx 的 `md2tex.cls`、`texcompile`、随包 Tectonic 与离线 TeX bundle 都�
   缺失时静默丢编号；①～⑩仍用原字形，超过 20 的编号仍按预览规则回退为半角括号。
   封面先剥离；代码、独立公式、表题与表格、图片、引文、文框、对齐区和区段标记保留
   源码，由 mdx 专门解析。此规范入口只用于 PDF，不改 Word 的转换入口。
-- `vendor/mdx/src/typst_research.rs`：沿用 mdx 的解析与区段规则（摘要、目录、正文、部分、
+- `src/mdx/typst_research.rs`：沿用 mdx 的解析与区段规则（摘要、目录、正文、部分、
   附录、版本变更记录、参考文献、不编号子树），章节号、图表号（全文连续流水，不按章节）、
   文框号（不编号章的流水号、附录的 A.1）、列表序号都按原 `md2tex.cls` 的计数器规则算好；
   交叉引用的编号由模板按锚点处的 metadata 查。文献键、交叉引用的校验与原 TeX 路径相同，

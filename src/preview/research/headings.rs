@@ -92,7 +92,7 @@ pub(crate) fn official_heading_line(ui: &mut egui::Ui, metrics: &Metrics, text: 
     };
     let lead = indent(INDENT_CHARS);
     if level >= 4 && !math_flow::has_math(text) {
-        let plain = mdx::visible_inline_text(text);
+        let plain = crate::document::visible_inline_text(text);
         line_block_bold(
             ui,
             metrics,
@@ -158,7 +158,7 @@ pub(crate) fn title_line(
 ) {
     // 标题是固定字面：按研究报告解析器取可见文字（强调/加粗剥掉、链接只留标签、
     // 公式保留 `$…$` 源码、花脸稿哨兵原样），含公式也不再做局部合成加粗，三端一致。
-    let plain = mdx::visible_inline_text(text);
+    let plain = crate::document::visible_inline_text(text);
     if math_flow::has_math(&plain) {
         let style = math_flow::FlowStyle::heading(metrics, family, size, metrics.line, align, lead);
         math_flow::flow(ui, metrics, &plain, &style);

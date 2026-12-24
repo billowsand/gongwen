@@ -51,6 +51,6 @@ pub(crate) fn workbook(entries: &[VocabularyEntry]) -> anyhow::Result<Option<Vec
 
 /// 纯渲染器辅助：往捕获目录写词库 xlsx 字节，最终落盘与封装由统一导出会话负责。
 pub(crate) fn write_workbook(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    mdx::memory_files::write_output(path, bytes)?;
+    crate::memory_io::write_output(path, bytes)?;
     Ok(())
 }

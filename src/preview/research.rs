@@ -618,7 +618,7 @@ mod tests {
         );
     }
 
-    /// 插图宽度照 `mdx::figure_size` 取档、居中，与导出的 PDF / Word 一致：
+    /// 插图宽度照 `crate::document::figure_size` 取档、居中，与导出的 PDF / Word 一致：
     /// 方图是 0.8 档，不再像公文那样按像素原样铺到版心宽。
     #[test]
     fn figures_take_the_export_width_step_and_are_centered() {

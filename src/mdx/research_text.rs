@@ -1,11 +1,11 @@
 //! 用研究报告的解析树提取文字，供宿主的字数统计使用。
 
-use crate::common::ast::{Block, Inline, QuoteKind};
-use crate::common::inline;
+use crate::mdx::common::ast::{Block, Inline, QuoteKind};
+use crate::mdx::common::inline;
 
 pub(super) fn body_text(markdown: &str) -> String {
     let mut text = String::new();
-    for block in crate::parser::parse(markdown) {
+    for block in crate::mdx::parser::parse(markdown) {
         match block {
             Block::Heading { text: heading, .. } => {
                 append_inlines(&inline::parse(&heading), &mut text)
@@ -29,7 +29,7 @@ pub(super) fn body_text(markdown: &str) -> String {
                 for cell in rows
                     .iter()
                     .flatten()
-                    .flat_map(|cell| crate::common::table::cell_lines(cell))
+                    .flat_map(|cell| crate::document::table::cell_lines(cell))
                 {
                     append_inlines(&inline::parse(cell), &mut text);
                     text.push('\n');

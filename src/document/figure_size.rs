@@ -95,6 +95,7 @@ pub fn width_fraction(source: FigureSource) -> f64 {
 /// - 旧缓存文件名前缀 `gongwen-mermaid-canvas-`（图片复制到 figures/ 后仍保留）；
 /// - 新缓存引用以逻辑目录 `mermaid-cache/` 开头（文件名是纯内容哈希、没有扩展名，
 ///   见 `src/mermaid.rs` 的资源库化改造）。
+///
 /// 普通图片沿用原有分档。
 pub fn width_fraction_for_path(source: FigureSource, path: &Path) -> f64 {
     let logical = path.to_string_lossy().replace('\\', "/");
@@ -117,7 +118,7 @@ pub fn width_fraction_for_path(source: FigureSource, path: &Path) -> f64 {
 pub fn probe(path: &Path, page: Option<u32>) -> Option<FigureSource> {
     // 按文件头识别格式：扩展名可能写错（PNG 存成 .jpg），而资源库化之后的
     // 图片/PDF 引用根本没有扩展名（`images/<uuid>`、`mermaid-cache/<hash>`）。
-    let bytes = crate::memory_files::read(path).ok()?;
+    let bytes = crate::memory_io::read(path).ok()?;
     if bytes.starts_with(b"%PDF-") {
         let pdf = hayro_syntax::Pdf::new(bytes).ok()?;
         let index = page.unwrap_or(1).checked_sub(1)? as usize;

@@ -873,7 +873,7 @@ pub fn write_docx_with_numbering(
     let mut xml = doc.build();
     xml.document = record::with_record_gap(xml.document);
     xml.pack(&mut file).context("写入 DOCX 包失败")?;
-    mdx::memory_files::write_output(path, &file.into_inner())?;
+    crate::memory_io::write_output(path, &file.into_inner())?;
     Ok(())
 }
 

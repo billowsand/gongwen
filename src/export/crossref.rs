@@ -72,7 +72,7 @@ pub(crate) struct CitationMark<'a> {
 ///
 /// 叙述式 `@key` 只在 `known(key)` 时算数——键不在文献库里的 `@` 是正文碰巧写的
 /// 账号、记号，mdx 排 PDF 时原样印（`common::citation::validate`）。`@` 前一个字符的
-/// 要求直接用 mdx 的 [`mdx::text_citation_is_live`]，两边是同一条规则。
+/// 要求直接用 mdx 的 [`crate::document::text_citation_is_live`]，两边是同一条规则。
 pub(crate) fn citation_marks<'a>(
     text: &'a str,
     known: &dyn Fn(&str) -> bool,
@@ -84,7 +84,7 @@ pub(crate) fn citation_marks<'a>(
         let whole = caps.get(0).expect("整体匹配");
         let narrative = caps.get(2);
         if escaped_at(text, whole.start())
-            || (narrative.is_some() && !mdx::text_citation_is_live(text, whole.start()))
+            || (narrative.is_some() && !crate::document::text_citation_is_live(text, whole.start()))
         {
             // 起始字符是字面的：从下一个字符起重找，与 mdx 一致。
             pos = whole.start()

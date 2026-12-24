@@ -171,7 +171,7 @@ pub(super) fn boxed(
         scroll_to_anchor,
         clicked,
         |ui| {
-            let clean_heading = mdx::visible_inline_text(&heading);
+            let clean_heading = crate::document::visible_inline_text(&heading);
             if math_flow::has_math(&clean_heading) {
                 let style = math_flow::FlowStyle::heading(
                     metrics,

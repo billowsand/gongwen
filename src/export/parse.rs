@@ -71,7 +71,7 @@ pub(crate) enum MarkdownBlock {
         align: LineAlign,
         text: String,
     },
-    /// 引用块：连续的 `>` 行，行级识别与 mdx 同用 `mdx::quote`。研究报告排成
+    /// 引用块：连续的 `>` 行，行级识别与 mdx 同用 `crate::document::quote`。研究报告排成
     /// 引文或文框（专栏、案例……）；公文没有这两种版式，按普通段落排（见
     /// [`flatten_quotes`]）。
     Quote {
@@ -727,9 +727,9 @@ fn parse_located(
                 index += 1;
             }
             continue;
-        } else if mdx::quote::strip_marker(line).is_some() {
+        } else if crate::document::quote::strip_marker(line).is_some() {
             // 引用块：连续的 `>` 行，遇到不带 `>` 的行（含空行）结束。认法与
-            // mdx 同用 `mdx::quote`：块内一行一段，列表项、出处行各自认出来，
+            // mdx 同用 `crate::document::quote`：块内一行一段，列表项、出处行各自认出来，
             // 文框首行的行尾锚点剥掉（锚点由研究报告预览回原文去取）。
             flush(&mut paragraph, &mut paragraph_range, &mut blocks);
             let first = index;
@@ -738,7 +738,7 @@ fn parse_located(
             let mut quote_lines = Vec::new();
             while index < lines.len() {
                 let text = lines[index].text.trim();
-                let Some(inner) = mdx::quote::strip_marker(text) else {
+                let Some(inner) = crate::document::quote::strip_marker(text) else {
                     break;
                 };
                 let span = lines[index].start..lines[index].start + lines[index].len;
@@ -746,8 +746,8 @@ fn parse_located(
                 index += 1;
                 if index - 1 == first
                     && let Some((name, title)) =
-                        mdx::quote::strip_marker(super::crossref::split_label(text).0)
-                            .and_then(mdx::quote::box_head)
+                        crate::document::quote::strip_marker(super::crossref::split_label(text).0)
+                            .and_then(crate::document::quote::box_head)
                 {
                     boxed = Some(QuoteBox {
                         name: name.to_string(),
@@ -760,7 +760,7 @@ fn parse_located(
                 }
                 let (kind, text) = match parse_list_item(inner) {
                     Some((_, item)) => (QuoteLineKind::ListItem, item),
-                    None if boxed.is_none() && mdx::quote::is_source(inner) => {
+                    None if boxed.is_none() && crate::document::quote::is_source(inner) => {
                         (QuoteLineKind::Source, inner)
                     }
                     None => (QuoteLineKind::Paragraph, inner),
@@ -2332,7 +2332,7 @@ mod heading_predicate_alignment_tests {
             // mdx parser 对行做 trim，所以比较 trim 后的源码行。
             let trimmed = line.trim();
             let local = parse_heading(trimmed);
-            let mdx_heading = mdx::typst_research::source_heading_runs(trimmed);
+            let mdx_heading = crate::mdx::typst_research::source_heading_runs(trimmed);
             assert_eq!(
                 local.is_some(),
                 expected_heading,

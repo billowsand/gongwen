@@ -1122,7 +1122,7 @@ pub(crate) fn wiki_figure(ui: &mut egui::Ui, alt: &str, src: &str) {
     ui.vertical_centered(|ui| figure_block(ui, &metrics, alt, src, false));
 }
 
-/// 研究报告的插图：宽度按 `mdx::figure_size` 定、居中，与导出的 TeX（`width=
+/// 研究报告的插图：宽度按 `crate::document::figure_size` 定、居中，与导出的 TeX（`width=
 /// 0.8\textwidth` 之类加 `\centering`）和 Word 同一规则。
 pub(crate) fn research_image_block(ui: &mut egui::Ui, metrics: &Metrics, alt: &str, src: &str) {
     figure_block(ui, metrics, alt, src, true);
@@ -1220,7 +1220,7 @@ fn figure_block(ui: &mut egui::Ui, metrics: &Metrics, alt: &str, src: &str, rese
                 egui::load::TexturePoll::Pending { .. } => None,
             });
         if let Some(size) = size.filter(|size| size.x >= 1.0 && size.y >= 1.0) {
-            let source = mdx::figure_size::FigureSource::Raster {
+            let source = crate::document::figure_size::FigureSource::Raster {
                 width_px: size.x.round() as u32,
                 height_px: size.y.round() as u32,
             };
@@ -1236,7 +1236,7 @@ fn figure_block(ui: &mut egui::Ui, metrics: &Metrics, alt: &str, src: &str, rese
 fn centered_figure(
     ui: &mut egui::Ui,
     metrics: &Metrics,
-    source: mdx::figure_size::FigureSource,
+    source: crate::document::figure_size::FigureSource,
     src: &str,
     size: egui::Vec2,
     paint: impl FnOnce(&mut egui::Ui, egui::Rect),
@@ -1274,7 +1274,7 @@ fn pdf_block(
         pdf_figure::PdfPage::Ready(texture) if research => {
             // 纹理的宽高比就是所选页面的宽高比；PDF 是矢量图，不受分辨率上限约束。
             let size = texture.resolution_vec2();
-            let source = mdx::figure_size::FigureSource::Vector {
+            let source = crate::document::figure_size::FigureSource::Vector {
                 width: f64::from(size.x),
                 height: f64::from(size.y),
             };

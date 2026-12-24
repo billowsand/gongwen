@@ -41,10 +41,10 @@ pub fn validate(blocks: &[Block], declared: Option<&str>, base_dir: &Path) -> Re
     };
 
     let source = base_dir.join(declared);
-    if !crate::memory_files::is_file(&source) {
+    if !crate::memory_io::is_file(&source) {
         anyhow::bail!("Bib 文件不存在或不是普通文件: {}", source.display());
     }
-    let content = crate::memory_files::read_to_string(&source)
+    let content = crate::memory_io::read_to_string(&source)
         .with_context(|| format!("读取 Bib 文件 {} 失败", source.display()))?;
     let bibliography = Bibliography::parse(&content)
         .map_err(|e| anyhow::anyhow!("Bib 文件 {} 格式错误: {}", source.display(), e))?;
@@ -111,7 +111,7 @@ fn collect(blocks: &[Block]) -> Collected {
             } => collect_inlines(inlines, &mut keys),
             Block::Table { rows, .. } => {
                 for cell in rows.iter().flatten() {
-                    collect_inlines(&crate::common::inline::parse(cell), &mut keys);
+                    collect_inlines(&crate::mdx::common::inline::parse(cell), &mut keys);
                 }
             }
             _ => {}
@@ -139,8 +139,8 @@ fn collect_inlines(inlines: &[Inline], keys: &mut Collected) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::ast::Block;
-    use crate::parser;
+    use crate::mdx::common::ast::Block;
+    use crate::mdx::parser;
     use std::fs;
     use std::path::Path;
 

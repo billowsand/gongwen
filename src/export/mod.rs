@@ -312,7 +312,7 @@ fn write_markdown_archive(
     }
 
     let bytes = zip.finish()?.into_inner();
-    mdx::memory_files::write_output(path, &bytes)?;
+    crate::memory_io::write_output(path, &bytes)?;
     Ok(())
 }
 
@@ -516,9 +516,9 @@ pub(crate) fn export_artifacts(
         if selection.wps {
             if selection.docx {
                 // 内容就是同一个 OOXML 包；WPS Office 按内容识别，不认扩展名。
-                let bytes = mdx::memory_files::read_output(&docx_path)
+                let bytes = crate::memory_io::read_output(&docx_path)
                     .with_context(|| format!("无法读取 Word 成品：{}", docx_path.display()))?;
-                mdx::memory_files::write_output(&wps_path, &bytes)
+                crate::memory_io::write_output(&wps_path, &bytes)
                     .with_context(|| format!("无法写入 WPS 成品：{}", wps_path.display()))?;
             }
             files.push(wps_path);
@@ -583,7 +583,7 @@ pub(crate) fn export_artifacts(
                         .unwrap_or_default(),
                 };
                 match ofd::convert_pdf(pdf) {
-                    Ok(bytes) => match mdx::memory_files::write_output(&path, &bytes) {
+                    Ok(bytes) => match crate::memory_io::write_output(&path, &bytes) {
                         Ok(()) => files.push(path),
                         Err(error) => {
                             append_error(&mut compile_error, format!("写入 OFD 失败：{error}"))
@@ -677,7 +677,7 @@ pub(crate) fn export_artifacts(
         print_trace::stamp_outputs(&files, &selection.print_trace, input, markdown)?;
         if let Some(main) = typst.as_mut().filter(|main| !main.pdf.is_empty()) {
             main.pdf =
-                mdx::memory_files::read_output(&document_dir.join(format!("{file_stem}.pdf")))?;
+                crate::memory_io::read_output(&document_dir.join(format!("{file_stem}.pdf")))?;
         }
     }
     if !files.is_empty()
@@ -873,7 +873,7 @@ pub(crate) fn write_pdf(
     elements: &crate::visual_diff::ElementMarks,
 ) -> Result<typst_engine::TypstOutcome> {
     let outcome = compile_pdf(input, markdown, display, fonts, numbering, elements)?;
-    mdx::memory_files::write_output(path, &outcome.pdf)
+    crate::memory_io::write_output(path, &outcome.pdf)
         .with_context(|| format!("无法写入 PDF：{}", path.display()))?;
     if !input.kind.is_research()
         && let Some(roster) = copy_roster_with_display(input, display)
@@ -885,8 +885,8 @@ pub(crate) fn write_pdf(
         // 明文导出（或未启用应用锁）必须自己走 atomic_write，不能落到
         // `std::fs::write` —— 那是 0644 且先截断后写。
         let roster_path = path.with_extension("份号清单.txt");
-        if mdx::memory_files::output_is_captured() {
-            let _ = mdx::memory_files::write_output(&roster_path, roster.as_bytes());
+        if crate::memory_io::output_is_captured() {
+            let _ = crate::memory_io::write_output(&roster_path, roster.as_bytes());
         } else {
             let _ = crate::storage::atomic_write(&roster_path, |file| {
                 file.write_all(roster.as_bytes())?;
@@ -2109,7 +2109,7 @@ mod tests {
         selection: &ExportSelection,
         version_name: Option<&str>,
     ) -> (ExportArtifacts, std::collections::HashMap<PathBuf, Vec<u8>>) {
-        let (result, captured) = mdx::memory_files::capture_outputs(|| {
+        let (result, captured) = crate::memory_io::capture_outputs(|| {
             export_artifacts(
                 output_dir,
                 input,
@@ -2436,7 +2436,7 @@ mod tests {
         };
         let run = |input: &DraftInput, body: &str| {
             // 纯渲染只产捕获字节；随后按统一导出链路由 Sink 落盘并调正式清单登记入口。
-            let (artifacts, captured) = mdx::memory_files::capture_outputs(|| {
+            let (artifacts, captured) = crate::memory_io::capture_outputs(|| {
                 export_artifacts(
                     dir.path(),
                     input,
@@ -2766,7 +2766,7 @@ mod tests {
             wps: false,
             ofd: false,
         };
-        let (result, captured) = mdx::memory_files::capture_outputs(|| {
+        let (result, captured) = crate::memory_io::capture_outputs(|| {
             export_artifacts(
                 &output,
                 &input,

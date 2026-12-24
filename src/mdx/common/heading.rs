@@ -67,17 +67,17 @@ fn regexes() -> &'static [Regex] {
 pub fn clean(text: &str) -> String {
     let mut cleaned = text.to_string();
     for (index, re) in regexes().iter().enumerate() {
-        if index == DOTTED_INDEX {
-            if let Some(found) = re.find(&cleaned) {
-                let rest = cleaned[found.end()..].trim_start();
-                let decimal_tail = rest
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| ch.is_ascii_digit() || matches!(ch, '%' | '％' | '‰'))
-                    || DECIMAL_TAILS.iter().any(|unit| rest.starts_with(unit));
-                if decimal_tail {
-                    continue;
-                }
+        if index == DOTTED_INDEX
+            && let Some(found) = re.find(&cleaned)
+        {
+            let rest = cleaned[found.end()..].trim_start();
+            let decimal_tail = rest
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_digit() || matches!(ch, '%' | '％' | '‰'))
+                || DECIMAL_TAILS.iter().any(|unit| rest.starts_with(unit));
+            if decimal_tail {
+                continue;
             }
         }
         cleaned = re.replace(&cleaned, "").to_string();

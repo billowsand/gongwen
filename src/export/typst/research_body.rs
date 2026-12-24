@@ -3,7 +3,7 @@
 
 use crate::export::{MarkdownBlock, parse_markdown_located_with_numbering, render_list_number};
 use crate::models::NumberingConfig;
-use mdx::typst_research::{LIST_LABEL_CLOSE, LIST_LABEL_OPEN};
+use crate::mdx::typst_research::{LIST_LABEL_CLOSE, LIST_LABEL_OPEN};
 
 pub(crate) fn normalize(markdown: &str, numbering: &NumberingConfig) -> String {
     let mut output = String::new();
@@ -31,8 +31,8 @@ pub(crate) fn normalize(markdown: &str, numbering: &NumberingConfig) -> String {
             || line.starts_with("$$")
             || line.starts_with('<')
             || line.starts_with("![")
-            || mdx::quote::strip_marker(line).is_some()
-            || mdx::table::is_table_line(line)
+            || crate::document::quote::strip_marker(line).is_some()
+            || crate::document::table::is_table_line(line)
             || is_caption(line);
         if structural {
             flush(&mut ordinary, &mut output, numbering);
@@ -168,7 +168,7 @@ mod tests {
         let path = dir.path().join("report.md");
         std::fs::write(&path, source).unwrap();
         let data = serde_json::to_value(
-            mdx::typst_research::build_with_body_normalizer(&path, |body| {
+            crate::mdx::typst_research::build_with_body_normalizer(&path, |body| {
                 normalize(body, &NumberingConfig::default())
             })
             .unwrap(),

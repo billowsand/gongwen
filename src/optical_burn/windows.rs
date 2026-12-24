@@ -746,7 +746,7 @@ mod tests {
             ..Default::default()
         };
         // 与界面「刻录」相同的导出路径：内存捕获、不落输出目录。
-        let (result, captured) = mdx::memory_files::capture_outputs(|| {
+        let (result, captured) = crate::memory_io::capture_outputs(|| {
             crate::app::widgets::export_and_compile(
                 std::path::Path::new("media-export"),
                 &input,
@@ -890,7 +890,7 @@ mod tests {
             pdf: true,
             ..Default::default()
         };
-        let (result, captured) = mdx::memory_files::capture_outputs(|| {
+        let (result, captured) = crate::memory_io::capture_outputs(|| {
             crate::app::widgets::export_and_compile(
                 std::path::Path::new("media-export"),
                 &input,

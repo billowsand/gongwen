@@ -22,7 +22,7 @@ pub struct Metadata {
     /// 研究报告的模板/正文格式：classic、terminal 或 official（公文格式）。
     pub template: Option<String>,
     /// 公文格式的四级标题编号样式；缺省按宿主的默认设置。
-    pub heading_numbering: Option<crate::common::numbering::ResearchHeadingNumbering>,
+    pub heading_numbering: Option<crate::mdx::common::numbering::ResearchHeadingNumbering>,
 }
 
 /// 解析并剥离文档开头由 `---` 包围的简单 `键: 值` front matter。
@@ -83,7 +83,7 @@ pub fn parse(content: &str) -> (Metadata, String) {
             }
             "标题编号" | "标题编号样式" | "heading-numbering" => {
                 if let Some(styles) =
-                    crate::common::numbering::ResearchHeadingNumbering::parse(value)
+                    crate::mdx::common::numbering::ResearchHeadingNumbering::parse(value)
                 {
                     metadata.heading_numbering = Some(styles);
                 }
@@ -106,11 +106,11 @@ pub fn parse(content: &str) -> (Metadata, String) {
 
 /// 把常见年月写法统一为“YYYY 年 M 月”；无法识别时保留原文。
 pub fn normalize_date(raw: &str) -> String {
-    if let Ok(re) = regex::Regex::new(r"^(\d{4})\s*[-/.年]\s*(\d{1,2})\s*月?$") {
-        if let Some(caps) = re.captures(raw.trim()) {
-            let month: u32 = caps[2].parse().unwrap_or(0);
-            return format!("{} 年 {} 月", &caps[1], month);
-        }
+    if let Ok(re) = regex::Regex::new(r"^(\d{4})\s*[-/.年]\s*(\d{1,2})\s*月?$")
+        && let Some(caps) = re.captures(raw.trim())
+    {
+        let month: u32 = caps[2].parse().unwrap_or(0);
+        return format!("{} 年 {} 月", &caps[1], month);
     }
     raw.trim().to_string()
 }

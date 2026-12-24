@@ -13,7 +13,6 @@
 use crate::models::DiagramTheme;
 use crate::storage::MERMAID_CACHE_DIR;
 use anyhow::{Context, Result, anyhow, bail};
-use mdx::figure_size;
 use merman::svg::{
     CssOverridePolicy, RootBackgroundPostprocessor, ScopedCssPostprocessor, SvgPipeline,
 };
@@ -2037,13 +2036,13 @@ mod tests {
             match format {
                 Format::Png => {
                     assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
-                    let size = mdx::figure_size::probe(&path, None).unwrap();
+                    let size = crate::document::figure_size::probe(&path, None).unwrap();
                     assert_eq!(
-                        mdx::figure_size::width_fraction_for_path(
+                        crate::document::figure_size::width_fraction_for_path(
                             size,
                             Path::new("figures/photo.png")
                         ),
-                        mdx::figure_size::width_fraction(size),
+                        crate::document::figure_size::width_fraction(size),
                     );
                     // 宽图按分档也是满版心。
                     assert_eq!(mdx::figure_size::width_fraction_for_path(size, &path), 1.0);
@@ -2094,8 +2093,6 @@ mod tests {
 
     #[test]
     fn research_converter_embeds_native_diagram_in_pdf_data_and_docx() {
-        use mdx::{ConvertRequest, DocumentStyle, OutputFormat};
-
         let dir = tempfile::tempdir().unwrap();
         let body = "# 流程研究\n\n<!-- [正文] -->\n\n## 办理环节\n\n见图 {@fig:flow}。\n\n```mermaid\nflowchart LR\n A[收文] --> B[办理]\n```\n图：办理流程 {#fig:flow}\n";
         let source_for = |format: Format| {
@@ -2115,7 +2112,7 @@ mod tests {
         };
 
         // PDF：Typst 排版数据里是一张满宽、带图号的插图。
-        let doc = mdx::typst_research::build(&source_for(Format::Pdf)).unwrap();
+        let doc = crate::mdx::typst_research::build(&source_for(Format::Pdf)).unwrap();
         let data = serde_json::to_value(&doc).unwrap();
         let figure = data["blocks"]
             .as_array()
@@ -2137,12 +2134,11 @@ mod tests {
 
         // Word。
         let output = dir.path().join("report.docx");
-        mdx::convert(ConvertRequest {
-            input: source_for(Format::Png),
-            output: Some(output.clone()),
-            format: OutputFormat::Docx,
-            style: DocumentStyle::Research,
-        })
+        crate::mdx::convert_research_docx_with_body_normalizer(
+            &source_for(Format::Png),
+            &output,
+            |body| body.to_owned(),
+        )
         .unwrap();
         let file = fs::File::open(output).unwrap();
         let mut archive = zip::ZipArchive::new(file).unwrap();

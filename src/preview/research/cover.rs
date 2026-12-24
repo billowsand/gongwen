@@ -19,7 +19,7 @@ pub(crate) fn cover_sheet(
     input: &DraftInput,
     markdown: &str,
 ) {
-    use mdx::cover::{self, Family, layout as l};
+    use crate::research::cover::{self, Family, layout as l};
 
     let meta = &input.research;
     let family = Family::of(&meta.file_type);
@@ -139,7 +139,7 @@ pub(crate) fn cover_sheet(
         // 题名、稿次、外文原题顺排。题名按公文标题的断行规矩分行，与导出的
         // PDF、Word 用同一个函数，断在同一处。
         // 封面题名也是标题：先去掉行内强调标记再分行，题名本身字体排整行。
-        let clean_title = export::strip_redline(&mdx::visible_inline_text(title));
+        let clean_title = export::strip_redline(&crate::document::visible_inline_text(title));
         let title = export::title::cover_title_lines(&clean_title).join("\n");
         let spec =
             CoverText::new(&title, theme::FONT_BIAOSONG, l::TITLE_PT).leading(l::TITLE_LEADING);
@@ -272,7 +272,7 @@ impl<'a> CoverText<'a> {
             family,
             pt,
             align: Align::Center,
-            wrap: mdx::cover::layout::TEXT_WIDTH - 10.0,
+            wrap: crate::research::cover::layout::TEXT_WIDTH - 10.0,
             leading: 1.3,
             tracking: 0.0,
             italic: false,

@@ -212,7 +212,9 @@ fn break_ranges(text: &str, pattern: &regex::Regex) -> Vec<std::ops::Range<usize
         .collect::<Vec<_>>();
     let in_code = |at: usize| {
         ticks
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .any(|pair| pair[0] < at && at < pair[1])
     };
     pattern
@@ -267,14 +269,14 @@ pub fn parse_cells(source_rows: &[&str], header_rows: usize) -> ParsedTable {
         slots.truncate(column_count);
 
         for (column_index, slot) in slots.into_iter().enumerate() {
-            if slot.join_left && column_index > 0 {
-                if let Some(owner) = owners[row_index][column_index - 1] {
-                    if cells[owner].row == row_index {
-                        cells[owner].column_span += 1;
-                        owners[row_index][column_index] = Some(owner);
-                        continue;
-                    }
-                }
+            if slot.join_left
+                && column_index > 0
+                && let Some(owner) = owners[row_index][column_index - 1]
+                && cells[owner].row == row_index
+            {
+                cells[owner].column_span += 1;
+                owners[row_index][column_index] = Some(owner);
+                continue;
             }
             let owner = cells.len();
             cells.push(WorkingCell {
