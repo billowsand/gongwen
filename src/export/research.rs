@@ -20,6 +20,13 @@ pub(crate) fn markdown_with_frontmatter(
     numbering: &NumberingConfig,
 ) -> String {
     let meta = &input.research;
+    let raw_body = markdown.trim_start_matches('\u{feff}').trim();
+    let (subtitle, masked_body) = if meta.template.is_official() {
+        extract_official_subtitle(raw_body)
+    } else {
+        // 经典 / 研究终端不按副标题版式排：注释标记行置空不露源码，文字行留作普通正文段。
+        (None, blank_subtitle_marker_lines(raw_body))
+    };
     let mut lines = vec![
         "---".to_string(),
         format!("密级: {}", one_line(&meta.security)),
@@ -63,6 +70,12 @@ pub(crate) fn markdown_with_frontmatter(
             lines.push(format!("题名分行: {}", title_lines.join("｜")));
         }
     }
+    if let Some(subtitle) = &subtitle {
+        lines.push(format!(
+            "副标题: {}",
+            one_line(&super::table::plain_keep_marks(subtitle))
+        ));
+    }
     // 封面的可选行：留空就不写，mdx 据此不排那一行。
     for (key, value) in [
         ("标识行", &meta.ident),
@@ -78,8 +91,7 @@ pub(crate) fn markdown_with_frontmatter(
     }
     lines.push("---".to_string());
     lines.push(String::new());
-    let body = markdown.trim_start_matches('\u{feff}').trim();
-    let body = apply_toc_switch(body, meta.toc);
+    let body = apply_toc_switch(&masked_body, meta.toc);
     lines.push(write_numbered_tables(&body, numbering));
     lines.push(String::new());
     lines.join("\n")
@@ -264,6 +276,63 @@ fn table_markdown(
         }
     }
     lines.join("\n")
+}
+
+/// 提取绑定在主标题上的副标题（保留花脸稿哨兵、剥行内强调），供公文格式预览直接取用。
+pub(crate) fn official_subtitle(markdown: &str) -> Option<String> {
+    let blocks = super::parse_markdown(markdown);
+    super::main_subtitle_text(&blocks).map(super::table::plain_keep_marks)
+}
+
+/// 从正文中取出副标题文字与「留白后的正文」：把副标题块源码区间里的非换行字节
+/// 换成空格，行数与行号完全不变，mdx 与正文 `normalize` 都看不到注释行和文字行，
+/// 不会在正文里多印一行。仅公文格式模板调用。
+/// 非公文格式研报模板里把副标题标记行替换成空白行（跳过代码围栏），副标题文字行保留为普通正文。
+fn blank_subtitle_marker_lines(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut fence = false;
+    for piece in body.split_inclusive('\n') {
+        let trimmed = piece.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fence = !fence;
+        }
+        if !fence && super::parse_subtitle_marker(trimmed) {
+            for ch in piece.chars() {
+                if ch == '\n' || ch == '\r' {
+                    out.push(ch);
+                } else {
+                    out.push(' ');
+                }
+            }
+        } else {
+            out.push_str(piece);
+        }
+    }
+    out
+}
+
+fn extract_official_subtitle(body: &str) -> (Option<String>, String) {
+    let located = super::parse_markdown_located(body);
+    let Some(item) = located
+        .iter()
+        .find(|item| matches!(item.block, super::MarkdownBlock::Subtitle(_)))
+    else {
+        return (None, body.to_string());
+    };
+    let super::MarkdownBlock::Subtitle(text) = &item.block else {
+        return (None, body.to_string());
+    };
+    let mut masked = String::with_capacity(body.len());
+    masked.push_str(&body[..item.range.start]);
+    for ch in body[item.range.clone()].chars() {
+        if ch == '\n' || ch == '\r' {
+            masked.push(ch);
+        } else {
+            masked.push(' ');
+        }
+    }
+    masked.push_str(&body[item.range.end..]);
+    (Some(text.clone()), masked)
 }
 
 /// 封面实际印的题名：文档要素的「文件名称」优先，留空才取正文区段的 `#`，
@@ -1855,5 +1924,122 @@ mod export_consistency_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod official_subtitle_word_tests {
+    use super::*;
+    use crate::models::{ResearchTemplate, TemplateKind};
+    use std::io::Read as _;
+
+    fn research_input() -> DraftInput {
+        let mut input = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            title_hint: "测试报告".into(),
+            ..Default::default()
+        };
+        input.research.institution = "测试单位".into();
+        input
+    }
+
+    #[test]
+    fn official_frontmatter_masks_subtitle_and_other_templates_hide_only_marker() {
+        let mut official = research_input();
+        official.research.template = ResearchTemplate::Official;
+        let md = "# 报告题名\n<!-- [副标题] -->\n——副标题探索句\n\n<!-- [正文] -->\n\n## 研究背景\n\n正文。\n";
+        let source = markdown_with_frontmatter(&official, md, None, &NumberingConfig::default());
+        assert!(source.contains("副标题: ——副标题探索句"), "{source}");
+        assert!(
+            !source.contains("<!-- [副标题]"),
+            "标记行已从正文剥离：{source}"
+        );
+        assert_eq!(
+            source.matches("副标题探索句").count(),
+            1,
+            "副标题只出现在 frontmatter 一处：{source}"
+        );
+        let body_lines = source.split("\n---\n").nth(1).unwrap().lines().count();
+        let raw_lines = md.trim().lines().count();
+        assert_eq!(
+            body_lines,
+            raw_lines + 1,
+            "正文行数不减少（尾部多一个空行）：body={body_lines} raw={raw_lines}"
+        );
+
+        official.research.template = ResearchTemplate::Classic;
+        let classic = markdown_with_frontmatter(&official, md, None, &NumberingConfig::default());
+        assert!(!classic.contains("<!-- [副标题]"), "经典模板不露注释标记");
+        assert!(
+            !classic.contains("\n副标题: "),
+            "经典模板不写副标题 frontmatter"
+        );
+        assert!(
+            classic.contains("——副标题探索句"),
+            "经典模板保留副标题文字为普通正文"
+        );
+    }
+
+    #[test]
+    fn official_report_word_prints_subtitle_once_under_body_title() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::set_test_config_dir(Some(dir.path().to_path_buf()));
+        let path = dir.path().join("official-subtitle.docx");
+        let mut input = research_input();
+        input.research.template = ResearchTemplate::Official;
+        input.title_hint = "公文格式正文主标题".into();
+        let md = "# 另一个正文题名\n\n<!-- [副标题] -->\n——以数据要素为牵引\n\n<!-- [正文] -->\n\n## 研究背景\n\n正文段落内容。\n";
+        let result = write_docx(&path, &input, md, &NumberingConfig::default());
+        crate::storage::set_test_config_dir(None);
+        result.expect("公文格式 Word 应导出成功");
+
+        let file = std::fs::File::open(&path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+
+        assert_eq!(
+            xml.matches("以数据要素为牵引").count(),
+            1,
+            "封面不排、正文只排一次：{xml}"
+        );
+        assert!(!xml.contains("副标题]"), "注释标记不印到 Word");
+        assert!(
+            xml.contains("——以数据要素为牵引"),
+            "破折号前缀在 Word 文本里"
+        );
+
+        let para = xml
+            .split("</w:p>")
+            .find(|p| p.contains("以数据要素为牵引"))
+            .unwrap();
+        assert!(para.contains(r#"w:jc w:val="right""#), "靠右：{para}");
+        assert!(para.contains("楷体_GB2312"), "楷体：{para}");
+        assert!(
+            para.contains(r#"w:sz w:val="32""#),
+            "正文字号 32 半磅：{para}"
+        );
+        assert!(!para.contains("outlineLvl"), "不进大纲与目录：{para}");
+
+        let body_title = xml
+            .split("</w:p>")
+            .find(|p| p.contains("公文格式正文主标题") && p.contains(r#"w:sz w:val="44""#))
+            .expect("正文首页主标题段（二号 44 半磅）");
+        assert!(
+            body_title.contains(r#"w:after="0""#),
+            "主标题与副标题之间不留整行空白"
+        );
+        // 封面题名是 26pt（52 半磅），正文首页主标题才是 44 半磅
+        let body_title_at = xml.find(r#"w:sz w:val="44""#).expect("正文主标题字号位置");
+        let pos_sub = xml.find("以数据要素为牵引").unwrap();
+        let pos_body = xml.find("正文段落内容").unwrap();
+        assert!(
+            body_title_at < pos_sub && pos_sub < pos_body,
+            "顺序为主标题→副标题→正文"
+        );
     }
 }

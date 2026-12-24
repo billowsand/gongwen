@@ -478,9 +478,9 @@ pub(crate) fn body_stats(markdown: &str) -> (usize, usize) {
     let mut paragraphs = 0usize;
     for block in export::parse_markdown(markdown) {
         let text = match &block {
-            export::MarkdownBlock::Title(text) | export::MarkdownBlock::Heading(_, text) => {
-                text.clone()
-            }
+            export::MarkdownBlock::Title(text)
+            | export::MarkdownBlock::Subtitle(text)
+            | export::MarkdownBlock::Heading(_, text) => text.clone(),
             export::MarkdownBlock::OrderedListItem { number, text } => {
                 format!("{number}.{text}")
             }

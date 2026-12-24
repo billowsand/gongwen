@@ -2476,4 +2476,82 @@ mod official_title_emphasis_regression {
             "公文标题去标记：{xml}"
         );
     }
+
+    #[test]
+    fn plain_document_subtitle_is_kaiti_body_size_right_aligned_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("subtitle.docx");
+        let mut input = DraftInput::default();
+        input.kind = TemplateKind::PlainDocument;
+        let md = "# 关于推进数字政府建设的意见\n\n<!-- [副标题] -->\n以数据要素市场化配置改革为牵引\n\n正文第一段。\n";
+        write_docx_ok(&path, &input, md).unwrap();
+        let xml = zip_text(&path, "word/document.xml");
+
+        assert_eq!(
+            xml.matches("以数据要素市场化配置改革为牵引").count(),
+            1,
+            "副标题只排一次，且不在正文重复：{xml}"
+        );
+        assert!(!xml.contains("副标题]"), "注释标记不落到纸面");
+        let sub_p = paragraph_containing(&xml, "以数据要素市场化配置改革为牵引");
+        assert!(sub_p.contains(r#"w:jc w:val="right""#), "靠右对齐：{sub_p}");
+        assert!(sub_p.contains("楷体_GB2312"), "楷体：{sub_p}");
+        assert!(
+            sub_p.contains(r#"w:sz w:val="32""#),
+            "三号 16pt（半磅 32）：{sub_p}"
+        );
+        assert!(sub_p.contains("keepNext"), "与正文首段保持连接：{sub_p}");
+        assert!(!sub_p.contains("outlineLvl"), "不进大纲：{sub_p}");
+
+        // 破折号统一补成两个全角破折号
+        assert!(
+            sub_p.contains("——以数据要素市场化配置改革为牵引"),
+            "{sub_p}"
+        );
+
+        // 有副标题时主标题段后间距为 0、无副标题时恢复空一行
+        let title_p = paragraph_containing(&xml, "关于推进数字政府建设的意见");
+        assert!(
+            title_p.contains(r#"w:after="0""#),
+            "主标题后不留整行空白：{title_p}"
+        );
+        let no_sub_path = temp.path().join("no-sub.docx");
+        write_docx_ok(
+            &no_sub_path,
+            &input,
+            "# 关于推进数字政府建设的意见\n\n正文第一段。",
+        )
+        .unwrap();
+        let no_sub_xml = zip_text(&no_sub_path, "word/document.xml");
+        let no_sub_title = paragraph_containing(&no_sub_xml, "关于推进数字政府建设的意见");
+        assert!(
+            no_sub_title.contains(r#"w:after="577""#),
+            "无副标题保持原有标题后空一行：{no_sub_title}"
+        );
+
+        let pos_sub = xml.find("以数据要素市场化配置改革为牵引").unwrap();
+        let pos_body = xml.find("正文第一段。").unwrap();
+        assert!(pos_sub < pos_body, "副标题排在正文之前");
+
+        // 横页 / 切换为非支持文种时副标题退回普通正文段，文字不丢、不套右对齐
+        let mut letter = DraftInput::default();
+        letter.kind = TemplateKind::OfficialLetter;
+        let letter_path = temp.path().join("letter.docx");
+        write_docx_ok(&letter_path, &letter, md).unwrap();
+        let letter_xml = zip_text(&letter_path, "word/document.xml");
+        assert_eq!(
+            letter_xml.matches("以数据要素市场化配置改革为牵引").count(),
+            1
+        );
+        assert!(!letter_xml.contains("[副标题]"));
+        let fallback_p = paragraph_containing(&letter_xml, "以数据要素市场化配置改革为牵引");
+        assert!(
+            !fallback_p.contains(r#"w:jc w:val="right""#),
+            "公函不按副标题版式：{fallback_p}"
+        );
+        assert!(
+            !fallback_p.contains("楷体_GB2312"),
+            "公函兜底按正文字体：{fallback_p}"
+        );
+    }
 }

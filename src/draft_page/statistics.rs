@@ -63,6 +63,7 @@ impl TextCounts {
         for block in blocks {
             match block {
                 MarkdownBlock::Title(value)
+                | MarkdownBlock::Subtitle(value)
                 | MarkdownBlock::Heading(_, value)
                 | MarkdownBlock::Paragraph(value)
                 | MarkdownBlock::OrderedListItem { text: value, .. }

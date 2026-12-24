@@ -825,6 +825,7 @@ pub(crate) fn text_fonts_for_test(job: &TypstJob, set: &FontSet) -> Result<Vec<T
                     out.push(TextFont {
                         text: text.text.to_string(),
                         family: info.family.clone(),
+                        size_pt: text.size.to_pt(),
                         weight: info.variant.weight.to_number(),
                         page,
                         missing_glyphs: text.glyphs.iter().filter(|glyph| glyph.id == 0).count(),
@@ -858,6 +859,8 @@ pub(crate) fn text_fonts_for_test(job: &TypstJob, set: &FontSet) -> Result<Vec<T
 pub(crate) struct TextFont {
     pub text: String,
     pub family: String,
+    /// 字号（pt）：测试据此核对副标题随正文字号、主标题为二号。
+    pub size_pt: f64,
     pub weight: u16,
     pub page: usize,
     pub missing_glyphs: usize,

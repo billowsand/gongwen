@@ -160,6 +160,18 @@ PDF 图片经宿主 hayro 在进程内转 PNG，不再走此库旧文件 API 的
   `linebreak()`；`docx_research.rs` / `docx_official.rs` 逐行写、行间插软回车；
   `research_text.rs` 计字时不把 `<br>` 算作文字。
 
+研究报告公文格式的副标题同样先在这里落地（2026-12-23，宿主从正文提取后经 frontmatter 传入）：
+
+- `common/front_matter.rs` 新增键 `副标题` / `subtitle`（`Metadata.subtitle`）；
+- `typst_research.rs` 的 `Doc` 新增 `official-subtitle`（`official_subtitle: Vec<Run>`，仅
+  `official` 时从 `Metadata.subtitle` 生成纯文字 `Run::S` 片段，花脸稿哨兵由宿主
+  `research_redline::apply` 转成标注）；不进 `cover.title`，封面与正文首页抬头分离；
+- `docx_research.rs` 的 `MainEmitter` 新增 `official_subtitle`：在公文格式正文首页主标题
+  段之后紧接排副标题段（楷体 `kai_font()`、正文字号、靠右、与正文同固定行距、`keep_next`，
+  之后空一行；不带大纲级别，不进目录）。主标题段在有副标题时 `after` 改为 0、补 `keep_next`。
+- 配套模板改动在宿主的 `assets/typst/research.typ`（`official-title()`）与正文提取剥离逻辑
+  `src/export/research.rs`（`markdown_with_frontmatter`）。下次整目录同步上游前须合入上游。
+
 ## 改动规则
 
 **不要直接改这里的代码。** 一旦这份副本与上游分叉，"研究报告的排版与 mdx 保持

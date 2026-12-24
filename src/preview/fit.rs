@@ -217,6 +217,32 @@ pub(crate) fn title_block(ui: &mut egui::Ui, metrics: &Metrics, marked: &str) {
     });
 }
 
+/// 公文副标题：正文字号楷体、靠右贴版心右沿，不做横向压缩；保留花脸稿标注。
+/// 调用方负责排主标题与画完后的空一行间距。
+pub(crate) fn subtitle_block(ui: &mut egui::Ui, metrics: &Metrics, text: &str) {
+    let mut job = job(metrics.content);
+    job.halign = Align::Max;
+    marks::append_marked_text(
+        &mut job,
+        metrics,
+        text,
+        text_format(
+            metrics.font(theme::FONT_KAITI, metrics.body_pt),
+            metrics.line,
+        ),
+    );
+    let galley = layout(ui, job);
+    let height = galley.size().y;
+    let rows = row_spans(&galley);
+    place(ui, metrics, height, |painter, rect| {
+        let origin = egui::pos2(rect.left() + metrics.content, rect.top());
+        push_galley_tints(metrics, &galley, origin);
+        marks::paint_galley_marks(painter, metrics, origin, &galley);
+        painter.galley(origin, galley, theme::paper::ink());
+        mark_gutter_rows(metrics, rect, &rows);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -52,6 +52,10 @@ pub struct Doc {
     pub warnings: Vec<String>,
     /// 公文格式：正文按普通公文排版（仿宋三号、公文标题层级）。
     pub official: bool,
+    /// 公文格式正文首页主标题的副标题（纯文字片段，花脸稿哨兵由宿主后处理标注）；
+    /// 不进 `cover.title`，封面题名保持原样。
+    #[serde(rename = "official-subtitle")]
+    pub official_subtitle: Vec<Run>,
 }
 
 /// 封面（`template.tex` 的 titlepage）。空串表示那一行不排。
@@ -337,6 +341,21 @@ pub fn build_with_body_normalizer(
     builder.has_citations = citations.has_citations;
     builder.emit_all(&blocks);
     let (items, warnings) = builder.finish();
+    let official_subtitle = if official {
+        cover
+            .subtitle
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| {
+                vec![Run::S {
+                    v: text.to_string(),
+                }]
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     Ok(Doc {
         cover: cover_of(&cover, title.as_deref()),
         blocks: items,
@@ -344,6 +363,7 @@ pub fn build_with_body_normalizer(
         text_cites: citations.text_cited.into_iter().collect(),
         warnings,
         official,
+        official_subtitle,
     })
 }
 

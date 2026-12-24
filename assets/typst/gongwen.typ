@@ -308,10 +308,17 @@
 #let security-line = if doc.security != none { line-par(text(font: hei, runs(doc.security))) }
 
 // 标题：程序给出各行与压缩比；size 默认二号 22pt。
-#let title-block(t, size: 22pt) = {
+#let title-block(t, size: 22pt, subtitle: ()) = {
   set par(first-line-indent: 0pt, justify: false)
   set text(font: xbs, size: size, tracking: 0pt)
   for line in t.lines { align(center, par(squeeze(t.scale, runs(line)))) }
+  // 副标题：正文字号楷体、靠右贴版心右缘，前缀「——」由程序生成，与主标题同一行距网格。
+  if subtitle.len() > 0 {
+    {
+      set text(font: kai, size: body-size, tracking: 0pt)
+      align(right, par(runs(subtitle)))
+    }
+  }
 }
 
 #let recipient-line = if doc.recipient != none {
@@ -753,7 +760,7 @@
     // 普通公文：只有可选的密级行（后空一行）。
     if doc.security != none { security-line; v(pitch, weak: false) }
   }
-  title-block(doc.title)
+  title-block(doc.title, subtitle: doc.subtitle)
   v(pitch, weak: false)
   if kind != "plain" and kind != "agenda" { recipient-line }
   render-blocks(doc.body)

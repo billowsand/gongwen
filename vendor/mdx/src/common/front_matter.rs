@@ -10,6 +10,8 @@ pub struct Metadata {
     pub institution: Option<String>,
     pub date: Option<String>,
     pub title: Option<String>,
+    /// 公文格式正文首页主标题的副标题（不在封面重复排）。
+    pub subtitle: Option<String>,
     /// 封面标识行：项目编号、期号、课题编号或原文出处，印在文种下方。
     pub ident: Option<String>,
     /// 封面署名行：课题组、编译审校等，印在落款上方（仅研究类）。
@@ -67,6 +69,7 @@ pub fn parse(content: &str) -> (Metadata, String) {
             "撰写单位" | "单位" | "institution" => metadata.institution = Some(value.into()),
             "撰写时间" | "时间" | "日期" | "date" => metadata.date = Some(value.into()),
             "文件名称" | "标题" | "title" => metadata.title = Some(value.into()),
+            "副标题" | "subtitle" => metadata.subtitle = Some(value.into()),
             "标识行" | "期号" | "项目编号" | "课题编号" | "原文出处" | "ident" => {
                 metadata.ident = Some(value.into())
             }

@@ -73,6 +73,7 @@ OFFICIAL_MARKERS = {
     "正文", "body", "附件", "附录", "attachment", "attachments", "appendix",
     "居中", "center", "居右", "右对齐", "right",
     "序号表", "序号表格", "numbered-table", "numbered_table", "numberedtable",
+    "副标题", "附标题", "subtitle",
 }
 RESEARCH_MARKERS = OFFICIAL_MARKERS | {
     "摘要", "abstract", "目录", "toc", "版本变更记录", "changelog", "version",
@@ -184,6 +185,9 @@ def check(text: str, kind: str) -> Report:
     has_attachment_summary = None
     in_fence = False
     in_part = False
+    after_main_title = False
+    subtitle_used = False
+    subtitle_text_line_no = 0
     anchors: set[str] = set()
     refs: list[tuple[int, str]] = []
 
@@ -198,10 +202,37 @@ def check(text: str, kind: str) -> Report:
 
         name = marker_name(line)
         if name is not None:
+            if name in {"副标题", "附标题", "subtitle"}:
+                nxt = lines[number].strip() if number < len(lines) else ""
+                nxt_structural = (
+                    not nxt
+                    or nxt.startswith("#")
+                    or nxt.startswith("<!--")
+                    or nxt.startswith(">")
+                    or nxt.startswith("|")
+                    or nxt.startswith("```")
+                    or LIST_ITEM.match(nxt) is not None
+                )
+                in_zone = after_main_title and not in_attachment and not subtitle_used
+                if not in_zone:
+                    report.warn(
+                        number,
+                        "副标题标记只在普通公文 / 公文格式研究报告的主标题下生效（附件标题、正文段落后或多个副标题不生效），未生效时按普通正文处理",
+                    )
+                elif nxt_structural:
+                    report.warn(
+                        number,
+                        "副标题文字要紧贴在标记下一行写（中间不空行、不能是标题/列表/表格/注释），当前标记未生效",
+                    )
+                else:
+                    subtitle_used = True
+                    subtitle_text_line_no = number + 1
+                continue
             if name not in allowed:
                 report.warn(number, f"不认识的标记 <!-- [{name}] -->，会被忽略")
             if name in {"附件", "attachment", "attachments", "附录", "appendix"}:
                 in_attachment = True
+                after_main_title = False
                 expecting_title = True
                 attachment_count += 1
                 last_level = 1
@@ -216,6 +247,10 @@ def check(text: str, kind: str) -> Report:
             continue
         if line.startswith("<!--"):
             continue
+        if number == subtitle_text_line_no:
+            continue
+        # 走到这里的非空行都是正文内容块（段落、列表、表格、图片等），主标题后的副标题区间到此关闭。
+        after_main_title = False
 
         heading = re.match(r"^(#{1,})\s+(.*)$", line)
         if heading:
@@ -231,6 +266,7 @@ def check(text: str, kind: str) -> Report:
                 elif not expecting_title and not research:
                     report.error(number, "一份附件里只能有一个 `#` 附件标题，下一份附件前要再写 <!-- [附件] -->")
                 expecting_title = False
+                after_main_title = (not in_attachment and titles_in_body == 1)
                 if re.match(r"^附件\s*\d*\s*[：:、]?", content) and not research:
                     report.warn(number, "附件标题不要写“附件1”，程序自动编号；`#` 后直接写附件正式标题")
             else:
@@ -596,7 +632,26 @@ def selftest() -> int:
         elif not any(expected in message for message in errors):
             failed += 1
             print(f"用例 {number}（{kind}）：应报「{expected}」，实际报 {errors}")
-    total = len(cases)
+    # 副标题标记是 WARN 级提示（不阻断导出，无效位置退回普通正文），单独断言告警行为。
+    subtitle_cases = [
+        ("plain-document", "# 主标题\n<!-- [副标题] -->\n副标题\n\n正文。\n", False),
+        ("plain-document", "# 主标题\n\n<!-- [副标题] -->\n—副标题\n正文。\n", False),
+        ("plain-document", "# 主标题\n<!-- [副标题] -->\n\n正文第一段。\n", True),
+        ("plain-document", "# 主标题\n\n正文。\n\n<!-- [副标题] -->\n——副标题\n", True),
+        ("plain-document", "# 主标题\n<!-- [副标题] -->\n——一\n\n<!-- [副标题] -->\n——二\n", True),
+        ("plain-document", "# 主标题\n\n<!-- [附件] -->\n\n# 附件\n<!-- [副标题] -->\n——附件副标题\n", True),
+        ("research-report", "# 报告题名\n\n<!-- [正文] -->\n\n<!-- [副标题] -->\n副标题\n\n## 章\n\n正文。\n", False),
+    ]
+    for kind, text, want_warn in subtitle_cases:
+        warns = [
+            message
+            for level, _, message in check(text, kind).items
+            if level == "WARN" and "副标题" in message
+        ]
+        if bool(warns) != want_warn:
+            failed += 1
+            print(f"副标题自测（{kind}）期望 warn={want_warn}，实际 {warns}：{text!r}")
+    total = len(cases) + len(subtitle_cases)
     print(f"自查 {total - failed}/{total} 条通过。", file=sys.stderr)
     return 1 if failed else 0
 

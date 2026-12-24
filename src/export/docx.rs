@@ -6,8 +6,8 @@
 use crate::export::title;
 use crate::export::title::TitlePlan;
 use crate::export::{
-    MarkdownBlock, MarkdownSection, attachment_names, compact_heading_flags, official_heading_text,
-    parse_markdown_with_lines_with_numbering, plain_text,
+    MarkdownBlock, MarkdownSection, attachment_names, compact_heading_flags, main_subtitle_text,
+    official_heading_text, parse_markdown_with_lines_with_numbering, plain_text,
 };
 #[cfg(test)]
 use crate::models::StyleMode;
@@ -501,18 +501,31 @@ pub fn write_docx_with_numbering(
     let red_body = crate::export::red_approval_body_metrics(&blocks);
     let mut red_float_break_pending = input.kind == TemplateKind::RedHeadApproval
         && red_body.float_needs_page_break(red_wrap_lines);
+    let main_subtitle = if input.kind == TemplateKind::PlainDocument {
+        main_subtitle_text(&blocks).map(str::to_string)
+    } else {
+        None
+    };
     if show_title {
+        let title_after = if main_subtitle.is_some() {
+            0
+        } else {
+            body_line_twips()
+        };
         doc = doc.add_paragraph(
             title_paragraph
                 .line_spacing(
                     LineSpacing::new()
                         .before(title_before)
-                        .after(body_line_twips())
+                        .after(title_after)
                         .line(body_line_twips() as i32)
                         .line_rule(LineSpacingType::Exact),
                 )
                 .keep_next(true),
         );
+    }
+    if show_title && let Some(subtitle) = &main_subtitle {
+        doc = doc.add_paragraph(paragraphs::subtitle_paragraph(subtitle));
     }
 
     // 主送机关位的显示值（函稿主送 / 白头件呈报领导）与预览、TeX 同源。
@@ -544,6 +557,9 @@ pub fn write_docx_with_numbering(
             match block {
                 MarkdownBlock::Title(_) if !seen_document_title && !in_attachment => {
                     seen_document_title = true;
+                }
+                MarkdownBlock::Subtitle(_) if input.kind == TemplateKind::PlainDocument => {
+                    // 副标题已跟在主标题段之后排出，正文循环不再重复。
                 }
                 MarkdownBlock::Marker(section) => {
                     in_attachment = matches!(section, MarkdownSection::Attachment);
@@ -649,7 +665,7 @@ pub fn write_docx_with_numbering(
                 MarkdownBlock::Heading(level, text) => {
                     doc = doc.add_paragraph(heading_paragraph(*level, text));
                 }
-                MarkdownBlock::Paragraph(text) => {
+                MarkdownBlock::Paragraph(text) | MarkdownBlock::Subtitle(text) => {
                     if text.trim().is_empty()
                         || text.contains("<div")
                         || text.contains("</div")

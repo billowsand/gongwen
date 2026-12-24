@@ -26,6 +26,29 @@ fn add_runs(mut paragraph: Paragraph, runs: Vec<Run>) -> Paragraph {
     paragraph
 }
 
+/// 公文副标题：正文字号楷体、靠右贴版心右缘，不缩进、不两端对齐，与主标题同页，
+/// 之后空一行（行距固定为正文行距）。花脸稿标注保留，行内强调按标题口径剥掉。
+pub(crate) fn subtitle_paragraph(text: &str) -> Paragraph {
+    let plain = plain_keep_marks(text);
+    let runs: Vec<Run> = plain_marked_runs(&plain, |piece| {
+        Run::new()
+            .add_text(piece)
+            .fonts(chinese_fonts("楷体_GB2312"))
+            .size(body_size())
+    });
+    let paragraph = Paragraph::new()
+        .align(AlignmentType::Right)
+        .line_spacing(
+            LineSpacing::new()
+                .after(super::body_line_twips())
+                .line(super::body_line_twips() as i32)
+                .line_rule(LineSpacingType::Exact),
+        )
+        .keep_next(true)
+        .widow_control(false);
+    add_runs(paragraph, runs)
+}
+
 pub(crate) fn body_paragraph(text: &str, bold: BoldFont<'_>) -> Paragraph {
     let mut paragraph = Paragraph::new()
         .align(AlignmentType::Both)

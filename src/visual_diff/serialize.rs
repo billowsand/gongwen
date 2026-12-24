@@ -227,6 +227,18 @@ fn emit_block(overlay: &BlockOverlay, deleted: bool) -> Vec<String> {
                     vec![format!("# {marked}")]
                 }
             }
+            MarkdownBlock::Subtitle(_) => {
+                let marked = styled_marked(&overlay.text, raw);
+                if marked.is_empty() {
+                    return Vec::new();
+                }
+                if deleted {
+                    // 删除的副标题不排成副标题，作为普通文字行画删除线（同被删的主标题）。
+                    vec![marked]
+                } else {
+                    vec!["<!-- [副标题] -->".to_string(), marked]
+                }
+            }
             MarkdownBlock::Heading(level, _) => {
                 let marked = styled_marked(&overlay.text, raw);
                 if marked.is_empty() {
@@ -1070,6 +1082,7 @@ mod tests {
             .iter()
             .filter_map(|block| match block {
                 MarkdownBlock::Title(text)
+                | MarkdownBlock::Subtitle(text)
                 | MarkdownBlock::Heading(_, text)
                 | MarkdownBlock::Paragraph(text)
                 | MarkdownBlock::OrderedListItem { text, .. }

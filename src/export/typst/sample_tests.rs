@@ -1618,3 +1618,224 @@ fn letter_record_stays_at_page_bottom_when_pushed_to_next_page() {
         }
     }
 }
+
+#[cfg(test)]
+mod subtitle_layout_tests {
+    use super::*;
+
+    #[test]
+    fn plain_document_subtitle_uses_kai_body_size_and_sits_right_on_the_grid() {
+        if crate::portable_runtime::find_font_dir().is_none() {
+            return;
+        }
+        let input = base_input(TemplateKind::PlainDocument);
+        let title = "关于推进数字政府建设的意见";
+        let with_sub = format!(
+            "# {title}\n\n<!-- [副标题] -->\n以数据要素市场化配置改革为牵引\n\n<!-- [居右] -->\n右缘基准文字\n正文第一段内容。\n"
+        );
+        let without_sub = format!("# {title}\n\n<!-- [居右] -->\n右缘基准文字\n正文第一段内容。\n");
+
+        let (items_sub, _) = text_fonts(&input, &with_sub, &NumberingConfig::default());
+        let (items_plain, _) = text_fonts(&input, &without_sub, &NumberingConfig::default());
+
+        let kai = crate::typst_engine::bundled_family("GWKai.ttf").unwrap();
+        let title_item = items_sub
+            .iter()
+            .find(|i| i.text.contains(title))
+            .expect("主标题已排上纸面");
+        let sub_item = items_sub
+            .iter()
+            .find(|i| i.text.contains("以数据要素市场化配置改革为牵引"))
+            .expect("副标题已排上纸面");
+        let ref_right = items_sub
+            .iter()
+            .find(|i| i.text.contains("右缘基准文字"))
+            .expect("居右基准行已排上纸面");
+
+        assert_eq!(sub_item.family, kai, "副标题用楷体：{sub_item:?}");
+        assert!(
+            (sub_item.size_pt - 16.0).abs() < 0.05,
+            "副标题用正文字号 16pt：{sub_item:?}"
+        );
+        assert!(
+            (title_item.size_pt - 22.0).abs() < 0.05,
+            "主标题仍为二号 22pt：{title_item:?}"
+        );
+        assert_eq!(sub_item.page, title_item.page);
+        assert!(
+            sub_item.text.starts_with('—') || sub_item.text.contains("——") || {
+                // Typst 可能把破折号与汉字拆成相邻 TextItem，核对全部片段里能找到前导破折号
+                items_sub.iter().any(|i| {
+                    i.page == sub_item.page
+                        && (i.baseline_pt - sub_item.baseline_pt).abs() < 0.5
+                        && i.text.contains('—')
+                })
+            },
+            "纸面上带前导破折号：{sub_item:?}"
+        );
+        assert!(
+            (sub_item.right_pt - ref_right.right_pt).abs() < 0.5,
+            "副标题右缘与居右标记一致：sub={} ref={}",
+            sub_item.right_pt,
+            ref_right.right_pt
+        );
+
+        // 主标题末行到副标题恰为一个基线行距
+        let pitch_pt = 28.98 * 72.0 / 72.27;
+        let d_title_sub = sub_item.baseline_pt - title_item.baseline_pt;
+        assert!(
+            (d_title_sub - pitch_pt).abs() < 1.0,
+            "主标题到副标题行距 {d_title_sub}，期望 {pitch_pt}"
+        );
+
+        let body_with = items_sub
+            .iter()
+            .find(|i| i.text.contains("正文第一段内容"))
+            .unwrap();
+        let body_without = items_plain
+            .iter()
+            .find(|i| i.text.contains("正文第一段内容"))
+            .unwrap();
+        let title_without = items_plain.iter().find(|i| i.text.contains(title)).unwrap();
+        assert!(
+            (title_item.baseline_pt - title_without.baseline_pt).abs() < 0.1,
+            "主标题落点不受副标题影响"
+        );
+        let total_shift = body_with.baseline_pt - body_without.baseline_pt;
+        assert!(
+            (total_shift - pitch_pt).abs() < 1.0,
+            "加副标题后正文整体恰好多下移一个行距：{total_shift} vs {pitch_pt}"
+        );
+    }
+
+    #[test]
+    fn plain_document_subtitle_redline_marks_reach_subtitle_runs() {
+        if crate::portable_runtime::find_font_dir().is_none() {
+            return;
+        }
+        let old = "# 关于推进数字政府建设的意见\n\n<!-- [副标题] -->\n——以旧方案为牵引\n\n正文。\n";
+        let new =
+            "# 关于推进数字政府建设的意见\n\n<!-- [副标题] -->\n——以数据要素改革为牵引\n\n正文。\n";
+        let redline = crate::redline::build(old, new);
+        assert!(
+            redline.markdown.contains("<!-- [副标题] -->"),
+            "序列化回写标记：{}",
+            redline.markdown
+        );
+
+        let input = base_input(TemplateKind::PlainDocument);
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, _, _) = crate::export::typst::prepare(
+            &input,
+            &redline.markdown,
+            &UnitDisplay::new(&[]),
+            &crate::models::FontConfig::default(),
+            &NumberingConfig::default(),
+            &ElementMarks::default(),
+            dir.path(),
+        )
+        .unwrap();
+        let value = serde_json::to_value(&doc).unwrap();
+        let sub = value["subtitle"].as_array().unwrap();
+        assert!(
+            !sub.is_empty(),
+            "副标题进 doc.subtitle：md={} blocks={:?} doc_body={:?}",
+            redline.markdown,
+            crate::export::parse_markdown(&redline.markdown),
+            value["body"]
+        );
+        assert!(
+            sub.iter().any(|r| r.get("m").is_some()),
+            "副标题改动在模板片段里带 m 标注：{sub:?}"
+        );
+        let plain: String = sub.iter().filter_map(|r| r["t"].as_str()).collect();
+        assert!(plain.contains("——"), "带破折号：{plain}");
+        assert!(plain.contains("数据要素"), "{plain}");
+        let reparsed = crate::export::parse_markdown(&redline.markdown);
+        let marked_md_text = crate::export::main_subtitle_text(&reparsed).unwrap();
+        let new_version: String = crate::export::redline_chunks(marked_md_text)
+            .into_iter()
+            .filter(|c| c.kind != crate::export::RedlineKind::Deleted)
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(
+            new_version, "——以数据要素改革为牵引",
+            "花脸稿新版文字不重复破折号"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn typst_samples_subtitle() {
+        if crate::portable_runtime::find_font_dir().is_none() {
+            return;
+        }
+        let fonts = crate::models::FontConfig::default();
+        let display = UnitDisplay::new(&[]);
+        let numbering = NumberingConfig::default();
+
+        let short_md = "# 关于推进数字政府建设的意见\n\n<!-- [副标题] -->\n以数据要素市场化配置改革为牵引\n\n<!-- [正文] -->\n\n一、总体要求。各级各部门要深入学习贯彻有关部署，扎实推进数字政府建设各项工作，持续提升政务服务效能与数据共享水平，确保各项任务落到实处。\n\n二、重点任务。完善数据基础制度，健全公共数据资源体系，推动跨层级、跨地域、跨部门业务协同。\n";
+        let long_md = "# 关于组织开展全市政务数据共享与数字化转型重点项目建设情况专项检查的通知\n\n<!-- [副标题] -->\n——聚焦公共数据授权运营、基层报表压减与一体化政务服务平台贯通情况开展实地核查评估\n\n正文第一段。\n";
+        let cases = [
+            ("plain-subtitle-short", short_md, false),
+            ("plain-subtitle-long", long_md, false),
+            ("plain-subtitle-landscape", long_md, true),
+        ];
+        for (name, markdown, landscape) in cases {
+            let dir = sample_dir().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut input = base_input(TemplateKind::PlainDocument);
+            if landscape {
+                input.profile.landscape = true;
+            }
+            let outcome = crate::export::typst::write_pdf_with_base(
+                &dir.join("typst.pdf"),
+                &input,
+                markdown,
+                &display,
+                &fonts,
+                &numbering,
+                &ElementMarks::default(),
+                &dir,
+            )
+            .unwrap();
+            save_page_images(&outcome.pdf, &dir);
+        }
+
+        let rl_dir = sample_dir().join("plain-subtitle-redline");
+        std::fs::create_dir_all(&rl_dir).unwrap();
+        let rl = crate::redline::build(
+            "# 关于推进数字政府建设的意见\n\n<!-- [副标题] -->\n——以传统管理手段推进工作\n\n正文第一段。\n",
+            "# 关于推进数字政府建设的意见\n\n<!-- [副标题] -->\n——以数据要素市场化配置改革为牵引\n\n正文第一段。\n",
+        );
+        let input = base_input(TemplateKind::PlainDocument);
+        let outcome = crate::export::typst::write_pdf_with_base(
+            &rl_dir.join("typst.pdf"),
+            &input,
+            &rl.markdown,
+            &display,
+            &fonts,
+            &numbering,
+            &ElementMarks::default(),
+            &rl_dir,
+        )
+        .unwrap();
+        save_page_images(&outcome.pdf, &rl_dir);
+
+        let r_dir = sample_dir().join("research-official-subtitle");
+        std::fs::create_dir_all(&r_dir).unwrap();
+        let mut r_input = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            title_hint: "公共数据授权运营机制研究报告".into(),
+            ..Default::default()
+        };
+        r_input.research.template = crate::models::ResearchTemplate::Official;
+        r_input.research.institution = "市大数据发展研究中心".into();
+        let r_md = "# 公共数据授权运营机制研究报告\n<!-- [副标题] -->\n——基于数据要素市场化配置改革的制度设计与实施路径\n\n<!-- [目录] -->\n\n<!-- [正文] -->\n\n## 研究背景\n\n公共数据授权运营是释放数据要素价值的重要制度安排。本报告梳理现行制度框架，分析地方实践中的共性问题，并提出制度设计与实施路径建议。\n\n## 对策建议\n\n健全授权运营规则，完善收益分配机制。\n";
+        let outcome = crate::export::typst::research::compile_pdf_with_base(
+            &r_input, r_md, &numbering, &r_dir,
+        )
+        .unwrap();
+        save_page_images(&outcome.pdf, &r_dir);
+    }
+}

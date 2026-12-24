@@ -167,6 +167,15 @@ mdx 的 `md2tex.cls`、`texcompile`、随包 Tectonic 与离线 TeX bundle 都�
 - **主标题与附件标题**：预览、PDF、Word 共用 `export::title::title_plan`。超出一行不多于
   两个全角字宽时横向压缩成单行。排成两行时，按全角、半角字宽估算，优先首行宽于次行。
   找不到满足词边界、标点禁则与行宽限制的上宽下窄断法时，可保留等宽。
+- **副标题（可选，仅普通公文与研究报告「公文格式」模板）**：源码在 `#` 主标题下写独占一行的
+  `<!-- [副标题] -->`，副标题文字紧贴在下一行（不空行，`——` 可省，解析时统一规范成
+  `——副标题`）。解析器产出独立的 `MarkdownBlock::Subtitle`，绑定在主标题之后、正文首块
+  之前（无效位置退回普通段落，文字不丢）。普通公文放在 `Doc.subtitle`（`Runs`），由
+  `title-block(..., subtitle: ...)` 在主标题各行后紧接一行 `align(right)` 排出，正文字号
+  楷体（`kai` / `body-size`）、不做横向压缩，与主标题同一 `pitch` 网格，之后仍 `v(pitch)`
+  空一行；研究报告公文格式从正文剥离后写 frontmatter `副标题:`，经 mdx `Doc.official-subtitle`
+  交给 `research.typ` `official-title()`（`o-kai` / `body-size`），封面 `cover.title` 不动。
+  副标题不挂孤行探针、不进目录与 PDF 书签；Word / 预览同版式（见各自模块）。
 - **字宽与断行**：汉字固定一个字宽（三号 16pt，不压字距），行太长只压标点、行太短字间
   拉开（上限 `0.08\baselineskip`，即 xeCJK CJKglue 的 plus）。不罚段末孤字（`costs.runt: 0%`），
   孤行交给探针报到审校面板。

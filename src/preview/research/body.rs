@@ -247,6 +247,23 @@ fn draw_official_front(ui: &mut egui::Ui, metrics: &Metrics, input: &DraftInput,
             egui::Align::Center,
             "",
         );
+        let subtitle = crate::preview::memo::memo(
+            ui.ctx(),
+            "research-official-subtitle",
+            crate::preview::memo::key(markdown),
+            || export::research::official_subtitle(markdown),
+        );
+        if let Some(subtitle) = subtitle.as_ref() {
+            title_line(
+                ui,
+                metrics,
+                subtitle,
+                theme::FONT_KAITI,
+                metrics.body_pt,
+                egui::Align::Max,
+                "",
+            );
+        }
         ui.add_space(metrics.line);
     }
 }

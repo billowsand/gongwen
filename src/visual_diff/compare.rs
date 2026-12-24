@@ -888,6 +888,58 @@ fn resolve_run(
         );
     }
 
+    // 3c. 副标题配对：全文至多一条、属于主标题版式，不按相似度阈值猜配对。
+    //     同一夹缝里旧、新副标题都在就直接配成一块做内联标注，避免整删的旧段落在
+    //     主标题与新副标题之间插进一段普通段落，把读取期的副标题绑定区间挤断。
+    let mut old_sub_pos = None;
+    for pos in 0..old_blocks.len() {
+        if !used_old[pos]
+            && matches!(
+                old.blocks[old_blocks[pos]],
+                VisualBlock::Parsed {
+                    block: MarkdownBlock::Subtitle(_),
+                    ..
+                }
+            )
+        {
+            old_sub_pos = Some(pos);
+            break;
+        }
+    }
+    let mut new_sub_pos = None;
+    for pos in 0..new_blocks.len() {
+        if !used_new[pos]
+            && matches!(
+                new.blocks[new_blocks[pos]],
+                VisualBlock::Parsed {
+                    block: MarkdownBlock::Subtitle(_),
+                    ..
+                }
+            )
+        {
+            new_sub_pos = Some(pos);
+            break;
+        }
+    }
+    if let (Some(opos), Some(npos)) = (old_sub_pos, new_sub_pos) {
+        let (oi, ni) = (old_blocks[opos], new_blocks[npos]);
+        let old_text = old.blocks[oi].text().unwrap_or_default();
+        let new_text = new.blocks[ni].text().unwrap_or_default();
+        used_old[opos] = true;
+        used_new[npos] = true;
+        push(
+            new_position(new, new_blocks, npos),
+            &mut order,
+            &mut items,
+            OverlayItem::Block(BlockOverlay {
+                block: new.blocks[ni].clone(),
+                text: diff_texts(old_text, new_text),
+                table: None,
+                note: None,
+            }),
+        );
+    }
+
     // 4. 剩余正文段拼文字流比较（规则 2：段落边界是软分隔）。只在同一个
     //    夹缝（相邻两个锚段之间）里拼：远处删一段、别处增一段互不相干，
     //    各自整删 / 整增留在原位，不拼成一处整句替换。

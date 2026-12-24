@@ -249,6 +249,12 @@ fn build_docx(blocks: &[Block], metadata: &Metadata, image_base_dir: PathBuf) ->
             .or_else(|| split.title.clone())
             .map(|title| title.trim().to_string())
             .filter(|title| !title.is_empty());
+        emitter.official_subtitle = metadata
+            .subtitle
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
         let security = crate::cover::security_label(metadata.security.as_deref().unwrap_or("公开"));
         emitter.official_security = if security.is_empty() {
             None
@@ -1004,6 +1010,7 @@ struct MainEmitter {
     image_base_dir: PathBuf,
     /// 公文格式正文首部：主标题与密级行（只在 `official()` 下用）
     official_title: Option<String>,
+    official_subtitle: Option<String>,
     official_security: Option<String>,
     official_title_emitted: bool,
     /// 公文格式的标题编号样式，跟应用设置走；其他模板不读。
@@ -1054,6 +1061,7 @@ impl MainEmitter {
             free_boxes: HashMap::new(),
             image_base_dir,
             official_title: None,
+            official_subtitle: None,
             official_security: None,
             official_title_emitted: false,
             heading_numbering: crate::common::numbering::ResearchHeadingNumbering::default(),
@@ -1086,8 +1094,13 @@ impl MainEmitter {
             if let Some(security) = self.official_security.take() {
                 docx = docx.add_paragraph(official_body_security_paragraph(&security));
             }
+            let subtitle = self.official_subtitle.take();
             if let Some(title) = self.official_title.take() {
-                docx = docx.add_paragraph(official_body_title_paragraph(&title));
+                docx =
+                    docx.add_paragraph(official_body_title_paragraph(&title, subtitle.is_some()));
+            }
+            if let Some(subtitle) = subtitle {
+                docx = docx.add_paragraph(official_body_subtitle_paragraph(&subtitle));
             }
         }
         match b {
@@ -1838,22 +1851,46 @@ fn official_heading_paragraph(level: u8, prefix: Option<&str>, text: &str) -> Pa
 }
 
 /// 公文格式的正文主标题：方正小标宋二号居中，之后空一行。
-fn official_body_title_paragraph(text: &str) -> Paragraph {
+fn official_body_title_paragraph(text: &str, has_subtitle: bool) -> Paragraph {
     let text = heading_plain_text(text);
     Paragraph::new()
         .align(AlignmentType::Center)
         .line_spacing(
             LineSpacing::new()
                 .before(0)
-                .after(577)
+                .after(if has_subtitle { 0 } else { 577 })
                 .line(640)
                 .line_rule(LineSpacingType::AtLeast),
         )
+        .keep_next(true)
         .add_run(
             Run::new()
                 .add_text(text)
                 .fonts(font_set(FONT_TITLE))
                 .size(44),
+        )
+}
+
+/// 公文格式正文首页主标题的副标题：楷体三号、靠右、不缩进，之后空一行；不带大纲级别，
+/// 不进目录与导航窗格。哨兵随纯文本进 w:t，由宿主后处理换成删除线 / 新增框。
+fn official_body_subtitle_paragraph(text: &str) -> Paragraph {
+    let text = heading_plain_text(text);
+    Paragraph::new()
+        .align(AlignmentType::Right)
+        .line_spacing(
+            LineSpacing::new()
+                .before(0)
+                .after(577)
+                .line(body_line())
+                .line_rule(body_line_rule()),
+        )
+        .keep_next(true)
+        .widow_control(false)
+        .add_run(
+            Run::new()
+                .add_text(text)
+                .fonts(font_set(kai_font()))
+                .size(body_size()),
         )
 }
 

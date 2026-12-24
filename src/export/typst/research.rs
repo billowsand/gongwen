@@ -1085,3 +1085,213 @@ mod header_and_group_pdf_font_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod official_subtitle_pdf_tests {
+    use super::*;
+    use crate::models::{ResearchTemplate, TemplateKind};
+
+    fn prepare_items(
+        input: &DraftInput,
+        markdown: &str,
+    ) -> (Value, Vec<crate::typst_engine::TextFont>) {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = ResearchSourceBundle::create(
+            input,
+            markdown,
+            &NumberingConfig::default(),
+            crate::mermaid::Format::Pdf,
+            dir.path(),
+        )
+        .unwrap();
+        let (data, files, _) = bundle
+            .with_mdx(|| {
+                document(
+                    &bundle.markdown,
+                    input,
+                    &NumberingConfig::default(),
+                    markdown,
+                )
+            })
+            .unwrap();
+        let value: Value = serde_json::from_str(&data).unwrap();
+        let set = typst_engine::font_set(&crate::models::FontConfig::default()).unwrap();
+        let items = typst_engine::text_fonts_for_test(
+            &TypstJob {
+                data,
+                base_dir: bundle.root(),
+                allow_filesystem: false,
+                template: Template::Research,
+                files: bundle.files(files),
+            },
+            &set,
+        )
+        .unwrap();
+        (value, items)
+    }
+
+    #[test]
+    fn official_report_subtitle_sits_under_body_title_not_on_cover() {
+        if crate::portable_runtime::find_font_dir().is_none() {
+            return;
+        }
+        let mut input = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            title_hint: "封面与正文主标题".into(),
+            ..Default::default()
+        };
+        input.research.template = ResearchTemplate::Official;
+        let markdown = concat!(
+            "# 正文里写的另一个题名\n\n",
+            "<!-- [副标题] -->\n",
+            "——副标题探索句\n\n",
+            "<!-- [正文] -->\n\n",
+            "<!-- [居右] -->\n右缘基准文字\n",
+            "正文段落内容。\n",
+        );
+        let (data, items) = prepare_items(&input, markdown);
+        let md_no_sub = markdown.replace("<!-- [副标题] -->\n——副标题探索句\n\n", "");
+        let (_, items_no_sub) = prepare_items(&input, &md_no_sub);
+
+        let cover_runs_text: String = data["cover"]["title"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|line| line.as_array().unwrap().iter())
+            .filter_map(|r| r["v"].as_str())
+            .collect();
+        assert_eq!(
+            cover_runs_text, "封面与正文主标题",
+            "封面题名不受副标题污染"
+        );
+        let sub_arr = data["official-subtitle"].as_array().unwrap();
+        assert_eq!(sub_arr.len(), 1, "副标题片段数：{sub_arr:?}");
+        assert_eq!(sub_arr[0]["v"].as_str(), Some("——副标题探索句"));
+        assert!(
+            !data["blocks"].to_string().contains("副标题探索句"),
+            "副标题不在正文块序列里重复"
+        );
+
+        let kai = typst_engine::bundled_family("GWKai.ttf").unwrap();
+        let body_title = items
+            .iter()
+            .find(|i| i.page > 1 && i.text.contains("封面与正文主标题"))
+            .expect("正文页主标题");
+        let sub = items
+            .iter()
+            .find(|i| i.text.contains("副标题探索句"))
+            .expect("副标题已排上纸面");
+        let ref_right = items
+            .iter()
+            .find(|i| i.text.contains("右缘基准文字"))
+            .expect("右缘基准行");
+
+        assert_eq!(
+            items
+                .iter()
+                .filter(|i| i.text.contains("副标题探索句"))
+                .count(),
+            1,
+            "整篇 PDF 副标题只出现一次（封面不重复）"
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|i| i.page == 1 && i.text.contains("副标题探索句"))
+        );
+        assert_eq!(sub.page, body_title.page);
+        assert_eq!(sub.family, kai, "公文格式副标题用公文楷体");
+        assert!(
+            (sub.size_pt - 16.0).abs() < 0.05,
+            "副标题正文字号 16pt：{sub:?}"
+        );
+        assert!(sub.baseline_pt > body_title.baseline_pt, "排在主标题下一行");
+        assert!(
+            (sub.right_pt - ref_right.right_pt).abs() < 0.5,
+            "副标题右缘与居右行一致：sub={} ref={}",
+            sub.right_pt,
+            ref_right.right_pt
+        );
+        let pitch_pt = 28.98 * 72.0 / 72.27;
+        assert!(
+            ((sub.baseline_pt - body_title.baseline_pt) - pitch_pt).abs() < 1.0,
+            "主标题到副标题一个行距：{}",
+            sub.baseline_pt - body_title.baseline_pt
+        );
+        let body_with = items
+            .iter()
+            .find(|i| i.text.contains("正文段落内容"))
+            .unwrap();
+        let body_without = items_no_sub
+            .iter()
+            .find(|i| i.text.contains("正文段落内容"))
+            .unwrap();
+        let shift = body_with.baseline_pt - body_without.baseline_pt;
+        assert!(
+            (shift - pitch_pt).abs() < 1.0,
+            "公文格式加副标题后正文恰好多下移一个行距：{shift} vs {pitch_pt}（sub→ref={}）",
+            ref_right.baseline_pt - sub.baseline_pt
+        );
+
+        // 副标题也支持放在 <!-- [正文] --> 之后（紧贴标记下一行）
+        let after_body_marker = "# 报告题名甲\n\n<!-- [正文] -->\n\n<!-- [副标题] -->\n——正文标记后的副标题\n\n## 研究背景\n\n正文。\n";
+        let (data2, _) = prepare_items(&input, after_body_marker);
+        assert!(
+            data2["official-subtitle"]
+                .to_string()
+                .contains("正文标记后的副标题")
+        );
+    }
+
+    #[test]
+    fn official_report_subtitle_redline_marks_survive_without_sentinels() {
+        if crate::portable_runtime::find_font_dir().is_none() {
+            return;
+        }
+        let old =
+            "# 报告题名\n\n<!-- [副标题] -->\n——以旧方案为牵引\n\n<!-- [正文] -->\n\n正文。\n";
+        let new = "# 报告题名\n\n<!-- [副标题] -->\n——以数据要素改革为牵引\n\n<!-- [正文] -->\n\n正文。\n";
+        let redline = crate::redline::build(old, new);
+        let mut input = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            ..Default::default()
+        };
+        input.research.template = ResearchTemplate::Official;
+        let data = {
+            let dir = tempfile::tempdir().unwrap();
+            let bundle = ResearchSourceBundle::create(
+                &input,
+                &redline.markdown,
+                &NumberingConfig::default(),
+                crate::mermaid::Format::Pdf,
+                dir.path(),
+            )
+            .unwrap();
+            let (data, _, _) = bundle
+                .with_mdx(|| {
+                    document(
+                        &bundle.markdown,
+                        &input,
+                        &NumberingConfig::default(),
+                        &redline.markdown,
+                    )
+                })
+                .unwrap();
+            data
+        };
+        for ch in [
+            crate::export::REDLINE_DEL_OPEN,
+            crate::export::REDLINE_DEL_CLOSE,
+            crate::export::REDLINE_ADD_OPEN,
+            crate::export::REDLINE_ADD_CLOSE,
+        ] {
+            assert!(!data.contains(ch), "研报 PDF 模板数据不得残留哨兵 {ch}");
+        }
+        let value: Value = serde_json::from_str(&data).unwrap();
+        let sub = value["official-subtitle"].as_array().unwrap();
+        assert!(
+            sub.iter().any(|r| r.get("m").is_some()),
+            "副标题花脸稿标注在 official-subtitle 上：{sub:?}"
+        );
+    }
+}

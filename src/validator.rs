@@ -367,6 +367,7 @@ pub fn validate(
             warnings.push("每个附件标记之后应使用“# 附件正式标题”".into());
         }
     }
+    subtitle_marker_warnings(input, text, &mut warnings);
     if text.contains("【待核实") {
         warnings.push("正文含“待核实”字段，签发前必须补齐".into());
     }
@@ -1171,6 +1172,63 @@ fn weekday_cn(weekday: Weekday) -> &'static str {
         Weekday::Fri => "五",
         Weekday::Sat => "六",
         Weekday::Sun => "日",
+    }
+}
+
+/// 副标题标记（`<!-- [副标题] -->`）的位置与适用文种检查：标记未生效时说明原因，
+/// 但不改用户文字（解析层已把无效位置的副标题退回普通段落，文字不会丢）。
+fn subtitle_marker_warnings(input: &DraftInput, text: &str, warnings: &mut Vec<String>) {
+    if !text.contains("<!--") {
+        return;
+    }
+    let bound_offsets: std::collections::HashSet<usize> = export::parse_markdown_located(text)
+        .into_iter()
+        .filter_map(|located| {
+            matches!(located.block, MarkdownBlock::Subtitle(_)).then_some(located.range.start)
+        })
+        .collect();
+    let lines = export::source_lines(text);
+    let supported = input.kind == TemplateKind::PlainDocument
+        || (input.kind.is_research() && input.research.template.is_official());
+    let mut fence = false;
+    let mut dangling_reported = false;
+    let mut misplaced_reported = false;
+    for (index, (offset, raw)) in lines.iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fence = !fence;
+            continue;
+        }
+        if fence || !export::parse_subtitle_marker(trimmed) {
+            continue;
+        }
+        if bound_offsets.contains(offset) {
+            if !supported {
+                warnings.push(
+                    "副标题版式只用于普通公文和研究报告公文格式；当前模板下这段副标题按普通正文显示"
+                        .into(),
+                );
+            }
+            continue;
+        }
+        let next_text = lines
+            .get(index + 1)
+            .map(|(_, line)| line.trim())
+            .unwrap_or("");
+        let has_content_line =
+            !next_text.is_empty() && !next_text.starts_with('#') && !next_text.starts_with("<!--");
+        if !has_content_line && !dangling_reported {
+            warnings.push(
+                "副标题标记“<!-- [副标题] -->”后应紧接一行副标题文字（写在下一行、不空行），当前标记未生效".into(),
+            );
+            dangling_reported = true;
+        } else if has_content_line && !misplaced_reported {
+            warnings.push(
+                "副标题标记未生效：应紧跟在正文区主标题“# 标题”之后（中间只隔空行），且只写一个副标题"
+                    .into(),
+            );
+            misplaced_reported = true;
+        }
     }
 }
 
@@ -2454,5 +2512,103 @@ mod tests {
             &rules(),
         );
         assert!(blockers.iter().all(|message| !message.contains("建议")));
+    }
+}
+
+#[cfg(test)]
+mod subtitle_warning_tests {
+    use super::*;
+    use crate::models::ResearchTemplate;
+
+    fn rules() -> SecurityRules {
+        SecurityRules::default()
+    }
+
+    #[test]
+    fn valid_subtitle_has_no_warnings_and_invalid_positions_warn() {
+        let plain = DraftInput {
+            kind: TemplateKind::PlainDocument,
+            ..Default::default()
+        };
+
+        let ok = validate(
+            &plain,
+            "# 标题\n\n<!-- [副标题] -->\n副标题\n\n正文。",
+            &[],
+            &rules(),
+        );
+        assert!(
+            !ok.iter()
+                .any(|w| w.contains("副标题标记") || w.contains("副标题版式")),
+            "合法副标题不误报：{ok:?}"
+        );
+
+        let dangling = validate(
+            &plain,
+            "# 标题\n\n<!-- [副标题] -->\n\n正文。",
+            &[],
+            &rules(),
+        );
+        assert!(
+            dangling
+                .iter()
+                .any(|w| w.contains("后应紧接一行副标题文字")),
+            "悬空标记要提示：{dangling:?}"
+        );
+
+        let misplaced = validate(
+            &plain,
+            "# 标题\n\n正文先写一段。\n\n<!-- [副标题] -->\n——副标题",
+            &[],
+            &rules(),
+        );
+        assert!(
+            misplaced.iter().any(|w| w.contains("副标题标记未生效")),
+            "错位标记要提示：{misplaced:?}"
+        );
+
+        let letter = DraftInput {
+            kind: TemplateKind::OfficialLetter,
+            ..Default::default()
+        };
+        let other_kind = validate(
+            &letter,
+            "# 标题\n<!-- [副标题] -->\n——副标题",
+            &[],
+            &rules(),
+        );
+        assert!(
+            other_kind.iter().any(|w| w.contains("副标题版式只用于")),
+            "非支持文种给出说明：{other_kind:?}"
+        );
+
+        let mut research_official = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            ..Default::default()
+        };
+        research_official.research.template = ResearchTemplate::Official;
+        let ro = validate(
+            &research_official,
+            "# 报告题名\n\n<!-- [正文] -->\n\n<!-- [副标题] -->\n副标题\n\n## 章\n",
+            &[],
+            &rules(),
+        );
+        assert!(
+            !ro.iter()
+                .any(|w| w.contains("副标题标记") || w.contains("副标题版式")),
+            "公文格式研究报告合法副标题不误报：{ro:?}"
+        );
+
+        research_official.research.template = ResearchTemplate::Classic;
+        let rc = validate(
+            &research_official,
+            "# 报告题名\n\n<!-- [正文] -->\n\n<!-- [副标题] -->\n副标题\n\n## 章\n",
+            &[],
+            &rules(),
+        );
+        assert!(
+            rc.iter().any(|w| w.contains("副标题版式只用于")),
+            "经典模板提示不按副标题排：{rc:?}"
+        );
     }
 }
