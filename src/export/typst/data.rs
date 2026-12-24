@@ -296,6 +296,8 @@ pub(crate) struct Doc {
     pub security: Option<Runs>,
     pub header: Option<Header>,
     pub title: Title,
+    /// 公文主标题的副标题（含「——」前缀）：正文字号楷体靠右；空数组表示不排。
+    pub subtitle: Runs,
     pub recipient: Option<Runs>,
     pub body: Vec<Block>,
     pub summary: Vec<Runs>,

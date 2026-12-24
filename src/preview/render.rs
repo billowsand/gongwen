@@ -216,7 +216,9 @@ pub(crate) fn clickable_content_block(
 ) {
     let source = located.range.clone();
     match &located.block {
-        MarkdownBlock::Paragraph(text) if is_renderable_paragraph(text) => {
+        MarkdownBlock::Paragraph(text) | MarkdownBlock::Subtitle(text)
+            if is_renderable_paragraph(text) =>
+        {
             let segments = paragraph_source_segments(markdown, located, text);
             clickable_body_block(
                 ui,
@@ -358,6 +360,8 @@ struct OfficialParse {
     compact_headings: Vec<bool>,
     /// 正文首个 `# ` 的文字（保留花脸稿标记）与源码范围。
     title: Option<(String, Range<usize>)>,
+    /// 绑定在主标题上的副标题文字（含「——」前缀、保留花脸稿标记）与源码范围。
+    subtitle: Option<(String, Range<usize>)>,
     /// 图表题注与全文流水编号，键是块的源码起点（`range.start`）。
     /// 解析时一次算好：可视区裁剪只影响画不画，不影响编号。
     captions: export::caption::OfficialCaptions,
@@ -368,6 +372,7 @@ impl OfficialParse {
         markdown: &str,
         numbering: &NumberingConfig,
         style_mode: crate::models::StyleMode,
+        allow_subtitle: bool,
     ) -> Self {
         // 公文没有引文、专栏版式，引用块按普通段落排，与导出一致。
         let located = export::flatten_quotes(export::parse_markdown_located_with_numbering(
@@ -393,6 +398,9 @@ impl OfficialParse {
                 MarkdownBlock::Title(_) if !seen_title && !in_attachment => {
                     seen_title = true;
                     body.push(index);
+                }
+                MarkdownBlock::Subtitle(_) if allow_subtitle && !in_attachment => {
+                    // 副标题随主标题一起排，不进正文块序列。
                 }
                 MarkdownBlock::Marker(section) => {
                     in_attachment = matches!(section, MarkdownSection::Attachment);
@@ -422,6 +430,16 @@ impl OfficialParse {
             }
             _ => None,
         });
+        let subtitle = if allow_subtitle {
+            located.iter().find_map(|item| match &item.block {
+                MarkdownBlock::Subtitle(text) => {
+                    Some((marks::plain_keep_marks(text), item.range.clone()))
+                }
+                _ => None,
+            })
+        } else {
+            None
+        };
         let captions = export::caption::official_captions(&located).rekey_by_source(&located);
         Self {
             located,
@@ -431,6 +449,7 @@ impl OfficialParse {
             names,
             compact_headings,
             title,
+            subtitle,
             captions,
         }
     }
@@ -657,8 +676,16 @@ fn official_preview_inner(
             markdown,
             numbering,
             std::mem::discriminant(&input.profile.style_mode),
+            input.kind as u8,
         )),
-        || OfficialParse::new(markdown, numbering, input.profile.style_mode),
+        || {
+            OfficialParse::new(
+                markdown,
+                numbering,
+                input.profile.style_mode,
+                input.kind == TemplateKind::PlainDocument,
+            )
+        },
     );
     let body = parsed
         .body
@@ -735,6 +762,19 @@ fn official_preview_inner(
                 |ui| {
                     // 与导出同一套排布：多出 1–2 字横向压缩，再多按分词均衡换行。
                     crate::preview::fit::title_block(ui, &metrics, &title);
+                },
+            );
+        }
+        if let Some((subtitle, subtitle_range)) = &parsed.subtitle {
+            clickable(
+                ui,
+                &metrics,
+                subtitle_range,
+                anchor,
+                &mut scroll_to_anchor,
+                &mut clicked,
+                |ui| {
+                    crate::preview::fit::subtitle_block(ui, &metrics, subtitle);
                 },
             );
         }
@@ -1033,7 +1073,9 @@ pub(crate) fn content_block(
         MarkdownBlock::Heading(level, text) => {
             heading_block(ui, metrics, *level, text, counters, numbered, numbering);
         }
-        MarkdownBlock::Paragraph(text) if is_renderable_paragraph(text) => {
+        MarkdownBlock::Paragraph(text) | MarkdownBlock::Subtitle(text)
+            if is_renderable_paragraph(text) =>
+        {
             // 已吸收为表题的段落不再按普通段落排（外层一般已跳过，这里兜底）。
             let absorbed =
                 caption.is_some_and(|(captions, key)| captions.caption_paragraphs.contains(&key));
@@ -1100,7 +1142,7 @@ pub(crate) fn content_block(
         | MarkdownBlock::Marker(_)
         | MarkdownBlock::Html(_)
         | MarkdownBlock::Quote { .. } => {}
-        MarkdownBlock::Paragraph(_) => {}
+        MarkdownBlock::Paragraph(_) | MarkdownBlock::Subtitle(_) => {}
     }
 }
 
@@ -1548,5 +1590,46 @@ mod official_caption_preview_tests {
                 assert!(found, "题注题名应有对应文字 section");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod subtitle_preview_tests {
+    use super::*;
+    use crate::models::StyleMode;
+
+    #[test]
+    fn official_parse_extracts_subtitle_only_when_enabled() {
+        let md = "# 主标题\n<!-- [副标题] -->\n副标题文字\n\n正文段落。\n";
+        let numbering = NumberingConfig::default();
+
+        let enabled = OfficialParse::new(md, &numbering, StyleMode::default(), true);
+        assert_eq!(
+            enabled.subtitle.as_ref().map(|(t, _)| t.as_str()),
+            Some("——副标题文字")
+        );
+        assert!(
+            !enabled
+                .body
+                .iter()
+                .any(|&i| matches!(enabled.located[i].block, MarkdownBlock::Subtitle(_))),
+            "开启副标题版式时正文块序列不含副标题"
+        );
+        assert!(
+            enabled
+                .body
+                .iter()
+                .any(|&i| matches!(&enabled.located[i].block, MarkdownBlock::Paragraph(p) if p == "正文段落。"))
+        );
+
+        let disabled = OfficialParse::new(md, &numbering, StyleMode::default(), false);
+        assert!(disabled.subtitle.is_none());
+        assert!(
+            disabled
+                .body
+                .iter()
+                .any(|&i| matches!(disabled.located[i].block, MarkdownBlock::Subtitle(_))),
+            "非目标文种把副标题块留在正文序列里走普通段落兜底"
+        );
     }
 }

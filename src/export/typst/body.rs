@@ -54,6 +54,11 @@ pub(crate) fn main_title(text: &str, landscape: bool) -> Title {
     })
 }
 
+/// 公文主标题的副标题：剥行内强调、保留花脸稿标注，前缀 `——` 已在解析时规范好。
+pub(crate) fn subtitle_data(text: &str) -> Runs {
+    plain_marked_runs(&plain_keep_marks(text))
+}
+
 /// 附件说明各行：单个附件「：名称」，多个附件「N：名称」；「附件」二字由模板补。
 pub(crate) fn attachment_summary(blocks: &[MarkdownBlock]) -> Vec<Runs> {
     let names = attachment_names(blocks);
@@ -142,6 +147,10 @@ pub(crate) fn sections(
                 }
             }
             MarkdownBlock::Title(_) => {}
+            MarkdownBlock::Subtitle(_) => {
+                // 副标题随主标题一起排在标题位（doc.subtitle），正文流不再重复。
+                // 非普通公文文种在 frame.rs 已把 Subtitle 退回 Paragraph，走不到这里。
+            }
             MarkdownBlock::Marker(MarkdownSection::Attachment) => {
                 section = MarkdownSection::Attachment;
                 counters = [0; 4];

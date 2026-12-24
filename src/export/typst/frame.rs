@@ -4,7 +4,7 @@
 
 use crate::time_util::Datelike;
 
-use super::body::{attachment_summary, main_title, sections, title_data};
+use super::body::{attachment_summary, main_title, sections, subtitle_data, title_data};
 use super::data::{
     Block, Closing, Doc, Header, JointRow, Leader, Minutes, MinutesRecord, Record, RecordRow, Red,
     RosterRow, Run, Runs, Title,
@@ -444,7 +444,8 @@ pub(crate) fn document(
         numbering.list1 = ListNumbering::DecimalDot;
         numbering.list2 = ListNumbering::DecimalDot;
     }
-    let (blocks, lines, prefixes) = parse_markdown_with_lines_and_prefixes(markdown, &numbering);
+    let (mut blocks, lines, prefixes) =
+        parse_markdown_with_lines_and_prefixes(markdown, &numbering);
     let title_text = blocks
         .iter()
         .find_map(|block| match block {
@@ -460,6 +461,19 @@ pub(crate) fn document(
         && !blocks
             .iter()
             .any(|block| matches!(block, MarkdownBlock::Title(_)));
+    let subtitle = if kind == TemplateKind::PlainDocument {
+        crate::export::main_subtitle_text(&blocks)
+            .map(subtitle_data)
+            .unwrap_or_default()
+    } else {
+        // 非副标题版式文种：退回普通正文段再进正文流，文字不丢。
+        for block in &mut blocks {
+            if let MarkdownBlock::Subtitle(text) = block.clone() {
+                *block = MarkdownBlock::Paragraph(text);
+            }
+        }
+        Vec::new()
+    };
     let parts = sections(
         &blocks,
         &lines,
@@ -507,6 +521,7 @@ pub(crate) fn document(
         security: security_runs(input, elements.security()),
         header: None,
         title,
+        subtitle,
         recipient: None,
         body: if minutes {
             parts

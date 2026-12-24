@@ -186,6 +186,8 @@ pub(crate) fn walk_for<'a>(
             // 不落版面），附录段里是附录自己的章标题，摘要等区段里照 mdx
             // 降级——全在 heading() 里按 level 1 判定，与 `emit_heading` 一致。
             MarkdownBlock::Title(text) => heading(&mut walk, 1, text),
+            // 公文格式的副标题由正文首页抬头统一画，正文遍历跳过。
+            MarkdownBlock::Subtitle(_) if official => Kind::Skip,
             MarkdownBlock::Heading(level, text) => heading(&mut walk, *level, text),
             MarkdownBlock::Image { alt, src } => Kind::Figure {
                 number: (!alt.trim().is_empty()).then(|| walk.open_figure()),

@@ -485,7 +485,7 @@ pub(crate) mod typst_tests {
         let a0 = REDLINE_ADD_OPEN;
         let a1 = REDLINE_ADD_CLOSE;
         let markdown = format!(
-            "# 标题{d0}删{d1}里也塞\n\n## 二级{a0}增{a1}标题\n\n正文{d0}删{d1}与{a0}增{a1}。\n\n\
+            "# 标题{d0}删{d1}里也塞\n\n<!-- [副标题] -->\n——副标题{a0}增{a1}与{d0}删{d1}\n\n## 二级{a0}增{a1}标题\n\n正文{d0}删{d1}与{a0}增{a1}。\n\n\
              - 列表{d0}删{d1}项\n\n1. 有序{a0}增{a1}项\n\n\
              | 表头{d0}删{d1} | 姓名 |\n| --- | --- |\n| 单元{a0}增{a1}格 | 李四 |\n\n\
              <!-- [附件] -->\n\n# 附件{d0}删{d1}标题\n\n附件正文{a0}增{a1}。"
@@ -547,7 +547,7 @@ pub(crate) mod typst_tests {
     fn no_sentinel_can_reach_the_docx() {
         use crate::export::{REDLINE_ADD_OPEN, REDLINE_DEL_OPEN};
         let markdown = format!(
-            "# 标题{d}删{c}\n\n正文{a}增{b}与{d}删{c}。\n\n| 表头{d}删{c} | 值 |\n| --- | --- |\n| 格{a}增{b} | 1 |",
+            "# 标题{d}删{c}\n\n<!-- [副标题] -->\n——副标题{a}增{b}与{d}删{c}\n\n正文{a}增{b}与{d}删{c}。\n\n| 表头{d}删{c} | 值 |\n| --- | --- |\n| 格{a}增{b} | 1 |",
             d = REDLINE_DEL_OPEN,
             c = crate::export::REDLINE_DEL_CLOSE,
             a = REDLINE_ADD_OPEN,
@@ -1606,5 +1606,94 @@ mod research_tests {
         for ch in ['\u{E000}', '\u{E001}', '\u{E002}', '\u{E003}'] {
             assert!(!data.contains(ch), "哨兵不得残留：{data}");
         }
+    }
+}
+
+#[cfg(test)]
+mod subtitle_redline_tests {
+    #[test]
+    fn subtitle_add_modify_remove_and_unchanged_round_trip() {
+        use crate::export::{
+            MarkdownBlock, RedlineKind, parse_markdown, redline_chunks, strip_redline,
+        };
+
+        let new_text_of = |s: &str| -> String {
+            redline_chunks(s)
+                .into_iter()
+                .filter(|c| c.kind != RedlineKind::Deleted)
+                .map(|c| c.text)
+                .collect()
+        };
+
+        let plain = "# 主标题\n\n正文。\n";
+        let old = "# 主标题\n<!-- [副标题] -->\n——以旧方案为牵引\n\n正文。\n";
+        let new = "# 主标题\n<!-- [副标题] -->\n——以新方案与数据要素改革为牵引\n\n正文。\n";
+
+        // 一字未动不产生任何标注
+        assert!(crate::redline::build(old, old).is_empty());
+
+        // 改写副标题：仍是一个副标题块，剥掉哨兵等于新版文字
+        let modified = crate::redline::build(old, new);
+        assert!(!modified.is_empty());
+        let blocks = parse_markdown(&modified.markdown);
+        let sub = crate::export::main_subtitle_text(&blocks).expect("改写后仍是副标题块");
+        assert_eq!(
+            new_text_of(sub),
+            "——以新方案与数据要素改革为牵引",
+            "{}",
+            modified.markdown
+        );
+        assert_eq!(
+            redline_chunks(sub)
+                .into_iter()
+                .filter(|c| c.kind != RedlineKind::Added)
+                .map(|c| c.text)
+                .collect::<String>(),
+            "——以旧方案为牵引",
+            "旧版文字拼回旧版：{sub}"
+        );
+        assert!(
+            redline_chunks(sub)
+                .iter()
+                .any(|c| c.kind == RedlineKind::Deleted)
+                && redline_chunks(sub)
+                    .iter()
+                    .any(|c| c.kind == RedlineKind::Added),
+            "同一副标题内同时有删除与新增标注（词级内联）：{sub}"
+        );
+
+        // 新增副标题：绑定成副标题块且带新增哨兵
+        let added = crate::redline::build(plain, new);
+        let blocks = parse_markdown(&added.markdown);
+        let sub = crate::export::main_subtitle_text(&blocks).expect("新增副标题绑定成功");
+        assert_eq!(new_text_of(sub), "——以新方案与数据要素改革为牵引");
+        assert!(strip_redline(sub).starts_with("——"));
+
+        // 删掉副标题：不作为活副标题排，旧文字带删除标注留在纸面
+        let removed = crate::redline::build(old, plain);
+        assert!(!removed.is_empty());
+        let blocks = parse_markdown(&removed.markdown);
+        assert!(crate::export::main_subtitle_text(&blocks).is_none());
+        assert!(
+            blocks
+                .iter()
+                .any(|b| matches!(b, MarkdownBlock::Paragraph(t) if t.contains("以旧方案为牵引"))),
+            "被删副标题文字保留在正文中画删除线：{blocks:?}"
+        );
+        assert!(removed.markdown.contains(crate::export::REDLINE_DEL_OPEN));
+
+        // 低相似度整句替换（相似度低于普通段配对阈值）也必须保持副标题块与位置
+        let low_sim_old = "# 主标题\n<!-- [副标题] -->\n——以传统管理手段推进工作\n\n正文。\n";
+        let low_sim_new =
+            "# 主标题\n<!-- [副标题] -->\n——以数据要素市场化配置改革为牵引\n\n正文。\n";
+        let low_sim = crate::redline::build(low_sim_old, low_sim_new);
+        let blocks = parse_markdown(&low_sim.markdown);
+        let sub = crate::export::main_subtitle_text(&blocks).unwrap_or_else(|| {
+            panic!(
+                "低相似度替换后仍是副标题块：{} -> {blocks:?}",
+                low_sim.markdown
+            )
+        });
+        assert_eq!(new_text_of(sub), "——以数据要素市场化配置改革为牵引");
     }
 }

@@ -167,6 +167,7 @@ fn split_paragraphs(markdown: &str) -> Vec<(usize, String)> {
     let mut buf = String::new();
     let mut start_line: Option<usize> = None;
     let mut prev_blank = true;
+    let mut skip_subtitle_text = false;
     for (idx, raw_line) in markdown.lines().enumerate() {
         let line = raw_line.trim_end();
         let line_number = idx + 1;
@@ -177,6 +178,15 @@ fn split_paragraphs(markdown: &str) -> Vec<(usize, String)> {
                 flush_paragraph(&mut buf, start, &mut paragraphs);
             }
             buf.clear();
+            prev_blank = true;
+            skip_subtitle_text = crate::export::parse_subtitle_marker(line);
+            continue;
+        }
+        if is_blank {
+            skip_subtitle_text = false;
+        } else if skip_subtitle_text {
+            // 副标题文字行是版式文字，不并进紧随其后的正文第一段粗估宽度。
+            skip_subtitle_text = false;
             prev_blank = true;
             continue;
         }
@@ -218,6 +228,7 @@ fn flush_paragraph(buf: &mut String, start: usize, out: &mut Vec<(usize, String)
 
 fn is_section_marker(line: &str) -> bool {
     crate::markdown_syntax::parse_section_marker(line).is_some()
+        || crate::export::parse_subtitle_marker(line)
 }
 
 /// 清理段落里的 Markdown 修饰符与列表项前缀，但保留段内换行换算成的空格。
@@ -558,5 +569,34 @@ mod tests {
         assert!(text.contains("末行剩余 1.0"));
         assert!(text.contains("未用标点收尾"));
         assert!(text.contains("为切实做好"));
+    }
+}
+
+#[cfg(test)]
+mod subtitle_orphan_tests {
+    use super::*;
+
+    #[test]
+    fn subtitle_lines_are_not_merged_into_body_paragraph_estimate() {
+        let md = "# 主标题\n<!-- [副标题] -->\n——这是一条足够长的副标题文字内容用来模拟行宽验证\n正文第一段内容没有空行紧跟着副标题文字写出。";
+        let paras = split_paragraphs(md);
+        assert!(
+            paras.iter().all(|(_, t)| !t.contains("副标题文字内容")),
+            "副标题文字行不参与正文孤行粗估：{paras:?}"
+        );
+        assert!(
+            paras
+                .iter()
+                .any(|(_, t)| t == "正文第一段内容没有空行紧跟着副标题文字写出。"),
+            "正文第一段独立成段：{paras:?}"
+        );
+
+        // 悬空标记后空行：不跳过后面的正文段落
+        let blank_gap = "# 主标题\n<!-- [副标题] -->\n\n正文第一段。";
+        let paras2 = split_paragraphs(blank_gap);
+        assert!(
+            paras2.iter().any(|(_, t)| t == "正文第一段。"),
+            "{paras2:?}"
+        );
     }
 }

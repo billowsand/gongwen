@@ -924,7 +924,9 @@ pub(crate) fn red_build_print_layout(
                     }
                 }
             }
-            MarkdownBlock::Paragraph(text) if is_renderable_paragraph(text) => {
+            MarkdownBlock::Paragraph(text) | MarkdownBlock::Subtitle(text)
+                if is_renderable_paragraph(text) =>
+            {
                 red_place_styled_flow_text(
                     ui,
                     metrics,
@@ -1067,7 +1069,7 @@ pub(crate) fn red_build_print_layout(
                     state.push(fragment);
                 }
             }
-            MarkdownBlock::Paragraph(_) => {}
+            MarkdownBlock::Paragraph(_) | MarkdownBlock::Subtitle(_) => {}
         }
         index += 1;
     }

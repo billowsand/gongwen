@@ -218,7 +218,7 @@ pub(crate) fn add_official_content_block(
                 doc = doc.add_paragraph(heading_paragraph_with_number(*level, Some(&number), text));
             }
         }
-        MarkdownBlock::Paragraph(text)
+        MarkdownBlock::Paragraph(text) | MarkdownBlock::Subtitle(text)
             if !text.trim().is_empty()
                 && !text.contains("<div")
                 && !text.contains("</div")

@@ -1381,5 +1381,19 @@
     ],
     "forbid_rule_ids": [],
     "exact": true
+  },
+  {
+    "name": "subtitle-misplaced",
+    "kind": "plain-document",
+    "text": "# 主标题\n\n正文。\n\n<!-- [副标题] -->\n——副标题\n",
+    "expect": [
+      {
+        "rule_id": "MD-SUBTITLE",
+        "level": "WARN",
+        "line": 5
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
   }
 ]

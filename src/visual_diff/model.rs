@@ -73,6 +73,7 @@ impl VisualBlock {
         match self {
             Self::Parsed { block, .. } => match block {
                 MarkdownBlock::Title(text)
+                | MarkdownBlock::Subtitle(text)
                 | MarkdownBlock::Heading(_, text)
                 | MarkdownBlock::Paragraph(text)
                 | MarkdownBlock::OrderedListItem { text, .. }
@@ -245,6 +246,7 @@ impl DocumentModel {
 fn raw_text_of(block: &MarkdownBlock) -> Option<&str> {
     match block {
         MarkdownBlock::Title(text)
+        | MarkdownBlock::Subtitle(text)
         | MarkdownBlock::Heading(_, text)
         | MarkdownBlock::Paragraph(text)
         | MarkdownBlock::OrderedListItem { text, .. }
@@ -304,6 +306,7 @@ pub(crate) fn quote_piece_text(block: &MarkdownBlock) -> Option<&str> {
 fn replace_text(block: &MarkdownBlock, plain: String) -> MarkdownBlock {
     match block {
         MarkdownBlock::Title(_) => MarkdownBlock::Title(plain),
+        MarkdownBlock::Subtitle(_) => MarkdownBlock::Subtitle(plain),
         MarkdownBlock::Heading(level, _) => MarkdownBlock::Heading(*level, plain),
         MarkdownBlock::Paragraph(_) => MarkdownBlock::Paragraph(plain),
         MarkdownBlock::OrderedListItem { number, .. } => MarkdownBlock::OrderedListItem {

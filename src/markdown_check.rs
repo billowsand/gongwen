@@ -52,7 +52,7 @@ pub(crate) struct RuleSpec {
     pub export_risk: bool,
 }
 
-/// 48 个规则目录（含 `MD-FENCE-UNCLOSED`），按 `rule_id` 字典序排列。
+/// 49 个规则目录（含 `MD-FENCE-UNCLOSED`），按 `rule_id` 字典序排列。
 pub(crate) const RULE_CATALOG: &[RuleSpec] = &[
     // 议程「三、研讨内容：」之后混入非编号段落
     RuleSpec {
@@ -291,6 +291,12 @@ pub(crate) const RULE_CATALOG: &[RuleSpec] = &[
     // 标题为请示但缺请求性结语
     RuleSpec {
         rule_id: "MD-REQUEST-CLOSING",
+        level: CheckLevel::Warn,
+        export_risk: false,
+    },
+    // 副标题标记位置或适用文种不当（未生效，按普通正文处理）
+    RuleSpec {
+        rule_id: "MD-SUBTITLE",
         level: CheckLevel::Warn,
         export_risk: false,
     },
@@ -636,6 +642,9 @@ pub(crate) fn check_markdown(text: &str, kind: TemplateKind) -> Vec<MarkdownIssu
     let mut last_level = 1usize;
     let mut has_attachment_summary: Option<usize> = None;
     let mut in_part = false;
+    let mut after_main_title = false;
+    let mut subtitle_used = false;
+    let mut subtitle_text_line_no = 0usize;
     let mut anchors: BTreeSet<String> = BTreeSet::new();
     let mut refs: Vec<(usize, String)> = Vec::new();
     let mut fence = FenceScan::new();
@@ -663,6 +672,34 @@ pub(crate) fn check_markdown(text: &str, kind: TemplateKind) -> Vec<MarkdownIssu
         }
 
         if let Some(name) = marker_name(line) {
+            if matches!(name.as_str(), "副标题" | "附标题" | "subtitle") {
+                let nxt = stripped.get(index + 1).copied().unwrap_or("");
+                let nxt_structural = nxt.is_empty()
+                    || nxt.starts_with('#')
+                    || nxt.starts_with("<!--")
+                    || nxt.starts_with('>')
+                    || nxt.starts_with('|')
+                    || nxt.starts_with("```")
+                    || parse_list_item(nxt).is_some();
+                let in_zone = after_main_title && !in_attachment && !subtitle_used;
+                if !in_zone {
+                    report.warn(
+                        number,
+                        "MD-SUBTITLE",
+                        "副标题标记只在普通公文 / 公文格式研究报告的主标题下生效（附件标题、正文段落后或多个副标题不生效），未生效时按普通正文处理",
+                    );
+                } else if nxt_structural {
+                    report.warn(
+                        number,
+                        "MD-SUBTITLE",
+                        "副标题文字要紧贴在标记下一行写（中间不空行、不能是标题/列表/表格/注释），当前标记未生效",
+                    );
+                } else {
+                    subtitle_used = true;
+                    subtitle_text_line_no = number + 1;
+                }
+                continue;
+            }
             let unknown = if research {
                 !RESEARCH_MARKERS.contains(&name.as_str())
             } else {
@@ -714,6 +751,10 @@ pub(crate) fn check_markdown(text: &str, kind: TemplateKind) -> Vec<MarkdownIssu
         if line.starts_with("<!--") {
             continue;
         }
+        if number == subtitle_text_line_no {
+            continue;
+        }
+        after_main_title = false;
 
         if let Some((level, raw_content)) = parse_check_heading(line) {
             let stripped_anchor;
@@ -777,6 +818,9 @@ pub(crate) fn check_markdown(text: &str, kind: TemplateKind) -> Vec<MarkdownIssu
                 if content.ends_with("。") && !research {
                     report.warn(number, "MD-HEADING-PERIOD", "标题末尾一般不加句号");
                 }
+            }
+            if level == 1 {
+                after_main_title = !in_attachment && titles_in_body == 1;
             }
             last_level = level;
             continue;
@@ -1305,8 +1349,8 @@ mod tests {
     }
 
     #[test]
-    fn markdown_check_rule_catalog_is_48_unique_and_sorted() {
-        assert_eq!(RULE_CATALOG.len(), 48);
+    fn markdown_check_rule_catalog_is_49_unique_and_sorted() {
+        assert_eq!(RULE_CATALOG.len(), 49);
         let mut seen = BTreeSet::new();
         for pair in RULE_CATALOG.windows(2) {
             assert!(
@@ -1431,7 +1475,7 @@ mod tests {
         assert_eq!(
             covered,
             catalog_ids,
-            "golden 语料未覆盖全部 48 个规则；未命中：{:?}",
+            "golden 语料未覆盖全部 49 个规则；未命中：{:?}",
             catalog_ids.difference(&covered).collect::<Vec<_>>()
         );
     }
@@ -1656,7 +1700,7 @@ mod tests {
             .lines()
             .filter(|line| line.trim().starts_with('"'))
             .count();
-        assert_eq!(count, 48);
+        assert_eq!(count, 49);
         let _ = CheckLevel::Warn.as_str();
     }
 }

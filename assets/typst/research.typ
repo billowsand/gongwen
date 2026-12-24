@@ -963,11 +963,19 @@
   }
 }
 #let official-title() = {
+  let sub = doc.at("official-subtitle", default: ())
   if doc.cover.title.len() == 0 { return }
   set par(first-line-indent: 0pt, justify: false)
   set text(font: o-xbs, size: 22pt, tracking: 0pt)
   for line in doc.cover.title {
     align(center, par(runs(line)))
+  }
+  // 副标题：正文字号楷体（公文楷体 o-kai）、靠右，排在主标题下一行，之后再空一行。
+  if sub.len() > 0 {
+    {
+      set text(font: o-kai, size: body-size, tracking: 0pt)
+      align(right, par(runs(sub)))
+    }
   }
   v(pitch, weak: false)
 }

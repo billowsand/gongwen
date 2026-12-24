@@ -285,7 +285,7 @@ impl Document<'_> {
                     ui.separator();
                 }
             }
-            MarkdownBlock::Paragraph(text) => {
+            MarkdownBlock::Paragraph(text) | MarkdownBlock::Subtitle(text) => {
                 self.line(ui, text, Style::Paragraph, "　　", egui::Align::LEFT);
             }
             MarkdownBlock::OrderedListItem { number, text } => {

@@ -208,7 +208,9 @@ pub(crate) fn apply_to_blocks(blocks: &mut [LocatedBlock], marks: &ResearchMarks
                     marks,
                 );
             }
-            MarkdownBlock::Title(text) | MarkdownBlock::Heading(_, text) => apply_text(text, marks),
+            MarkdownBlock::Title(text)
+            | MarkdownBlock::Subtitle(text)
+            | MarkdownBlock::Heading(_, text) => apply_text(text, marks),
             MarkdownBlock::Table { rows, .. } => {
                 for cell in rows.iter_mut().flatten() {
                     apply_text(cell, marks);

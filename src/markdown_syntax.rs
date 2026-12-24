@@ -456,6 +456,9 @@ pub(crate) const OFFICIAL_MARKERS: &[&str] = &[
     "numbered-table",
     "numbered_table",
     "numberedtable",
+    "副标题",
+    "附标题",
+    "subtitle",
 ];
 
 /// Python 口径的研究报告标记集合（含官方标记全部元素）。
@@ -477,6 +480,9 @@ pub(crate) const RESEARCH_MARKERS: &[&str] = &[
     "numbered-table",
     "numbered_table",
     "numberedtable",
+    "副标题",
+    "附标题",
+    "subtitle",
     "摘要",
     "abstract",
     "目录",

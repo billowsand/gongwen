@@ -23,6 +23,12 @@ mod nested_list_tests;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum MarkdownBlock {
     Title(String),
+    /// 主标题的副标题：源码里写作独占一行的 `<!-- [副标题] -->` 加下一非空文字行。
+    /// 读取期只保留绑定在正文区主标题上的那一条，文本已规范为「——内容」（仍按
+    /// 标题口径在渲染时剥除行内强调标记）；位置不对、悬空或多出来的标记退回普通
+    /// `Paragraph`，保证文字不丢。仅普通公文与研究报告公文格式按副标题版式渲染，
+    /// 其余文种按普通正文段落显示。
+    Subtitle(String),
     Heading(u8, String),
     Paragraph(String),
     /// 独立列表的一项。源码写 `1. 内容` 或 `- 内容` 都归到这里——公文不分有序
@@ -703,6 +709,32 @@ fn parse_located(
                 index += 1;
             }
             continue;
+        } else if parse_subtitle_marker(line) {
+            // 副标题文字必须紧贴在标记的下一行（中间不空行），且只取这一行。
+            // 漏写文字时下一行若是正文第一段，绝不会把正文吞成副标题。
+            flush(&mut paragraph, &mut paragraph_range, &mut blocks);
+            let cursor = index + 1;
+            let content = lines.get(cursor).map(|l| l.text.trim()).unwrap_or("");
+            if cursor < lines.len() && is_subtitle_text_line(content) {
+                let end = lines[cursor].start + lines[cursor].len;
+                blocks.push(LocatedBlock {
+                    block: MarkdownBlock::Subtitle(normalize_subtitle_line(content)),
+                    range: span.start..end,
+                    source_segments: Vec::new(),
+                    generated_prefixes: Vec::new(),
+                });
+                index = cursor + 1;
+            } else {
+                // 悬空标记不吞后面的结构行，本身按普通注释行处理；validator 给提示。
+                blocks.push(LocatedBlock {
+                    block: MarkdownBlock::Html(line.to_string()),
+                    range: span,
+                    source_segments: Vec::new(),
+                    generated_prefixes: Vec::new(),
+                });
+                index += 1;
+            }
+            continue;
         } else if crate::document::quote::strip_marker(line).is_some() {
             // 引用块：连续的 `>` 行，遇到不带 `>` 的行（含空行）结束。认法与
             // mdx 同用 `crate::document::quote`：块内一行一段，列表项、出处行各自认出来，
@@ -976,7 +1008,7 @@ fn parse_located(
         index += 1;
     }
     flush(&mut paragraph, &mut paragraph_range, &mut blocks);
-    normalize_legacy_attachments(blocks)
+    bind_main_subtitle(normalize_legacy_attachments(blocks))
 }
 
 /// 独立列表项排成 `序号 + text` 之后，所有编号占的可见字符范围：开头本项的
@@ -1592,6 +1624,118 @@ pub(crate) fn parse_image(line: &str) -> Option<(String, String)> {
         return None;
     }
     Some((alt, src.to_string()))
+}
+
+/// 识别副标题标记：独占一行的 `<!-- [副标题] -->`（含「附标题」与英文 `subtitle`）。
+pub(crate) fn parse_subtitle_marker(line: &str) -> bool {
+    let Some(inner) = line
+        .trim()
+        .strip_prefix("<!--")
+        .and_then(|rest| rest.strip_suffix("-->"))
+    else {
+        return false;
+    };
+    matches!(
+        inner
+            .trim()
+            .trim_start_matches(['[', '【'])
+            .trim_end_matches([']', '】'])
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "副标题" | "附标题" | "subtitle"
+    )
+}
+
+/// 能不能当副标题的内容行：非空、剥掉前导破折号后仍有可见文字，且不是标题、
+/// 注释、表格、围栏、列表或引用块，避免标记写歪时把后面的结构吞进副标题。
+fn is_subtitle_text_line(line: &str) -> bool {
+    let line = line.trim();
+    if line.is_empty()
+        || parse_heading(line).is_some()
+        || line.starts_with("<!--")
+        || line.starts_with("<div")
+        || line.starts_with('`')
+        || is_table_row(line)
+        || parse_list_item(line).is_some()
+        || crate::document::quote::strip_marker(line).is_some()
+    {
+        return false;
+    }
+    line.chars()
+        .any(|ch| !ch.is_whitespace() && ch != '—' && !crate::export::is_redline_sentinel(ch))
+}
+
+/// 把用户源码里的副标题行统一成「——内容」：剥掉行首已有的 `——` / `—` 与空白。
+/// 花脸稿序列化回写的行带标注哨兵，新旧两版的破折号已在各自标注片段里，必须原样保留，
+/// 不能再补一条不带标注的破折号（否则删改处会多出一条干净的破折号）。
+fn normalize_subtitle_line(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().any(crate::export::is_redline_sentinel) {
+        return trimmed.to_string();
+    }
+    let mut rest = trimmed;
+    while let Some(tail) = rest.strip_prefix('—') {
+        rest = tail.trim_start();
+    }
+    format!("——{rest}")
+}
+
+/// 把副标题绑定到正文区主标题：紧跟主标题之后、正文第一个内容块之前的第一个
+/// 副标题生效（中间只许空行、普通注释或 `<!-- [正文] -->`）。绑定区间外与多出来的
+/// 副标题退回普通段落，纸面上仍能看到「——…」原文。
+fn bind_main_subtitle(blocks: Vec<LocatedBlock>) -> Vec<LocatedBlock> {
+    let mut in_body = true;
+    let mut main_title_index = None;
+    for (index, located) in blocks.iter().enumerate() {
+        match &located.block {
+            MarkdownBlock::Marker(section) => {
+                in_body = *section == MarkdownSection::Body;
+            }
+            MarkdownBlock::Title(_) if in_body => {
+                main_title_index = Some(index);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let mut zone_open = false;
+    let mut bound = false;
+    blocks
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut located)| {
+            if Some(index) == main_title_index {
+                zone_open = true;
+            } else if zone_open
+                && !matches!(
+                    located.block,
+                    MarkdownBlock::Subtitle(_)
+                        | MarkdownBlock::Html(_)
+                        | MarkdownBlock::Marker(MarkdownSection::Body)
+                )
+            {
+                zone_open = false;
+            }
+            if matches!(located.block, MarkdownBlock::Subtitle(_)) {
+                if zone_open && !bound {
+                    bound = true;
+                } else if let MarkdownBlock::Subtitle(text) = located.block {
+                    located.block = MarkdownBlock::Paragraph(text);
+                }
+            }
+            located
+        })
+        .collect()
+}
+
+/// 已绑定在主标题上的副标题文字（至多一条，含规范的 `——` 前缀）。
+pub(crate) fn main_subtitle_text(blocks: &[MarkdownBlock]) -> Option<&str> {
+    blocks.iter().find_map(|block| match block {
+        MarkdownBlock::Subtitle(text) => Some(text.as_str()),
+        _ => None,
+    })
 }
 
 /// 识别居中 / 居右标记：独占一行的 `<!-- [居中] -->`、`<!-- [居右] -->`
@@ -2325,5 +2469,159 @@ mod heading_predicate_alignment_tests {
                 "parse_heading 与 mdx parser 标题块数量不一致：{line:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod subtitle_tests {
+    use super::*;
+
+    #[test]
+    fn subtitle_after_main_title_binds_and_normalizes_dash() {
+        for (line, expected) in [
+            ("——以数据要素改革为牵引", "——以数据要素改革为牵引"),
+            ("—以数据要素改革为牵引", "——以数据要素改革为牵引"),
+            ("以数据要素改革为牵引", "——以数据要素改革为牵引"),
+            ("—— 以数据要素改革为牵引", "——以数据要素改革为牵引"),
+        ] {
+            for marker in [
+                "<!-- [副标题] -->",
+                "<!--【附标题】-->",
+                "<!-- [subtitle] -->",
+            ] {
+                let md =
+                    format!("# 关于推进数字政府建设的意见\n\n{marker}\n{line}\n\n正文第一段。\n");
+                let b = parse_markdown(&md);
+                assert_eq!(
+                    b[0],
+                    MarkdownBlock::Title("关于推进数字政府建设的意见".into()),
+                    "{md}"
+                );
+                assert!(
+                    matches!(&b[1], MarkdownBlock::Subtitle(t) if t == expected),
+                    "{md} -> {b:?}"
+                );
+                assert!(
+                    matches!(&b[2], MarkdownBlock::Paragraph(p) if p == "正文第一段。"),
+                    "{b:?}"
+                );
+                assert_eq!(b.len(), 3, "标记行与副标题行都应收成副标题块：{b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn subtitle_only_takes_one_line_and_never_swallows_next_block() {
+        // 标记与文字之间隔空行：不吞后面的正文第一段，标记悬空
+        let spaced = parse_markdown("# 主标题\n<!-- [副标题] -->\n\n正文第一段。");
+        assert!(main_subtitle_text(&spaced).is_none(), "{spaced:?}");
+        assert!(
+            spaced
+                .iter()
+                .any(|x| matches!(x, MarkdownBlock::Paragraph(p) if p == "正文第一段。")),
+            "{spaced:?}"
+        );
+
+        let md = "# 主标题\n<!-- [副标题] -->\n——副标题\n正文第一段没有空行。";
+        let b = parse_markdown(md);
+        assert!(
+            matches!(&b[1], MarkdownBlock::Subtitle(t) if t == "——副标题"),
+            "{b:?}"
+        );
+        assert!(
+            matches!(&b[2], MarkdownBlock::Paragraph(p) if p == "正文第一段没有空行。"),
+            "{b:?}"
+        );
+
+        for next in [
+            "## 一级标题",
+            "- 列表项",
+            "| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |",
+            "<!-- 普通注释 -->",
+            "> 引用行",
+        ] {
+            let md = format!("# 主标题\n<!-- [副标题] -->\n{next}");
+            let b = parse_markdown(&md);
+            assert!(
+                main_subtitle_text(&b).is_none(),
+                "不该吞掉结构行：{md} -> {b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn subtitle_outside_valid_zone_degrades_to_paragraph_without_losing_text() {
+        let cases = [
+            (
+                "# 主标题\n\n正文先写一段。\n\n<!-- [副标题] -->\n——位置不对",
+                None,
+            ),
+            ("<!-- [副标题] -->\n——在主标题前\n\n# 主标题", None),
+            (
+                "# 主标题\n\n<!-- [附件] -->\n\n# 附件标题\n<!-- [副标题] -->\n——附件里的",
+                None,
+            ),
+            (
+                "# 主标题\n\n<!-- [副标题] -->\n——第一个\n<!-- [副标题] -->\n——第二个",
+                Some("——第一个"),
+            ),
+        ];
+        for (md, kept) in cases {
+            let b = parse_markdown(md);
+            assert_eq!(
+                main_subtitle_text(&b),
+                kept,
+                "绑定结果不符预期：{md} -> {b:?}"
+            );
+            let all_text: String = b
+                .iter()
+                .filter_map(|x| match x {
+                    MarkdownBlock::Paragraph(t)
+                    | MarkdownBlock::Subtitle(t)
+                    | MarkdownBlock::Title(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+            for needle in [
+                "——位置不对",
+                "——在主标题前",
+                "——附件里的",
+                "——第一个",
+                "——第二个",
+            ] {
+                if md.contains(needle) {
+                    assert!(
+                        all_text.contains(needle),
+                        "降级后文字不丢（{needle}）：{b:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn research_body_marker_and_comment_between_title_and_subtitle_are_allowed() {
+        let md = "# 报告题名\n\n<!-- [正文] -->\n\n<!-- 备注 -->\n\n<!-- [副标题] -->\n副标题文字\n\n## 章标题\n";
+        let b = parse_markdown(md);
+        assert_eq!(main_subtitle_text(&b), Some("——副标题文字"), "{b:?}");
+    }
+
+    #[test]
+    fn subtitle_dash_normalization_keeps_redline_sentinels_balanced() {
+        let a0 = crate::export::REDLINE_ADD_OPEN;
+        let a1 = crate::export::REDLINE_ADD_CLOSE;
+        let md = format!("# 主标题\n<!-- [副标题] -->\n{a0}——副标题{a1}");
+        let b = parse_markdown(&md);
+        let Some(MarkdownBlock::Subtitle(text)) =
+            b.iter().find(|x| matches!(x, MarkdownBlock::Subtitle(_)))
+        else {
+            panic!("应识别为副标题：{b:?}");
+        };
+        assert_eq!(crate::export::strip_redline(text), "——副标题");
+        assert_eq!(
+            text.chars().filter(|&c| c == a0).count(),
+            text.chars().filter(|&c| c == a1).count(),
+            "哨兵配对保持平衡"
+        );
     }
 }
