@@ -1863,8 +1863,9 @@ pub(crate) fn measure_table(
                     .iter()
                     .map(|column| column.twips)
                     .sum();
-                let is_name =
-                    name_column == Some(column) && !header && !mdx::table::has_cell_break(text);
+                let is_name = name_column == Some(column)
+                    && !header
+                    && !crate::document::table::has_cell_break(text);
                 super::fit::table_cell(ui.ctx(), text, align, is_name, twips)
             } else {
                 super::fit::Fit {

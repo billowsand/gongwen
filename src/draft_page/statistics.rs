@@ -48,7 +48,7 @@ impl TextCounts {
             return Self::from_text(&format!(
                 "{}\n{}",
                 export::plain_text(&title),
-                mdx::typst_research::visible_body_text(&body)
+                crate::mdx::typst_research::visible_body_text(&body)
             ));
         }
         let blocks = export::parse_markdown_with_numbering(markdown, numbering);
@@ -76,7 +76,7 @@ impl TextCounts {
                                 .is_none_or(|span| span.is_anchor(row, column))
                             {
                                 // 单元格的 `<br>` 是换行标记，不是文字。
-                                for line in mdx::table::cell_lines(cell) {
+                                for line in crate::document::table::cell_lines(cell) {
                                     text.push_str(&export::plain_text(line));
                                     text.push('\n');
                                 }
@@ -414,7 +414,7 @@ mod tests {
                 digits: 0
             },
             "{}",
-            mdx::typst_research::visible_body_text(
+            crate::mdx::typst_research::visible_body_text(
                 "$x+\\text{Café 中文}+\\textrm{don't split}+为偶数$"
             )
         );

@@ -100,7 +100,7 @@ fn render_export_memory(
     let mut selection = kind.selection(true, config.export.receipt);
     selection.print_trace = config.export.print_trace.clone();
     selection.referenced_vocabulary = !selection.markdown && config.export.referenced_vocabulary;
-    let (result, files) = mdx::memory_files::capture_outputs(|| {
+    let (result, files) = crate::memory_io::capture_outputs(|| {
         export_and_compile(
             memory_root,
             input,
@@ -247,7 +247,7 @@ impl DraftPage<'_> {
         let transmit_defaults = self.config.transmit_defaults.clone();
         let tx = self.sender.clone();
         thread::spawn(move || {
-            let (result, mut files) = mdx::memory_files::capture_outputs(|| {
+            let (result, mut files) = crate::memory_io::capture_outputs(|| {
                 export_and_compile(
                     Path::new("memory-print"),
                     &input,
@@ -573,7 +573,7 @@ mod delivery_tests {
             {
                 continue;
             }
-            let (result, files) = mdx::memory_files::capture_outputs(|| {
+            let (result, files) = crate::memory_io::capture_outputs(|| {
                 export_and_compile(
                     &virtual_root,
                     &input,
@@ -651,7 +651,7 @@ mod delivery_tests {
         );
         let selection = ExportKind::Pdf.selection(true, false);
         let config = crate::models::AppConfig::default();
-        let (result, files) = mdx::memory_files::capture_outputs(|| {
+        let (result, files) = crate::memory_io::capture_outputs(|| {
             export_and_compile(
                 &virtual_root,
                 &input,

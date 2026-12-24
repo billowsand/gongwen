@@ -108,7 +108,7 @@ pub(crate) fn add_smart_table_with_width(
                 // 写了 `<br>` 的姓名格按手写的行排，不再按单个姓名撑宽。
                 let is_name = name_column == Some(column_index)
                     && !header
-                    && !mdx::table::has_cell_break(text);
+                    && !crate::document::table::has_cell_break(text);
                 let mut paragraph = Paragraph::new();
                 match cell_plan(text, column_alignment, is_name, width) {
                     CellPlan::Lines(pieces) => {
@@ -492,7 +492,7 @@ pub(crate) fn write_meeting_agenda_docx(
     doc.build()
         .pack(&mut buffer)
         .context("生成会议议程 DOCX 失败")?;
-    mdx::memory_files::write_output(path, &buffer.into_inner())?;
+    crate::memory_io::write_output(path, &buffer.into_inner())?;
     Ok(())
 }
 

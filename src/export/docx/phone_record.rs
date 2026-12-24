@@ -244,7 +244,7 @@ pub(super) fn write(
     doc.build()
         .pack(&mut buffer)
         .context("生成电话记录单 Word 失败")?;
-    mdx::memory_files::write_output(path, &buffer.into_inner())?;
+    crate::memory_io::write_output(path, &buffer.into_inner())?;
     Ok(())
 }
 

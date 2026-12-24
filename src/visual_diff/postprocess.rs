@@ -18,7 +18,7 @@ pub(crate) const ADD_COLOR: &str = "1F4E9E";
 /// 文本按哨兵切开，删除部分加红色删除线、新增部分加蓝色字符边框。
 /// 哨兵可以跨 run（标记跨过加粗 / 公式等格式边界时），状态在 run 间延续。
 pub(crate) fn redline_research_docx(path: &Path) -> Result<()> {
-    let file = mdx::memory_files::read_output(path)
+    let file = crate::memory_io::read_output(path)
         .map(std::io::Cursor::new)
         .with_context(|| format!("无法打开研究报告 Word：{}", path.display()))?;
     let mut archive =
@@ -48,7 +48,7 @@ pub(crate) fn redline_research_docx(path: &Path) -> Result<()> {
         writer.start_file(name, options)?;
         writer.write_all(&bytes)?;
     }
-    mdx::memory_files::write_output(path, &writer.finish()?.into_inner())?;
+    crate::memory_io::write_output(path, &writer.finish()?.into_inner())?;
     Ok(())
 }
 

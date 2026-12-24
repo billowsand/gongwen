@@ -1242,7 +1242,8 @@ fn centered_figure(
     paint: impl FnOnce(&mut egui::Ui, egui::Rect),
 ) {
     let width = metrics.content
-        * mdx::figure_size::width_fraction_for_path(source, std::path::Path::new(src)) as f32;
+        * crate::document::figure_size::width_fraction_for_path(source, std::path::Path::new(src))
+            as f32;
     let height = width * size.y / size.x;
     let (row, _) =
         ui.allocate_exact_size(egui::vec2(metrics.content, height), egui::Sense::hover());

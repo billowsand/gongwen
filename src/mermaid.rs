@@ -10,6 +10,7 @@
 //! gantt、pie、timeline。配色经同一套主题角色、分类色与作用域 CSS 下发，各图种的
 //! 线宽、字体、底色一致。桑基图、雷达图经实测版式不成熟，暂不支持，check 会给出提示。
 
+use crate::document::figure_size;
 use crate::models::DiagramTheme;
 use crate::storage::MERMAID_CACHE_DIR;
 use anyhow::{Context, Result, anyhow, bail};
@@ -2045,7 +2046,10 @@ mod tests {
                         crate::document::figure_size::width_fraction(size),
                     );
                     // 宽图按分档也是满版心。
-                    assert_eq!(mdx::figure_size::width_fraction_for_path(size, &path), 1.0);
+                    assert_eq!(
+                        crate::document::figure_size::width_fraction_for_path(size, &path),
+                        1.0
+                    );
                 }
                 Format::Pdf => assert!(bytes.starts_with(b"%PDF")),
             }

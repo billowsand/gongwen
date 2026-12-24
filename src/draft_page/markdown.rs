@@ -489,7 +489,7 @@ pub(crate) fn body_stats(markdown: &str) -> (usize, usize) {
             export::MarkdownBlock::Table { rows, .. } => rows
                 .iter()
                 .flat_map(|row| row.iter())
-                .flat_map(|cell| mdx::table::cell_lines(cell))
+                .flat_map(|cell| crate::document::table::cell_lines(cell))
                 .collect::<Vec<_>>()
                 .join(""),
             export::MarkdownBlock::Image { .. }
@@ -683,11 +683,11 @@ pub(crate) fn toggle_quote_region(
 ) -> (String, Range<usize>, QuoteEdit) {
     let ranges = line_ranges(text);
     let line = |index: usize| &text[ranges[index].clone()];
-    let is_quote = |index: usize| mdx::quote::strip_marker(line(index)).is_some();
+    let is_quote = |index: usize| crate::document::quote::strip_marker(line(index)).is_some();
     let is_blank = |index: usize| line(index).trim().is_empty();
     let box_name = |index: usize| {
-        mdx::quote::strip_marker(export::crossref::split_label(line(index)).0)
-            .and_then(mdx::quote::box_head)
+        crate::document::quote::strip_marker(export::crossref::split_label(line(index)).0)
+            .and_then(crate::document::quote::box_head)
             .map(|(name, _)| name)
     };
 
@@ -734,14 +734,14 @@ pub(crate) fn toggle_quote_region(
                 let source = line(index);
                 if index == first && head.is_some() {
                     let (without_label, _) = export::crossref::split_label(source);
-                    let title = mdx::quote::strip_marker(without_label)
-                        .and_then(mdx::quote::box_head)
+                    let title = crate::document::quote::strip_marker(without_label)
+                        .and_then(crate::document::quote::box_head)
                         .map_or("", |(_, title)| title);
                     // 没有标题的首行整行去掉，不留一个空行。
                     return (!title.is_empty()).then(|| title.to_string());
                 }
                 Some(
-                    mdx::quote::strip_marker(source)
+                    crate::document::quote::strip_marker(source)
                         .unwrap_or(source)
                         .to_string(),
                 )

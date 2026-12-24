@@ -1170,7 +1170,7 @@ fn split_row(line: &str) -> (Vec<String>, bool, bool) {
 
 /// 去首尾空白；单元格里各种写法的 `<br>` 归一成 `<br>`，留作格内换行（三端都认）。
 fn normalize_cell(cell: &str) -> String {
-    mdx::table::normalize_cell_breaks(cell.trim())
+    crate::document::table::normalize_cell_breaks(cell.trim())
 }
 
 fn join_row(cells: &[String], leading: bool, trailing: bool) -> String {

@@ -517,8 +517,9 @@ mod tests {
         let outer = memory("外层");
         let inner = memory("内层");
         outer.run(|| {
-            let title =
-                || serde_json::to_string(&mdx::typst_research::build(&path).unwrap()).unwrap();
+            let title = || {
+                serde_json::to_string(&crate::mdx::typst_research::build(&path).unwrap()).unwrap()
+            };
             assert!(title().contains("外层"));
             inner.run(|| assert!(title().contains("内层")));
             assert!(title().contains("外层"));
@@ -529,7 +530,8 @@ mod tests {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             outer.run(|| panic!("scope test"))
         }));
-        let disk = serde_json::to_string(&mdx::typst_research::build(&path).unwrap()).unwrap();
+        let disk =
+            serde_json::to_string(&crate::mdx::typst_research::build(&path).unwrap()).unwrap();
         assert!(disk.contains("磁盘报告"));
     }
 
@@ -551,9 +553,10 @@ mod tests {
                     );
                     files.run(|| {
                         barrier.wait();
-                        let json =
-                            serde_json::to_string(&mdx::typst_research::build(&path).unwrap())
-                                .unwrap();
+                        let json = serde_json::to_string(
+                            &crate::mdx::typst_research::build(&path).unwrap(),
+                        )
+                        .unwrap();
                         assert!(json.contains(title));
                     });
                 })

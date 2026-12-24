@@ -105,7 +105,7 @@ pub fn render_files(
         anyhow::bail!("工作区正在锁定或切换，已取消导出");
     }
     let root = Path::new("redline-memory-export");
-    let (result, mut outputs) = mdx::memory_files::capture_outputs(|| {
+    let (result, mut outputs) = crate::memory_io::capture_outputs(|| {
         write_files(root, input, doc, formats, display, fonts, numbering)
     });
     let paths = result?;

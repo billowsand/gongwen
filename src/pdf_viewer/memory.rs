@@ -126,7 +126,13 @@ mod tests {
         );
         let output = dir.path().join("report.docx");
         files
-            .run(|| mdx::convert_research_docx_with_body_normalizer(&input, &output, str::to_owned))
+            .run(|| {
+                crate::mdx::convert_research_docx_with_body_normalizer(
+                    &input,
+                    &output,
+                    str::to_owned,
+                )
+            })
             .unwrap();
         let mut zip = zip::ZipArchive::new(std::fs::File::open(output).unwrap()).unwrap();
         let name = zip

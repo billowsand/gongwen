@@ -2,8 +2,8 @@
 //! 只规范普通正文区；研究报告专有结构保留源码，继续由 mdx 解析。
 
 use crate::export::{MarkdownBlock, parse_markdown_located_with_numbering, render_list_number};
-use crate::models::NumberingConfig;
 use crate::mdx::typst_research::{LIST_LABEL_CLOSE, LIST_LABEL_OPEN};
+use crate::models::NumberingConfig;
 
 pub(crate) fn normalize(markdown: &str, numbering: &NumberingConfig) -> String {
     let mut output = String::new();

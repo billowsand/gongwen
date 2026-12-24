@@ -59,6 +59,7 @@ mod linux_desktop;
 #[cfg(feature = "ai-workbench")]
 mod lmstudio;
 // FFI 模块：AppKit 窗口调用，每个 unsafe 块都带 SAFETY 注释。
+mod document;
 #[allow(unsafe_code)]
 mod is903_writer;
 #[allow(unsafe_code)]

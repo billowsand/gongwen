@@ -2726,6 +2726,7 @@ dependencies = [
  "encoding_rs",
  "hayagriva",
  "hayro 0.10.0",
+ "hayro-syntax 0.7.2",
  "hmac 0.13.0",
  "image",
  "insta",
@@ -2735,7 +2736,6 @@ dependencies = [
  "krilla-svg",
  "latex-rust",
  "lopdf 0.48.0",
- "mdx",
  "merman",
  "merman-render",
  "ms-offcrypto-writer",
@@ -2774,6 +2774,7 @@ dependencies = [
  "url",
  "usvg 0.47.0",
  "uuid",
+ "walkdir",
  "windows",
  "windows-sys 0.101.0",
  "winit",
@@ -4271,22 +4272,6 @@ checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
 dependencies = [
  "cfg-if",
  "digest 0.11.3",
-]
-
-[[package]]
-name = "mdx"
-version = "2.16.3"
-dependencies = [
- "anyhow",
- "biblatex",
- "docx-rs",
- "hayro-syntax 0.7.2",
- "image",
- "jiff 1.1.1",
- "regex",
- "serde",
- "tempfile",
- "walkdir",
 ]
 
 [[package]]

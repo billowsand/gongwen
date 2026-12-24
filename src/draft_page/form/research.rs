@@ -117,7 +117,7 @@ impl DraftPage<'_> {
                     .align(egui::RectAlign::BOTTOM_START)
                     .width(field_width)
                     .show(|ui| {
-                        for (index, preset) in mdx::cover::DOC_TYPE_PRESETS.iter().enumerate() {
+                        for (index, preset) in crate::research::cover::DOC_TYPE_PRESETS.iter().enumerate() {
                             if index == 4 {
                                 ui.separator();
                             }
@@ -146,7 +146,7 @@ impl DraftPage<'_> {
                 );
                 ui.end_row();
 
-                let family = mdx::cover::Family::of(&self.doc.draft.research.file_type);
+                let family = crate::research::cover::Family::of(&self.doc.draft.research.file_type);
                 let hints = cover_hints(family);
                 row_label_with_info(
                     ui,
@@ -174,7 +174,7 @@ impl DraftPage<'_> {
                     ui.end_row();
                 }
 
-                if family == mdx::cover::Family::Research(mdx::cover::ResearchKind::Translation)
+                if family == crate::research::cover::Family::Research(crate::research::cover::ResearchKind::Translation)
                 {
                     row_label_with_info(ui, "外文原题", "以西文斜体印在中文题名下方。");
                     ui.add(
@@ -391,8 +391,8 @@ struct CoverHints {
     byline: &'static str,
 }
 
-fn cover_hints(family: mdx::cover::Family) -> CoverHints {
-    use mdx::cover::{Family, ResearchKind};
+fn cover_hints(family: crate::research::cover::Family) -> CoverHints {
+    use crate::research::cover::{Family, ResearchKind};
     match family {
         Family::Project { .. } => CoverHints {
             ident: "例如：项目编号：XM-2026-014",

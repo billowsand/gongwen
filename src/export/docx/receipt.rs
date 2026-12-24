@@ -192,7 +192,7 @@ pub(crate) fn write(
     let mut xml = docx.build();
     xml.document = with_repeat_header(xml.document);
     xml.pack(&mut file).context("写入 DOCX 包失败")?;
-    mdx::memory_files::write_output(path, &file.into_inner())?;
+    crate::memory_io::write_output(path, &file.into_inner())?;
     Ok(())
 }
 

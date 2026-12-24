@@ -678,8 +678,13 @@ pub(super) fn cover(ui: &mut egui::Ui, metrics: &Metrics, input: &DraftInput, ma
         };
         text(192.0, &stage, 10.0, accent());
         text(214.0, &meta.institution, 16.0, ink);
-        text(225.0, &mdx::cover::chinese_date(&meta.date), 12.0, ink);
-        let security = mdx::cover::security_label(&meta.security);
+        text(
+            225.0,
+            &crate::research::cover::chinese_date(&meta.date),
+            12.0,
+            ink,
+        );
+        let security = crate::research::cover::security_label(&meta.security);
         let security = if !security.is_empty() && !meta.security_years.is_empty() {
             format!("{security}★{}", meta.security_years)
         } else {
