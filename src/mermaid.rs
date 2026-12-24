@@ -2138,11 +2138,9 @@ mod tests {
 
         // Word。
         let output = dir.path().join("report.docx");
-        crate::mdx::convert_research_docx_with_body_normalizer(
-            &source_for(Format::Png),
-            &output,
-            |body| body.to_owned(),
-        )
+        crate::mdx::convert_research_docx_with_blocks(&source_for(Format::Png), &output, |body| {
+            crate::export::typst::research_body::blocks(body, &Default::default())
+        })
         .unwrap();
         let file = fs::File::open(output).unwrap();
         let mut archive = zip::ZipArchive::new(file).unwrap();

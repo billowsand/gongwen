@@ -589,7 +589,7 @@ pub fn flatten(inlines: &[Inline]) -> String {
     let mut s = String::new();
     for ip in inlines {
         match ip {
-            Inline::Text(t) => s.push_str(t),
+            Inline::Text(t) | Inline::ListLabel(t) => s.push_str(t),
             Inline::Bold(children) | Inline::Italic(children) => {
                 s.push_str(&flatten(children));
             }

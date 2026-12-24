@@ -1,6 +1,6 @@
 //! 研究报告导出：frontmatter、插图与参考文献组织为内存输入，交给固定版本 mdx：
 //! Word 由 mdx 的 research 转换器生成，PDF 由 mdx 整理排版数据、`export::typst::research`
-//! 排版。两者的普通段落与列表都先过预览解析器（`typst::research_body::normalize`）。
+//! 排版。两者的普通段落与列表都由 `typst::research_body::blocks` 统一解析成块。
 
 use crate::export::parse::{MarkdownBlock, TableSpan, table_span_at};
 use crate::models::{DraftInput, NumberingConfig};
@@ -294,12 +294,12 @@ pub(crate) fn write_docx(
         crate::mermaid::Format::Png,
         &crate::storage::config_dir()?,
     )?;
-    // 普通段落与列表先过预览解析器，与 PDF 同一套规则（段内列表、独立列表
-    // 及其缩进子项、软换行），见 `typst::research_body::normalize`。
+    // 普通段落与列表先过宿主解析器，与 PDF 同一套规则（段内列表、独立列表
+    // 及其缩进子项、软换行），见 `typst::research_body::blocks`。
     source
         .with_mdx(|| {
-            crate::mdx::convert_research_docx_with_body_normalizer(&source.markdown, path, |body| {
-                super::typst::research_body::normalize(body, numbering)
+            crate::mdx::convert_research_docx_with_blocks(&source.markdown, path, |body| {
+                super::typst::research_body::blocks(body, numbering)
             })
         })
         .with_context(|| format!("研究报告 Word 转换失败：{}", path.display()))?;
@@ -482,11 +482,9 @@ mod tests {
         let output = dir.path().join("report.docx");
         bundle
             .with_mdx(|| {
-                crate::mdx::convert_research_docx_with_body_normalizer(
-                    &bundle.markdown,
-                    &output,
-                    str::to_owned,
-                )
+                crate::mdx::convert_research_docx_with_blocks(&bundle.markdown, &output, |body| {
+                    crate::export::typst::research_body::blocks(body, &Default::default())
+                })
             })
             .unwrap();
         let mut zip = zip::ZipArchive::new(fs::File::open(&output).unwrap()).unwrap();
@@ -877,8 +875,7 @@ mod tests {
             );
         }
         assert!(
-            !xml.contains(crate::mdx::typst_research::LIST_LABEL_OPEN)
-                && !xml.contains(crate::mdx::typst_research::LIST_LABEL_CLOSE),
+            !xml.contains('\u{f0000}') && !xml.contains('\u{f0001}'),
             "编号标记不许落到纸上"
         );
     }

@@ -139,8 +139,8 @@ pub(crate) fn document_with_fonts(
     markdown: &str,
     fonts: Value,
 ) -> Result<Prepared> {
-    let doc = crate::mdx::typst_research::build_with_body_normalizer(source, |body| {
-        super::research_body::normalize(body, numbering)
+    let doc = crate::mdx::typst_research::build_with_block_builder(source, |body| {
+        super::research_body::blocks(body, numbering)
     })
     .context("研究报告转换失败")?;
     let mut warnings = doc.warnings.clone();

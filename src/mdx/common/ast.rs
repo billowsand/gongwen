@@ -144,6 +144,8 @@ pub enum LineAlign {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inline {
     Text(String),
+    /// 宿主程序生成的列表编号（如 `①`、`3.`）：不带源码标记，按列表编号字面排。
+    ListLabel(String),
     /// 加粗。如 `**...**`。内容可以再次包含引用、脚注、嵌套格式。
     Bold(Vec<Inline>),
     /// 斜体。如 `*...*`。内容可以再次包含引用、脚注、嵌套格式。

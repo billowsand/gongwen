@@ -63,9 +63,10 @@ pub(super) fn body_text(markdown: &str) -> String {
 fn append_inlines(inlines: &[Inline], text: &mut String) {
     for item in inlines {
         match item {
-            Inline::Text(value) | Inline::Code(value) | Inline::Footnote(value) => {
-                text.push_str(value)
-            }
+            Inline::Text(value)
+            | Inline::ListLabel(value)
+            | Inline::Code(value)
+            | Inline::Footnote(value) => text.push_str(value),
             Inline::Link { text: value, .. } => text.push_str(value),
             Inline::Bold(items) | Inline::Italic(items) => append_inlines(items, text),
             Inline::Math(source) | Inline::DisplayMath(source) => append_math_text(source, text),

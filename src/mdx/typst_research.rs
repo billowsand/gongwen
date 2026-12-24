@@ -26,11 +26,6 @@ use crate::mdx::common::table_layout::{
 #[path = "research_text.rs"]
 mod research_text;
 
-/// 宿主在临时 PDF 源码里标记程序生成的列表编号；不进入保存的 Markdown。
-/// 排版数据把它变成独立片段，模板只对编号补间距，不误改正文中的括注或数字。
-pub const LIST_LABEL_OPEN: char = '\u{f0000}';
-pub const LIST_LABEL_CLOSE: char = '\u{f0001}';
-
 /// 研究报告中人工书写的可见正文（不含封面元数据和自动生成的目录、编号）。
 /// 与排版共用解析器；引用键、锚点和公式控制命令不算作文字。
 pub fn visible_body_text(markdown: &str) -> String {
@@ -295,7 +290,9 @@ pub struct Figure {
 /// 文件所在目录解析，校验（文献键、交叉引用）与 TeX 路径相同，不过就报错。
 #[cfg(test)]
 pub fn build(input: &Path) -> Result<Doc> {
-    build_with_body_normalizer(input, str::to_owned)
+    build_with_block_builder(input, |body| {
+        crate::export::typst::research_body::blocks(body, &Default::default())
+    })
 }
 
 /// 宿主定位排版标题时使用与转换器相同的清理、锚点及公式解析规则。
@@ -312,9 +309,10 @@ pub fn source_heading_runs(source: &str) -> Option<Vec<Run>> {
 }
 
 /// 宿主可统一普通段落与列表的源码规则；封面先剥离，研究区段、引用与校验仍由 mdx 处理。
-pub fn build_with_body_normalizer(
+/// 宿主直接把正文解析成块序列（不再经字符串重写与二次解析）。
+pub fn build_with_block_builder(
     input: &Path,
-    normalize: impl FnOnce(&str) -> String,
+    build_blocks: impl FnOnce(&str) -> Vec<Block>,
 ) -> Result<Doc> {
     let content = crate::memory_io::read_to_string(input)
         .with_context(|| format!("读取文件 {} 失败", input.display()))?;
@@ -329,7 +327,7 @@ pub fn build_with_body_normalizer(
     );
     let title = cover.title.clone().or(report_title);
 
-    let blocks = crate::mdx::parser::parse(&normalize(&markdown));
+    let blocks = build_blocks(&markdown);
     let citations =
         crate::mdx::common::citation::validate(&blocks, cover.bibliography.as_deref(), base_dir)?;
     crate::mdx::common::crossref::check_or_bail(
@@ -1336,29 +1334,9 @@ fn runs_mode(inlines: &[Inline], kai_container: bool) -> Vec<Run> {
 fn runs_mode_context(inlines: &[Inline], kai_container: bool, bold: bool) -> Vec<Run> {
     let mut out = Vec::with_capacity(inlines.len());
     for ip in inlines {
-        if let Inline::Text(text) = ip {
-            if !text.contains(LIST_LABEL_OPEN) {
-                out.push(Run::S { v: text.clone() });
-                continue;
-            }
-            let mut rest = text.as_str();
-            while let Some((before, marked)) = rest.split_once(LIST_LABEL_OPEN) {
-                let Some((label, after)) = marked.split_once(LIST_LABEL_CLOSE) else {
-                    break;
-                };
-                if !before.is_empty() {
-                    out.push(Run::S { v: before.into() });
-                }
-                out.push(Run::ListLabel { v: label.into() });
-                rest = after;
-            }
-            if !rest.is_empty() {
-                out.push(Run::S { v: rest.into() });
-            }
-            continue;
-        }
         out.push(match ip {
             Inline::Text(t) => Run::S { v: t.clone() },
+            Inline::ListLabel(label) => Run::ListLabel { v: label.clone() },
             Inline::Bold(children) => {
                 if bold {
                     out.extend(runs_mode_context(children, kai_container, true));

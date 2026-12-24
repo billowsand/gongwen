@@ -33,8 +33,8 @@ use crate::mdx::common::numbering::{int_to_roman, number_to_uppercase_letter};
 use crate::mdx::common::table_layout::{
     ColumnAlignment, analyze_table, cell_alignment, to_docx_grid,
 };
+#[cfg(test)]
 use crate::mdx::parser;
-use crate::mdx::typst_research::{LIST_LABEL_CLOSE, LIST_LABEL_OPEN};
 
 // ===== 字体（与 LaTeX md2tex.cls 一致；用户须装相应字体，否则 Word 端字体回退） =====
 const FONT_TITLE: &str = "FZXiaoBiaoSong-B05"; // 方正小标宋简体
@@ -168,19 +168,18 @@ fn font_set(name: &str) -> RunFonts {
         .cs(name)
 }
 
-/// 由宿主先把正文（frontmatter 之后）按自己的规则规范一遍，与
-/// [`crate::mdx::typst_research::build_with_body_normalizer`] 同一个钩子：Word 与 PDF
-/// 的普通段落、列表因此出自同一套解析。宿主写进正文的列表编号用
-/// [`LIST_LABEL_OPEN`] / [`LIST_LABEL_CLOSE`] 包着，这里按普通文字排。
-pub fn run_with_body_normalizer(
+/// 由宿主先把正文（frontmatter 之后）按自己的规则解析成块序列，与
+/// [`crate::mdx::typst_research::build_with_block_builder`] 同一个钩子：Word 与 PDF
+/// 的普通段落、列表因此出自同一套解析；列表编号走 `Inline::ListLabel`，按普通文字排。
+pub fn run_with_block_builder(
     input: &Path,
     output: &Path,
-    normalize: impl FnOnce(&str) -> String,
+    build_blocks: impl FnOnce(&str) -> Vec<Block>,
 ) -> Result<()> {
     let input_kind = crate::mdx::input::classify(input)?;
     let raw = crate::mdx::input::collect_raw(input)?;
     let (metadata, content) = front_matter::parse(&raw);
-    let content = crate::mdx::input::strip_horizontal_rules(&normalize(&content));
+    let content = crate::mdx::input::strip_horizontal_rules(&content);
 
     println!("正在转换: {}", input.display());
 
@@ -191,7 +190,7 @@ pub fn run_with_body_normalizer(
         }
     };
 
-    let docx = build_docx(&parser::parse(&content), &metadata, image_base_dir);
+    let docx = build_docx(&build_blocks(&content), &metadata, image_base_dir);
 
     let mut buffer = std::io::Cursor::new(Vec::new());
     docx.build()
@@ -2004,7 +2003,7 @@ fn heading_plain_text(text: &str) -> String {
 
 fn inline_run_style(ip: &Inline) -> (String, bool, bool) {
     match ip {
-        Inline::Text(t) => (t.clone(), false, false),
+        Inline::Text(t) | Inline::ListLabel(t) => (t.clone(), false, false),
         // 递归展开由 push_styled 负责；单独调用时仍给出该节点的代表样式。
         Inline::Bold(children) => (crate::mdx::common::inline::flatten(children), true, false),
         Inline::Italic(children) => (crate::mdx::common::inline::flatten(children), false, true),
@@ -2141,12 +2140,9 @@ fn add_inlines_with(
                 .as_ref()
                 .map(|all| &all[paren_offset..paren_offset + chars]);
             paren_offset += chars;
-            // 完整括号内改成楷体；先按原始字符切片，再清掉宿主标出的列表编号。
+            // 完整括号内改成楷体；先按原始字符切片。
             let mut styled = Vec::new();
             for (index, ch) in text.chars().enumerate() {
-                if matches!(ch, LIST_LABEL_OPEN | LIST_LABEL_CLOSE) {
-                    continue;
-                }
                 let kai = kai_style || mask.is_some_and(|mask| mask[index]);
                 let merge = styled
                     .last()
