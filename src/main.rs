@@ -20,6 +20,7 @@ mod ai_panel;
 #[cfg(feature = "ai-workbench")]
 mod ai_services;
 mod app;
+mod cn_num;
 mod content_hash;
 mod crash_log;
 mod data_backup;
@@ -64,6 +65,8 @@ mod is903_writer;
 mod macos_window;
 mod manuscript;
 mod manuscript_io;
+mod markdown_check;
+mod markdown_syntax;
 mod mermaid;
 mod metafile;
 mod metrics;

@@ -493,17 +493,7 @@ fn highlight_line(job: &mut LayoutJob, line: &str, fonts: &EditorFonts, research
 }
 
 fn is_separator_row(line: &str) -> bool {
-    let cells = line
-        .trim()
-        .trim_start_matches('|')
-        .trim_end_matches('|')
-        .split('|')
-        .collect::<Vec<_>>();
-    cells.len() >= 2
-        && cells.iter().all(|cell| {
-            let value = cell.trim().trim_matches(':');
-            value.len() >= 3 && value.chars().all(|ch| ch == '-')
-        })
+    crate::markdown_syntax::is_table_separator(line)
 }
 
 /// 行内规则：加粗、楷体强调、行内代码、`【待核实：…】`、中文引号；

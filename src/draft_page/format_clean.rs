@@ -111,18 +111,9 @@ pub(crate) fn normalize_headings(markdown: &str, research: bool) -> String {
     let mut many_titles = false;
     // 上一个正文标题的层级，用来判跳级。文档标题不算一级，附件与部分另起一层。
     let mut last_level: Option<usize> = None;
-    let mut fence: Option<&'static str> = None;
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     for line in markdown.split('\n') {
-        let trimmed = line.trim_start();
-        if let Some(marker) = fence {
-            out.push(line.to_string());
-            if trimmed.starts_with(marker) {
-                fence = None;
-            }
-            continue;
-        }
-        if let Some(marker) = fence_marker(trimmed) {
-            fence = Some(marker);
+        if fence.feed(line) {
             out.push(line.to_string());
             continue;
         }
@@ -236,18 +227,9 @@ fn section_of(line: &str, research: bool) -> Option<Section> {
 /// [`normalize_structure`] 按上下文还原成标题或列表。
 pub(crate) fn normalize_lists(markdown: &str) -> String {
     let mut out: Vec<String> = Vec::new();
-    let mut fence: Option<&'static str> = None;
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     for line in markdown.split('\n') {
-        let trimmed = line.trim_start();
-        if let Some(marker) = fence {
-            out.push(line.to_string());
-            if trimmed.starts_with(marker) {
-                fence = None;
-            }
-            continue;
-        }
-        if let Some(marker) = fence_marker(trimmed) {
-            fence = Some(marker);
+        if fence.feed(line) {
             out.push(line.to_string());
             continue;
         }
@@ -361,20 +343,10 @@ pub(crate) fn normalize_tables(markdown: &str) -> String {
 fn insert_table_separators(markdown: &str) -> String {
     let lines: Vec<&str> = markdown.split('\n').collect();
     let mut out: Vec<String> = Vec::new();
-    let mut fence: Option<&'static str> = None;
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     let mut index = 0;
     while index < lines.len() {
-        let trimmed = lines[index].trim_start();
-        if let Some(marker) = fence {
-            out.push(lines[index].to_string());
-            if trimmed.starts_with(marker) {
-                fence = None;
-            }
-            index += 1;
-            continue;
-        }
-        if let Some(marker) = fence_marker(trimmed) {
-            fence = Some(marker);
+        if fence.feed(lines[index]) {
             out.push(lines[index].to_string());
             index += 1;
             continue;
@@ -439,6 +411,9 @@ fn looks_like_table_header(line: &str) -> bool {
 
 /// 像分隔行但不是合格分隔行的行：只有 `|`、`-`、`:` 和空白。
 fn looks_like_separator(line: &str) -> bool {
+    if crate::markdown_syntax::is_loose_table_separator(line) {
+        return true;
+    }
     let value = line.trim();
     value.contains('-')
         && value.contains('|')
@@ -478,17 +453,6 @@ pub(crate) fn heading_line_count(markdown: &str) -> usize {
         .split('\n')
         .filter(|line| heading_at(line).is_some_and(|(level, _)| (2..=5).contains(&level)))
         .count()
-}
-
-/// 代码围栏的记号（``` 或 ~~~）。
-fn fence_marker(trimmed: &str) -> Option<&'static str> {
-    if trimmed.starts_with("```") {
-        Some("```")
-    } else if trimmed.starts_with("~~~") {
-        Some("~~~")
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]

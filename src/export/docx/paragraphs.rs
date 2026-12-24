@@ -13,7 +13,7 @@ use crate::export::title;
 use crate::export::title::TitlePlan;
 use crate::export::{LineAlign, RedlineKind, plain_text, redline_slice_lines};
 use crate::images;
-use crate::models::{DraftInput, ListNumbering, TemplateKind};
+use crate::models::{DraftInput, ListNumbering};
 use crate::visual_diff::elements::FieldMark;
 use docx_rs::*;
 use image::GenericImageView;
@@ -111,15 +111,11 @@ pub(crate) fn ordered_list_paragraph(
 }
 
 /// 函稿/电话通知顶格的密级行：密级 + ★ + 保密期限。勾选“指人专办”时，
-/// 在“密级★保密期限”后空一个全角空格，再以黑体标注“指人专办”四个字。
+/// 在“密级★保密期限”后空 1em（em space），再以黑体标注“指人专办”四个字。
 /// 中文、西文及保密期限数字统一使用三号黑体加粗（`security_runs`）。
 pub(crate) fn letter_security_paragraph(input: &DraftInput, mark: &FieldMark) -> Paragraph {
     let (level, period) = crate::export::element_display::security_parts(input);
-    let special = if input.kind != TemplateKind::PlainDocument && input.profile.special_handling {
-        "　指人专办"
-    } else {
-        ""
-    };
+    let special = crate::export::element_display::special_handling_suffix(input);
     let mut paragraph = Paragraph::new().line_spacing(
         LineSpacing::new()
             .line(super::body_line_twips() as i32)

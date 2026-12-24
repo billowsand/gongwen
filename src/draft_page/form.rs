@@ -872,6 +872,16 @@ impl DraftPage<'_> {
             &self.doc.draft,
             &self.doc.generated_markdown,
         ));
+        // Markdown 行级隐患中 `validator` 未覆盖、又会在导出时静默丢内容的两项
+        // （表格数据行多列被截断、代码围栏未闭合吞正文），复用 markdown_check 判据补充提醒。
+        for message in crate::markdown_check::export_risk_warnings(
+            &self.doc.generated_markdown,
+            self.doc.draft.kind,
+        ) {
+            if !self.doc.warnings.iter().any(|note| note.message == message) {
+                self.doc.warnings.push(ReviewNote::from(message));
+            }
+        }
         // 文字校对与要素校验并列：前者管词语用法，后者管必填与互斥。两边的提示
         // 都带 span，抽屉里点一下就能跳到出问题的那几个字。
         // 用合并过用户覆盖层的词表，而不是内置种子——否则词表页上改了不生效。

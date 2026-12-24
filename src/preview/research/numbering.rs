@@ -416,7 +416,7 @@ pub(crate) fn heading(walk: &mut Walk, level: u8, text: &str) -> Kind<'static> {
         ResearchSection::Body | ResearchSection::Part => match level {
             1 => {
                 // 部分标题是原文（一级标题不经公文解析器去编号），手写的
-                // "第一部分"在这里剥掉，与 mdx 的 `heading::clean` 一致。
+                // "第一部分"在这里按公文 `clean_heading_number` 规则剥掉（不走 mdx 的 heading::clean）。
                 let text = export::clean_heading_number(&text);
                 if unnumbered {
                     Kind::PartStar(text)

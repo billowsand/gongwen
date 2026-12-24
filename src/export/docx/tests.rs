@@ -2189,6 +2189,60 @@ fn meeting_agenda_special_handling_appends_to_heiti_security_line() {
 }
 
 #[test]
+fn meeting_agenda_internal_security_never_prints_star_or_pending_period() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut input = DraftInput::default();
+    input.kind = TemplateKind::MeetingAgenda;
+    input.profile.security_level = "内部".into();
+    for period in ["", "长期"] {
+        input.profile.security_period = period.into();
+        let path = temp.path().join("agenda-internal.docx");
+        write_docx_ok(&path, &input, "# 专题会议议程\n\n正文。").unwrap();
+        let xml = zip_text(&path, "word/document.xml");
+        let security = paragraph_containing(&xml, "内部");
+        let text = runs_text(security);
+        assert!(text.contains("内部"), "{text}");
+        assert!(!text.contains('★'), "内部密级不得出星号：{text}");
+        assert!(
+            !text.contains("待核实"),
+            "内部密级不应要求填保密期限：{text}"
+        );
+    }
+}
+
+#[test]
+fn meeting_minutes_docx_marks_department_code_only_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("minutes-code-redline.docx");
+    let mut old = DraftInput::default();
+    old.kind = TemplateKind::MeetingMinutes;
+    old.profile.issuing_unit = "某某市民政局".into();
+    old.profile.department_code = "某民纪".into();
+    old.profile.document_year = "2026".into();
+    old.profile.document_number = "3".into();
+    let mut new = old.clone();
+    new.profile.department_code = "某社纪".into();
+    let display = UnitDisplay::new(&[]);
+    let marks = crate::visual_diff::elements::element_marks(&old, &new, &display);
+    write_docx_with_numbering(
+        &path,
+        &new,
+        "<!-- [正文] -->\n\n会议认为，工作有成效。",
+        &display,
+        &FontConfig::default(),
+        &NumberingConfig::default(),
+        &marks,
+    )
+    .unwrap();
+    let xml = zip_text(&path, "word/document.xml");
+    let number_para = paragraph_containing(&xml, "某社纪");
+    assert!(
+        number_para.contains("w:strike") && runs_text(number_para).contains("某民纪"),
+        "仅改纪要代字应在编号行标出旧代字删除线：{number_para}"
+    );
+}
+
+#[test]
 fn document_title_compresses_small_overflow_and_wraps_large() {
     let temp = tempfile::tempdir().unwrap();
     let mut input = DraftInput::default();

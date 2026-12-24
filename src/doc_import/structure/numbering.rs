@@ -620,35 +620,9 @@ fn numeral_value(text: &str) -> Option<u32> {
     chinese_number(text)
 }
 
-/// 汉字序号：一 … 九十九、一百。只认到千，够公文编号用了。
+/// 汉字序号：统一委托 `cn_num::from_cn`，支持百、千、万等完整中文数字单位（另认两、大写数字）。
 fn chinese_number(text: &str) -> Option<u32> {
-    let mut total = 0u32;
-    let mut current = 0u32;
-    let mut any = false;
-    for ch in text.chars() {
-        match ch {
-            '一'..='九' => {
-                current = ch as u32 - '一' as u32 + 1;
-                any = true;
-            }
-            '零' | '〇' => {
-                current = 0;
-                any = true;
-            }
-            '十' => {
-                total += current.max(1) * 10;
-                current = 0;
-                any = true;
-            }
-            '百' => {
-                total += current.max(1) * 100;
-                current = 0;
-                any = true;
-            }
-            _ => return None,
-        }
-    }
-    any.then(|| total + current)
+    crate::cn_num::from_cn(text).and_then(|value| u32::try_from(value).ok())
 }
 
 /// 汉字（含扩展 A 与兼容区）。
@@ -678,4 +652,21 @@ pub(crate) fn marker_scheme(markdown: &str) -> Scheme {
 /// 这一行段首编号的层级；没有编号返回 `None`。
 pub(crate) fn marker_level(scheme: Scheme, text: &str) -> Option<u8> {
     parse_prefix(&strip_bold(text), false, scheme.0).map(|prefix| prefix.level)
+}
+
+#[cfg(test)]
+mod chinese_number_tests {
+    use super::*;
+
+    #[test]
+    fn chinese_number_supports_hundreds_thousands_and_ten_thousands() {
+        assert_eq!(chinese_number("九十九"), Some(99));
+        assert_eq!(chinese_number("一百"), Some(100));
+        assert_eq!(chinese_number("一百零五"), Some(105));
+        assert_eq!(chinese_number("三千"), Some(3000));
+        assert_eq!(chinese_number("三千零五"), Some(3005));
+        assert_eq!(chinese_number("两万三千"), Some(23_000));
+        assert_eq!(numeral_value("１２３"), Some(123));
+        assert_eq!(chinese_number("一千零五元"), None);
+    }
 }

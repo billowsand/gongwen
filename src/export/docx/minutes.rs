@@ -96,8 +96,8 @@ pub(crate) fn add_header(
         .align(AlignmentType::Center)
         .line_spacing(exact_line(body_line_twips()))
         .keep_next(true);
-    let [_, year_mark, serial_mark] = elements.number();
-    if year_mark.changed() || serial_mark.changed() {
+    let [code_mark, year_mark, serial_mark] = elements.number();
+    if code_mark.changed() || year_mark.changed() || serial_mark.changed() {
         for run in marked_runs(&elements.number_marked_line(""), |text| body_run(text)) {
             number = number.add_run(run);
         }

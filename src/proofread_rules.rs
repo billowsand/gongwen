@@ -540,17 +540,14 @@ fn parse_sequence(line: &str) -> Option<(SeqLevel, usize, usize)> {
 }
 
 fn chinese_to_number(text: &str) -> Option<usize> {
-    const DIGITS: [char; 10] = ['〇', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
-    let chars: Vec<char> = text.chars().collect();
-    let value = |ch: char| DIGITS.iter().position(|d| *d == ch);
-    match chars.as_slice() {
-        ['十'] => Some(10),
-        [single] => value(*single),
-        ['十', ones] => value(*ones).map(|ones| 10 + ones),
-        [tens, '十'] => value(*tens).map(|tens| tens * 10),
-        [tens, '十', ones] => Some(value(*tens)? * 10 + value(*ones)?),
-        _ => None,
+    // 只接中文数字；阿拉伯数字在 `parse_sequence` 走第四层「（1）」或阿拉伯解析，不能混成第二层。
+    if text
+        .chars()
+        .any(|ch| ch.is_ascii_digit() || ('０'..='９').contains(&ch))
+    {
+        return None;
     }
+    crate::cn_num::from_cn(text).and_then(|value| usize::try_from(value).ok())
 }
 
 fn check_heading_numbers(markdown: &str, notes: &mut Vec<ProofNote>) {
@@ -1738,6 +1735,45 @@ mod tests {
             !ids(&notes).contains(&"RULE-SEQ"),
             "附件重新编号不该报：{:?}",
             ids(&notes)
+        );
+    }
+
+    #[test]
+    fn chinese_sequence_recognizes_tens_above_forty_and_zero() {
+        assert_eq!(chinese_to_number("十"), Some(10));
+        assert_eq!(chinese_to_number("四十"), Some(40));
+        assert_eq!(chinese_to_number("四十一"), Some(41));
+        assert_eq!(chinese_to_number("零"), Some(0));
+        assert_eq!(chinese_to_number("一百零五"), Some(105));
+        assert_eq!(chinese_to_number("（10）"), None);
+
+        let input = draft(TemplateKind::PlainDocument);
+        let continuous: String = (1..=41)
+            .map(|n| format!("（{}）第{n}项", crate::cn_num::to_cn(n)))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let notes = check(&input, &format!("# 情况说明\n\n一、甲\n\n{continuous}"));
+        assert!(
+            !ids(&notes).contains(&"RULE-SEQ"),
+            "连续序号不应误报：{:?}",
+            ids(&notes)
+        );
+        let skipped: String = (1..=41)
+            .filter(|n| *n != 40)
+            .map(|n| format!("（{}）第{n}项", crate::cn_num::to_cn(n)))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let notes = check(&input, &format!("# 情况说明\n\n一、甲\n\n{skipped}"));
+        assert!(
+            ids(&notes).contains(&"RULE-SEQ"),
+            "跳号应报：{:?}",
+            ids(&notes)
+        );
+
+        // 阿拉伯序号 `（10）` 仍按第四层解析，不能被 `from_cn` 抢成第二层。
+        assert_eq!(
+            parse_sequence("（10）内容").map(|(l, v, _)| (l.depth(), v)),
+            Some((3, 10))
         );
     }
 

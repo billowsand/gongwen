@@ -27,8 +27,8 @@ const HEADING_PATTERNS: &[&str] = &[
     r"^\d+(?:\.\d+)+[.．]?\s*",
     // 7. 阿拉伯数字+点号/顿号+空格
     r"^\d+[.．、]\s+",
-    // 8. 阿拉伯数字+空格。只移除编号和空白，不能吞掉标题首字符。
-    r"^\d+\s+",
+    // 8. 阿拉伯数字+空格。只移除 1~3 位编号和空白：四位年份标题（如 `2027 年度`）不是编号。
+    r"^\d{1,3}\s+",
     // 9. 圆圈数字 ①②③
     r"^[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳㉑㉒㉓㉔㉕㉖㉗㉘㉙㉚㉛㉜㉝㉞㉟㊱㊲㊳㊴㊵㊶㊷㊸㊹㊺㊻㊼㊽㊾㊿]\s*[.．、]?\s*",
     // 10. 带圈数字 ⑴⑵⑶
@@ -37,6 +37,19 @@ const HEADING_PATTERNS: &[&str] = &[
     r"^[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]\s*[.．、]?\s*",
     // 12. 字母编号 A. a)
     r"^[A-Za-z][)）.．]\s*",
+];
+
+/// 多级数字编号（第 6 条）与「百分点 / 万元」等小数单位连写时不能当编号剥掉。
+const DOTTED_INDEX: usize = 7;
+const DECIMAL_TAILS: &[&str] = &[
+    "个百分点",
+    "百分点",
+    "千分点",
+    "个基点",
+    "亿元",
+    "万元",
+    "元",
+    "倍",
 ];
 
 fn regexes() -> &'static [Regex] {
@@ -50,9 +63,23 @@ fn regexes() -> &'static [Regex] {
 }
 
 /// 去掉 markdown 标题里的旧编号（"一、" / "（一）" / "1." / "1.1.1" / 圆圈数字 等）。
+/// `3.2个百分点`、`1.5万元`、`3.2%` 这类小数带单位保持原文，`1.1概述` 这类多级编号正常剥除。
 pub fn clean(text: &str) -> String {
     let mut cleaned = text.to_string();
-    for re in regexes() {
+    for (index, re) in regexes().iter().enumerate() {
+        if index == DOTTED_INDEX {
+            if let Some(found) = re.find(&cleaned) {
+                let rest = cleaned[found.end()..].trim_start();
+                let decimal_tail = rest
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_digit() || matches!(ch, '%' | '％' | '‰'))
+                    || DECIMAL_TAILS.iter().any(|unit| rest.starts_with(unit));
+                if decimal_tail {
+                    continue;
+                }
+            }
+        }
         cleaned = re.replace(&cleaned, "").to_string();
     }
     cleaned.trim().to_string()
@@ -110,5 +137,23 @@ mod tests {
         assert_eq!(clean("附录A：术语表"), "术语表");
         assert_eq!(clean("附录 1 补充材料"), "补充材料");
         assert_eq!(clean("Appendix E Task List"), "Task List");
+    }
+
+    #[test]
+    fn keeps_decimals_with_units_but_strips_dotted_numbers() {
+        let cases = [
+            ("3.2个百分点", "3.2个百分点"),
+            ("3.2 个百分点", "3.2 个百分点"),
+            ("1.5万元", "1.5万元"),
+            ("1.5 亿元", "1.5 亿元"),
+            ("3.2%", "3.2%"),
+            ("2027 年度", "2027 年度"),
+            ("2027 年度重点工作", "2027 年度重点工作"),
+            ("1.1概述", "概述"),
+            ("1.2.3 部署", "部署"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(clean(input), expected, "clean({input:?})");
+        }
     }
 }

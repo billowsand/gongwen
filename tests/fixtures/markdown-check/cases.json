@@ -1,0 +1,1385 @@
+[
+  {
+    "name": "selftest-01",
+    "kind": "official-letter",
+    "text": "# 关于××××的函\n\n<!-- [正文] -->\n\n## 第三部分部署\n\n内容。\n",
+    "expect": [
+      {
+        "rule_id": "MD-MANUAL-NUMBER",
+        "level": "ERROR",
+        "line": 5
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-02",
+    "kind": "official-letter",
+    "text": "# 关于××××的函\n\n<!-- [正文] -->\n\n## 第三分部署\n\n内容。\n",
+    "expect": [],
+    "forbid_rule_ids": [
+      "MD-MANUAL-NUMBER"
+    ],
+    "exact": true
+  },
+  {
+    "name": "selftest-03",
+    "kind": "official-letter",
+    "text": "# 关于××××的函\n\n<!-- [正文] -->\n\n## 一、总体要求\n\n内容。\n",
+    "expect": [
+      {
+        "rule_id": "MD-MANUAL-NUMBER",
+        "level": "ERROR",
+        "line": 5
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-04",
+    "kind": "official-letter",
+    "text": "# 关于××××的函\n\n<!-- [正文] -->\n\n## 2027 年度系统运维经费保障意见\n\n内容。\n",
+    "expect": [],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-05",
+    "kind": "official-letter",
+    "text": "# 关于××××的函\n\n<!-- [正文] -->\n\n## 1 事项\n\n内容。\n",
+    "expect": [
+      {
+        "rule_id": "MD-MANUAL-NUMBER-DIGIT",
+        "level": "ERROR",
+        "line": 5
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-06",
+    "kind": "official-letter",
+    "text": "# 关于××××的函\n\n<!-- [正文] -->\n\n甲 | 乙\n--- | ---\n1 | 2 | 3\n",
+    "expect": [
+      {
+        "rule_id": "MD-TABLE-COLUMNS",
+        "level": "ERROR",
+        "line": 7
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-07",
+    "kind": "official-letter",
+    "text": "# 关于××××的函\n\n<!-- [正文] -->\n\n| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |\n",
+    "expect": [],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-08",
+    "kind": "official-letter",
+    "text": "# 关于××××的函\n\n<!-- [正文] -->\n\n| 单位 | 经费 ||\n| ^^ | 计划 | 完成 |\n| --- | --- | --- |\n| 甲 | 1 | 2 |\n",
+    "expect": [],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-09",
+    "kind": "official-letter",
+    "text": "# 关于××××的函\n\n<!-- [正文] -->\n\n| 单位 | 经费 |\n| ^^ | 计划 | 完成 |\n| --- | --- | --- |\n| 甲 | 1 | 2 |\n",
+    "expect": [
+      {
+        "rule_id": "MD-TABLE-HEADER-WIDTH",
+        "level": "ERROR",
+        "line": 5
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-10",
+    "kind": "official-letter",
+    "text": "# 关于××××的函\n\n<!-- [正文] -->\n\n| 甲 | 乙 |\n| ---: |\n| 1 | 2 |\n",
+    "expect": [
+      {
+        "rule_id": "MD-TABLE-SEPARATOR",
+        "level": "ERROR",
+        "line": 5
+      },
+      {
+        "rule_id": "MD-TABLE-NO-SEPARATOR",
+        "level": "WARN",
+        "line": 7
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-11",
+    "kind": "official-letter",
+    "text": "# 关于××××的函\n\n<!-- [正文] -->\n\n这一段提到 A | B 的写法。\n",
+    "expect": [
+      {
+        "rule_id": "MD-TABLE-NO-SEPARATOR",
+        "level": "WARN",
+        "line": 5
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-12",
+    "kind": "official-letter",
+    "text": "# 关于××××的函\n\n<!-- [正文] -->\n\n*重点*内容与**加粗**、_要点_混排。\n",
+    "expect": [],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-13",
+    "kind": "white-paper",
+    "text": "# 关于××××的请示\n\n*重点*内容。\n",
+    "expect": [
+      {
+        "rule_id": "MD-REQUEST-CLOSING",
+        "level": "WARN",
+        "line": 0
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-14",
+    "kind": "official-letter",
+    "text": "# 关于××××的函\n\n<!-- [正文] -->\n\n```mermaid\nflowchart LR\n  A[收文] -->|是| B[会签]\n```\n\n图：办理流程\n",
+    "expect": [],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-15",
+    "kind": "white-paper",
+    "text": "# 关于××××的请示\n\n正文。\n\n- 第一项\n",
+    "expect": [
+      {
+        "rule_id": "MD-LIST-APPROVAL",
+        "level": "ERROR",
+        "line": 5
+      },
+      {
+        "rule_id": "MD-REQUEST-CLOSING",
+        "level": "WARN",
+        "line": 0
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-16",
+    "kind": "white-paper",
+    "text": "# 关于××××的请示\n\n正文。\n\n<!-- [附件] -->\n\n# 附件表\n\n内容。\n",
+    "expect": [
+      {
+        "rule_id": "MD-ATTACHMENT-TITLE-NUMBER",
+        "level": "WARN",
+        "line": 7
+      },
+      {
+        "rule_id": "MD-REQUEST-CLOSING",
+        "level": "WARN",
+        "line": 0
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-17",
+    "kind": "phone-record",
+    "text": "# 电话记录单\n\n<!-- [正文] -->\n\n来电内容。\n\n<!-- [附件] -->\n\n# 附件表\n\n内容。\n",
+    "expect": [
+      {
+        "rule_id": "MD-ATTACHMENT-TITLE-NUMBER",
+        "level": "WARN",
+        "line": 9
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-18",
+    "kind": "meeting-agenda",
+    "text": "# 【会议标题】\n\n一、时间地点：【2026年8月20日（星期四）14:30，三楼会议室。】\n\n二、参加人员：【各处室负责人。】\n\n三、研讨内容：\n\n1. 【汇报进展；】\n\n2. 【研究事项。】\n\n<!-- [附件] -->\n\n# 议程材料\n\n内容。\n",
+    "expect": [],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-19",
+    "kind": "meeting-agenda",
+    "text": "# 会议\n\n一、时间地点：2026年10月20日（星期二）14:30，三楼会议室。\n",
+    "expect": [
+      {
+        "rule_id": "MD-AGENDA-ROW-MISSING",
+        "level": "ERROR",
+        "line": 0
+      },
+      {
+        "rule_id": "MD-AGENDA-ROW-MISSING",
+        "level": "ERROR",
+        "line": 0
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-20",
+    "kind": "meeting-minutes",
+    "text": "<!-- [正文] -->\n\n会议认为，工作有成效。一是摸清底数。二是落实经费。\n",
+    "expect": [],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-21",
+    "kind": "meeting-minutes",
+    "text": "<!-- [正文] -->\n\n会议要求，抓好落实。\n\n出席：王局长、李副局长\n",
+    "expect": [
+      {
+        "rule_id": "MD-MINUTES-LINE",
+        "level": "ERROR",
+        "line": 5
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-22",
+    "kind": "meeting-minutes",
+    "text": "<!-- [正文] -->\n\n会议要求：\n\n1. 压实责任；\n2. 强化督导。\n",
+    "expect": [
+      {
+        "rule_id": "MD-LIST-MINUTES",
+        "level": "ERROR",
+        "line": 5
+      },
+      {
+        "rule_id": "MD-LIST-MINUTES",
+        "level": "ERROR",
+        "line": 6
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-23",
+    "kind": "research-report",
+    "text": "# 报告题名\n\n<!-- [正文] -->\n\n## 章标题\n\n如 {@sec:none} 所述。\n",
+    "expect": [
+      {
+        "rule_id": "MD-REF-MISSING",
+        "level": "ERROR",
+        "line": 7
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-24",
+    "kind": "research-report",
+    "text": "# 报告题名\n\n<!-- [正文] -->\n\n## 章标题 {#sec:one}\n\n如 {@sec:one} 所述。\n",
+    "expect": [],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-25",
+    "kind": "meeting-minutes",
+    "text": "# 会议纪要\n\n<!-- [附件] -->\n\n# 任务清单\n\n- 附件清单\n\n<!-- [正文] -->\n\n会议认为，基础扎实。\n\n- 正文列表\n",
+    "expect": [
+      {
+        "rule_id": "MD-LIST-MINUTES",
+        "level": "ERROR",
+        "line": 13
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-26",
+    "kind": "official-letter",
+    "text": "# 关于××××的函\n\n## 3.2个百分点\n\n内容。\n",
+    "expect": [],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-27",
+    "kind": "official-letter",
+    "text": "# 关于××××的函\n\n## 3.2 增长情况\n\n内容。\n",
+    "expect": [
+      {
+        "rule_id": "MD-MANUAL-NUMBER",
+        "level": "ERROR",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-28",
+    "kind": "research-report",
+    "text": "# 报告题名\n\n<!-- [正文] -->\n\n## 章标题\n\n正文*楷体强调*与_下划线强调_。\n",
+    "expect": [],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-warn-1",
+    "kind": "official-letter",
+    "text": "# 关于××××的函\n\n上午 8:30 开会。\n",
+    "expect": [],
+    "forbid_rule_ids": [
+      "MD-TIME-24H"
+    ],
+    "exact": true
+  },
+  {
+    "name": "selftest-warn-2",
+    "kind": "official-letter",
+    "text": "# 关于××××的函\n\n下午 15:30 开会。\n",
+    "expect": [
+      {
+        "rule_id": "MD-TIME-24H",
+        "level": "WARN",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-rule-id-01",
+    "kind": "official-letter",
+    "text": "# 函\n\n## 1 事项\n",
+    "expect": [
+      {
+        "rule_id": "MD-MANUAL-NUMBER-DIGIT",
+        "level": "ERROR",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-rule-id-02",
+    "kind": "official-letter",
+    "text": "# 函\n\n## 一、事项\n",
+    "expect": [
+      {
+        "rule_id": "MD-MANUAL-NUMBER",
+        "level": "ERROR",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-rule-id-03",
+    "kind": "official-letter",
+    "text": "# 函\n\n## 3.2个百分点\n",
+    "expect": [],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-rule-id-04",
+    "kind": "meeting-minutes",
+    "text": "<!-- [正文] -->\n\n会议要求：\n\n- 压实责任\n",
+    "expect": [
+      {
+        "rule_id": "MD-LIST-MINUTES",
+        "level": "ERROR",
+        "line": 5
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-rule-id-05",
+    "kind": "meeting-minutes",
+    "text": "<!-- [正文] -->\n\n会议要求：\n\n-\t压实责任\n",
+    "expect": [
+      {
+        "rule_id": "MD-LIST-MINUTES",
+        "level": "ERROR",
+        "line": 5
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-rule-id-06",
+    "kind": "white-paper",
+    "text": "# 请示\n\n1. 第一项\n",
+    "expect": [
+      {
+        "rule_id": "MD-LIST-APPROVAL",
+        "level": "ERROR",
+        "line": 3
+      },
+      {
+        "rule_id": "MD-REQUEST-CLOSING",
+        "level": "WARN",
+        "line": 0
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-rule-id-07",
+    "kind": "official-letter",
+    "text": "# 函\n\n甲 | 乙\n--- | ---\n1 | 2 | 3\n",
+    "expect": [
+      {
+        "rule_id": "MD-TABLE-COLUMNS",
+        "level": "ERROR",
+        "line": 5
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-rule-id-08",
+    "kind": "meeting-agenda",
+    "text": "# 会\n\n一、时间地点：×\n",
+    "expect": [
+      {
+        "rule_id": "MD-AGENDA-ROW-MISSING",
+        "level": "ERROR",
+        "line": 0
+      },
+      {
+        "rule_id": "MD-AGENDA-ROW-MISSING",
+        "level": "ERROR",
+        "line": 0
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "selftest-rule-id-09",
+    "kind": "official-letter",
+    "text": "# 函\n\n```mermaid\nflowchart LR\n```\n",
+    "expect": [],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "minutes-no-h1-ok",
+    "kind": "meeting-minutes",
+    "text": "<!-- [正文] -->\n\n会议认为，工作有成效。\n",
+    "expect": [],
+    "forbid_rule_ids": [
+      "MD-MINUTES-TITLE",
+      "MD-TITLE-FIRST-LINE"
+    ],
+    "exact": true
+  },
+  {
+    "name": "minutes-h1-valid-title",
+    "kind": "meeting-minutes",
+    "text": "# 专题会议纪要\n\n<!-- [正文] -->\n\n会议认为，工作有成效。\n",
+    "expect": [],
+    "forbid_rule_ids": [
+      "MD-MINUTES-TITLE",
+      "MD-TITLE-FIRST-LINE"
+    ],
+    "exact": true
+  },
+  {
+    "name": "minutes-h1-valid-title-period",
+    "kind": "meeting-minutes",
+    "text": "# 专题会议纪要。\n\n正文。\n",
+    "expect": [],
+    "forbid_rule_ids": [
+      "MD-MINUTES-TITLE",
+      "MD-TITLE-FIRST-LINE"
+    ],
+    "exact": true
+  },
+  {
+    "name": "minutes-h1-bad-name-warn",
+    "kind": "meeting-minutes",
+    "text": "# 年度工作汇报\n\n<!-- [正文] -->\n\n内容。\n",
+    "expect": [
+      {
+        "rule_id": "MD-MINUTES-TITLE",
+        "level": "WARN",
+        "line": 1
+      }
+    ],
+    "forbid_rule_ids": [
+      "MD-TITLE-FIRST-LINE"
+    ],
+    "exact": true
+  },
+  {
+    "name": "minutes-body-list-tab",
+    "kind": "meeting-minutes",
+    "text": "<!-- [正文] -->\n\n会议要求：\n\n-\t压实责任\n",
+    "expect": [
+      {
+        "rule_id": "MD-LIST-MINUTES",
+        "level": "ERROR",
+        "line": 5
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "minutes-body-list-fullwidth-space",
+    "kind": "meeting-minutes",
+    "text": "<!-- [正文] -->\n\n会议要求：\n\n-　压实责任\n",
+    "expect": [
+      {
+        "rule_id": "MD-LIST-MINUTES",
+        "level": "ERROR",
+        "line": 5
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "minutes-attachment-list-ok",
+    "kind": "meeting-minutes",
+    "text": "# 纪要\n\n<!-- [附件] -->\n\n# 任务清单\n\n- 清单甲\n- 清单乙\n\n<!-- [正文] -->\n\n会议认为，可行。\n",
+    "expect": [],
+    "forbid_rule_ids": [
+      "MD-H1-DUPLICATE",
+      "MD-LIST-MINUTES"
+    ],
+    "exact": true
+  },
+  {
+    "name": "minutes-numbers-and-dates",
+    "kind": "meeting-minutes",
+    "text": "<!-- [正文] -->\n\n〔2026〕5号\n\n2026年12月印发\n",
+    "expect": [
+      {
+        "rule_id": "MD-MINUTES-LINE",
+        "level": "ERROR",
+        "line": 3
+      },
+      {
+        "rule_id": "MD-MINUTES-LINE",
+        "level": "ERROR",
+        "line": 5
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "agenda-bracket-punct-ok",
+    "kind": "meeting-agenda",
+    "text": "# 【会】\n\n一、时间地点：【8月20日三楼。】\n\n二、参加人员：【各处室。】\n\n三、研讨内容：\n\n1. 【事项一；】】\n\n2. 【事项二。】】\n",
+    "expect": [],
+    "forbid_rule_ids": [
+      "MD-AGENDA-EXTRA",
+      "MD-AGENDA-ITEM-PUNCT",
+      "MD-AGENDA-LAST-PUNCT"
+    ],
+    "exact": true
+  },
+  {
+    "name": "agenda-punct-warns",
+    "kind": "meeting-agenda",
+    "text": "# 【会】\n\n一、时间地点：×\n\n二、参加人员：×\n\n三、研讨内容：\n\n1. 【事项一。】\n\n2. 【事项二；】\n\n3. 【末项未点号】\n",
+    "expect": [
+      {
+        "rule_id": "MD-AGENDA-ITEM-PUNCT",
+        "level": "WARN",
+        "line": 0
+      },
+      {
+        "rule_id": "MD-AGENDA-LAST-PUNCT",
+        "level": "WARN",
+        "line": 0
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "agenda-order-wrong",
+    "kind": "meeting-agenda",
+    "text": "# 会\n\n二、参加人员：×\n\n一、时间地点：×\n\n三、研讨内容：\n\n1. 甲。\n",
+    "expect": [
+      {
+        "rule_id": "MD-AGENDA-ORDER",
+        "level": "ERROR",
+        "line": 0
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "table-extra-cols-exact",
+    "kind": "official-letter",
+    "text": "# 函\n\n| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 | 3 |\n",
+    "expect": [
+      {
+        "rule_id": "MD-TABLE-COLUMNS",
+        "level": "ERROR",
+        "line": 5
+      }
+    ],
+    "forbid_rule_ids": [
+      "MD-TABLE-HEADER-WIDTH",
+      "MD-TABLE-SEPARATOR"
+    ],
+    "exact": true
+  },
+  {
+    "name": "table-header-and-body-separate",
+    "kind": "official-letter",
+    "text": "# 函\n\n| 甲 | 乙 |\n| --- | --- | --- |\n| 1 | 2 |\n",
+    "expect": [
+      {
+        "rule_id": "MD-TABLE-HEADER-WIDTH",
+        "level": "ERROR",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [
+      "MD-TABLE-COLUMNS"
+    ],
+    "exact": true
+  },
+  {
+    "name": "table-extra-and-header-mixed-lines",
+    "kind": "official-letter",
+    "text": "# 函\n\n| 甲 | 乙 |\n| --- | --- | --- |\n| 1 | 2 | 3 | 4 |\n",
+    "expect": [
+      {
+        "rule_id": "MD-TABLE-HEADER-WIDTH",
+        "level": "ERROR",
+        "line": 3
+      },
+      {
+        "rule_id": "MD-TABLE-COLUMNS",
+        "level": "ERROR",
+        "line": 5
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "table-sep-two-dashes",
+    "kind": "official-letter",
+    "text": "# 函\n\n| 甲 | 乙 |\n| -- | --- |\n| 1 | 2 |\n",
+    "expect": [
+      {
+        "rule_id": "MD-TABLE-SEPARATOR",
+        "level": "ERROR",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [
+      "MD-TABLE-COLUMNS"
+    ],
+    "exact": true
+  },
+  {
+    "name": "table-missing-sep-multirow",
+    "kind": "official-letter",
+    "text": "# 函\n\n甲 | 乙\n1 | 2\n",
+    "expect": [
+      {
+        "rule_id": "MD-TABLE-SEPARATOR",
+        "level": "ERROR",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "table-single-pipe-warn",
+    "kind": "official-letter",
+    "text": "# 函\n\n正文 A | B 对照。\n",
+    "expect": [
+      {
+        "rule_id": "MD-TABLE-NO-SEPARATOR",
+        "level": "WARN",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "fence-unclosed-backtick",
+    "kind": "official-letter",
+    "text": "# 函\n\n```\n里面写 # 假标题\n- 假列表\n",
+    "expect": [
+      {
+        "rule_id": "MD-CODE-FENCE",
+        "level": "ERROR",
+        "line": 3
+      },
+      {
+        "rule_id": "MD-FENCE-UNCLOSED",
+        "level": "ERROR",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [
+      "MD-H1-DUPLICATE",
+      "MD-MANUAL-NUMBER"
+    ],
+    "exact": true
+  },
+  {
+    "name": "fence-unclosed-tilde",
+    "kind": "official-letter",
+    "text": "# 函\n\n~~~\n内容\n",
+    "expect": [
+      {
+        "rule_id": "MD-CODE-FENCE",
+        "level": "ERROR",
+        "line": 3
+      },
+      {
+        "rule_id": "MD-FENCE-UNCLOSED",
+        "level": "ERROR",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "fence-unclosed-four-backticks",
+    "kind": "official-letter",
+    "text": "# 函\n\n````rust\n```\n仍未闭\n",
+    "expect": [
+      {
+        "rule_id": "MD-CODE-FENCE",
+        "level": "ERROR",
+        "line": 3
+      },
+      {
+        "rule_id": "MD-FENCE-UNCLOSED",
+        "level": "ERROR",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "fence-unclosed-mermaid",
+    "kind": "official-letter",
+    "text": "# 函\n\n```mermaid\nflowchart LR\n  A --> B\n",
+    "expect": [
+      {
+        "rule_id": "MD-FENCE-UNCLOSED",
+        "level": "ERROR",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [
+      "MD-CODE-FENCE"
+    ],
+    "exact": true
+  },
+  {
+    "name": "fence-closed-tilde-body-skipped",
+    "kind": "official-letter",
+    "text": "# 函\n\n~~~\n| 假表 | 乙 |\n| --- | --- |\n1 | 2 | 3\n~~~\n正文。\n",
+    "expect": [
+      {
+        "rule_id": "MD-CODE-FENCE",
+        "level": "ERROR",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [
+      "MD-FENCE-UNCLOSED",
+      "MD-TABLE-COLUMNS"
+    ],
+    "exact": true
+  },
+  {
+    "name": "fence-close-needs-only-ws",
+    "kind": "official-letter",
+    "text": "# 函\n\n```mermaid\nflowchart LR\n``` 不是关闭\n```\n正文。\n",
+    "expect": [],
+    "forbid_rule_ids": [
+      "MD-CODE-FENCE",
+      "MD-FENCE-UNCLOSED"
+    ],
+    "exact": true
+  },
+  {
+    "name": "fence-info-backtick-not-open",
+    "kind": "official-letter",
+    "text": "# 函\n\n`` ` ``\n正文。\n",
+    "expect": [],
+    "forbid_rule_ids": [
+      "MD-CODE-FENCE",
+      "MD-FENCE-UNCLOSED"
+    ],
+    "exact": true
+  },
+  {
+    "name": "manual-number-dot-and-cn",
+    "kind": "official-letter",
+    "text": "# 函\n\n## 1.1概述\n\n### （二）安排\n",
+    "expect": [
+      {
+        "rule_id": "MD-MANUAL-NUMBER",
+        "level": "ERROR",
+        "line": 3
+      },
+      {
+        "rule_id": "MD-MANUAL-NUMBER",
+        "level": "ERROR",
+        "line": 5
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "manual-number-digit-fullwidth-space",
+    "kind": "official-letter",
+    "text": "# 函\n\n## 12　事项\n",
+    "expect": [
+      {
+        "rule_id": "MD-MANUAL-NUMBER-DIGIT",
+        "level": "ERROR",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [
+      "MD-MANUAL-NUMBER"
+    ],
+    "exact": true
+  },
+  {
+    "name": "manual-number-safe-tails",
+    "kind": "official-letter",
+    "text": "# 函\n\n## 3.2个百分点\n\n## 2027 年度工作\n\n## 1.5万元\n",
+    "expect": [],
+    "forbid_rule_ids": [
+      "MD-MANUAL-NUMBER",
+      "MD-MANUAL-NUMBER-DIGIT"
+    ],
+    "exact": true
+  },
+  {
+    "name": "heading-level-7",
+    "kind": "official-letter",
+    "text": "# 函\n\n####### 七级标题\n",
+    "expect": [
+      {
+        "rule_id": "MD-HEADING-LEVEL",
+        "level": "ERROR",
+        "line": 3
+      },
+      {
+        "rule_id": "MD-HEADING-SKIP",
+        "level": "WARN",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "heading-fullwidth-space-sep",
+    "kind": "official-letter",
+    "text": "# 函\n\n##　一、全角分隔\n",
+    "expect": [
+      {
+        "rule_id": "MD-MANUAL-NUMBER",
+        "level": "ERROR",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "yaml-frontmatter-first",
+    "kind": "official-letter",
+    "text": "---\ntitle: 测试\n---\n\n# 标题\n",
+    "expect": [
+      {
+        "rule_id": "MD-YAML-FRONTMATTER",
+        "level": "ERROR",
+        "line": 1
+      },
+      {
+        "rule_id": "MD-TITLE-FIRST-LINE",
+        "level": "ERROR",
+        "line": 1
+      },
+      {
+        "rule_id": "MD-HR-LINE",
+        "level": "ERROR",
+        "line": 1
+      },
+      {
+        "rule_id": "MD-HR-LINE",
+        "level": "ERROR",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "attachment-summary-and-h1",
+    "kind": "official-letter",
+    "text": "# 函\n\n附件：1. 明细表\n\n<!-- [附件] -->\n\n# 附件1 明细\n\n# 第二标题\n",
+    "expect": [
+      {
+        "rule_id": "MD-ATTACHMENT-TITLE-NUMBER",
+        "level": "WARN",
+        "line": 7
+      },
+      {
+        "rule_id": "MD-ATTACHMENT-TITLE",
+        "level": "ERROR",
+        "line": 9
+      },
+      {
+        "rule_id": "MD-ATTACHMENT-SUMMARY",
+        "level": "ERROR",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "unknown-marker",
+    "kind": "official-letter",
+    "text": "# 函\n\n<!-- [随便] -->\n\n正文。\n",
+    "expect": [
+      {
+        "rule_id": "MD-UNKNOWN-MARKER",
+        "level": "WARN",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "research-anchor-dup",
+    "kind": "research-report",
+    "text": "# 报告\n\n## 一 {#a}\n\n## 二 {#a}\n",
+    "expect": [
+      {
+        "rule_id": "MD-ANCHOR-DUP",
+        "level": "ERROR",
+        "line": 5
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "research-ref-missing-and-footnote",
+    "kind": "research-report",
+    "text": "# 报告\n\n见 {@sec:none} 与[^1]。\n\n另注[^2]:(内容)。\n",
+    "expect": [
+      {
+        "rule_id": "MD-FOOTNOTE-SYNTAX",
+        "level": "WARN",
+        "line": 3
+      },
+      {
+        "rule_id": "MD-REF-MISSING",
+        "level": "ERROR",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [
+      "MD-FOOTNOTE"
+    ],
+    "exact": true
+  },
+  {
+    "name": "research-special-lines-allowed",
+    "kind": "research-report",
+    "text": "# 报告\n\n<!-- [摘要] -->\n\n> 引文块与 $x+y$ 公式，今天讨论。\n\n<!-- [部分] -->\n\n# 第一章\n\n正文。\n",
+    "expect": [],
+    "forbid_rule_ids": [
+      "MD-BLOCKQUOTE",
+      "MD-FORMULA",
+      "MD-H1-DUPLICATE",
+      "MD-RELATIVE-DATE",
+      "MD-UNKNOWN-MARKER"
+    ],
+    "exact": true
+  },
+  {
+    "name": "footnote-in-letter",
+    "kind": "official-letter",
+    "text": "# 函\n\n正文[^1]说明。\n",
+    "expect": [
+      {
+        "rule_id": "MD-FOOTNOTE",
+        "level": "WARN",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "formula-in-letter",
+    "kind": "official-letter",
+    "text": "# 函\n\n增长 $a+b$ 个百分点。\n",
+    "expect": [
+      {
+        "rule_id": "MD-FORMULA",
+        "level": "WARN",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "link-vs-image-link",
+    "kind": "official-letter",
+    "text": "# 函\n\n看 [网页](https://example.com)。\n\n![图](https://example.com/a.png)\n",
+    "expect": [
+      {
+        "rule_id": "MD-LINK",
+        "level": "WARN",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [
+      "MD-IMAGE-LINE"
+    ],
+    "exact": true
+  },
+  {
+    "name": "image-not-standalone",
+    "kind": "official-letter",
+    "text": "# 函\n\n如图 ![示意](images/a.png) 所示。\n",
+    "expect": [
+      {
+        "rule_id": "MD-IMAGE-LINE",
+        "level": "ERROR",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "half-quote-vs-english",
+    "kind": "official-letter",
+    "text": "# 函\n\n他说\"你好\"。英文 \"hello\" 不算。\n",
+    "expect": [
+      {
+        "rule_id": "MD-HALF-QUOTE",
+        "level": "WARN",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "relative-date-quoted-ok",
+    "kind": "official-letter",
+    "text": "# 函\n\n文件写明“今天”召开，其余下周落实。\n",
+    "expect": [
+      {
+        "rule_id": "MD-RELATIVE-DATE",
+        "level": "WARN",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "relative-date-only-quoted-ok",
+    "kind": "official-letter",
+    "text": "# 函\n\n引用原话“今天开工”，照录。\n",
+    "expect": [],
+    "forbid_rule_ids": [
+      "MD-RELATIVE-DATE"
+    ],
+    "exact": true
+  },
+  {
+    "name": "element-line-in-body",
+    "kind": "official-letter",
+    "text": "# 函\n\n主送：市教育局\n\n印发说明一下\n",
+    "expect": [
+      {
+        "rule_id": "MD-ELEMENT-LINE",
+        "level": "ERROR",
+        "line": 3
+      },
+      {
+        "rule_id": "MD-ELEMENT-LINE",
+        "level": "ERROR",
+        "line": 5
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "date-line-at-tail",
+    "kind": "official-letter",
+    "text": "# 函\n\n正文。\n\n2026年12月24日\n",
+    "expect": [
+      {
+        "rule_id": "MD-DATE-LINE",
+        "level": "ERROR",
+        "line": 5
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "date-line-in-research-ok",
+    "kind": "research-report",
+    "text": "# 报告\n\n正文。\n\n2026年12月24日\n",
+    "expect": [],
+    "forbid_rule_ids": [
+      "MD-DATE-LINE"
+    ],
+    "exact": true
+  },
+  {
+    "name": "leading-space-plain",
+    "kind": "official-letter",
+    "text": "# 函\n\n  手打缩进段落。\n\n  - 缩进列表\n",
+    "expect": [
+      {
+        "rule_id": "MD-LEADING-SPACE",
+        "level": "WARN",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [
+      "MD-LIST-APPROVAL"
+    ],
+    "exact": true
+  },
+  {
+    "name": "blockquote-link-html-hr",
+    "kind": "official-letter",
+    "text": "# 函\n\n> 引用块\n\n---\n\n<div>块</div>\n",
+    "expect": [
+      {
+        "rule_id": "MD-BLOCKQUOTE",
+        "level": "WARN",
+        "line": 3
+      },
+      {
+        "rule_id": "MD-HR-LINE",
+        "level": "ERROR",
+        "line": 5
+      },
+      {
+        "rule_id": "MD-HTML-TAG",
+        "level": "WARN",
+        "line": 7
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "heading-skip-and-period",
+    "kind": "official-letter",
+    "text": "# 函\n\n### 直接三级。\n",
+    "expect": [
+      {
+        "rule_id": "MD-HEADING-SKIP",
+        "level": "WARN",
+        "line": 3
+      },
+      {
+        "rule_id": "MD-HEADING-PERIOD",
+        "level": "WARN",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "empty-whitespace-only",
+    "kind": "official-letter",
+    "text": "  \n\n　\n",
+    "expect": [
+      {
+        "rule_id": "MD-EMPTY",
+        "level": "ERROR",
+        "line": 0
+      }
+    ],
+    "forbid_rule_ids": [
+      "MD-TITLE-FIRST-LINE"
+    ],
+    "exact": true
+  },
+  {
+    "name": "fence-code-block-at-start",
+    "kind": "official-letter",
+    "text": "```markdown\n# 被包住\n```\n",
+    "expect": [
+      {
+        "rule_id": "MD-CODE-FENCE-START",
+        "level": "ERROR",
+        "line": 1
+      },
+      {
+        "rule_id": "MD-TITLE-FIRST-LINE",
+        "level": "ERROR",
+        "line": 1
+      },
+      {
+        "rule_id": "MD-CODE-FENCE",
+        "level": "ERROR",
+        "line": 1
+      }
+    ],
+    "forbid_rule_ids": [
+      "MD-FENCE-UNCLOSED",
+      "MD-H1-DUPLICATE"
+    ],
+    "exact": true
+  },
+  {
+    "name": "request-closing-missing",
+    "kind": "white-paper",
+    "text": "# 关于×××的请示\n\n正文说明事项。\n",
+    "expect": [
+      {
+        "rule_id": "MD-REQUEST-CLOSING",
+        "level": "WARN",
+        "line": 0
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "request-closing-present",
+    "kind": "white-paper",
+    "text": "# 关于×××的请示\n\n正文说明事项。\n\n妥否，请批示。\n",
+    "expect": [],
+    "forbid_rule_ids": [
+      "MD-REQUEST-CLOSING"
+    ],
+    "exact": true
+  },
+  {
+    "name": "approval-list-and-closing",
+    "kind": "red-head-approval",
+    "text": "# 关于××的呈批\n\n1. 第一项\n",
+    "expect": [
+      {
+        "rule_id": "MD-LIST-APPROVAL",
+        "level": "ERROR",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [
+      "MD-REQUEST-CLOSING"
+    ],
+    "exact": true
+  },
+  {
+    "name": "agenda-heading-list-extra",
+    "kind": "meeting-agenda",
+    "text": "# 会\n\n一、时间地点：×\n\n二、参加人员：×\n\n## 多余小标题\n\n- 项目符号\n\n三、研讨内容：\n\n1. 事项。\n\n附注一段。\n",
+    "expect": [
+      {
+        "rule_id": "MD-AGENDA-HEADING",
+        "level": "ERROR",
+        "line": 7
+      },
+      {
+        "rule_id": "MD-AGENDA-LIST-TABLE",
+        "level": "ERROR",
+        "line": 9
+      },
+      {
+        "rule_id": "MD-AGENDA-EXTRA",
+        "level": "ERROR",
+        "line": 0
+      },
+      {
+        "rule_id": "MD-AGENDA-ITEM-PUNCT",
+        "level": "WARN",
+        "line": 0
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  },
+  {
+    "name": "body-h1-duplicate",
+    "kind": "official-letter",
+    "text": "# 正标题\n\n# 又一个正文大标题\n",
+    "expect": [
+      {
+        "rule_id": "MD-H1-DUPLICATE",
+        "level": "ERROR",
+        "line": 3
+      }
+    ],
+    "forbid_rule_ids": [],
+    "exact": true
+  }
+]

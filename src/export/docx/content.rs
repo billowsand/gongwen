@@ -304,7 +304,10 @@ pub(crate) fn write_meeting_agenda_docx(
     } else {
         input.profile.security_level.trim()
     };
-    let security_period = if input.profile.security_period.trim().is_empty() {
+    // 「内部」不标保密期限：期限留空也不补「【待核实：保密期限】」，避免印成「内部★…」。
+    let security_period = if security_level == "内部" {
+        ""
+    } else if input.profile.security_period.trim().is_empty() {
         "【待核实：保密期限】"
     } else {
         input.profile.security_period.trim()
@@ -335,13 +338,9 @@ pub(crate) fn write_meeting_agenda_docx(
     // TeX 的会议议程类选项不带 duplex，页码固定居中。
     doc = super::add_official_page_footers(doc, false);
 
-    // 指人专办：勾选后在“密级★保密期限”后空一个全角空格，再以黑体标注“指人专办”。
+    // 指人专办：勾选后在“密级★保密期限”后空 1em（em space），再以黑体标注“指人专办”。
     // 会议议程密级行整体黑体加粗，西文及保密期限数字也使用黑体。
-    let special = if input.profile.special_handling {
-        "　指人专办"
-    } else {
-        ""
-    };
+    let special = crate::export::element_display::special_handling_suffix(input);
     let mut security = Paragraph::new();
     for run in security_runs(
         security_level,

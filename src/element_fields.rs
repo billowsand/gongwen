@@ -91,7 +91,12 @@ impl FieldId {
         }
     }
 
-    /// 适用文种。
+    /// 适用文种（AI 建议范围）。
+    ///
+    /// AI 建议范围是表单适用范围的子集：表单适用范围统一见
+    /// [`crate::models::doc_type_spec::DocTypeSpec::form_fields`]，这里刻意更窄
+    /// （如电话记录单的承办字段可手填但不出 AI 建议、抄送只对公函建议），
+    /// 子集关系由测试 `field_kinds_are_subset_of_form_fields` 锁住。
     #[cfg(any(test, feature = "ai-workbench"))]
     pub(crate) fn kinds(self) -> &'static [TemplateKind] {
         match self {
@@ -979,6 +984,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// AI 建议文种集合不得超出表单适用范围（`DocTypeSpec::form_fields`）。
+    #[test]
+    fn field_kinds_are_subset_of_form_fields() {
+        for field in FieldId::ALL {
+            for &kind in field.kinds() {
+                let f = kind.spec().form_fields;
+                let visible = match field {
+                    FieldId::IssuingUnit => f.issuing,
+                    FieldId::Recipient => f.recipient,
+                    FieldId::CopiesTo => f.copies,
+                    FieldId::ReportingLeaders => f.leaders,
+                    FieldId::SigningUnit => f.signing,
+                    FieldId::ResponsibleUnit | FieldId::ContactPerson | FieldId::ContactPhone => {
+                        f.responsible
+                    }
+                };
+                assert!(
+                    visible,
+                    "{field:?} 的 AI 建议文种 {kind:?} 超出表单可见范围"
+                );
+            }
+        }
+        // 确认白名单刻意窄于表单的几处仍保持子集：
+        assert!(
+            !FieldId::ResponsibleUnit
+                .kinds()
+                .contains(&TemplateKind::PhoneRecord)
+        );
+        assert!(
+            !FieldId::CopiesTo
+                .kinds()
+                .contains(&TemplateKind::MeetingMinutes)
+        );
+        assert_eq!(
+            FieldId::SigningUnit.kinds(),
+            &[TemplateKind::WhitePaper, TemplateKind::RedHeadApproval]
+        );
+        assert!(FieldId::SigningUnit.required(TemplateKind::WhitePaper));
     }
 
     /// 登记表自身的完整性与一致性。

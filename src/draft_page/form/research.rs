@@ -67,6 +67,7 @@ impl DraftPage<'_> {
                         .desired_width(field_width),
                 );
                 ui.end_row();
+                field_error(ui, &check_form(&self.doc.draft), "research_security");
 
                 row_label(ui, "保密期限");
                 ui.add(

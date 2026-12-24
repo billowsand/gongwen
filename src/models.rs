@@ -5,6 +5,7 @@
 
 mod ai;
 mod config;
+pub(crate) mod doc_type_spec;
 mod draft;
 mod environment;
 mod network;
@@ -31,6 +32,7 @@ pub(crate) use config::TransmitDisposal;
 pub(crate) use config::UI_SCALE_MAX;
 pub(crate) use config::UI_SCALE_MIN;
 pub(crate) use config::UI_SCALE_PRESETS;
+pub(crate) use doc_type_spec::ListPolicy;
 pub(crate) use draft::DraftInput;
 pub(crate) use draft::ExportSelection;
 #[cfg(feature = "ai-workbench")]

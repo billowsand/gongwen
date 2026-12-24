@@ -36,15 +36,8 @@ impl TemplateKind {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::OfficialLetter => "公函",
-            Self::PhoneNotice => "电话通知",
-            Self::PhoneRecord => "电话记录单",
-            Self::PlainDocument => "普通公文",
-            Self::MeetingAgenda => "会议议程",
-            Self::MeetingMinutes => "会议纪要",
             Self::WhitePaper => "白头件（呈批件）",
-            Self::RedHeadApproval => "红头呈批件",
-            Self::ResearchReport => "研究报告",
+            _ => self.spec().short_label,
         }
     }
 
@@ -67,37 +60,34 @@ impl TemplateKind {
     }
 
     pub(crate) fn uses_letter_layout(self) -> bool {
-        matches!(
-            self,
-            Self::OfficialLetter | Self::PhoneNotice | Self::PlainDocument | Self::RedHeadApproval
-        )
+        self.spec().uses_letter_layout
     }
 
     /// 使用“呈报领导—请示正文”业务结构的文种。
     pub(crate) fn is_approval(self) -> bool {
-        matches!(self, Self::WhitePaper | Self::RedHeadApproval)
+        self.spec().is_approval
     }
 
     /// 研究报告使用独立的 Markdown 扩展、封面元数据和排版模板。
     pub(crate) fn is_research(self) -> bool {
-        self == Self::ResearchReport
+        self.spec().is_research
     }
 
     /// 走公文 Word 排版链（`export::docx`）的文种；研究报告的 Word 另由 mdx
     /// 的 research 转换器生成，封面与 PDF 同一张网格。
     pub(crate) fn uses_official_docx(self) -> bool {
-        !self.is_research()
+        self.spec().uses_official_docx
     }
 
     /// 使用机关代字、发文年份和发文序号的文种。
     pub(crate) fn has_document_number(self) -> bool {
-        matches!(self, Self::OfficialLetter | Self::RedHeadApproval)
+        self.spec().has_document_number
     }
 
     /// 只有年份与序号、没有机关代字的编号（会议纪要的「〔2026〕3号」）。
     /// 与 [`Self::has_document_number`] 分开，免得表单和校验去找代字。
     pub(crate) fn has_minutes_number(self) -> bool {
-        self == Self::MeetingMinutes
+        self.spec().has_minutes_number
     }
 
     /// 版头带份号位的文种。
@@ -106,19 +96,19 @@ impl TemplateKind {
     /// 红头呈批件版式里没有份号位；白头件、会议议程、普通公文的抬头只有密级。
     /// 给它们加份号位是改版式，风险另计，没有一并做。
     pub(crate) fn has_copy_numbering(self) -> bool {
-        matches!(self, Self::OfficialLetter | Self::MeetingMinutes)
+        self.spec().has_copy_numbering
     }
 
     /// 可以整份改排横页的文种。只有普通公文：它没有红头、版记和落款，横排不牵动
     /// 这些按竖版心标定过的部件。
     pub(crate) fn supports_landscape(self) -> bool {
-        matches!(self, Self::PlainDocument)
+        self.spec().supports_landscape
     }
 
     /// 可以排成领导阅件（大字版）的文种。只有普通公文：它没有红头、版记，
     /// 改行距与字号不牵动按竖版心标定过的抬头部件。
     pub(crate) fn supports_leader_reading(self) -> bool {
-        matches!(self, Self::PlainDocument)
+        self.spec().supports_leader_reading
     }
 
     /// 是否允许使用内嵌附件区段（`<!-- [附件] -->`）。
@@ -126,7 +116,7 @@ impl TemplateKind {
     /// 2026-12-22 用户确认口径：八种公文文种全部允许排版附件区段；研究报告使用
     /// 自己的「附录」（`<!-- [附录] -->`）机制，不叫附件区段。
     pub(crate) fn supports_attachments(self) -> bool {
-        !self.is_research()
+        self.spec().supports_attachments
     }
 
     /// 是否允许在**正文区段**中通过工具插入 Markdown 列表（`- ` / `1. `）。
@@ -135,29 +125,19 @@ impl TemplateKind {
     /// `1. ` 议程项，均不开放正文列表工具；各文种的 `<!-- [附件] -->` 附件区段不受此限，
     /// 由功能区按光标所在区段另行放行（与 `check_gongwen_md.py` 的 not in_attachment 一致）。
     pub(crate) fn supports_lists(self) -> bool {
-        !matches!(
-            self,
-            Self::WhitePaper | Self::RedHeadApproval | Self::MeetingMinutes | Self::MeetingAgenda
-        )
+        self.spec().supports_lists
     }
 
     /// 是否区分「签字版 / 盖章版」状态（电话记录单、普通公文、研究报告不区分）。
     pub(crate) fn uses_letter_version(self) -> bool {
-        !matches!(
-            self,
-            Self::PhoneRecord | Self::PlainDocument | Self::ResearchReport
-        )
+        self.spec().uses_letter_version
     }
 
     /// 承办条目数量上限。红头呈批件的承办区在首页底部、每条占一行，条目过多会
     /// 把批示框和正文区压没，因此限定 4 条；公函版记同样每条占一行，超过上限
     /// 会把版记挤出页面（PDF）或跨页拆开（Word）；其他文种没有版记承办行。
     pub(crate) fn max_responsible_entries(self) -> Option<usize> {
-        match self {
-            Self::RedHeadApproval => Some(RED_APPROVAL_MAX_RESPONSIBLE),
-            Self::OfficialLetter => Some(MAX_LETTER_RESPONSIBLE_ROWS),
-            _ => None,
-        }
+        self.spec().max_responsible_entries
     }
 }
 

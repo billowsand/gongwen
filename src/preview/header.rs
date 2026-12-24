@@ -38,19 +38,12 @@ pub(crate) fn header_unit(input: &DraftInput, display: &UnitDisplay) -> String {
     display.full_name_for(&chosen, external)
 }
 
-/// 密级行的文字：“密级★保密期限”；“内部”件没有保密期限，只写“内部”二字。
-/// 勾选指人专办时在后面空一个全角空格再标注。
-/// 未标注密级时返回 None，整行不排。仅用于测试断言：实际渲染在 `security_line`
-/// 里按“黑体 + 数字等宽”分段画，不经过这里。
+/// 密级行的文字：“密级★保密期限”（“内部”件没有保密期限）；勾选指人专办时
+/// 在后面空 1em 再标注，普通公文与电话记录单不标指人专办。未标注密级时返回 None，
+/// 整行不排。仅用于测试断言：实际渲染在 `security_line` 里按黑体分段画。
 #[cfg(test)]
 pub(crate) fn security_text(input: &DraftInput) -> Option<String> {
-    let mut text = crate::export::element_display::security_display(input)?;
-    // 普通公文不带“指人专办”，与 export::latex::security_commands 一致。
-    if input.kind != TemplateKind::PlainDocument && input.profile.special_handling {
-        text.push('\u{2003}');
-        text.push_str("指人专办");
-    }
-    Some(text)
+    crate::export::element_display::security_line_text(input)
 }
 
 /// 密级行：黑体三号顶格。返回是否真的画了东西，供调用方决定要不要留后续空行。
@@ -64,16 +57,10 @@ pub(crate) fn security_line(
     input: &DraftInput,
     mark: &FieldMark,
 ) -> bool {
-    let text = crate::export::element_display::security_display(input);
-    if text.is_none() && !mark.changed() {
+    let line_text = crate::export::element_display::security_line_text(input);
+    if line_text.is_none() && !mark.changed() {
         return false;
     }
-    let text = text.unwrap_or_default();
-    let special = if input.kind != TemplateKind::PlainDocument && input.profile.special_handling {
-        "\u{2003}指人专办"
-    } else {
-        ""
-    };
     let mut job = job(metrics.content);
     job.halign = Align::LEFT;
     let heiti = metrics.font(theme::FONT_HEITI, BODY_PT);
@@ -85,10 +72,12 @@ pub(crate) fn security_line(
             text_format(heiti.clone(), metrics.line),
         );
     } else {
-        job.append(&text, 0.0, text_format(heiti.clone(), metrics.line));
-    }
-    if !special.is_empty() {
-        job.append(special, 0.0, text_format(heiti.clone(), metrics.line));
+        // `line_text` 已含密级、保密期限与指人专办后缀，同一黑体格式一次排入。
+        job.append(
+            line_text.as_deref().unwrap_or_default(),
+            0.0,
+            text_format(heiti.clone(), metrics.line),
+        );
     }
     let galley = layout(ui, job);
     let rect = ui.add(egui::Label::new(galley.clone())).rect;
@@ -99,18 +88,12 @@ pub(crate) fn security_line(
 /// 发文字号：公函「代字〔年〕序号 号」，红头呈批件序号紧挨「号」。预览版把流水号留成
 /// 1em 空位，与导出一致。
 pub(crate) fn document_number(input: &DraftInput) -> String {
-    let (code, year, serial) = crate::export::element_display::number_display_parts(input);
-    let serial = if crate::export::element_display::is_preview_version(input) {
-        PREVIEW_PLACEHOLDER
-    } else {
-        serial.as_str()
-    };
     let gap = if crate::export::element_display::number_space_before_hao(input.kind) {
         " "
     } else {
         ""
     };
-    format!("{code}〔{year}〕{serial}{gap}号")
+    crate::export::element_display::official_number_text(input, PREVIEW_PLACEHOLDER, gap)
 }
 
 /// 红头（发文机关标志）：小标宋 29 磅红色，排得下就只拉开字距（上限 1em）、

@@ -217,7 +217,7 @@ pub(crate) fn caption(line: &str) -> Option<(&str, Option<&str>)> {
 }
 
 pub(crate) fn is_open(line: &str) -> bool {
-    line.trim().eq_ignore_ascii_case("```mermaid")
+    crate::markdown_syntax::is_mermaid_open(line)
 }
 
 pub(crate) fn is_close(line: &str) -> bool {
@@ -1447,6 +1447,21 @@ fn materialize_using(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mermaid_open_matches_optional_space_and_ascii_case() {
+        assert!(is_open("```mermaid"));
+        assert!(is_open("  ```mermaid  "));
+        assert!(is_open("``` mermaid"));
+        assert!(is_open("```\tmermaid\t"));
+        assert!(is_open("```MERMAID"));
+        assert!(is_open("```Mermaid"));
+        assert!(!is_open("```mermaid extra"));
+        assert!(!is_open("~~~~mermaid"));
+        assert!(!is_open("~~~mermaid"));
+        assert!(!is_open("````mermaid"));
+        assert!(!is_open("普通正文"));
+    }
 
     /// 用实际 Markdown 测试稿批量验证图例，输出逐图结果和样图供人工复核。
     #[test]

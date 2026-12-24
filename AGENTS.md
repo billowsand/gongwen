@@ -111,6 +111,19 @@ Markdown 标准的正文变成合规的正文」，所以按钮只有规范方�
 `skills/gongwen-markdown` 的《公文助手 Markdown 语法完整参考》和自检脚本
 `check_gongwen_md.py` 对齐；改清洗规则时两边一起改。
 
+**公文判据与文种规格单一事实源**（架构统一阶段 4，2026-12-24）：中文数字转换只改
+`src/cn_num.rs`；标题编号剥除、手写编号判定、代码围栏（`FenceTracker`）、表格行/单元格与列表/
+标记解析只改 `src/markdown_syntax.rs`（清洗、导入、导出、校对、mermaid、mdx 标题均委托这里）；
+文种能力、列表策略（`ListPolicy`）、表单字段可见矩阵（`FormFieldVisibility`）与 slug 只改
+`src/models/doc_type_spec.rs`（`kind.spec()`），文号整行/函号尾/密级行与「指人专办」后缀统一在
+`src/export/element_display.rs` 与 `src/export/minutes.rs`。要素校验软硬级别由 `src/validator.rs`
+的 `IssueLevel` 显式给出（禁止再用中文子串猜软硬）；Markdown 行级语法检查在 `src/markdown_check.rs`
+（48 个稳定 `rule_id`，`RULE_CATALOG` 是唯一规则目录）。`check_gongwen_md.py` 内联
+`BEGIN/END GENERATED RULES` 块由 Rust 规则生成（不要手改块内内容），修改后跑默认漂移测试并显式跑
+`markdown_check_python_diff -- --ignored` 差分；技能评测失败归类优先按 `rule_id`（
+`gongwen-skill-eval.py` 的 `RULE_ID_TO_MODE` 须与 `RULE_IDS` 同步）。判据改动全程保持纯 Rust 默认路径，
+不在应用内调用 Python。详见 `docs/markdown-rules-ssot-design.md`。
+
 顶层模块清单在 `src/main.rs`。注意 `mod` 声明里 `outline`、`proofread_rules` 等
 并非全部集中在文件头部，改动前先 `grep -n "^mod " src/main.rs`。
 

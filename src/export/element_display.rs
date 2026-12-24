@@ -100,6 +100,37 @@ pub(crate) fn number_space_before_hao(kind: TemplateKind) -> bool {
     matches!(kind, TemplateKind::OfficialLetter)
 }
 
+/// 普通发文字号的序号显示值：预览版返回调用方给的留白占位（如 [`PREVIEW_PLACEHOLDER`]），
+/// 盖章版返回去首尾空白后的序号。
+pub(crate) fn official_number_serial_display(input: &DraftInput, placeholder: &str) -> String {
+    if is_preview_version(input) {
+        placeholder.to_string()
+    } else {
+        input.profile.document_number.trim().to_string()
+    }
+}
+
+/// 普通发文字号「号」之前的结尾（含 `gap`）：分段渲染的最后一个 run 与整串拼接共用。
+pub(crate) fn official_number_tail(gap: &str) -> String {
+    format!("{gap}号")
+}
+
+/// 普通发文字号整行：「代字〔年份〕序号{gap}号」。机关代字留空时仍保留「〔年份〕序号号」。
+/// `serial_display` 由调用方给定（盖章版序号、预览版占位，或 Typst 的 1em 占位段）。
+pub(crate) fn official_number_line(input: &DraftInput, serial_display: &str, gap: &str) -> String {
+    let (code, year, _) = number_display_parts(input);
+    format!(
+        "{code}〔{year}〕{serial_display}{}",
+        official_number_tail(gap)
+    )
+}
+
+/// 普通发文字号整串：序号留白占位由调用方按载体指定（界面 / Word 用 [`PREVIEW_PLACEHOLDER`]）。
+pub(crate) fn official_number_text(input: &DraftInput, placeholder: &str, gap: &str) -> String {
+    let serial = official_number_serial_display(input, placeholder);
+    official_number_line(input, &serial, gap)
+}
+
 /// 落款单位的纸面显示值，每行一个单位：白头件 / 红头呈批件多单位自上而下分行，
 /// 其余文种一行。行的显示按文种取全称或简称（规格 §2.5 / §3.1）；联合发文模式 1
 /// 只剩 1 个发文单位时回落右侧单列，单位取该唯一发文单位。
@@ -150,22 +181,140 @@ pub(crate) fn security_display(input: &DraftInput) -> Option<String> {
     })
 }
 
-/// 密级的原始两段：（密级，保密期限），各自去首尾空白。按样式分段渲染的路径
-/// （保密期限数字用等宽西文）从这里取值，拼好的整串见 [`security_display`]。
+/// 密级的显示两段：（密级，保密期限），各自去首尾空白。密级为空或为「内部」时
+/// 保密期限归一为空串——「内部」不是国家秘密，旧稿残留的期限（如「长期」）不得拼出
+/// 「内部★长期」。按样式分段渲染的路径从这里取值，拼好的整串见 [`security_display`]。
 pub(crate) fn security_parts(input: &DraftInput) -> (&str, &str) {
-    (
-        input.profile.security_level.trim(),
-        input.profile.security_period.trim(),
+    let level = input.profile.security_level.trim();
+    let period = if level.is_empty() || level == "内部" {
+        ""
+    } else {
+        input.profile.security_period.trim()
+    };
+    (level, period)
+}
+
+/// 该文种是否允许标注「指人专办」：普通公文与电话记录单不标，其余文种可标。
+/// 三端渲染都按这一白名单判定，避免各写各的文种排除漏掉电话记录单。
+pub(crate) fn allows_special_handling(kind: TemplateKind) -> bool {
+    !matches!(
+        kind,
+        TemplateKind::PlainDocument | TemplateKind::PhoneRecord
     )
+}
+
+/// 「指人专办」后缀（含前导 1em em space）：允许且勾选时返回 `"\u{2003}指人专办"`，
+/// 否则返回空串。PDF 因占位盒分段排版可只取 [`allows_special_handling`] 与标签文字。
+pub(crate) fn special_handling_suffix(input: &DraftInput) -> &'static str {
+    if allows_special_handling(input.kind) && input.profile.special_handling {
+        "\u{2003}指人专办"
+    } else {
+        ""
+    }
+}
+
+/// 版头密级整行的纯文本：「密级★保密期限」加可选的「指人专办」后缀。未标密级返回 None。
+/// 要素标注只作用于密级本体（`security_display`），指人专办不进标注。
+pub(crate) fn security_line_text(input: &DraftInput) -> Option<String> {
+    let mut text = security_display(input)?;
+    text.push_str(special_handling_suffix(input));
+    Some(text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::LetterVersion;
 
     #[test]
     fn number_space_matches_template_kind() {
         assert!(number_space_before_hao(TemplateKind::OfficialLetter));
         assert!(!number_space_before_hao(TemplateKind::RedHeadApproval));
+    }
+
+    #[test]
+    fn official_number_keeps_year_brackets_and_blanks_preview_serial() {
+        let mut input = DraftInput {
+            kind: TemplateKind::OfficialLetter,
+            ..Default::default()
+        };
+        input.profile.document_year = "2026".into();
+        input.profile.document_number = " 8 ".into();
+        assert_eq!(
+            official_number_text(&input, PREVIEW_PLACEHOLDER, " "),
+            "〔2026〕8 号"
+        );
+
+        input.profile.department_code = " 某函 ".into();
+        assert_eq!(
+            official_number_text(&input, PREVIEW_PLACEHOLDER, " "),
+            "某函〔2026〕8 号"
+        );
+        assert_eq!(
+            official_number_text(&input, PREVIEW_PLACEHOLDER, "\u{a0}"),
+            "某函〔2026〕8\u{a0}号"
+        );
+
+        input.kind = TemplateKind::RedHeadApproval;
+        assert_eq!(
+            official_number_text(&input, PREVIEW_PLACEHOLDER, ""),
+            "某函〔2026〕8号"
+        );
+
+        input.profile.letter_version = LetterVersion::Preview;
+        assert_eq!(
+            official_number_text(&input, PREVIEW_PLACEHOLDER, ""),
+            "某函〔2026〕\u{2003}号"
+        );
+        assert_eq!(
+            official_number_text(&input, PREVIEW_PLACEHOLDER, " "),
+            "某函〔2026〕\u{2003} 号"
+        );
+    }
+
+    #[test]
+    fn security_parts_drop_period_for_internal_and_blank_level() {
+        let mut input = DraftInput::default();
+        input.profile.security_level = " 内部 ".into();
+        input.profile.security_period = " 长期 ".into();
+        assert_eq!(security_parts(&input), ("内部", ""));
+        assert_eq!(security_display(&input).as_deref(), Some("内部"));
+
+        input.profile.security_level = " 秘密 ".into();
+        input.profile.security_period = " 10年 ".into();
+        assert_eq!(security_parts(&input), ("秘密", "10年"));
+        assert_eq!(security_display(&input).as_deref(), Some("秘密★10年"));
+
+        input.profile.security_level.clear();
+        assert_eq!(security_parts(&input), ("", ""));
+        assert_eq!(security_display(&input), None);
+    }
+
+    #[test]
+    fn special_handling_whitelist_and_line_text_unify_suffix() {
+        let mut input = DraftInput {
+            kind: TemplateKind::OfficialLetter,
+            ..Default::default()
+        };
+        input.profile.security_level = "秘密".into();
+        input.profile.security_period = "10年".into();
+        input.profile.special_handling = true;
+        assert!(allows_special_handling(input.kind));
+        assert_eq!(
+            security_line_text(&input).as_deref(),
+            Some("秘密★10年\u{2003}指人专办")
+        );
+
+        for kind in [TemplateKind::PlainDocument, TemplateKind::PhoneRecord] {
+            input.kind = kind;
+            assert!(!allows_special_handling(kind));
+            assert_eq!(special_handling_suffix(&input), "");
+            assert_eq!(security_line_text(&input).as_deref(), Some("秘密★10年"));
+        }
+
+        // 未标密级时整行不排，即使勾了指人专办也不单独出后缀。
+        input.kind = TemplateKind::OfficialLetter;
+        input.profile.security_level.clear();
+        assert_eq!(security_line_text(&input), None);
     }
 }

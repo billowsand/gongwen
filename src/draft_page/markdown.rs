@@ -20,17 +20,11 @@ pub(crate) fn markdown_heading_level(line: &str) -> Option<u8> {
 }
 
 pub(crate) fn is_table_source_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    trimmed.contains('|') && trimmed.matches('|').count() >= 2
+    crate::markdown_syntax::is_table_row(line)
 }
 
 pub(crate) fn is_table_separator_line(line: &str) -> bool {
-    let cells = split_row(line);
-    cells.len() >= 2
-        && cells.iter().all(|cell| {
-            let value = cell.trim().trim_matches(':');
-            value.len() >= 3 && value.chars().all(|ch| ch == '-')
-        })
+    crate::markdown_syntax::is_table_separator(line)
 }
 
 #[cfg(test)]

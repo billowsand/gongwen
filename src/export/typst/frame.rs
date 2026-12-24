@@ -11,8 +11,8 @@ use super::data::{
 };
 use super::runs::{marked_runs, plain_runs, with_cjk_latin_gaps, with_enumeration_kai};
 use crate::export::element_display::{
-    addressee_display, copies_to_display, date_display_parts, is_preview_version,
-    number_display_parts, signing_unit_display,
+    addressee_display, allows_special_handling, copies_to_display, date_display_parts,
+    is_preview_version, number_display_parts, official_number_tail, signing_unit_display,
 };
 use crate::export::title;
 use crate::export::{MarkdownBlock, parse_markdown_with_lines_and_prefixes};
@@ -42,16 +42,13 @@ fn concat(parts: impl IntoIterator<Item = Runs>) -> Runs {
     with_cjk_latin_gaps(parts.into_iter().flatten().collect())
 }
 
-/// 密级行：「密级★保密期限」+ 可选的「　指人专办」（普通公文没有指人专办）。
+/// 密级行：「密级★保密期限」+ 可选的 1em 空位 + 「指人专办」（普通公文与电话记录单不标）。
 fn security_runs(input: &DraftInput, mark: &FieldMark) -> Option<Runs> {
     let (level, period) = crate::export::element_display::security_parts(input);
     if level.is_empty() && !mark.changed() {
         return None;
     }
-    let special = !matches!(
-        input.kind,
-        TemplateKind::PlainDocument | TemplateKind::PhoneRecord
-    ) && input.profile.special_handling;
+    let special = allows_special_handling(input.kind) && input.profile.special_handling;
     let mut runs = if mark.changed() {
         marked_runs(&mark.marked())
     } else if period.is_empty() {
@@ -66,8 +63,7 @@ fn security_runs(input: &DraftInput, mark: &FieldMark) -> Option<Runs> {
     Some(runs)
 }
 
-/// 发文字号「代字〔年份〕序号 号」。函稿序号与「号」之间是 TeX 的 `~`（不断行空格），
-/// 红头呈批件紧挨。
+/// 发文字号「代字〔年份〕序号 号」。函稿序号与「号」之间是不断行空格，红头呈批件紧挨。
 fn number_runs(input: &DraftInput, elements: &ElementMarks, space_before_hao: bool) -> Runs {
     let (code, year, serial) = number_display_parts(input);
     let [code_mark, year_mark, serial_mark] = elements.number();
@@ -76,17 +72,14 @@ fn number_runs(input: &DraftInput, elements: &ElementMarks, space_before_hao: bo
     } else {
         plain_runs(&serial)
     };
+    let gap = if space_before_hao { "\u{a0}" } else { "" };
     concat([
         element_runs(code_mark, || plain_runs(&code)),
         vec![Run::text("〔")],
         element_runs(year_mark, || plain_runs(&year)),
         vec![Run::text("〕")],
         element_runs(serial_mark, || serial_native),
-        vec![Run::text(if space_before_hao {
-            "\u{a0}号"
-        } else {
-            "号"
-        })],
+        vec![Run::text(official_number_tail(gap))],
     ])
 }
 
@@ -371,15 +364,17 @@ fn minutes_frame(
     doc: &mut Doc,
 ) {
     let heading = crate::export::minutes::minutes_heading(input, display);
-    // 编号只有年份与序号，没有机关代字；预览版序号留白，与发文字号同一套标注。
-    let (_, year, serial) = number_display_parts(input);
-    let [_, year_mark, serial_mark] = elements.number();
+    // 编号与预览 / Word 共用 minutes_number_parts：有纪要代字时带代字（如「某纪」），
+    // 预览版序号换 1em 占位盒；代字、年份、序号按要素标注分段。
+    let (code, year, serial) = crate::export::minutes::minutes_number_parts(input);
+    let [code_mark, year_mark, serial_mark] = elements.number();
     let serial_native = if is_preview_version(input) {
         placeholder()
     } else {
         plain_runs(&serial)
     };
     let number = concat([
+        element_runs(code_mark, || plain_runs(&code)),
         vec![Run::text("〔")],
         element_runs(year_mark, || plain_runs(&year)),
         vec![Run::text("〕")],
@@ -620,6 +615,125 @@ mod tests {
                 "{kind:?} 的 PDF 模板数据应包含附件"
             );
             assert!(!doc.summary.is_empty(), "{kind:?} 的 PDF 附件说明不应为空");
+        }
+    }
+
+    /// 把 runs 里的可见文字按纸面顺序拼回字符串：1em 占位盒还原成预览占位符，
+    /// 中西文间隙 `g` 只是排版间距不算文字。
+    fn runs_visible_text(runs: &[Run]) -> String {
+        let mut text = String::new();
+        for run in runs {
+            if let Some(t) = &run.t {
+                text.push_str(t);
+            } else if run.w.is_some() {
+                text.push_str(crate::export::element_display::PREVIEW_PLACEHOLDER);
+            }
+        }
+        text
+    }
+
+    fn sample_fonts() -> FontFamilies {
+        FontFamilies {
+            title: "title".into(),
+            heading1: "hei".into(),
+            heading2: "kai".into(),
+            body: "fang".into(),
+            page_number: "num".into(),
+            bold: None,
+            page_number_latin: None,
+            fallback: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn typst_minutes_number_includes_department_code_like_other_ends() {
+        let display = UnitDisplay::new(&[]);
+        let numbering = NumberingConfig::default();
+        let elements = crate::visual_diff::ElementMarks::default();
+        let mut input = DraftInput {
+            kind: TemplateKind::MeetingMinutes,
+            profile: crate::models::TemplateProfile::for_kind(TemplateKind::MeetingMinutes),
+            ..Default::default()
+        };
+        input.profile.department_code = "某纪".into();
+        input.profile.document_year = "2026".into();
+        input.profile.document_number = "3".into();
+        input.profile.security_level = "内部".into();
+        input.profile.security_period = "长期".into();
+
+        let minutes_md = "# 办公会纪要\n\n会议认为，工作有成效。\n";
+        let doc = document(
+            &input,
+            minutes_md,
+            &display,
+            &numbering,
+            &elements,
+            sample_fonts(),
+        );
+        let minutes = doc.minutes.expect("纪要应有 minutes 版头数据");
+        assert_eq!(
+            runs_visible_text(&minutes.number),
+            crate::export::minutes::minutes_number_text(&input)
+        );
+        assert_eq!(runs_visible_text(&minutes.number), "某纪〔2026〕3号");
+        // 「内部」残留的保密期限不得在 PDF 密级行拼出「★长期」。
+        assert_eq!(runs_visible_text(&doc.security.unwrap()), "内部");
+
+        // 预览版：PDF 用 1em 占位盒，还原后与 minutes_number_text 的留白文字一致。
+        input.profile.letter_version = crate::models::LetterVersion::Preview;
+        let doc = document(
+            &input,
+            minutes_md,
+            &display,
+            &numbering,
+            &elements,
+            sample_fonts(),
+        );
+        let minutes = doc.minutes.unwrap();
+        assert_eq!(
+            runs_visible_text(&minutes.number),
+            crate::export::minutes::minutes_number_text(&input)
+        );
+    }
+
+    #[test]
+    fn typst_official_number_runs_match_official_number_text() {
+        let elements = crate::visual_diff::ElementMarks::default();
+        let mut input = DraftInput::default();
+        input.profile.department_code = "某函".into();
+        input.profile.document_year = "2026".into();
+        input.profile.document_number = "18".into();
+        for (kind, space_before_hao, gap) in [
+            (TemplateKind::OfficialLetter, true, "\u{a0}"),
+            (TemplateKind::RedHeadApproval, false, ""),
+        ] {
+            input.kind = kind;
+            for version in [
+                crate::models::LetterVersion::Formal,
+                crate::models::LetterVersion::Preview,
+            ] {
+                input.profile.letter_version = version;
+                let runs = number_runs(&input, &elements, space_before_hao);
+                assert_eq!(
+                    runs_visible_text(&runs),
+                    crate::export::element_display::official_number_text(
+                        &input,
+                        crate::export::element_display::PREVIEW_PLACEHOLDER,
+                        gap,
+                    )
+                );
+            }
+            // 代字为空仍保留〔年份〕。
+            input.profile.department_code.clear();
+            let runs = number_runs(&input, &elements, space_before_hao);
+            assert_eq!(
+                runs_visible_text(&runs),
+                crate::export::element_display::official_number_text(
+                    &input,
+                    crate::export::element_display::PREVIEW_PLACEHOLDER,
+                    gap,
+                )
+            );
         }
     }
 }

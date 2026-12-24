@@ -1203,6 +1203,48 @@ mod tests {
     }
 
     #[test]
+    fn chinese_numbers_cross_check_with_shared_cn_num() {
+        // 工具自身的万亿/金额口径保持不变，这里验证万亿以内常用整数与 cn_num 逐字一致。
+        for n in [
+            0,
+            1,
+            7,
+            10,
+            11,
+            15,
+            19,
+            20,
+            21,
+            99,
+            100,
+            105,
+            110,
+            999,
+            1000,
+            1001,
+            1010,
+            9999,
+            10_000,
+            10_001,
+            10_010,
+            10_101,
+            100_000,
+            1_000_000,
+            10_000_000,
+            100_000_000,
+            123_456_789,
+            1_200_000,
+            987_654_321,
+            999_999_999_999,
+        ] {
+            assert_eq!(to_chinese(n), crate::cn_num::to_cn(n), "to_cn({n})");
+            let text = crate::cn_num::to_cn(n);
+            assert_eq!(to_arabic(&text), Some(n), "calc to_arabic({text})");
+            assert_eq!(crate::cn_num::from_cn(&text), Some(n), "from_cn({text})");
+        }
+    }
+
+    #[test]
     fn units_and_text_tools() {
         let mut fixture = Fixture::new("");
         let out = fixture

@@ -8,65 +8,10 @@ use crate::export::{
     parse_section_marker,
 };
 use crate::models::{HeadingNumbering, ListNumbering, NumberingConfig};
-use regex::Regex;
-use std::sync::OnceLock;
 
-/// 与 mdx 公文转换保持一致：标题编号由导出器统一生成，先清掉模型或人工写入的旧编号。
+/// 清掉标题行首的手写编号：统一委托 `markdown_syntax`（循环剥至不动点并保护小数与年份标题）。
 pub(crate) fn clean_heading_number(text: &str) -> String {
-    const PATTERNS: &[&str] = &[
-        r"^附录\s*[A-Za-z0-9]+(?:[.\-][A-Za-z0-9]+)*\s*[、.．:：]?\s*",
-        r"^(?i:appendix)\s*[A-Za-z0-9]+(?:[.\-][A-Za-z0-9]+)*\s*[、.．:：]?\s*",
-        r"^第[一二三四五六七八九十百零\d]+(?:[章节条]|部分)\s*[、.．]?\s*",
-        r"^[（(][一二三四五六七八九十百零]+[）)]\s*[、.．]?\s*",
-        r"^[一二三四五六七八九十百零]+[、,.．]\s*",
-        r"^[（(]\d+[）)]\s*[、.．]?\s*",
-        r"^\(\d+\)\s*[、.．]?\s*",
-        r"^\d+(?:\.\d+)+[.．]?\s*",
-        r"^\d+[.．、]\s+",
-        r"^\d{1,3}\s+",
-    ];
-    // 多级点号编号单独处理：公文允许 `1.1标题` 不空格，但 `3.2个百分点`、`1.5万元`
-    // 是小数带单位，不能把小数剥成「个百分点」当标题（Rust regex 无 lookahead）。
-    const DOTTED_INDEX: usize = 7;
-    const DECIMAL_TAILS: &[&str] = &[
-        "个百分点",
-        "百分点",
-        "千分点",
-        "个基点",
-        "亿元",
-        "万元",
-        "元",
-        "倍",
-    ];
-    static REGEXES: OnceLock<Vec<Regex>> = OnceLock::new();
-    let mut cleaned = text.to_string();
-    for (index, regex) in REGEXES
-        .get_or_init(|| {
-            PATTERNS
-                .iter()
-                .map(|pattern| Regex::new(pattern).expect("valid heading pattern"))
-                .collect()
-        })
-        .iter()
-        .enumerate()
-    {
-        if index == DOTTED_INDEX {
-            if let Some(found) = regex.find(&cleaned) {
-                let rest = cleaned[found.end()..].trim_start();
-                let decimal_tail = rest
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| ch.is_ascii_digit() || matches!(ch, '%' | '％' | '‰'))
-                    || DECIMAL_TAILS.iter().any(|unit| rest.starts_with(unit));
-                if !decimal_tail {
-                    cleaned = cleaned[found.end()..].to_string();
-                }
-            }
-            continue;
-        }
-        cleaned = regex.replace(&cleaned, "").to_string();
-    }
-    cleaned.trim().to_string()
+    crate::markdown_syntax::clean_heading_number(text)
 }
 
 /// 按编号样式生成一个标题编号前缀。`第X章`/`第X节`/`第X部分` 类样式在编号后
@@ -254,6 +199,8 @@ mod tests {
         assert_eq!(clean_heading_number("1 事项"), "事项");
         assert_eq!(clean_heading_number("1. 事项"), "事项");
         assert_eq!(clean_heading_number("一、事项"), "事项");
+        assert_eq!(clean_heading_number("一、（一）标题"), "标题");
+        assert_eq!(clean_heading_number("第一章 （二） 1. 事项"), "事项");
     }
 
     #[test]

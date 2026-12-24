@@ -10,7 +10,7 @@ use crate::export::docx::{
 };
 use crate::export::element_display::{
     date_display_line, date_display_parts, is_preview_version, number_display_parts,
-    signing_unit_display,
+    official_number_line, official_number_text, signing_unit_display,
 };
 use crate::models::{DraftInput, JointIssuanceMode, TemplateKind, split_units};
 use crate::units::UnitDisplay;
@@ -22,15 +22,16 @@ use docx_rs::*;
 /// `gap` 对齐 TeX 的两种写法：函稿版头是 `\DocumentNumber{}~号`（序号与“号”之间
 /// 有一个西文空格，预览端同样留空格），红头呈批件首页是 `\DocumentNumber{}号`
 /// （紧挨着，不留空）。机关代字留空时仍保留「〔年份〕序号号」，不能只输出裸序号。
+/// Word 版式守卫：盖章版序号为空时返回 `None`（整行不印），预览版序号留白。
 pub(crate) fn official_document_number(input: &DraftInput, gap: &str) -> Option<String> {
-    let (code, year, serial) = number_display_parts(input);
     if is_preview_version(input) {
-        return Some(format!("{code}〔{year}〕{PREVIEW_PLACEHOLDER}{gap}号"));
+        return Some(official_number_text(input, PREVIEW_PLACEHOLDER, gap));
     }
+    let (_, _, serial) = number_display_parts(input);
     if serial.is_empty() {
         return None;
     }
-    Some(format!("{code}〔{year}〕{serial}{gap}号"))
+    Some(official_number_line(input, &serial, gap))
 }
 
 pub(crate) fn official_signature_date(input: &DraftInput) -> String {

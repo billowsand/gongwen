@@ -25,20 +25,23 @@ pub(crate) fn minutes_heading(input: &DraftInput, display: &UnitDisplay) -> Stri
     }
 }
 
+/// 编号的三个部件：（纪要代字（可空），年份，序号显示值（预览版为留白占位））。
+/// PDF 按部件做花脸稿标注时也从这里取，保证拼出的文字与 [`minutes_number_text`] 一致。
+pub(crate) fn minutes_number_parts(input: &DraftInput) -> (String, String, String) {
+    let code = input.profile.department_code.trim().to_string();
+    let year = input.document_year();
+    let serial = crate::export::element_display::official_number_serial_display(
+        input,
+        crate::export::element_display::PREVIEW_PLACEHOLDER,
+    );
+    (code, year, serial)
+}
+
 /// 编号的纸面文字：单位有纪要代字时 `某纪〔2026〕3号`，没有时 `〔2026〕3号`；
 /// 预览版序号留一字空。代字来自表单里的 `profile.department_code`，由选发文单位带出。
 pub(crate) fn minutes_number_text(input: &DraftInput) -> String {
-    let serial = if crate::export::element_display::is_preview_version(input) {
-        crate::export::element_display::PREVIEW_PLACEHOLDER.to_string()
-    } else {
-        input.profile.document_number.trim().to_string()
-    };
-    let code = input.profile.department_code.trim();
-    if code.is_empty() {
-        format!("〔{}〕{serial}号", input.document_year())
-    } else {
-        format!("{code}〔{}〕{serial}号", input.document_year())
-    }
+    let (code, year, serial) = minutes_number_parts(input);
+    format!("{code}〔{year}〕{serial}号")
 }
 
 /// 名单的一行：出席 / 列席 / 请假。

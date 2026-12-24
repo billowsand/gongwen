@@ -217,21 +217,7 @@ fn flush_paragraph(buf: &mut String, start: usize, out: &mut Vec<(usize, String)
 }
 
 fn is_section_marker(line: &str) -> bool {
-    let trimmed = line.trim();
-    if !(trimmed.starts_with("<!--") && trimmed.ends_with("-->")) {
-        return false;
-    }
-    let inner = trimmed
-        .trim_start_matches("<!--")
-        .trim_end_matches("-->")
-        .trim()
-        .trim_start_matches(['[', '【'])
-        .trim_end_matches([']', '】'])
-        .trim();
-    matches!(
-        inner.to_ascii_lowercase().as_str(),
-        "正文" | "body" | "附件" | "附录" | "attachment" | "attachments" | "appendix"
-    )
+    crate::markdown_syntax::parse_section_marker(line).is_some()
 }
 
 /// 清理段落里的 Markdown 修饰符与列表项前缀，但保留段内换行换算成的空格。

@@ -8,6 +8,10 @@ use crate::export::{
     attachment_title_name, clean_heading_number, legacy_attachment_label, render_heading_number,
     render_list_number,
 };
+pub(crate) use crate::markdown_syntax::{
+    is_table_row, is_table_separator, parse_heading, parse_list_item, parse_ordered_item,
+    parse_research_marker, parse_section_marker, parse_table_cells, parse_table_row,
+};
 use crate::models::{NumberingConfig, StyleMode};
 use std::borrow::Cow;
 
@@ -999,23 +1003,6 @@ fn parse_located(
     normalize_legacy_attachments(blocks)
 }
 
-/// 一行列表项：`1. 内容`（显式序号）或 `- 内容` / `* 内容`（无序号，按它在
-/// 这一组里的位次编）。
-///
-/// 公文不分有序无序，两种写法在这里归一成同一种块，往下三端都按设置里的有序
-/// 列表样式排。圆点本来也排不出来：预览的公文字体没有 U+2022，画出来是个问号；
-/// TeX 那边直接丢字；只有 Word 能显示成一个小圆点，三端各说各话。何况正式行文
-/// 本来就一律用序号，圆点没有存在的理由。
-pub(crate) fn parse_list_item(line: &str) -> Option<(Option<usize>, &str)> {
-    if let Some((number, text)) = parse_ordered_item(line) {
-        return Some((Some(number), text));
-    }
-    let text = line
-        .strip_prefix("- ")
-        .or_else(|| line.strip_prefix("* "))?;
-    Some((None, text.trim()))
-}
-
 /// 独立列表项排成 `序号 + text` 之后，所有编号占的可见字符范围：开头本项的
 /// 序号（`prefix_chars` 个字符），加上 `text` 里并进来的子项编号（`generated`，
 /// 相对 `text` 计，见 [`LocatedBlock::generated_prefixes`]）往后挪过序号的长度。
@@ -1137,30 +1124,6 @@ fn list_follows_paragraph(previous: Option<&str>) -> bool {
     !previous.is_empty()
         && !previous.starts_with(['#', '|', '<', '>', '!', '$', '`'])
         && parse_list_item(previous).is_none()
-}
-
-/// 标准 Markdown 有序列表项：允许行首最多三个空格，点号后必须有空白。
-/// 空内容仍返回，编辑器借此识别按第二次回车退出列表的占位行。
-///
-/// 只认 `N. `。源码层面的续写与重排（`continue_ordered_list`、
-/// `renumber_ordered_groups`）都只动显式写了序号的行，不去改写用户敲的 `- `；
-/// 成文时怎么编号是 `parse_list_item` 的事。
-pub(crate) fn parse_ordered_item(line: &str) -> Option<(usize, &str)> {
-    let leading = line.len() - line.trim_start_matches(' ').len();
-    if leading > 3 {
-        return None;
-    }
-    let line = &line[leading..];
-    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
-    if digits == 0 || digits > 9 {
-        return None;
-    }
-    let number = line[..digits].parse().ok()?;
-    let rest = line[digits..].strip_prefix('.')?;
-    if !rest.chars().next().is_some_and(char::is_whitespace) {
-        return None;
-    }
-    Some((number, rest.trim_start()))
 }
 
 fn terminal_punctuation(ch: char) -> bool {
@@ -1513,19 +1476,6 @@ pub(crate) fn normalize_legacy_attachments(blocks: Vec<LocatedBlock>) -> Vec<Loc
     out
 }
 
-pub(crate) fn is_table_row(line: &str) -> bool {
-    line.contains('|') && parse_table_row(line).len() >= 2
-}
-
-pub(crate) fn is_table_separator(line: &str) -> bool {
-    let cells = parse_table_row(line);
-    cells.len() >= 2
-        && cells.iter().all(|cell| {
-            let value = cell.trim().trim_matches(':');
-            value.len() >= 3 && value.chars().all(|ch| ch == '-')
-        })
-}
-
 /// 表格的表头有几行：`lines` 从第一条表头行起，分隔行之前的连续表格行都算表头
 /// （MultiMarkdown 允许多行表头，GFM 只有一行，单行时两者一致）。
 /// 返回分隔行相对首行的偏移，也就是表头行数；没遇到分隔行就不成表，返回 None。
@@ -1539,144 +1489,6 @@ pub(crate) fn table_header_rows<'a>(lines: impl IntoIterator<Item = &'a str>) ->
         }
     }
     None
-}
-
-pub(crate) fn parse_table_row(line: &str) -> Vec<String> {
-    table_source_cells(line)
-        .into_iter()
-        .map(|cell| cell.text)
-        .collect()
-}
-
-#[derive(Debug)]
-struct TableSourceCell {
-    text: String,
-    /// 两个竖线之间完全没有字符时，沿用 MultiMarkdown 语义：本格并入左格。
-    /// 写成竖线、空格、竖线仍是一个普通空白单元格。
-    join_left: bool,
-}
-
-fn table_source_cells(line: &str) -> Vec<TableSourceCell> {
-    let mut value = line.trim();
-    if let Some(rest) = value.strip_prefix('|') {
-        value = rest;
-    }
-    if let Some(rest) = value.strip_suffix('|') {
-        value = rest;
-    }
-    value
-        .split('|')
-        .map(|cell| TableSourceCell {
-            text: mdx::table::normalize_cell_breaks(cell.trim()),
-            join_left: cell.is_empty(),
-        })
-        .collect()
-}
-
-#[derive(Debug)]
-struct WorkingTableCell {
-    row: usize,
-    column: usize,
-    text: String,
-    row_span: usize,
-    column_span: usize,
-    active: bool,
-}
-
-/// 把 MultiMarkdown 风格的横向连续竖线和 ^^ 纵向标记归一化为矩形网格与跨度。
-/// 不合法的 ^^ 保留为普通文字，避免手工编辑时静默吞掉内容。
-///
-/// 前 `header_rows` 行是表头：表头内部可以纵向合并（多行表头的「项目」竖跨两行），
-/// 但表头与正文之间不合并——续页要整组重复表头，跨过分界的格子没法切。
-pub(crate) fn parse_table_cells(
-    source_rows: &[String],
-    column_count: usize,
-    header_rows: usize,
-) -> (Vec<Vec<String>>, Vec<TableSpan>) {
-    if source_rows.is_empty() || column_count == 0 {
-        return (Vec::new(), Vec::new());
-    }
-
-    let row_count = source_rows.len();
-    let mut owners: Vec<Vec<Option<usize>>> = vec![vec![None; column_count]; row_count];
-    let mut cells: Vec<WorkingTableCell> = Vec::new();
-
-    for (row_index, source) in source_rows.iter().enumerate() {
-        let mut slots = table_source_cells(source);
-        slots.resize_with(column_count, || TableSourceCell {
-            text: String::new(),
-            join_left: false,
-        });
-        slots.truncate(column_count);
-
-        for (column_index, slot) in slots.into_iter().enumerate() {
-            if slot.join_left
-                && column_index > 0
-                && let Some(owner) = owners[row_index][column_index - 1]
-                && cells[owner].row == row_index
-            {
-                cells[owner].column_span += 1;
-                owners[row_index][column_index] = Some(owner);
-                continue;
-            }
-            let owner = cells.len();
-            cells.push(WorkingTableCell {
-                row: row_index,
-                column: column_index,
-                text: slot.text,
-                row_span: 1,
-                column_span: 1,
-                active: true,
-            });
-            owners[row_index][column_index] = Some(owner);
-        }
-
-        // ^^ 及其右侧连续竖线必须与上方单元格同宽，才能安全纵向合并。
-        if row_index > 0 {
-            let row_cells = owners[row_index].clone();
-            for owner in row_cells.into_iter().flatten() {
-                if !cells[owner].active
-                    || cells[owner].row != row_index
-                    || cells[owner].text != "^^"
-                {
-                    continue;
-                }
-                let column = cells[owner].column;
-                let column_span = cells[owner].column_span;
-                let Some(above) = owners[row_index - 1][column] else {
-                    continue;
-                };
-                let valid = cells[above].active
-                    && (cells[above].row < header_rows) == (row_index < header_rows)
-                    && cells[above].column == column
-                    && cells[above].column_span == column_span
-                    && cells[above].row + cells[above].row_span == row_index;
-                if !valid {
-                    continue;
-                }
-                cells[above].row_span += 1;
-                cells[owner].active = false;
-                for slot in owners[row_index].iter_mut().skip(column).take(column_span) {
-                    *slot = Some(above);
-                }
-            }
-        }
-    }
-
-    let mut rows = vec![vec![String::new(); column_count]; row_count];
-    let mut spans = Vec::new();
-    for cell in cells.into_iter().filter(|cell| cell.active) {
-        rows[cell.row][cell.column] = cell.text;
-        if cell.row_span > 1 || cell.column_span > 1 {
-            spans.push(TableSpan {
-                row: cell.row,
-                column: cell.column,
-                row_span: cell.row_span,
-                column_span: cell.column_span,
-            });
-        }
-    }
-    (rows, spans)
 }
 
 /// 手写的行号：纯数字，或数字包在 `1.`、`1、`、`（1）` 这类常见序号壳里。
@@ -1787,19 +1599,6 @@ fn normalize_numbered_table(
     spans.sort_by_key(|span| (span.row, span.column));
 }
 
-pub(crate) fn parse_heading(line: &str) -> Option<(u8, &str)> {
-    let hashes = line.chars().take_while(|ch| *ch == '#').count();
-    if !(1..=6).contains(&hashes)
-        || !line
-            .as_bytes()
-            .get(hashes)
-            .is_some_and(u8::is_ascii_whitespace)
-    {
-        return None;
-    }
-    Some((hashes as u8, line[hashes..].trim()))
-}
-
 /// 识别独占一行的图片引用 `![alt](src)`。`src` 不含空白与右括号（与
 /// `images::image_refs` 的正则约束一致），返回 `(alt, src)`。
 pub(crate) fn parse_image(line: &str) -> Option<(String, String)> {
@@ -1817,26 +1616,6 @@ pub(crate) fn parse_image(line: &str) -> Option<(String, String)> {
         return None;
     }
     Some((alt, src.to_string()))
-}
-
-/// 识别 `<!-- [正文] -->`、`<!-- [附件] -->`（含【】与英文变体）这类独占一行的区段标记。
-/// 区段切换处用它重置公文标题计数器。
-pub(crate) fn parse_section_marker(line: &str) -> Option<MarkdownSection> {
-    let inner = line
-        .trim()
-        .strip_prefix("<!--")?
-        .strip_suffix("-->")?
-        .trim()
-        .trim_start_matches(['[', '【'])
-        .trim_end_matches([']', '】'])
-        .trim();
-    match inner.to_ascii_lowercase().as_str() {
-        "正文" | "body" => Some(MarkdownSection::Body),
-        "附件" | "附录" | "attachment" | "attachments" | "appendix" => {
-            Some(MarkdownSection::Attachment)
-        }
-        _ => None,
-    }
 }
 
 /// 识别居中 / 居右标记：独占一行的 `<!-- [居中] -->`、`<!-- [居右] -->`
@@ -1904,28 +1683,6 @@ impl ResearchSection {
             Self::ChangeLog => "版本变更记录",
             Self::References => "参考文献",
         }
-    }
-}
-
-/// 识别研究报告的区段标记。写法跟着 mdx 的 `common::markers::detect` 走。
-pub(crate) fn parse_research_marker(line: &str) -> Option<ResearchSection> {
-    let inner = line
-        .trim()
-        .strip_prefix("<!--")?
-        .strip_suffix("-->")?
-        .trim()
-        .trim_start_matches(['[', '【'])
-        .trim_end_matches([']', '】'])
-        .trim()
-        .to_ascii_lowercase();
-    match inner.as_str() {
-        "摘要" | "abstract" => Some(ResearchSection::Abstract),
-        "正文" | "body" => Some(ResearchSection::Body),
-        "附录" | "附件" | "appendix" | "attachment" => Some(ResearchSection::Appendix),
-        "版本变更记录" | "changelog" | "version" => Some(ResearchSection::ChangeLog),
-        "参考文献" | "references" | "bibliography" => Some(ResearchSection::References),
-        "部分" | "part" => Some(ResearchSection::Part),
-        _ => None,
     }
 }
 

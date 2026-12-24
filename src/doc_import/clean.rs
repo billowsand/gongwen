@@ -582,7 +582,9 @@ pub(crate) fn math_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
                 let line_end = text[i..]
                     .find('\n')
                     .map_or(bytes.len(), |offset| i + offset);
-                if let Some(marker) = fence_marker(text[i..line_end].trim_start()) {
+                if let Some(marker) =
+                    crate::markdown_syntax::fence_marker(text[i..line_end].trim_start())
+                {
                     let mut cursor = if line_end < bytes.len() {
                         line_end + 1
                     } else {
@@ -801,7 +803,7 @@ pub(crate) fn strip_converter_noise(text: &str) -> String {
             }
             continue;
         }
-        if let Some(marker) = fence_marker(trimmed) {
+        if let Some(marker) = crate::markdown_syntax::fence_marker(trimmed) {
             let language = trimmed[marker.len()..].trim();
             let mermaid = language
                 .split_whitespace()
@@ -825,16 +827,6 @@ pub(crate) fn strip_converter_noise(text: &str) -> String {
         }
     }
     out.join("\n")
-}
-
-fn fence_marker(trimmed: &str) -> Option<&'static str> {
-    if trimmed.starts_with("```") {
-        Some("```")
-    } else if trimmed.starts_with("~~~") {
-        Some("~~~")
-    } else {
-        None
-    }
 }
 
 /// 把一行的转换器噪音清掉；整行是注释时返回空串，跨行注释用 `in_comment` 记状态。
@@ -1028,19 +1020,10 @@ pub(crate) fn merge_adjacent_emphasis(text: &str) -> String {
 fn collect_footnotes(lines: &[&str]) -> (HashMap<String, String>, Vec<bool>) {
     let mut definitions: HashMap<String, String> = HashMap::new();
     let mut dropped = vec![false; lines.len()];
-    let mut fence: Option<&'static str> = None;
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     let mut current: Option<String> = None;
     for (index, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        if let Some(marker) = fence {
-            if trimmed.starts_with(marker) {
-                fence = None;
-            }
-            current = None;
-            continue;
-        }
-        if let Some(marker) = fence_marker(trimmed) {
-            fence = Some(marker);
+        if fence.feed(line) {
             current = None;
             continue;
         }
@@ -1109,21 +1092,11 @@ fn is_toc_line(trimmed: &str) -> bool {
 pub(crate) fn normalize_tables(text: &str) -> String {
     let lines: Vec<&str> = text.split('\n').collect();
     let mut out: Vec<String> = Vec::new();
-    let mut fence: Option<&'static str> = None;
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     let mut index = 0;
     while index < lines.len() {
         let line = lines[index];
-        let trimmed = line.trim_start();
-        if let Some(marker) = fence {
-            out.push(line.to_string());
-            if trimmed.starts_with(marker) {
-                fence = None;
-            }
-            index += 1;
-            continue;
-        }
-        if let Some(marker) = fence_marker(trimmed) {
-            fence = Some(marker);
+        if fence.feed(line) {
             out.push(line.to_string());
             index += 1;
             continue;
@@ -1134,7 +1107,7 @@ pub(crate) fn normalize_tables(text: &str) -> String {
         {
             let mut rows: Vec<&str> = vec![line, lines[index + 1]];
             let mut next = index + 2;
-            while next < lines.len() && is_table_row(lines[next]) {
+            while next < lines.len() && crate::markdown_syntax::is_loose_table_row(lines[next]) {
                 rows.push(lines[next]);
                 next += 1;
             }
@@ -1155,16 +1128,6 @@ fn is_table_header(line: &str) -> bool {
         && !trimmed.starts_with('#')
         && !trimmed.starts_with('>')
         && !is_thematic_break(trimmed)
-}
-
-fn is_table_row(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    !trimmed.is_empty()
-        && trimmed.contains('|')
-        && !trimmed.starts_with('#')
-        && !trimmed.starts_with('>')
-        && !trimmed.starts_with("```")
-        && !trimmed.starts_with("~~~")
 }
 
 /// 拆一行表格：返回单元格、是否带首尾竖线。`\|` 保持转义不拆。

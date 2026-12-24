@@ -212,19 +212,17 @@ fn footer_rows() -> Vec<Vec<ReceiptField>> {
     ]
 }
 
-/// 函号：机关代字〔年份〕序号号。草稿期还没编序号时只印机关代字。
+/// 函号：机关代字〔年份〕序号号（函号简写，序号与「号」之间不留空格）。
+/// 草稿期还没编序号时只印机关代字；机关代字为空时仍保留「〔年份〕序号号」。
 pub(crate) fn number_text(input: &DraftInput) -> String {
     let (code, year, serial) = element_display::number_display_parts(input);
     if serial.is_empty() {
         return code;
     }
-    if code.is_empty() {
-        return format!("{serial}号");
-    }
     if year.is_empty() {
         return format!("{code}{serial}号");
     }
-    format!("{code}〔{year}〕{serial}号")
+    element_display::official_number_line(input, &serial, "")
 }
 
 /// 发函单位：联合发文取联合单位，否则取发文单位；显示名称与公文一致
@@ -362,6 +360,13 @@ mod tests {
         input.profile.document_year = String::new();
         input.date = String::new();
         assert_eq!(number_text(&input), "某民函5号");
+        // 没有机关代字但有年份：保留「〔年份〕序号号」，不丢年份括号。
+        input.profile.department_code.clear();
+        input.profile.document_year = "2026".into();
+        assert_eq!(number_text(&input), "〔2026〕5号");
+        // 代字与年份都为空：退化为「序号号」。
+        input.profile.document_year.clear();
+        assert_eq!(number_text(&input), "5号");
     }
 
     #[test]

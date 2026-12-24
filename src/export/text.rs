@@ -50,16 +50,8 @@ pub(crate) fn table_columns(
 }
 
 pub(crate) fn number_to_chinese(number: usize) -> String {
-    const DIGITS: [&str; 11] = [
-        "", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十",
-    ];
-    match number {
-        0..=10 => DIGITS[number].to_string(),
-        11..=19 => format!("十{}", DIGITS[number - 10]),
-        20..=99 if number.is_multiple_of(10) => format!("{}十", DIGITS[number / 10]),
-        20..=99 => format!("{}十{}", DIGITS[number / 10], DIGITS[number % 10]),
-        _ => number.to_string(),
-    }
+    // 公文序号 0 保持原「空串」口径；其余走统一 cn_num（>=100 输出规范汉字而非阿拉伯数字）。
+    crate::cn_num::to_cn_ordinal(number as u64).unwrap_or_default()
 }
 
 /// 研究报告行内公式 `$...$` 在文本里的字节范围（含两侧 `$`），按出现顺序。
@@ -1165,6 +1157,20 @@ pub(crate) fn chinese_date_parts(value: &str) -> Option<(&str, &str, &str)> {
 #[cfg(test)]
 mod source_mapping_tests {
     use super::*;
+
+    #[test]
+    fn number_to_chinese_keeps_zero_empty_and_writes_hundreds_above() {
+        assert_eq!(number_to_chinese(0), "");
+        assert_eq!(number_to_chinese(1), "一");
+        assert_eq!(number_to_chinese(10), "十");
+        assert_eq!(number_to_chinese(11), "十一");
+        assert_eq!(number_to_chinese(20), "二十");
+        assert_eq!(number_to_chinese(99), "九十九");
+        assert_eq!(number_to_chinese(100), "一百");
+        assert_eq!(number_to_chinese(105), "一百零五");
+        assert_eq!(number_to_chinese(123), "一百二十三");
+        assert_eq!(number_to_chinese(1000), "一千");
+    }
 
     /// 行内代码里的 `$` 是字面，与 mdx 的最左匹配一致；代码外的公式照常认。
     #[test]

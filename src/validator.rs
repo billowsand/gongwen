@@ -1,7 +1,7 @@
 use crate::export::{self, MarkdownBlock, MarkdownSection};
 use crate::models::{
-    DraftInput, JointIssuanceMode, ReviewNote, SecurityLevel, SecurityRules, TemplateKind,
-    VocabularyCategory, VocabularyEntry, split_units,
+    DraftInput, JointIssuanceMode, ListPolicy, ReviewNote, SecurityLevel, SecurityRules,
+    TemplateKind, VocabularyCategory, VocabularyEntry, split_units,
 };
 use crate::time_util::{Datelike, NaiveDate, Weekday};
 use regex::Regex;
@@ -106,24 +106,24 @@ const EMPTY_BODY: &str = "模型未返回正文";
 ///
 /// 只数正文区：附录里的 `#` 是合法的附录章标题，摘要、版本变更记录、参考文献
 /// 区段里的标题另有归属，都不算。
-fn research_title_warnings(input: &DraftInput, text: &str, warnings: &mut Vec<String>) {
+fn research_title_warnings(input: &DraftInput, text: &str, warnings: &mut IssueList) {
     let titles = export::research_report_titles(text);
     if titles.len() >= 2 {
-        warnings.push("研究报告正文里报告题名（#）整篇只应有一个".into());
+        warnings.must("研究报告正文里报告题名（#）整篇只应有一个");
     }
     let Some(first) = titles.first() else {
         return;
     };
     let (title, anchor) = export::crossref::split_label(first);
     if let Some(id) = anchor {
-        warnings.push(format!(
+        warnings.must(format!(
             "报告题名不编号，锚点 {{#{id}}} 挂在它上面引不出编号，请改挂到章、表或图上"
         ));
     }
     let hint = input.title_hint.trim();
     let title = title.trim();
     if !hint.is_empty() && !title.is_empty() && title != hint {
-        warnings.push(format!(
+        warnings.must(format!(
             "正文的报告题名“{title}”与文档要素的文件名称“{hint}”不一致，封面按文件名称印"
         ));
     }
@@ -131,7 +131,7 @@ fn research_title_warnings(input: &DraftInput, text: &str, warnings: &mut Vec<St
 
 /// 研究报告行内标记的核对：悬空交叉引用在 PDF 里会印成 `??`，缺键的文献引用
 /// 印出来是 `[?]`——都提前在这里说出来。重复锚点见 [`research_anchor_notes`]。
-fn research_mark_warnings(input: &DraftInput, text: &str, warnings: &mut Vec<String>) {
+fn research_mark_warnings(input: &DraftInput, text: &str, warnings: &mut IssueList) {
     // 挂在报告题名、不编号标题上的锚点不生效（见 [`research_title_warnings`]、
     // [`research_unnumbered_warnings`]），不能算数：引到它的 `{@id}` 照样要报
     // 悬空，否则预览印 `??`、校验却说没事。
@@ -159,7 +159,7 @@ fn research_mark_warnings(input: &DraftInput, text: &str, warnings: &mut Vec<Str
             .map_or(0, |(_, count)| *count);
         let dead = on_title.iter().filter(|known| **known == id).count();
         if defined == dead {
-            warnings.push(format!("交叉引用 {{@{id}}} 没有对应的锚点 {{#{id}}}"));
+            warnings.must(format!("交叉引用 {{@{id}}} 没有对应的锚点 {{#{id}}}"));
         }
     }
     let bib = input.research.bibliography_content.trim();
@@ -169,7 +169,7 @@ fn research_mark_warnings(input: &DraftInput, text: &str, warnings: &mut Vec<Str
     let library = export::bibliography::library(bib);
     // hayagriva 整份拒收有错的 .bib，PDF 就导不出来；行号随提示给出。
     if let Some(problem) = &library.problem {
-        warnings.push(format!(
+        warnings.must(format!(
             "参考文献 BibTeX 第 {} 行有错：{}，导出 PDF 会中止",
             problem.line, problem.message
         ));
@@ -180,25 +180,23 @@ fn research_mark_warnings(input: &DraftInput, text: &str, warnings: &mut Vec<Str
             continue;
         }
         reported.push(key);
-        warnings.push(format!("文献引用 [@{key}] 不在已导入的参考文献里"));
+        warnings.must(format!("文献引用 [@{key}] 不在已导入的参考文献里"));
     }
 }
 
 /// 不编号标记的三条检查：标记要紧贴一个标题，不能挂在报告题名上，管到的
 /// 标题不占编号、锚点挂上去引不出号。
-fn research_unnumbered_warnings(text: &str, warnings: &mut Vec<String>) {
+fn research_unnumbered_warnings(text: &str, warnings: &mut IssueList) {
     let scan = export::research_unnumbered_headings(text);
     if scan.dangling > 0 {
-        warnings.push("不编号标记“<!-- [不编号] -->”后面应紧跟一个标题，否则不生效".into());
+        warnings.must("不编号标记“<!-- [不编号] -->”后面应紧跟一个标题，否则不生效");
     }
     if scan.on_title {
-        warnings.push(
-            "不编号标记不能写在报告题名（#）前：题名印在封面上，标记会落到下一个标题上".into(),
-        );
+        warnings.must("不编号标记不能写在报告题名（#）前：题名印在封面上，标记会落到下一个标题上");
     }
     for heading in scan.headings {
         if let Some(id) = export::crossref::split_label(heading).1 {
-            warnings.push(format!(
+            warnings.must(format!(
                 "不编号的标题不占编号，锚点 {{#{id}}} 挂在它上面引不出编号"
             ));
         }
@@ -213,7 +211,7 @@ fn research_unnumbered_warnings(text: &str, warnings: &mut Vec<String>) {
 ///
 /// 摘要之外的不编号区段（版本变更记录、参考文献），标题由区段里的首个标题充
 /// 当：没有标题，编译出来的 PDF 里这一节就是无题的。
-fn research_section_warnings(text: &str, warnings: &mut Vec<String>) {
+fn research_section_warnings(text: &str, warnings: &mut IssueList) {
     use export::ResearchSection as Section;
 
     // 每个区段，以及区段里数出来的章标题条数。
@@ -253,26 +251,71 @@ fn research_section_warnings(text: &str, warnings: &mut Vec<String>) {
         .iter()
         .filter(|(section, _)| *section == Section::Appendix);
     if appendices.clone().any(|(_, chapters)| *chapters > 1) {
-        warnings.push(
-            "一个附件标识下有多份附录；与公文一致，每份附录前各写一个“<!-- [附录] -->”".into(),
-        );
+        warnings.must("一个附件标识下有多份附录；与公文一致，每份附录前各写一个“<!-- [附录] -->”");
     }
     if appendices.clone().any(|(_, chapters)| *chapters == 0) {
-        warnings.push("附件标识之后应写“## 附录标题”".into());
+        warnings.must("附件标识之后应写“## 附录标题”");
     }
     if spans
         .iter()
         .any(|(section, parts)| *section == Section::Part && *parts == 0)
     {
-        warnings.push("部分标识“<!-- [部分] -->”之后应写“# 部分标题”，每个 # 开一个部分".into());
+        warnings.must("部分标识“<!-- [部分] -->”之后应写“# 部分标题”，每个 # 开一个部分");
     }
     for (section, _) in spans.iter().filter(|(section, chapters)| {
         matches!(section, Section::ChangeLog | Section::References) && *chapters == 0
     }) {
         let label = section.label();
-        warnings.push(format!(
+        warnings.must(format!(
             "“{label}”区段应以“## {label}”开头，否则编译出的 PDF 里这一节没有标题"
         ));
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IssueLevel {
+    MustFix,
+    Advisory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValidationIssue {
+    pub(crate) level: IssueLevel,
+    pub(crate) message: String,
+}
+
+#[derive(Default)]
+struct IssueList(Vec<ValidationIssue>);
+
+impl IssueList {
+    fn must(&mut self, msg: impl Into<String>) {
+        self.0.push(ValidationIssue {
+            level: IssueLevel::MustFix,
+            message: msg.into(),
+        });
+    }
+
+    fn advise(&mut self, msg: impl Into<String>) {
+        self.0.push(ValidationIssue {
+            level: IssueLevel::Advisory,
+            message: msg.into(),
+        });
+    }
+
+    /// 空正文提前返回沿用原 `validate` 不排序不去重的顺序。
+    fn into_unsorted_vec(self) -> Vec<ValidationIssue> {
+        self.0
+    }
+
+    fn finish(mut self) -> Vec<ValidationIssue> {
+        // 同一 message 若同时出现软硬两级，保留 MustFix。
+        self.0.sort_by(|a, b| {
+            a.message
+                .cmp(&b.message)
+                .then((a.level != IssueLevel::MustFix).cmp(&(b.level != IssueLevel::MustFix)))
+        });
+        self.0.dedup_by(|a, b| a.message == b.message);
+        self.0
     }
 }
 
@@ -282,17 +325,29 @@ pub fn validate(
     vocabulary: &[VocabularyEntry],
     rules: &SecurityRules,
 ) -> Vec<String> {
-    let mut warnings = Vec::new();
+    validate_issues(input, markdown, vocabulary, rules)
+        .into_iter()
+        .map(|issue| issue.message)
+        .collect()
+}
+
+pub(crate) fn validate_issues(
+    input: &DraftInput,
+    markdown: &str,
+    vocabulary: &[VocabularyEntry],
+    rules: &SecurityRules,
+) -> Vec<ValidationIssue> {
+    let mut warnings = IssueList::default();
     let text = markdown.trim();
 
     if let Some(notice) = crate::units::identity::snapshot_notice(input, vocabulary) {
-        warnings.push(notice);
+        warnings.must(notice);
     }
     validate_metadata(input, vocabulary, rules, &mut warnings);
 
     if text.is_empty() {
-        warnings.push(EMPTY_BODY.into());
-        return warnings;
+        warnings.must(EMPTY_BODY);
+        return warnings.into_unsorted_vec();
     }
     let blocks = export::parse_markdown(text);
     let mut section = MarkdownSection::Body;
@@ -339,42 +394,42 @@ pub fn validate(
     if input.kind.is_research() {
         research_title_warnings(input, text, &mut warnings);
         if !text.lines().any(|line| line.starts_with("## ")) {
-            warnings.push("研究报告正文缺少“## 章标题”".into());
+            warnings.must("研究报告正文缺少“## 章标题”");
         }
         if text.starts_with("---") {
-            warnings.push("研究报告 frontmatter 应填写到左侧“文档要素”，不要放在正文中".into());
+            warnings.must("研究报告 frontmatter 应填写到左侧“文档要素”，不要放在正文中");
         }
         if text.contains("[@") && input.research.bibliography_content.trim().is_empty() {
-            warnings.push("正文包含 BibTeX 引用，但尚未导入 .bib 参考文献文件".into());
+            warnings.must("正文包含 BibTeX 引用，但尚未导入 .bib 参考文献文件");
         }
         research_mark_warnings(input, text, &mut warnings);
         research_section_warnings(text, &mut warnings);
         research_unnumbered_warnings(text, &mut warnings);
     } else {
-        if body_h1_count == 0 {
-            warnings.push("缺少一级标题，请在导出前补充“# 标题”".into());
+        // 会议纪要用表单「纪要标志」作红头标题，正文可无 `# `（官方模板与 Python 一致）。
+        if body_h1_count == 0 && input.kind != TemplateKind::MeetingMinutes {
+            warnings.must("缺少一级标题，请在导出前补充“# 标题”");
         }
         if body_h1_count > 1 {
-            warnings.push(
-                "正文区检测到多个一级标题；正式标题只保留一个，附件前请加入“<!-- [附件] -->”"
-                    .into(),
+            warnings.must(
+                "正文区检测到多个一级标题；正式标题只保留一个，附件前请加入“<!-- [附件] -->”",
             );
         }
         if empty_attachment {
-            warnings.push("检测到没有内容的附件标记".into());
+            warnings.must("检测到没有内容的附件标记");
         }
         if attachment_missing_title {
-            warnings.push("每个附件标记之后应使用“# 附件正式标题”".into());
+            warnings.must("每个附件标记之后应使用“# 附件正式标题”");
         }
     }
     if text.contains("【待核实") {
-        warnings.push("正文含“待核实”字段，签发前必须补齐".into());
+        warnings.must("正文含“待核实”字段，签发前必须补齐");
     }
 
     for entry in vocabulary {
         for alias in &entry.aliases {
             if !alias.trim().is_empty() && text.contains(alias) && alias != &entry.canonical {
-                warnings.push(format!(
+                warnings.must(format!(
                     "发现非规范名称“{}”，建议替换为“{}”",
                     alias, entry.canonical
                 ));
@@ -385,7 +440,7 @@ pub fn validate(
     // 只查「某办函[2026]012号」这种文号写法；裸的年份列表或研究引用不算。
     let square_year = Regex::new(r"[\p{Han}]{0,8}\[[12]\d{3}\]\s*\d+\s*号").expect("valid regex");
     if let Some(found) = square_year.find(text) {
-        warnings.push(format!(
+        warnings.advise(format!(
             "疑似使用方括号文号年份“{}”，应核对并改为六角括号〔〕",
             found.as_str()
         ));
@@ -401,7 +456,7 @@ pub fn validate(
         let relative_date = Regex::new(r"今天|明天|后天|大后天|(?:本周|下周)[一二三四五六日天]")
             .expect("valid regex");
         if let Some(found) = relative_date.find(&own_body) {
-            warnings.push(format!(
+            warnings.advise(format!(
                 "正文含相对日期“{}”，请核对材料的基准日期；日程或期限宜明确为具体日期，不宜直接按导出当天换算",
                 found.as_str()
             ));
@@ -413,7 +468,7 @@ pub fn validate(
     let mixed_time = Regex::new(r"(?:上午|下午|晚上)\s*(?:1[3-9]|2[0-3])(?:(?::|：)\d{2}|时)")
         .expect("valid regex");
     if let Some(found) = mixed_time.find(text) {
-        warnings.push(format!(
+        warnings.advise(format!(
             "时间“{}”混用了时段词和24小时制，建议直接写24小时制时间",
             found.as_str()
         ));
@@ -422,7 +477,7 @@ pub fn validate(
     match input.kind {
         TemplateKind::OfficialLetter => {
             if input.profile.recipient.trim().is_empty() {
-                warnings.push("公函缺少主送单位".into());
+                warnings.must("公函缺少主送单位");
             }
             let issuing_value = if input.profile.joint_issuance_mode == JointIssuanceMode::Mode1 {
                 &input.profile.joint_issuing_units
@@ -430,27 +485,27 @@ pub fn validate(
                 &input.profile.issuing_unit
             };
             if issuing_value.trim().is_empty() {
-                warnings.push("公函缺少发文单位".into());
+                warnings.must("公函缺少发文单位");
             }
             if input.profile.joint_issuance_mode == JointIssuanceMode::Mode1 {
                 let issuing_units = split_units(&input.profile.joint_issuing_units);
                 if issuing_units.len() < 2 {
-                    warnings.push("联合发文模式1至少需要选择两个发文单位".into());
+                    warnings.must("联合发文模式1至少需要选择两个发文单位");
                 }
                 if !issuing_units
                     .iter()
                     .any(|unit| unit == input.profile.main_issuing_unit.trim())
                 {
-                    warnings.push("联合发文模式1必须从发文单位中明确一个主发文单位".into());
+                    warnings.must("联合发文模式1必须从发文单位中明确一个主发文单位");
                 }
             }
         }
         TemplateKind::PhoneNotice => {
             if input.profile.recipient.trim().is_empty() {
-                warnings.push("电话通知缺少主送单位".into());
+                warnings.must("电话通知缺少主送单位");
             }
             if input.profile.issuing_unit.trim().is_empty() {
-                warnings.push("电话通知缺少发文单位".into());
+                warnings.must("电话通知缺少发文单位");
             }
         }
         TemplateKind::PhoneRecord => {
@@ -461,7 +516,7 @@ pub fn validate(
                 (&input.phone_record.call_time, "通话时间"),
             ] {
                 if value.trim().is_empty() {
-                    warnings.push(format!("电话记录单缺少{label}"));
+                    warnings.must(format!("电话记录单缺少{label}"));
                 }
             }
         }
@@ -469,75 +524,75 @@ pub fn validate(
         TemplateKind::MeetingAgenda => {
             validate_meeting_agenda_format(text, &mut warnings);
             if input.meeting_time.trim().is_empty() {
-                warnings.push("会议时间未单独填写：请确认生成结果确已从素材中正确提取".into());
+                warnings.advise("会议时间未单独填写：请确认生成结果确已从素材中正确提取");
             }
             if input.profile.meeting_location.trim().is_empty() {
-                warnings.push("会议地点未单独填写：请确认生成结果确已从素材中正确提取".into());
+                warnings.advise("会议地点未单独填写：请确认生成结果确已从素材中正确提取");
             }
             if input.attendees.trim().is_empty() {
-                warnings.push("参加人员未单独填写：请确认生成结果确已从素材中正确归纳".into());
+                warnings.advise("参加人员未单独填写：请确认生成结果确已从素材中正确归纳");
             }
         }
         TemplateKind::MeetingMinutes => {
             if input.profile.issuing_unit.trim().is_empty() {
-                warnings.push("会议纪要缺少发文单位".into());
+                warnings.must("会议纪要缺少发文单位");
             }
             if input.attendees.trim().is_empty() {
-                warnings.push("会议纪要缺少出席人员".into());
+                warnings.must("会议纪要缺少出席人员");
             }
             if input.minutes_printing_unit().is_empty() {
-                warnings.push("会议纪要缺少印发机关".into());
+                warnings.must("会议纪要缺少印发机关");
             }
             if input.date.trim().is_empty() {
-                warnings.push("会议纪要缺少印发日期".into());
+                warnings.must("会议纪要缺少印发日期");
             }
-            if body_has_markdown_list(text) {
-                warnings.push(
-                    "会议纪要正文不宜使用 Markdown 列表（含项目符号与编号列表），应改为“一是、二是……”"
-                        .into(),
-                );
+            if input.kind.spec().list_policy == ListPolicy::ForbiddenInBody
+                && body_has_markdown_list(text)
+            {
+                warnings.advise("会议纪要正文不宜使用 Markdown 列表（含项目符号与编号列表），应改为“一是、二是……”");
             }
         }
         TemplateKind::WhitePaper => {
             if input.profile.reporting_leaders.trim().is_empty() {
-                warnings.push("白头件缺少呈报领导".into());
+                warnings.must("白头件缺少呈报领导");
+            }
+            if input.profile.signing_unit.trim().is_empty() {
+                warnings.must("白头件缺少落款单位");
             }
             // 呈批件可能是请示，也可能是报告。只有标题自称「请示」才要求请示
             // 结语；自称报告或文种不明时不强加（见审核报告 P1）。
             let kind = declared_kind(text);
             if !has_request_closing(&own_body) {
                 if kind == Some("请示") {
-                    warnings.push("白头件（请示）缺少请求性结语，请核对是否需要“妥否，请批示”“妥否，请指示”等结语".into());
+                    warnings.must("白头件（请示）缺少请求性结语，请核对是否需要“妥否，请批示”“妥否，请指示”等结语");
                 } else if kind.is_none() {
-                    warnings.push(
-                        "请确认白头件的行文方向：向上请示的结语为“妥否，请指示。”（报告不必加）"
-                            .into(),
+                    warnings.advise(
+                        "请确认白头件的行文方向：向上请示的结语为“妥否，请指示。”（报告不必加）",
                     );
                 }
             }
-            if body_has_markdown_list(text) {
-                warnings.push(
-                    "白头件正文不宜使用 Markdown 列表（含项目符号与编号列表），应改为“一是、二是……”"
-                        .into(),
-                );
+            if input.kind.spec().list_policy == ListPolicy::ForbiddenInBody
+                && body_has_markdown_list(text)
+            {
+                warnings.advise("白头件正文不宜使用 Markdown 列表（含项目符号与编号列表），应改为“一是、二是……”");
             }
         }
         TemplateKind::RedHeadApproval => {
             if input.profile.issuing_unit.trim().is_empty() {
-                warnings.push("红头呈批件缺少发文单位".into());
+                warnings.must("红头呈批件缺少发文单位");
             }
             if input.profile.reporting_leaders.trim().is_empty() {
-                warnings.push("红头呈批件缺少呈报领导".into());
+                warnings.must("红头呈批件缺少呈报领导");
             }
             if input.profile.signing_unit.trim().is_empty() {
-                warnings.push("红头呈批件缺少落款单位".into());
+                warnings.must("红头呈批件缺少落款单位");
             }
             let responsible = crate::models::joint_responsible_entries(&input.profile);
             if responsible.is_empty() {
-                warnings.push("红头呈批件至少需要一条承办单位、联系人和电话".into());
+                warnings.must("红头呈批件至少需要一条承办单位、联系人和电话");
             }
             if responsible.len() > crate::models::RED_APPROVAL_MAX_RESPONSIBLE {
-                warnings.push(format!(
+                warnings.must(format!(
                     "红头呈批件承办信息最多 {} 条，当前 {} 条，首页承办区会挤占批示框和正文",
                     crate::models::RED_APPROVAL_MAX_RESPONSIBLE,
                     responsible.len()
@@ -546,27 +601,21 @@ pub fn validate(
             let kind = declared_kind(text);
             if !has_request_closing(&own_body) {
                 if kind == Some("请示") {
-                    warnings.push("红头呈批件（请示）缺少请求性结语，请核对是否需要“妥否，请批示”“妥否，请指示”等结语".into());
+                    warnings.must("红头呈批件（请示）缺少请求性结语，请核对是否需要“妥否，请批示”“妥否，请指示”等结语");
                 } else if kind.is_none() {
-                    warnings.push(
-                        "请确认红头呈批件的行文方向：向上请示的结语为“妥否，请指示。”（报告不必加）"
-                            .into(),
-                    );
+                    warnings.advise("请确认红头呈批件的行文方向：向上请示的结语为“妥否，请指示。”（报告不必加）");
                 }
             }
-            if body_has_markdown_list(text) {
-                warnings.push(
-                    "红头呈批件正文不宜使用 Markdown 列表（含项目符号与编号列表），应改为“一是、二是……”"
-                        .into(),
-                );
+            if input.kind.spec().list_policy == ListPolicy::ForbiddenInBody
+                && body_has_markdown_list(text)
+            {
+                warnings.advise("红头呈批件正文不宜使用 Markdown 列表（含项目符号与编号列表），应改为“一是、二是……”");
             }
         }
         TemplateKind::ResearchReport => {}
     }
 
-    warnings.sort();
-    warnings.dedup();
-    warnings
+    warnings.finish()
 }
 
 /// 签发前必须处理的问题：事实缺失、元数据不完整、结构错误和日期冲突。
@@ -581,24 +630,17 @@ pub fn mustfix_issues(
     vocabulary: &[VocabularyEntry],
     rules: &SecurityRules,
 ) -> Vec<String> {
-    validate(input, markdown, vocabulary, rules)
+    let mut issues: Vec<String> = validate_issues(input, markdown, vocabulary, rules)
         .into_iter()
-        .chain(
-            research_anchor_notes(input, markdown)
-                .into_iter()
-                .map(|note| note.message),
-        )
-        .filter(|message| !is_advisory(message))
-        .collect()
-}
-
-fn is_advisory(message: &str) -> bool {
-    if message.starts_with("发现非规范名称") {
-        return false;
-    }
-    ["疑似", "建议", "不宜", "请确认", "未单独填写"]
-        .iter()
-        .any(|marker| message.contains(marker))
+        .filter(|issue| issue.level == IssueLevel::MustFix)
+        .map(|issue| issue.message)
+        .collect();
+    issues.extend(
+        research_anchor_notes(input, markdown)
+            .into_iter()
+            .map(|note| note.message),
+    );
+    issues
 }
 
 /// 正文区段是否出现 Markdown 列表项（`- `、`* ` 或 `1. `）。附件区段允许列表；
@@ -647,7 +689,7 @@ fn validate_metadata(
     input: &DraftInput,
     vocabulary: &[VocabularyEntry],
     rules: &SecurityRules,
-    warnings: &mut Vec<String>,
+    warnings: &mut IssueList,
 ) {
     if input.kind.is_research() {
         let metadata = &input.research;
@@ -659,20 +701,20 @@ fn validate_metadata(
             ("撰写时间", metadata.date.as_str()),
         ] {
             if value.trim().is_empty() {
-                warnings.push(format!("研究报告缺少{label}"));
+                warnings.must(format!("研究报告缺少{label}"));
             }
         }
         if !metadata.bibliography_name.trim().is_empty()
             && metadata.bibliography_content.trim().is_empty()
         {
-            warnings.push("研究报告参考文献文件为空，请重新导入 BibTeX".into());
+            warnings.must("研究报告参考文献文件为空，请重新导入 BibTeX");
         }
         return;
     }
     let profile = &input.profile;
     let unit_display = crate::units::UnitDisplay::new(vocabulary).for_input(input);
     if let Err(error) = unit_display.ensure_resolved(input) {
-        warnings.push(error);
+        warnings.must(error);
     }
     let vocabulary = if input.profile.vocabulary_snapshot.is_empty() {
         vocabulary
@@ -682,24 +724,24 @@ fn validate_metadata(
     let marking = profile.security_level.trim();
     let level = SecurityLevel::from_marking(marking);
     if marking.is_empty() {
-        warnings.push("缺少密级：密级是所有文稿类型的必要填报项目，默认机密、保密期限20年".into());
+        warnings.must("缺少密级：密级是所有文稿类型的必要填报项目，默认机密、保密期限20年");
     } else if level == SecurityLevel::Unmarked {
-        warnings.push(format!(
+        warnings.must(format!(
             "密级“{marking}”不是规范写法，应为内部、秘密、机密或绝密"
         ));
     }
     if let Some(message) = rules.check(level, &profile.security_period) {
-        warnings.push(message);
+        warnings.must(message);
     }
     if profile.special_handling && marking.is_empty() {
         warnings
-            .push("已勾选“指人专办”，但未选择密级；密级为空时指人专办不会出现在成稿中".to_string());
+            .must("已勾选“指人专办”，但未选择密级；密级为空时指人专办不会出现在成稿中".to_string());
     }
 
     // 份号只有公函的版头有位置放。切换文种后旧配置可能仍带着这个开关，
     // 那样勾着却不生效，必须说出来，别让人以为印出来是编了号的。
     if profile.number_copies && !input.kind.has_copy_numbering() {
-        warnings.push(format!(
+        warnings.must(format!(
             "已勾选“逐份编号”，但{}的版头没有份号位，导出仍只有一份且不编号",
             input.kind.label()
         ));
@@ -708,14 +750,14 @@ fn validate_metadata(
     if input.kind.has_document_number() || input.kind.has_minutes_number() {
         let year = input.document_year();
         if year.len() != 4 || !year.chars().all(|ch| ch.is_ascii_digit()) {
-            warnings.push("文号发文年份应填写为四位数字，例如“2026”".to_string());
+            warnings.must("文号发文年份应填写为四位数字，例如“2026”".to_string());
         }
         let serial = profile.document_number.trim();
         if profile.letter_version == crate::models::LetterVersion::Formal
             && !serial.is_empty()
             && !serial.chars().all(|ch| ch.is_ascii_digit())
         {
-            warnings.push("发文序号只能填写数字，不要包含“号”或完整函号".to_string());
+            warnings.must("发文序号只能填写数字，不要包含“号”或完整函号".to_string());
         }
     }
 
@@ -739,22 +781,22 @@ fn validate_metadata(
         let phone = entry.phone.trim();
         let row = index + 1;
         if unit.is_empty() {
-            warnings.push(format!("第 {row} 行承办单位未填写"));
+            warnings.must(format!("第 {row} 行承办单位未填写"));
         } else if single_letter
             && resolve_unit(unit)
             && resolve_unit(&profile.issuing_unit)
             && !unit_display.is_unit_or_descendant(unit, &profile.issuing_unit)
         {
-            warnings.push(format!(
+            warnings.must(format!(
                 "第 {row} 行承办单位“{}”通常应为发文单位或其下级单位，请核对",
                 unit_display.full_name(unit)
             ));
         }
         let displayed_name = unit_display.person_name(name);
         if phone.is_empty() && (!name.is_empty() || !single_letter) {
-            warnings.push(format!("联系人“{displayed_name}”缺少联系电话"));
+            warnings.must(format!("联系人“{displayed_name}”缺少联系电话"));
         } else if name.is_empty() && !phone.is_empty() {
-            warnings.push(format!(
+            warnings.must(format!(
                 "第 {row} 行填写了联系电话“{phone}”但没有联系人，二者必须成对填写"
             ));
         }
@@ -767,7 +809,7 @@ fn validate_metadata(
                 .filter(|value| !value.is_empty())
                 .collect::<Vec<_>>();
             if !expected.is_empty() && !expected.contains(&phone) {
-                warnings.push(format!(
+                warnings.must(format!(
                     "联系人“{displayed_name}”在标准词库中的电话为“{}”，与当前填写的“{phone}”不一致",
                     expected.join(" / ")
                 ));
@@ -779,7 +821,7 @@ fn validate_metadata(
                     .iter()
                     .any(|(key, _)| *key == person.key())
             {
-                warnings.push(format!(
+                warnings.must(format!(
                     "联系人“{displayed_name}”属于“{}”，与第 {row} 行承办单位“{}”不一致",
                     unit_display.full_name(&person.unit),
                     unit_display.full_name(unit)
@@ -792,7 +834,7 @@ fn validate_metadata(
     if input.kind == TemplateKind::OfficialLetter
         && responsible_entries.len() > crate::models::MAX_LETTER_RESPONSIBLE_ROWS
     {
-        warnings.push(format!(
+        warnings.must(format!(
             "公函承办信息最多 {} 行，当前 {} 行，版记会超出页面或跨页拆开，请合并或删减",
             crate::models::MAX_LETTER_RESPONSIBLE_ROWS,
             responsible_entries.len()
@@ -824,7 +866,7 @@ fn validate_metadata(
             if !bound.department_code.is_empty()
                 && profile.department_code.trim() != bound.department_code
             {
-                warnings.push(format!(
+                warnings.must(format!(
                     "发函代字应与发文单位绑定为“{}”，请在文档要素中核对",
                     bound.department_code
                 ));
@@ -867,7 +909,7 @@ fn validate_metadata(
                 external_units.extend(split_units(&profile.recipient));
                 external_units.extend(split_units(&profile.copies_to));
                 for unit in unit_display.missing_external_names(&external_units) {
-                    warnings.push(format!(
+                    warnings.must(format!(
                         "外部函使用的单位“{unit}”未设置外部名称，当前将以正常名称代替"
                     ));
                 }
@@ -876,7 +918,7 @@ fn validate_metadata(
             let recipients = split_units(&profile.recipient);
             for unit in split_units(&profile.copies_to) {
                 if recipients.contains(&unit) {
-                    warnings.push(format!(
+                    warnings.must(format!(
                         "“{}”同时出现在主送单位和抄送单位中，只能保留其一",
                         unit_display.full_name(&unit)
                     ));
@@ -889,13 +931,13 @@ fn validate_metadata(
             };
             for unit in &issuing {
                 if recipients.contains(unit) {
-                    warnings.push(format!(
+                    warnings.must(format!(
                         "“{}”既是发文单位又是主送单位，不能给自己发文",
                         unit_display.full_name(unit)
                     ));
                 }
                 if split_units(&profile.copies_to).contains(unit) {
-                    warnings.push(format!(
+                    warnings.must(format!(
                         "“{}”既是发文单位又是抄送单位，只能保留其一",
                         unit_display.full_name(unit)
                     ));
@@ -1006,7 +1048,7 @@ fn check_units(
     categories: &[VocabularyCategory],
     field: &str,
     vocabulary: &[VocabularyEntry],
-    warnings: &mut Vec<String>,
+    warnings: &mut IssueList,
 ) {
     if !vocabulary
         .iter()
@@ -1019,7 +1061,7 @@ fn check_units(
             .iter()
             .any(|category| crate::units::identity::resolve(vocabulary, *category, &key).is_some())
         {
-            warnings.push(format!(
+            warnings.must(format!(
                 "{field}“{}”不在标准词库中或存在同名歧义，请重新选择",
                 crate::units::identity::label(vocabulary, &key)
             ));
@@ -1031,7 +1073,7 @@ fn check_units(
 fn check_department_code(
     value: &str,
     vocabulary: &[VocabularyEntry],
-    warnings: &mut Vec<String>,
+    warnings: &mut IssueList,
     approval: bool,
 ) {
     let value = value.trim();
@@ -1053,23 +1095,23 @@ fn check_department_code(
 fn check_minutes_department_code(
     value: &str,
     vocabulary: &[VocabularyEntry],
-    warnings: &mut Vec<String>,
+    warnings: &mut IssueList,
 ) {
     let known = crate::units::minutes_department_codes(vocabulary);
     check_known_code(value, &known, "纪要代字", warnings);
 }
 
-fn check_known_code(value: &str, known: &[String], label: &str, warnings: &mut Vec<String>) {
+fn check_known_code(value: &str, known: &[String], label: &str, warnings: &mut IssueList) {
     let value = value.trim();
     if value.is_empty() || known.is_empty() || known.iter().any(|code| code == value) {
         return;
     }
-    warnings.push(format!(
+    warnings.must(format!(
         "{label}“{value}”没有绑定到任何单位，请核对或在标准词库中补入"
     ));
 }
 
-fn validate_meeting_agenda_format(text: &str, warnings: &mut Vec<String>) {
+fn validate_meeting_agenda_format(text: &str, warnings: &mut IssueList) {
     // 这些是**当前会议议程模板**的字段与骨架约束（起草提示词和导出器都按它走），
     // 不是所有会议议程的通用要求。提示语写清楚，免得好议程被当成错。
     let mut lines = Vec::new();
@@ -1084,7 +1126,7 @@ fn validate_meeting_agenda_format(text: &str, warnings: &mut Vec<String>) {
         lines.push(line);
     }
     if lines.first().is_none_or(|line| !line.starts_with("# ")) {
-        warnings.push("会议议程模板要求第一行为“# 会议标题”".into());
+        warnings.must("会议议程模板要求第一行为“# 会议标题”");
     }
 
     let required = ["一、时间地点：", "二、参加人员：", "三、研讨内容："];
@@ -1094,22 +1136,19 @@ fn validate_meeting_agenda_format(text: &str, warnings: &mut Vec<String>) {
         .collect::<Vec<_>>();
     for (prefix, position) in required.iter().zip(&positions) {
         if position.is_none() {
-            warnings.push(format!("会议议程模板缺少固定字段“{prefix}”"));
+            warnings.must(format!("会议议程模板缺少固定字段“{prefix}”"));
         }
     }
 
     if let [Some(time), Some(attendees), Some(content)] = positions.as_slice() {
         if !(*time == 1 && *attendees == 2 && *content == 3) {
-            warnings.push(
-                "会议议程模板要求字段按“标题—时间地点—参加人员—研讨内容”顺序排列，且不得插入其他段落"
-                    .into(),
-            );
+            warnings.must("会议议程模板要求字段按“标题—时间地点—参加人员—研讨内容”顺序排列，且不得插入其他段落");
         }
 
         let item_pattern = Regex::new(r"^(?P<number>\d+)\. (?P<body>.+)$").expect("valid regex");
         let item_lines = lines.iter().skip(*content + 1).copied().collect::<Vec<_>>();
         if item_lines.is_empty() {
-            warnings.push("会议议程模板要求“研讨内容”下至少有一项议程".into());
+            warnings.must("会议议程模板要求“研讨内容”下至少有一项议程");
         } else {
             let mut numbers = Vec::new();
             let mut all_items_valid = true;
@@ -1123,17 +1162,14 @@ fn validate_meeting_agenda_format(text: &str, warnings: &mut Vec<String>) {
                 }
             }
             if !all_items_valid {
-                warnings.push(
-                    "会议议程模板要求研讨内容使用“1. 事项”格式，每项单独一行，不使用项目符号、中文序号或多级标题"
-                        .into(),
-                );
+                warnings.must("会议议程模板要求研讨内容使用“1. 事项”格式，每项单独一行，不使用项目符号、中文序号或多级标题");
             }
             if numbers
                 .iter()
                 .enumerate()
                 .any(|(index, number)| *number != index + 1)
             {
-                warnings.push("会议议程模板要求事项从“1.”开始连续编号".into());
+                warnings.must("会议议程模板要求事项从“1.”开始连续编号");
             }
             for (index, line) in item_lines.iter().enumerate() {
                 let expected = if index + 1 == item_lines.len() {
@@ -1141,10 +1177,9 @@ fn validate_meeting_agenda_format(text: &str, warnings: &mut Vec<String>) {
                 } else {
                     '；'
                 };
-                if !line.ends_with(expected) {
-                    warnings.push(
-                        "会议议程模板要求除最后一项使用句号外，其余议程事项均以分号结尾".into(),
-                    );
+                // 允许官方模板的「1. 【第一项议程；】」写法：先剥掉行尾 `】` 再判 `；`/`。`。
+                if !line.trim_end_matches('】').ends_with(expected) {
+                    warnings.must("会议议程模板要求除最后一项使用句号外，其余议程事项均以分号结尾");
                     break;
                 }
             }
@@ -1157,11 +1192,11 @@ fn validate_meeting_agenda_format(text: &str, warnings: &mut Vec<String>) {
             || line.starts_with("* ")
             || line.starts_with('|')
     }) {
-        warnings.push("会议议程模板不使用二级标题、Markdown 项目符号或表格".into());
+        warnings.must("会议议程模板不使用二级标题、Markdown 项目符号或表格");
     }
 }
 
-fn validate_date_weekdays(text: &str, warnings: &mut Vec<String>) {
+fn validate_date_weekdays(text: &str, warnings: &mut IssueList) {
     let pattern = Regex::new(
         r"(?P<year>20\d{2})年(?P<month>\d{1,2})月(?P<day>\d{1,2})日\s*[（(]星期(?P<weekday>[一二三四五六日天])[）)]",
     )
@@ -1176,14 +1211,14 @@ fn validate_date_weekdays(text: &str, warnings: &mut Vec<String>) {
             .zip(day)
             .and_then(|((year, month), day)| NaiveDate::from_ymd_opt(year, month, day))
         else {
-            warnings.push(format!("日期“{full}”不是有效的公历日期"));
+            warnings.must(format!("日期“{full}”不是有效的公历日期"));
             continue;
         };
         let expected = weekday_cn(date.weekday());
         let supplied = &captures["weekday"];
         let supplied = if supplied == "天" { "日" } else { supplied };
         if supplied != expected {
-            warnings.push(format!(
+            warnings.must(format!(
                 "日期与星期不一致：“{full}”实际为星期{expected}，请核实原始素材"
             ));
         }
@@ -1479,6 +1514,7 @@ mod tests {
             ..Default::default()
         };
         input.profile.number_copies = true;
+        input.profile.signing_unit = "某呈批单位".into();
         let warnings = validate(&input, "# 标题\n\n正文。", &[], &rules());
         assert!(
             warnings.iter().any(|w| w.contains("份号位")),
@@ -1495,6 +1531,7 @@ mod tests {
             ..Default::default()
         };
         input.profile.reporting_leaders = "张三".into();
+        input.profile.signing_unit = "某呈批单位".into();
         let report = validate(
             &input,
             "# 关于某某情况的报告\n\n现将有关情况报告如下。",
@@ -2524,5 +2561,175 @@ mod tests {
                 "{kind:?} 切回正文后的列表应报警告"
             );
         }
+    }
+
+    #[test]
+    fn explicit_levels_do_not_drop_hard_messages_containing_advice_words() {
+        // 1. 非规范代字/名称来自动态输入，值里带「建议」二字也不能把硬项猜成软建议。
+        let mut input = DraftInput::default();
+        input.profile.recipient = "某部门".into();
+        input.profile.issuing_unit = "某单位".into();
+        let vocabulary = vec![VocabularyEntry {
+            category: VocabularyCategory::Unit,
+            canonical: "规范单位".into(),
+            ..Default::default()
+        }];
+        input.profile.copies_to = "建议小组".into();
+        let blockers = mustfix_issues(&input, "# 标题\n\n正文。", &vocabulary, &rules());
+        assert!(
+            blockers
+                .iter()
+                .any(|m| m.contains("建议小组") && m.contains("不在标准词库")),
+            "含「建议」的动态字段值属于硬校验问题，必须进 mustfix：{blockers:?}"
+        );
+
+        // 2. 保密期限非法写法含「建议」同样是硬项。
+        input.profile.security_period = "建议20年".into();
+        let blockers = mustfix_issues(&input, "# 标题\n\n正文。", &vocabulary, &rules());
+        assert!(
+            blockers
+                .iter()
+                .any(|m| m.contains("保密期限") && m.contains("建议20年")),
+            "非法保密期限含「建议」不能被误判为软建议：{blockers:?}"
+        );
+
+        // 3. 研究报告重复锚点的 id 含「建议」时，锚点硬错误仍进 mustfix。
+        let mut research = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            title_hint: "报告".into(),
+            ..Default::default()
+        };
+        research.research.institution = "某单位".into();
+        research.research.date = "2026年10月".into();
+        let md = "## 第一章 {#a建议}\n\n内容。\n\n## 第二章 {#a建议}\n\n内容。";
+        let blockers = mustfix_issues(&research, md, &[], &rules());
+        assert!(
+            blockers
+                .iter()
+                .any(|m| m.contains("锚点 {#a建议}") && m.contains("重复")),
+            "锚点 id 含「建议」不能把重复锚点硬错误滤掉：{blockers:?}"
+        );
+    }
+
+    #[test]
+    fn validate_issues_levels_and_public_outputs_stay_consistent() {
+        let mut input = DraftInput {
+            kind: TemplateKind::WhitePaper,
+            profile: crate::models::TemplateProfile::for_kind(TemplateKind::WhitePaper),
+            ..Default::default()
+        };
+        input.profile.signing_unit.clear();
+        let md = "# 关于某某情况的报告\n\n- 列表事项\n\n明天报送【待核实：文号】。";
+        let issues = validate_issues(&input, md, &[], &rules());
+        assert!(issues.iter().any(|i| i.level == IssueLevel::Advisory));
+        assert!(issues.iter().any(|i| i.level == IssueLevel::MustFix));
+
+        let all = validate(&input, md, &[], &rules());
+        let mut sorted = all.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(all, sorted, "非空正文的 validate 返回排序去重后的消息");
+
+        let mut expected_must: Vec<String> = issues
+            .into_iter()
+            .filter(|i| i.level == IssueLevel::MustFix)
+            .map(|i| i.message)
+            .collect();
+        expected_must.sort();
+        let must = mustfix_issues(&input, md, &[], &rules());
+        assert_eq!(
+            must, expected_must,
+            "mustfix_issues 恰为 MustFix 子集（无锚点时）"
+        );
+        assert!(must.contains(&"白头件缺少落款单位".to_string()));
+    }
+
+    #[test]
+    fn meeting_minutes_without_h1_is_not_missing_title_but_multi_h1_still_flagged() {
+        let input = DraftInput {
+            kind: TemplateKind::MeetingMinutes,
+            profile: crate::models::TemplateProfile::for_kind(TemplateKind::MeetingMinutes),
+            ..Default::default()
+        };
+        let minutes_tpl = include_str!("../skills/gongwen-markdown/templates/meeting-minutes.md");
+        let no_h1 = validate(&input, minutes_tpl, &[], &rules());
+        assert!(
+            !no_h1.iter().any(|m| m.contains("缺少一级标题")),
+            "纪要可无正文一级标题：{no_h1:?}"
+        );
+        let no_h1_must = mustfix_issues(&input, "正文没有一级标题。\n\n第二段。", &[], &rules());
+        assert!(!no_h1_must.iter().any(|m| m.contains("缺少一级标题")));
+
+        let two_h1 = mustfix_issues(&input, "# 标题一\n\n正文。\n\n# 标题二\n", &[], &rules());
+        assert!(
+            two_h1.iter().any(|m| m.contains("多个一级标题")),
+            "纪要正文多个一级标题仍提示：{two_h1:?}"
+        );
+        // 其它公文文种仍要求 `# `。
+        let plain = DraftInput {
+            kind: TemplateKind::OfficialLetter,
+            profile: crate::models::TemplateProfile::for_kind(TemplateKind::OfficialLetter),
+            ..Default::default()
+        };
+        assert!(
+            validate(&plain, "没有标题的正文。", &[], &rules())
+                .iter()
+                .any(|m| m.contains("缺少一级标题"))
+        );
+    }
+
+    #[test]
+    fn agenda_items_allow_closing_bracket_but_require_punctuation() {
+        let mut input = DraftInput {
+            kind: TemplateKind::MeetingAgenda,
+            profile: crate::models::TemplateProfile::for_kind(TemplateKind::MeetingAgenda),
+            ..Default::default()
+        };
+        input.meeting_time = "2026年8月5日14:30".into();
+        input.attendees = "张三".into();
+        let punct_msg = "会议议程模板要求除最后一项使用句号外，其余议程事项均以分号结尾";
+
+        let bracketed = "# 专题会议议程\n\n一、时间地点：2026年8月5日14:30，3C会议室。\n\n二、参加人员：张三。\n\n三、研讨内容：\n\n1. 【第一项议程；】\n2. 【最后一项。】";
+        let warnings = validate(&input, bracketed, &[], &rules());
+        assert!(!warnings.iter().any(|m| *m == punct_msg), "{warnings:?}");
+        assert!(!mustfix_issues(&input, bracketed, &[], &rules()).contains(&punct_msg.to_string()));
+
+        let tpl = include_str!("../skills/gongwen-markdown/templates/meeting-agenda.md");
+        assert!(!validate(&input, tpl, &[], &rules()).contains(&punct_msg.to_string()));
+
+        let missing_semi = "# 专题会议议程\n\n一、时间地点：某处\n\n二、参加人员：张三\n\n三、研讨内容：\n\n1. 【第一项议程】\n2. 【最后一项。】";
+        assert!(
+            mustfix_issues(&input, missing_semi, &[], &rules()).contains(&punct_msg.to_string())
+        );
+
+        let bad_last = "# 专题会议议程\n\n一、时间地点：某处\n\n二、参加人员：张三\n\n三、研讨内容：\n\n1. 第一项；\n2. 【最后一项；】";
+        assert!(mustfix_issues(&input, bad_last, &[], &rules()).contains(&punct_msg.to_string()));
+
+        // 固定字段不放宽：`【一、时间地点：】` 不被识别为固定字段行。
+        let bracket_field = "# 专题会议议程\n\n【一、时间地点：】某处\n\n二、参加人员：张三\n\n三、研讨内容：\n\n1. 第一项。";
+        assert!(
+            mustfix_issues(&input, bracket_field, &[], &rules())
+                .iter()
+                .any(|m| m.contains("缺少固定字段“一、时间地点：”"))
+        );
+    }
+
+    #[test]
+    fn white_paper_missing_signing_unit_is_mustfix() {
+        let mut input = DraftInput {
+            kind: TemplateKind::WhitePaper,
+            profile: crate::models::TemplateProfile::for_kind(TemplateKind::WhitePaper),
+            ..Default::default()
+        };
+        input.profile.reporting_leaders = "张三".into();
+        input.profile.signing_unit.clear();
+        let md = "# 关于某某情况的报告\n\n现将情况报告如下。";
+        assert!(validate(&input, md, &[], &rules()).contains(&"白头件缺少落款单位".to_string()));
+        assert!(
+            mustfix_issues(&input, md, &[], &rules()).contains(&"白头件缺少落款单位".to_string())
+        );
+
+        input.profile.signing_unit = "某呈批单位".into();
+        assert!(!validate(&input, md, &[], &rules()).contains(&"白头件缺少落款单位".to_string()));
     }
 }

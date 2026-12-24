@@ -1254,55 +1254,31 @@ pub(crate) fn switch_template_profile(
 }
 
 fn kind_uses_issuing(kind: TemplateKind) -> bool {
-    matches!(
-        kind,
-        TemplateKind::OfficialLetter
-            | TemplateKind::PhoneNotice
-            | TemplateKind::RedHeadApproval
-            | TemplateKind::MeetingMinutes
-    )
+    kind.spec().form_fields.issuing
 }
 
 fn kind_uses_recipient(kind: TemplateKind) -> bool {
-    matches!(
-        kind,
-        TemplateKind::OfficialLetter | TemplateKind::PhoneNotice
-    )
+    kind.spec().form_fields.recipient
 }
 
 fn kind_uses_copies(kind: TemplateKind) -> bool {
-    matches!(
-        kind,
-        TemplateKind::OfficialLetter | TemplateKind::MeetingMinutes
-    )
+    kind.spec().form_fields.copies
 }
 
 fn kind_uses_leaders(kind: TemplateKind) -> bool {
-    matches!(
-        kind,
-        TemplateKind::WhitePaper | TemplateKind::RedHeadApproval
-    )
+    kind.spec().form_fields.leaders
 }
 
 fn kind_uses_signing(kind: TemplateKind) -> bool {
-    matches!(
-        kind,
-        TemplateKind::WhitePaper | TemplateKind::RedHeadApproval
-    )
+    kind.spec().form_fields.signing
 }
 
 fn kind_uses_responsible(kind: TemplateKind) -> bool {
-    matches!(
-        kind,
-        TemplateKind::OfficialLetter | TemplateKind::RedHeadApproval | TemplateKind::PhoneRecord
-    )
+    kind.spec().form_fields.responsible
 }
 
 fn kind_uses_location(kind: TemplateKind) -> bool {
-    matches!(
-        kind,
-        TemplateKind::MeetingAgenda | TemplateKind::MeetingMinutes
-    )
+    kind.spec().form_fields.location
 }
 
 fn kind_uses_letter_version(kind: TemplateKind) -> bool {
@@ -1369,10 +1345,11 @@ fn merge_reusable_profile(
             next.security_period = current.security_period.clone();
         }
     }
-    if new_kind.has_document_number() {
-        // 代字分命名空间维护：公函用发函代字（Letter），红头呈批件用呈批代字（Approval）。
-        // 不能把公函的「X政函」原样搬进呈批件；按目标文种规则从带入后的发文单位重算代字，
-        // 算不出时保留目标文种套版里原有的默认值，不跨命名空间串填。
+    if new_kind.has_document_number() || new_kind.has_minutes_number() {
+        // 代字分命名空间维护：公函用发函代字（Letter），红头呈批件用呈批代字（Approval），
+        // 会议纪要用纪要代字（Minutes）。不能把公函的「X政函」原样搬进呈批件或纪要；
+        // 按目标文种规则从带入后的发文单位重算代字，算不出时保留目标文种套版里原有的默认值，
+        // 不跨命名空间串填。
         let issuing = if non_empty(&next.issuing_unit) {
             next.issuing_unit.trim()
         } else {
@@ -1383,6 +1360,7 @@ fn merge_reusable_profile(
             let derived = match new_kind {
                 TemplateKind::OfficialLetter => display.department_code_of(issuing),
                 TemplateKind::RedHeadApproval => display.approval_department_code_of(issuing),
+                TemplateKind::MeetingMinutes => display.minutes_department_code_of(issuing),
                 _ => String::new(),
             };
             if non_empty(&derived) {
@@ -1435,9 +1413,15 @@ pub(crate) fn kind_switch_uncarried_fields(
     if non_empty(&current.meeting_location) && !kind_uses_location(new_kind) {
         labels.push("会议地点");
     }
-    if non_empty(&current.department_code) && !new_kind.has_document_number() {
+    // 目标有普通文号或纪要编号能力时会按新发文单位重算代字，不算直接丢弃；
+    // 目标是纪要时旧函代字会被纪要代字替换，也不在此报代字丢失。
+    if non_empty(&current.department_code)
+        && !new_kind.has_document_number()
+        && !new_kind.has_minutes_number()
+    {
         labels.push("发文代字");
     }
+    // 序号在 `merge_reusable_profile` 中一律不跨文种搬运（含目标是纪要），如实提示未带入。
     if non_empty(&current.document_number)
         && (old_kind.has_document_number() || old_kind.has_minutes_number())
         && !new_kind.has_document_number()
@@ -2288,6 +2272,67 @@ mod tests {
             draft.profile.department_code, "X政呈",
             "公函发函代字不能串入红头呈批件呈批代字，应按呈批代字规则重算"
         );
+    }
+
+    #[test]
+    fn merge_profile_recomputes_minutes_code_on_switch_to_minutes() {
+        let mut config = AppConfig::default();
+        config.vocabulary.push(crate::models::VocabularyEntry {
+            canonical: "某政办".into(),
+            category: crate::models::VocabularyCategory::Unit,
+            department_code: "X政函".into(),
+            minutes_department_code: "X政纪".into(),
+            ..Default::default()
+        });
+        let mut draft = crate::models::DraftInput {
+            kind: TemplateKind::OfficialLetter,
+            profile: config.profile(TemplateKind::OfficialLetter),
+            ..Default::default()
+        };
+        draft.profile.issuing_unit = "某政办".into();
+        draft.profile.department_code = "X政函".into();
+        draft.profile.document_number = "7".into();
+        draft.profile.document_year = "2025".into();
+
+        let uncarried = kind_switch_uncarried_fields(
+            &draft.profile,
+            TemplateKind::OfficialLetter,
+            TemplateKind::MeetingMinutes,
+        );
+        assert!(
+            !uncarried.contains(&"发文代字"),
+            "目标有纪要编号能力时重算纪要代字，不应报代字直接丢失：{uncarried:?}"
+        );
+        assert!(
+            uncarried.contains(&"发文序号"),
+            "序号不跨文种搬运，切到纪要仍未带入序号，应如实提示：{uncarried:?}"
+        );
+
+        draft.kind = TemplateKind::MeetingMinutes;
+        switch_template_profile(
+            &mut config,
+            &mut draft,
+            "# 纪要标题\n",
+            TemplateKind::OfficialLetter,
+            true,
+        );
+        assert_eq!(draft.profile.issuing_unit, "某政办");
+        assert_eq!(
+            draft.profile.department_code, "X政纪",
+            "切到纪要应按发文单位重算纪要代字，不能保留函代字"
+        );
+        assert!(draft.profile.document_number.is_empty(), "序号不跨文种搬运");
+        assert_eq!(draft.profile.document_year, "2025");
+
+        let mut unnumbered_profile =
+            crate::models::TemplateProfile::for_kind(TemplateKind::OfficialLetter);
+        unnumbered_profile.department_code = "X政函".into();
+        let to_phone = kind_switch_uncarried_fields(
+            &unnumbered_profile,
+            TemplateKind::OfficialLetter,
+            TemplateKind::PhoneNotice,
+        );
+        assert!(to_phone.contains(&"发文代字"));
     }
 
     #[test]

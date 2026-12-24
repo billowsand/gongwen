@@ -339,7 +339,7 @@ def classify_clean(
     for message in messages:
         if message.get("level") != "ERROR":
             continue
-        mode = classify_check_message(message.get("message", ""))
+        mode = classify_check_message(message.get("message", ""), message.get("rule_id", ""))
         mode_hits.setdefault(mode, []).append(message.get("message", ""))
     for mode, evidence in classify_text(kind, clean, raw_text, CASES[kind]):
         mode_hits.setdefault(mode, []).append(evidence)
@@ -357,8 +357,69 @@ def _strip_quoted(line: str) -> str:
     return re.sub(r"[“‘「『][^”’」』]*[”’」』]", "", line)
 
 
-def classify_check_message(message: str) -> str:
-    """把 check_gongwen_md.py 的一条 message 归到失败模式。"""
+# check_gongwen_md.py 稳定 rule_id -> 失败模式映射（与 --json 输出一一对应，覆盖全部已发布 rule_id）。
+RULE_ID_TO_MODE = {
+    "MD-AGENDA-EXTRA": "agenda-skeleton",
+    "MD-AGENDA-HEADING": "agenda-skeleton",
+    "MD-AGENDA-ITEM-PUNCT": "other",
+    "MD-AGENDA-LAST-PUNCT": "other",
+    "MD-AGENDA-LIST-TABLE": "agenda-skeleton",
+    "MD-AGENDA-ORDER": "agenda-skeleton",
+    "MD-AGENDA-ROW-MISSING": "agenda-skeleton",
+    "MD-ANCHOR-DUP": "research-marker-anchor",
+    "MD-ATTACHMENT-SUMMARY": "attachment-marker",
+    "MD-ATTACHMENT-TITLE": "attachment-marker",
+    "MD-ATTACHMENT-TITLE-NUMBER": "attachment-marker",
+    "MD-BLOCKQUOTE": "other",
+    "MD-CODE-FENCE": "code-fence-residue",
+    "MD-CODE-FENCE-START": "code-fence-residue",
+    "MD-DATE-LINE": "header-footer-elements",
+    "MD-ELEMENT-LINE": "header-footer-elements",
+    "MD-EMPTY": "title-first-line",
+    "MD-FENCE-UNCLOSED": "code-fence-residue",
+    "MD-FOOTNOTE": "research-marker-anchor",
+    "MD-FOOTNOTE-SYNTAX": "research-marker-anchor",
+    "MD-FORMULA": "other",
+    "MD-H1-DUPLICATE": "attachment-marker",
+    "MD-HALF-QUOTE": "other",
+    "MD-HEADING-LEVEL": "other",
+    "MD-HEADING-PERIOD": "other",
+    "MD-HEADING-SKIP": "other",
+    "MD-HR-LINE": "header-footer-elements",
+    "MD-HTML-TAG": "other",
+    "MD-IMAGE-LINE": "other",
+    "MD-LEADING-SPACE": "other",
+    "MD-LINK": "other",
+    "MD-LIST-APPROVAL": "list-in-approval",
+    "MD-LIST-MINUTES": "list-in-approval",
+    "MD-MANUAL-NUMBER": "manual-numbering",
+    "MD-MANUAL-NUMBER-DIGIT": "number-space-title",
+    "MD-MINUTES-LINE": "header-footer-elements",
+    "MD-MINUTES-TITLE": "other",
+    "MD-REF-MISSING": "research-marker-anchor",
+    "MD-RELATIVE-DATE": "relative-date",
+    "MD-REQUEST-CLOSING": "other",
+    "MD-TABLE-COLUMNS": "table-columns",
+    "MD-TABLE-HEADER-WIDTH": "table-columns",
+    "MD-TABLE-NO-SEPARATOR": "table-separator",
+    "MD-TABLE-SEPARATOR": "table-separator",
+    "MD-TIME-24H": "other",
+    "MD-TITLE-FIRST-LINE": "title-first-line",
+    "MD-UNKNOWN-MARKER": "other",
+    "MD-YAML-FRONTMATTER": "other",
+}
+
+
+def classify_check_message(message: str, rule_id: str = "") -> str:
+    """把 check_gongwen_md.py 的一条结果归到失败模式：优先按稳定 rule_id，历史无 ID 数据回退子串。"""
+    if rule_id and rule_id in RULE_ID_TO_MODE:
+        return RULE_ID_TO_MODE[rule_id]
+    return _classify_check_message_legacy(message)
+
+
+def _classify_check_message_legacy(message: str) -> str:
+    """旧版无 rule_id 的中文消息子串归类：仅供 rescore 历史 run 的缓存 messages 使用。"""
+
     if "手写了编号" in message:
         # 「2026 年第三季度…」这类是「数字+空格」被剥，单列，便于文档作者定位。
         if re.search(r"标题手写了编号「\s*\d+\s", message):
@@ -401,7 +462,7 @@ def mode_levels(messages: list[dict], modes: list[str]) -> dict[str, str]:
     for message in messages:
         if message.get("level") != "ERROR":
             continue
-        mode = classify_check_message(message.get("message", ""))
+        mode = classify_check_message(message.get("message", ""), message.get("rule_id", ""))
         if mode in levels:
             levels[mode] = "ERROR"
     return levels
@@ -912,7 +973,7 @@ CHECK_LINE_RE = re.compile(r"^(ERROR|WARN)\t(第\d+行|全文)\t(.*)$")
 
 
 def run_check(clean_file: Path, kind: str, timeout: float, check_script: Path = CHECK_SCRIPT) -> dict:
-    command = [sys.executable, str(check_script), str(clean_file), "--kind", kind]
+    command = [sys.executable, str(check_script), str(clean_file), "--kind", kind, "--json"]
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     try:
@@ -934,14 +995,31 @@ def run_check(clean_file: Path, kind: str, timeout: float, check_script: Path = 
             "script_error": True,
         }
     messages = []
-    for line in completed.stdout.splitlines():
-        match = CHECK_LINE_RE.match(line.strip())
-        if match:
-            level, where, message = match.groups()
-            number = 0
-            if where != "全文":
-                number = int(re.sub(r"\D", "", where) or 0)
-            messages.append({"level": level, "line": number, "message": message})
+    parsed_json = False
+    try:
+        payload = json.loads(completed.stdout)
+        if isinstance(payload, list):
+            for item in payload:
+                if isinstance(item, dict) and item.get("level") in ("ERROR", "WARN") and "message" in item:
+                    messages.append({
+                        "level": item["level"],
+                        "line": int(item.get("line") or 0),
+                        "message": str(item["message"]),
+                        "rule_id": str(item.get("rule_id") or ""),
+                    })
+            parsed_json = True
+    except (json.JSONDecodeError, TypeError, ValueError):
+        parsed_json = False
+    if not parsed_json:
+        # 兼容尚未支持 --json 的旧版外部 check 脚本。
+        for line in completed.stdout.splitlines():
+            match = CHECK_LINE_RE.match(line.strip())
+            if match:
+                level, where, message = match.groups()
+                number = 0
+                if where != "全文":
+                    number = int(re.sub(r"\D", "", where) or 0)
+                messages.append({"level": level, "line": number, "message": message, "rule_id": ""})
     script_error = completed.returncode not in (0, 1)
     return {
         "exit_code": completed.returncode,
