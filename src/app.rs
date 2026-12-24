@@ -1654,6 +1654,14 @@ impl GongwenApp {
             self.start_task_fill(request);
         }
         #[cfg(feature = "ai-workbench")]
+        if std::mem::take(&mut self.task_ui.request_resume_fill) {
+            self.resume_task_fill();
+        }
+        #[cfg(feature = "ai-workbench")]
+        if std::mem::take(&mut self.task_ui.request_resume_extract) {
+            self.resume_task_extraction();
+        }
+        #[cfg(feature = "ai-workbench")]
         if let Some(id) = self.task_ui.request_knowledge.take() {
             self.start_task_knowledge_extraction(id);
         } else if let Some(source_id) = self.task_ui.request_rerun.take() {

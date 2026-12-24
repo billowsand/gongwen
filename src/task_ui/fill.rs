@@ -305,6 +305,19 @@ fn card(ui: &mut egui::Ui, draft: &mut Task, state: &mut State) {
         if let Some(e) = &state.fill_error {
             ui.colored_label(theme::warn(), e);
         }
+        if !state.fill_busy
+            && !state.request_resume_fill
+            && crate::pi_agent::job_spec::has_recoverable(
+                crate::pi_agent::job_spec::PiJobKind::TaskFill,
+            )
+            && ui
+                .small_button("继续上次未完成的填写")
+                .on_hover_text("接着上次中断或失败的填写继续；只填入当前打开的这张草稿")
+                .clicked()
+        {
+            state.request_resume_fill = true;
+            state.fill_error = None;
+        }
         if let Some(note) = &state.fill_owner_note {
             ui.colored_label(theme::warn(), note);
         }

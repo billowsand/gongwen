@@ -1,6 +1,6 @@
 //! 维基知识库的 Pi 作业：框架归纳、页面整编与页面更新。
 //!
-//! 与任务作业同一套链：不占写作门禁，host 用技能文件里的自然语言步骤工作，
+//! 与任务作业同一套链：三类作业自阶段 3 起纳入 `begin_writing` 写作门禁，host 用技能文件里的自然语言步骤工作，
 //! 用 `submit_task` 交一份 JSON；Rust 在这里做确定性复核——主题/分类名合规、
 //! 无重名、依据文档编号必须真实存在——通过后也只是一份**提案**，由用户在
 //! 知识库页确认后才写库。
@@ -9,8 +9,8 @@
 //! 词库与数据接口，不是任务作业（没有 task_only 收窄）。
 
 use super::{
-    PiBridge, PiEvent, PiJob, PiMaterialInput, PiOutcome, PiRunLog, PiRunRecord, PiRuntime, PiTask,
-    PiToolContext, PiWorkspace, pi_skills, run,
+    PiBridge, PiEvent, PiJob, PiMaterialInput, PiModel, PiOutcome, PiRunLog, PiRunRecord,
+    PiRuntime, PiTask, PiToolContext, PiWorkspace, pi_skills, run,
 };
 use crate::models::{AppConfig, DraftInput};
 use crate::pi_agent::materials::MaterialRole;
@@ -23,11 +23,19 @@ use std::sync::{
 use std::time::Duration;
 
 /// 框架作业使用保留的目录键，避开稿件标签键、风格学习的 0 与任务作业的两个保留键。
-const FRAME_DOC_KEY: u64 = u64::MAX - 2;
+pub(crate) const FRAME_DOC_KEY: u64 = u64::MAX - 2;
 /// 页面整编作业再占一个保留键。
-const WRITE_DOC_KEY: u64 = u64::MAX - 3;
+pub(crate) const WRITE_DOC_KEY: u64 = u64::MAX - 3;
 /// 页面更新作业再占一个保留键。
-const UPDATE_DOC_KEY: u64 = u64::MAX - 4;
+pub(crate) const UPDATE_DOC_KEY: u64 = u64::MAX - 4;
+/// 三类维基作业运行记录里的固定 `kind` 标签。
+pub(crate) const FRAME_KIND: &str = "维基框架";
+pub(crate) const WRITE_KIND: &str = "维基整编";
+pub(crate) const UPDATE_KIND: &str = "维基更新";
+/// 恢复上下文 `kind` 字段标识。
+const FRAME_CONTEXT_KIND: &str = "wiki_frame";
+const WRITE_CONTEXT_KIND: &str = "wiki_write";
+const UPDATE_CONTEXT_KIND: &str = "wiki_update";
 /// 与写作一致的单轮执行上限。
 const TIMEOUT: Duration = Duration::from_secs(1800);
 /// 主题与分类名的字数上限（与导入大纲同一口径）。
@@ -45,6 +53,101 @@ fn ensure_rag_enabled(config: &AppConfig) -> Result<(), String> {
         Ok(())
     } else {
         Err("资料库检索未启用：请先在「资料库」页启用检索，再发起维基作业。".into())
+    }
+}
+
+/// 一次维基作业的运行装配：fresh 与 resume 只差 `resume` 标志与数据来源（新工作区 vs 原记录）。
+struct WikiPrepared {
+    workspace: PiWorkspace,
+    model: PiModel,
+    tools: Arc<PiToolContext>,
+    record: Arc<PiRunLog>,
+    task: PiTask,
+    request_id: String,
+    run_id: String,
+    resume: bool,
+}
+
+fn run_wiki(
+    prepared: WikiPrepared,
+    runtime: PiRuntime,
+    config: &Arc<AppConfig>,
+    cancel: &Arc<AtomicBool>,
+    on_event: impl FnMut(PiEvent),
+) -> Result<PiOutcome, String> {
+    let label = prepared.workspace.label.clone();
+    run(
+        PiJob {
+            runtime,
+            workspace: prepared.workspace,
+            model: prepared.model,
+            task: prepared.task,
+            before: String::new(),
+            base: String::new(),
+            tools: prepared.tools,
+            bridge: Arc::new(PiBridge::default()),
+            record: prepared.record,
+            resume: prepared.resume,
+            request_id: prepared.request_id,
+            run_id: prepared.run_id,
+            timeout: TIMEOUT,
+            proxy_env: crate::net::proxy_env(&config.proxy),
+        },
+        Arc::clone(cancel),
+        on_event,
+    )
+    .map_err(|error| format!("{error}；工作文件保留在 {label}"))
+}
+
+/// 合并历次工具台账里读到的资料编号并排序去重，保证恢复上下文落盘稳定。
+fn merged_doc_ids(tools: &PiToolContext, prior: &[i64]) -> Vec<i64> {
+    let mut set: std::collections::BTreeSet<i64> = prior.iter().copied().collect();
+    set.extend(tools.wiki_doc_hits());
+    set.into_iter().collect()
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct FrameJobContext {
+    kind: String,
+    consulted_doc_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct WriteJobContext {
+    kind: String,
+    node_id: i64,
+    consulted_doc_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct UpdateJobContext {
+    kind: String,
+    snapshot: Vec<UpdateTarget>,
+    consulted_doc_ids: Vec<i64>,
+}
+
+/// 与 fresh 相同的基础工具上下文（参数 `request` 来自本轮记录或新请求）。
+fn wiki_base_tools(config: &Arc<AppConfig>, request: &str) -> PiToolContext {
+    PiToolContext::new(
+        Arc::clone(config),
+        DraftInput::default(),
+        String::new(),
+        request.to_string(),
+        Vec::new(),
+    )
+}
+
+/// 从运行记录构造沿用原参数的 `PiTask`（host 按 `request` 等计算 identity，必须原样）。
+fn task_from_record(record: &PiRunRecord) -> PiTask {
+    PiTask {
+        request: record.request.clone(),
+        kind: record.kind.clone(),
+        system_date: record.system_date.clone(),
+        skill: record.skill.clone(),
+        strategy: record.strategy,
+        capability: record.capability.clone(),
+        selection: None,
+        materials: record.materials.clone(),
     }
 }
 
@@ -292,47 +395,48 @@ pub(crate) fn induce_frame(
         &catalog,
         Some(pi_skills::WIKI_FRAME_SKILL),
     )?;
-    // 只读全套：要读资料库；不挂维基工具（还没有框架可读）、不是任务作业。
-    let tools = Arc::new(
-        PiToolContext::new(
-            Arc::clone(&config),
-            DraftInput::default(),
-            String::new(),
-            request.clone(),
-            Vec::new(),
-        )
-        .wiki_job(),
-    );
+    // 框架作业工具面与 host jobProfile 对齐：只给 kb_search / kb_read / current_date。
+    let tools = Arc::new(wiki_base_tools(&config, &request).wiki_frame_job());
+    super::recovery::write_job_context(
+        &workspace,
+        &FrameJobContext {
+            kind: FRAME_CONTEXT_KIND.to_string(),
+            consulted_doc_ids: Vec::new(),
+        },
+    )?;
     let run_id = uuid::Uuid::new_v4().to_string();
     let request_id = format!("wiki-frame-{run_id}");
-    let record = PiRunRecord::start(
-        run_id.clone(),
-        request_id.clone(),
-        &workspace,
-        "",
-        "",
-        "",
-        &workspace.read_request()?,
-        None,
-        &request,
-        "维基框架",
-        &today,
-        Some(pi_skills::WIKI_FRAME_SKILL),
-        None,
-        metas.clone(),
-        &config.pi_model.provider_id,
-        &model.model_id,
-    );
+    let record = PiRunRecord::start(super::recovery::RecordInit {
+        run_id: run_id.clone(),
+        request_id: request_id.clone(),
+        workspace: &workspace,
+        formal: "",
+        base: "",
+        input: "",
+        input_request: &workspace.read_request()?,
+        candidate: None,
+        request: &request,
+        kind: FRAME_KIND,
+        system_date: &today,
+        skill: Some(pi_skills::WIKI_FRAME_SKILL),
+        selection: None,
+        materials: metas.clone(),
+        model_provider: &config.pi_model.provider_id,
+        model: &model.model_id,
+    });
     let record = Arc::new(PiRunLog::open(&workspace, record)?);
-    let label = workspace.label.clone();
-    let outcome = run(
-        PiJob {
-            runtime,
+    let track_workspace = workspace.clone();
+    let track_tools = Arc::clone(&tools);
+    let mut saved_count = 0usize;
+    let outcome = run_wiki(
+        WikiPrepared {
             workspace,
             model,
+            tools,
+            record,
             task: PiTask {
                 request,
-                kind: "维基框架".to_string(),
+                kind: FRAME_KIND.to_string(),
                 system_date: today,
                 skill: Some(pi_skills::WIKI_FRAME_SKILL.to_string()),
                 strategy: Default::default(),
@@ -340,21 +444,55 @@ pub(crate) fn induce_frame(
                 selection: None,
                 materials: metas,
             },
-            before: String::new(),
-            base: String::new(),
-            tools: Arc::clone(&tools),
-            bridge: Arc::new(PiBridge::default()),
-            record,
-            resume: false,
             request_id,
-            run_id,
-            timeout: TIMEOUT,
-            proxy_env: crate::net::proxy_env(&config.proxy),
+            run_id: run_id.clone(),
+            resume: false,
         },
-        Arc::clone(&cancel),
+        runtime,
+        &config,
+        &cancel,
+        |event| {
+            // 工具每多读一份资料就尽力刷新恢复上下文，崩溃后也能复核到原依据范围。
+            let hits = merged_doc_ids(&track_tools, &[]);
+            if hits.len() != saved_count {
+                let _ = super::recovery::write_job_context(
+                    &track_workspace,
+                    &FrameJobContext {
+                        kind: FRAME_CONTEXT_KIND.to_string(),
+                        consulted_doc_ids: hits.clone(),
+                    },
+                );
+                saved_count = hits.len();
+            }
+            on_event(event);
+        },
+    );
+    let _ = super::recovery::write_job_context(
+        &track_workspace,
+        &FrameJobContext {
+            kind: FRAME_CONTEXT_KIND.to_string(),
+            consulted_doc_ids: merged_doc_ids(&track_tools, &[]),
+        },
+    );
+    finish_frame(
+        outcome?,
+        &store_path,
+        &track_tools,
+        &[],
+        &cancel,
         &mut on_event,
     )
-    .map_err(|error| format!("{error}；工作文件保留在 {label}"))?;
+}
+
+/// fresh 与 resume 共用的框架收尾：同一份取消检查、依据文档复核与解析器。
+fn finish_frame(
+    outcome: PiOutcome,
+    store_path: &Path,
+    tools: &PiToolContext,
+    prior_hits: &[i64],
+    cancel: &Arc<AtomicBool>,
+    on_event: &mut impl FnMut(PiEvent),
+) -> Result<FrameProposal, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("已停止归纳框架，未采纳本轮结果。".into());
     }
@@ -367,8 +505,84 @@ pub(crate) fn induce_frame(
             delivery.summary.trim()
         )));
     }
-    parse_frame_delivery(&delivery.content, &consulted_docs(&store_path, &tools, [])?)
-        .map_err(|error| format!("框架提案未通过复核：{error}"))
+    parse_frame_delivery(
+        &delivery.content,
+        &consulted_docs(store_path, tools, prior_hits.iter().copied())?,
+    )
+    .map_err(|error| format!("框架提案未通过复核：{error}"))
+}
+
+/// 恢复中断/失败/挂起的框架归纳作业。
+///
+/// `workspace_label` 传运行记录的 `record.workspace`（`pi/workspaces/doc-…/run-…` 相对引用）。
+pub(crate) fn resume_induce_frame(
+    config: Arc<AppConfig>,
+    store_path: PathBuf,
+    workspace_label: &str,
+    cancel: Arc<AtomicBool>,
+    on_event: impl FnMut(PiEvent),
+) -> Result<FrameProposal, String> {
+    resume_induce_frame_with_runtime(config, store_path, workspace_label, cancel, on_event, None)
+}
+
+fn resume_induce_frame_with_runtime(
+    config: Arc<AppConfig>,
+    store_path: PathBuf,
+    workspace_label: &str,
+    cancel: Arc<AtomicBool>,
+    mut on_event: impl FnMut(PiEvent),
+    runtime: Option<PiRuntime>,
+) -> Result<FrameProposal, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已停止归纳框架。".into());
+    }
+    ensure_rag_enabled(&config)?;
+    let chat = config.pi_chat().map_err(|error| error.to_string())?;
+    let model = crate::ai_panel::pi_job::pi_model(&chat)?;
+    let resumed = super::recovery::prepare_job_resume(
+        workspace_label,
+        FRAME_DOC_KEY,
+        FRAME_KIND,
+        pi_skills::WIKI_FRAME_SKILL,
+        &config.pi_model.provider_id,
+        &model.model_id,
+    )?;
+    let workspace = resumed.workspace;
+    let record = resumed.record;
+    let context: FrameJobContext = super::recovery::read_job_context(&workspace)?;
+    if context.kind != FRAME_CONTEXT_KIND {
+        return Err("框架归纳恢复上下文类型不符，不能恢复。".into());
+    }
+    let runtime = match runtime {
+        Some(runtime) => runtime,
+        None => PiRuntime::locate()?,
+    };
+    let log = PiRunLog::open_existing(&workspace, record.clone())?;
+    let tools = Arc::new(wiki_base_tools(&config, &record.request).wiki_frame_job());
+    let outcome = run_wiki(
+        WikiPrepared {
+            workspace,
+            model,
+            tools: Arc::clone(&tools),
+            record: Arc::new(log),
+            task: task_from_record(&record),
+            request_id: record.request_id.clone(),
+            run_id: record.run_id.clone(),
+            resume: true,
+        },
+        runtime,
+        &config,
+        &cancel,
+        &mut on_event,
+    )?;
+    finish_frame(
+        outcome,
+        &store_path,
+        &tools,
+        &context.consulted_doc_ids,
+        &cancel,
+        &mut on_event,
+    )
 }
 
 /// 页面整编提案：一个分类一次作业产出的待审页面集合。只是「模型建议」，
@@ -692,46 +906,51 @@ pub(crate) fn write_pages(
     )?;
     // 只读全套 + 维基工具：整编要查已有页面以便互链。
     let tools = Arc::new(
-        PiToolContext::new(
-            Arc::clone(&config),
-            DraftInput::default(),
-            String::new(),
-            request.clone(),
-            Vec::new(),
-        )
-        .wiki_job()
-        .with_wiki_autoload(),
+        wiki_base_tools(&config, &request)
+            .wiki_job()
+            .with_wiki_autoload(),
     );
+    super::recovery::write_job_context(
+        &workspace,
+        &WriteJobContext {
+            kind: WRITE_CONTEXT_KIND.to_string(),
+            node_id,
+            consulted_doc_ids: Vec::new(),
+        },
+    )?;
     let run_id = uuid::Uuid::new_v4().to_string();
     let request_id = format!("wiki-write-{run_id}");
-    let record = PiRunRecord::start(
-        run_id.clone(),
-        request_id.clone(),
-        &workspace,
-        "",
-        "",
-        "",
-        &workspace.read_request()?,
-        None,
-        &request,
-        "维基整编",
-        &today,
-        Some(pi_skills::WIKI_WRITE_SKILL),
-        None,
-        metas.clone(),
-        &config.pi_model.provider_id,
-        &model.model_id,
-    );
+    let record = PiRunRecord::start(super::recovery::RecordInit {
+        run_id: run_id.clone(),
+        request_id: request_id.clone(),
+        workspace: &workspace,
+        formal: "",
+        base: "",
+        input: "",
+        input_request: &workspace.read_request()?,
+        candidate: None,
+        request: &request,
+        kind: WRITE_KIND,
+        system_date: &today,
+        skill: Some(pi_skills::WIKI_WRITE_SKILL),
+        selection: None,
+        materials: metas.clone(),
+        model_provider: &config.pi_model.provider_id,
+        model: &model.model_id,
+    });
     let record = Arc::new(PiRunLog::open(&workspace, record)?);
-    let label = workspace.label.clone();
-    let outcome = run(
-        PiJob {
-            runtime,
+    let track_workspace = workspace.clone();
+    let track_tools = Arc::clone(&tools);
+    let mut saved_count = 0usize;
+    let outcome = run_wiki(
+        WikiPrepared {
             workspace,
             model,
+            tools: Arc::clone(&tools),
+            record,
             task: PiTask {
                 request,
-                kind: "维基整编".to_string(),
+                kind: WRITE_KIND.to_string(),
                 system_date: today,
                 skill: Some(pi_skills::WIKI_WRITE_SKILL.to_string()),
                 strategy: Default::default(),
@@ -739,21 +958,72 @@ pub(crate) fn write_pages(
                 selection: None,
                 materials: metas,
             },
-            before: String::new(),
-            base: String::new(),
-            tools: Arc::clone(&tools),
-            bridge: Arc::new(PiBridge::default()),
-            record,
-            resume: false,
             request_id,
             run_id: run_id.clone(),
-            timeout: TIMEOUT,
-            proxy_env: crate::net::proxy_env(&config.proxy),
+            resume: false,
         },
-        Arc::clone(&cancel),
+        runtime,
+        &config,
+        &cancel,
+        |event| {
+            let hits = merged_doc_ids(&track_tools, &[]);
+            if hits.len() != saved_count {
+                let _ = super::recovery::write_job_context(
+                    &track_workspace,
+                    &WriteJobContext {
+                        kind: WRITE_CONTEXT_KIND.to_string(),
+                        node_id,
+                        consulted_doc_ids: hits.clone(),
+                    },
+                );
+                saved_count = hits.len();
+            }
+            on_event(event);
+        },
+    );
+    let _ = super::recovery::write_job_context(
+        &track_workspace,
+        &WriteJobContext {
+            kind: WRITE_CONTEXT_KIND.to_string(),
+            node_id,
+            consulted_doc_ids: merged_doc_ids(&track_tools, &[]),
+        },
+    );
+    finish_write_pages(
+        outcome?,
+        &PageJobFinishContext {
+            store_path: &store_path,
+            tools: &track_tools,
+            run_id: &run_id,
+            cancel: &cancel,
+        },
+        node_id,
+        &[],
         &mut on_event,
     )
-    .map_err(|error| format!("{error}；工作文件保留在 {label}"))?;
+}
+
+/// fresh 与 resume 共用的整编收尾：重读框架确认目标节点仍在、收集全库已有标题并跑导览页规则。
+struct PageJobFinishContext<'a> {
+    store_path: &'a Path,
+    tools: &'a PiToolContext,
+    run_id: &'a str,
+    cancel: &'a Arc<AtomicBool>,
+}
+
+fn finish_write_pages(
+    outcome: PiOutcome,
+    ctx: &PageJobFinishContext<'_>,
+    node_id: i64,
+    prior_hits: &[i64],
+    on_event: &mut impl FnMut(PiEvent),
+) -> Result<PageProposalSet, String> {
+    let PageJobFinishContext {
+        store_path,
+        tools,
+        run_id,
+        cancel,
+    } = *ctx;
     if cancel.load(Ordering::Relaxed) {
         return Err("已停止整编页面，未采纳本轮结果。".into());
     }
@@ -766,20 +1036,22 @@ pub(crate) fn write_pages(
             delivery.summary.trim()
         )));
     }
-    let known = consulted_docs(&store_path, &tools, [])?;
+    let known = consulted_docs(store_path, tools, prior_hits.iter().copied())?;
+    let store = crate::wiki::WikiStore::open(store_path)
+        .map_err(|error| format!("打开维基库失败：{error:#}"))?;
     let tree = store
         .list_tree()
         .map_err(|error| format!("读取当前框架失败：{error:#}"))?;
     // 作业期间用户可能删了/移了目标节点：重读框架按节点 ID 确认还在，
     // 不能等到逐页采纳才报「节点已不存在」。分类名以库里当前值为准。
-    let Some((node_name, node_has_guide)) = tree.iter().find_map(|t| {
+    let Some((node_name, node_has_guide, guide_only)) = tree.iter().find_map(|t| {
         if t.theme.id == node_id {
-            return Some((t.theme.name.clone(), t.theme_guide.is_some()));
+            return Some((t.theme.name.clone(), t.theme_guide.is_some(), true));
         }
         t.categories
             .iter()
             .find(|c| c.id == node_id)
-            .map(|c| (c.name.clone(), t.category_guides.contains_key(&c.id)))
+            .map(|c| (c.name.clone(), t.category_guides.contains_key(&c.id), false))
     }) else {
         return Err("目标节点在作业期间已被删除或移动，本批提案作废；请重新发起整编。".into());
     };
@@ -797,7 +1069,7 @@ pub(crate) fn write_pages(
         &delivery.content,
         &node_name,
         node_id,
-        run_id,
+        run_id.to_string(),
         &existing_titles,
         &known,
     )
@@ -822,8 +1094,89 @@ pub(crate) fn write_pages(
     Ok(proposal)
 }
 
+/// 恢复中断/失败/挂起的页面整编作业（目标 `node_id` 从恢复上下文读回）。
+///
+/// `workspace_label` 传运行记录的 `record.workspace`（`pi/workspaces/doc-…/run-…` 相对引用）。
+pub(crate) fn resume_write_pages(
+    config: Arc<AppConfig>,
+    store_path: PathBuf,
+    workspace_label: &str,
+    cancel: Arc<AtomicBool>,
+    on_event: impl FnMut(PiEvent),
+) -> Result<PageProposalSet, String> {
+    resume_write_pages_with_runtime(config, store_path, workspace_label, cancel, on_event, None)
+}
+
+fn resume_write_pages_with_runtime(
+    config: Arc<AppConfig>,
+    store_path: PathBuf,
+    workspace_label: &str,
+    cancel: Arc<AtomicBool>,
+    mut on_event: impl FnMut(PiEvent),
+    runtime: Option<PiRuntime>,
+) -> Result<PageProposalSet, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已停止整编页面。".into());
+    }
+    ensure_rag_enabled(&config)?;
+    let chat = config.pi_chat().map_err(|error| error.to_string())?;
+    let model = crate::ai_panel::pi_job::pi_model(&chat)?;
+    let resumed = super::recovery::prepare_job_resume(
+        workspace_label,
+        WRITE_DOC_KEY,
+        WRITE_KIND,
+        pi_skills::WIKI_WRITE_SKILL,
+        &config.pi_model.provider_id,
+        &model.model_id,
+    )?;
+    let workspace = resumed.workspace;
+    let record = resumed.record;
+    let context: WriteJobContext = super::recovery::read_job_context(&workspace)?;
+    if context.kind != WRITE_CONTEXT_KIND {
+        return Err("页面整编恢复上下文类型不符，不能恢复。".into());
+    }
+    let runtime = match runtime {
+        Some(runtime) => runtime,
+        None => PiRuntime::locate()?,
+    };
+    let log = PiRunLog::open_existing(&workspace, record.clone())?;
+    let tools = Arc::new(
+        wiki_base_tools(&config, &record.request)
+            .wiki_job()
+            .with_wiki_autoload(),
+    );
+    let outcome = run_wiki(
+        WikiPrepared {
+            workspace,
+            model,
+            tools: Arc::clone(&tools),
+            record: Arc::new(log),
+            task: task_from_record(&record),
+            request_id: record.request_id.clone(),
+            run_id: record.run_id.clone(),
+            resume: true,
+        },
+        runtime,
+        &config,
+        &cancel,
+        &mut on_event,
+    )?;
+    finish_write_pages(
+        outcome,
+        &PageJobFinishContext {
+            store_path: &store_path,
+            tools: &tools,
+            run_id: &record.run_id,
+            cancel: &cancel,
+        },
+        context.node_id,
+        &context.consulted_doc_ids,
+        &mut on_event,
+    )
+}
+
 /// 更新作业的目标页快照（发起时从库里读出，交付复核时对照）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct UpdateTarget {
     pub uuid: String,
     pub title: String,
@@ -1077,46 +1430,51 @@ pub(crate) fn update_pages(
     )?;
     // 只读全套 + 维基工具：更新要查已有页面与互链现状。
     let tools = Arc::new(
-        PiToolContext::new(
-            Arc::clone(&config),
-            DraftInput::default(),
-            String::new(),
-            request.clone(),
-            Vec::new(),
-        )
-        .wiki_job()
-        .with_wiki_autoload(),
+        wiki_base_tools(&config, &request)
+            .wiki_job()
+            .with_wiki_autoload(),
     );
+    super::recovery::write_job_context(
+        &workspace,
+        &UpdateJobContext {
+            kind: UPDATE_CONTEXT_KIND.to_string(),
+            snapshot: snapshot.clone(),
+            consulted_doc_ids: Vec::new(),
+        },
+    )?;
     let run_id = uuid::Uuid::new_v4().to_string();
     let request_id = format!("wiki-update-{run_id}");
-    let record = PiRunRecord::start(
-        run_id.clone(),
-        request_id.clone(),
-        &workspace,
-        "",
-        "",
-        "",
-        &workspace.read_request()?,
-        None,
-        &request,
-        "维基更新",
-        &today,
-        Some(pi_skills::WIKI_UPDATE_SKILL),
-        None,
-        metas.clone(),
-        &config.pi_model.provider_id,
-        &model.model_id,
-    );
+    let record = PiRunRecord::start(super::recovery::RecordInit {
+        run_id: run_id.clone(),
+        request_id: request_id.clone(),
+        workspace: &workspace,
+        formal: "",
+        base: "",
+        input: "",
+        input_request: &workspace.read_request()?,
+        candidate: None,
+        request: &request,
+        kind: UPDATE_KIND,
+        system_date: &today,
+        skill: Some(pi_skills::WIKI_UPDATE_SKILL),
+        selection: None,
+        materials: metas.clone(),
+        model_provider: &config.pi_model.provider_id,
+        model: &model.model_id,
+    });
     let record = Arc::new(PiRunLog::open(&workspace, record)?);
-    let label = workspace.label.clone();
-    let outcome = run(
-        PiJob {
-            runtime,
+    let track_workspace = workspace.clone();
+    let track_tools = Arc::clone(&tools);
+    let mut saved_count = 0usize;
+    let outcome = run_wiki(
+        WikiPrepared {
             workspace,
             model,
+            tools: Arc::clone(&tools),
+            record,
             task: PiTask {
                 request,
-                kind: "维基更新".to_string(),
+                kind: UPDATE_KIND.to_string(),
                 system_date: today,
                 skill: Some(pi_skills::WIKI_UPDATE_SKILL.to_string()),
                 strategy: Default::default(),
@@ -1124,21 +1482,65 @@ pub(crate) fn update_pages(
                 selection: None,
                 materials: metas,
             },
-            before: String::new(),
-            base: String::new(),
-            tools: Arc::clone(&tools),
-            bridge: Arc::new(PiBridge::default()),
-            record,
-            resume: false,
             request_id,
             run_id: run_id.clone(),
-            timeout: TIMEOUT,
-            proxy_env: crate::net::proxy_env(&config.proxy),
+            resume: false,
         },
-        Arc::clone(&cancel),
+        runtime,
+        &config,
+        &cancel,
+        |event| {
+            let hits = merged_doc_ids(&track_tools, &[]);
+            if hits.len() != saved_count {
+                let _ = super::recovery::write_job_context(
+                    &track_workspace,
+                    &UpdateJobContext {
+                        kind: UPDATE_CONTEXT_KIND.to_string(),
+                        snapshot: snapshot.clone(),
+                        consulted_doc_ids: hits.clone(),
+                    },
+                );
+                saved_count = hits.len();
+            }
+            on_event(event);
+        },
+    );
+    let _ = super::recovery::write_job_context(
+        &track_workspace,
+        &UpdateJobContext {
+            kind: UPDATE_CONTEXT_KIND.to_string(),
+            snapshot: snapshot.clone(),
+            consulted_doc_ids: merged_doc_ids(&track_tools, &[]),
+        },
+    );
+    finish_update_pages(
+        outcome?,
+        &PageJobFinishContext {
+            store_path: &store_path,
+            tools: &track_tools,
+            run_id: &run_id,
+            cancel: &cancel,
+        },
+        &snapshot,
+        &[],
         &mut on_event,
     )
-    .map_err(|error| format!("{error}；工作文件保留在 {label}"))?;
+}
+
+/// fresh 与 resume 共用的更新收尾：同一份取消检查、依据编号范围与更新解析器。
+fn finish_update_pages(
+    outcome: PiOutcome,
+    ctx: &PageJobFinishContext<'_>,
+    snapshot: &[UpdateTarget],
+    prior_hits: &[i64],
+    on_event: &mut impl FnMut(PiEvent),
+) -> Result<PageProposalSet, String> {
+    let PageJobFinishContext {
+        store_path,
+        tools,
+        run_id,
+        cancel,
+    } = *ctx;
     if cancel.load(Ordering::Relaxed) {
         return Err("已停止更新页面，未采纳本轮结果。".into());
     }
@@ -1151,20 +1553,101 @@ pub(crate) fn update_pages(
             delivery.summary.trim()
         )));
     }
-    let known = consulted_docs(
-        &store_path,
-        &tools,
-        snapshot
-            .iter()
-            .flat_map(|target| target.doc_refs.iter().map(|(id, _)| *id)),
-    )?;
-    parse_update_delivery(&delivery.content, run_id, &known, &snapshot)
+    let previous: Vec<i64> = snapshot
+        .iter()
+        .flat_map(|target| target.doc_refs.iter().map(|(id, _)| *id))
+        .chain(prior_hits.iter().copied())
+        .collect();
+    let known = consulted_docs(store_path, tools, previous)?;
+    parse_update_delivery(&delivery.content, run_id.to_string(), &known, snapshot)
         .map_err(|error| format!("页面更新提案未通过复核：{error}"))
+}
+
+/// 恢复中断/失败/挂起的页面更新作业（目标页快照与依据范围从恢复上下文读回）。
+///
+/// `workspace_label` 传运行记录的 `record.workspace`（`pi/workspaces/doc-…/run-…` 相对引用）。
+pub(crate) fn resume_update_pages(
+    config: Arc<AppConfig>,
+    store_path: PathBuf,
+    workspace_label: &str,
+    cancel: Arc<AtomicBool>,
+    on_event: impl FnMut(PiEvent),
+) -> Result<PageProposalSet, String> {
+    resume_update_pages_with_runtime(config, store_path, workspace_label, cancel, on_event, None)
+}
+
+fn resume_update_pages_with_runtime(
+    config: Arc<AppConfig>,
+    store_path: PathBuf,
+    workspace_label: &str,
+    cancel: Arc<AtomicBool>,
+    mut on_event: impl FnMut(PiEvent),
+    runtime: Option<PiRuntime>,
+) -> Result<PageProposalSet, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已停止更新页面。".into());
+    }
+    ensure_rag_enabled(&config)?;
+    let chat = config.pi_chat().map_err(|error| error.to_string())?;
+    let model = crate::ai_panel::pi_job::pi_model(&chat)?;
+    let resumed = super::recovery::prepare_job_resume(
+        workspace_label,
+        UPDATE_DOC_KEY,
+        UPDATE_KIND,
+        pi_skills::WIKI_UPDATE_SKILL,
+        &config.pi_model.provider_id,
+        &model.model_id,
+    )?;
+    let workspace = resumed.workspace;
+    let record = resumed.record;
+    let context: UpdateJobContext = super::recovery::read_job_context(&workspace)?;
+    if context.kind != UPDATE_CONTEXT_KIND || context.snapshot.is_empty() {
+        return Err("页面更新恢复上下文缺失或类型不符，不能恢复。".into());
+    }
+    let runtime = match runtime {
+        Some(runtime) => runtime,
+        None => PiRuntime::locate()?,
+    };
+    let log = PiRunLog::open_existing(&workspace, record.clone())?;
+    let tools = Arc::new(
+        wiki_base_tools(&config, &record.request)
+            .wiki_job()
+            .with_wiki_autoload(),
+    );
+    let outcome = run_wiki(
+        WikiPrepared {
+            workspace,
+            model,
+            tools: Arc::clone(&tools),
+            record: Arc::new(log),
+            task: task_from_record(&record),
+            request_id: record.request_id.clone(),
+            run_id: record.run_id.clone(),
+            resume: true,
+        },
+        runtime,
+        &config,
+        &cancel,
+        &mut on_event,
+    )?;
+    finish_update_pages(
+        outcome,
+        &PageJobFinishContext {
+            store_path: &store_path,
+            tools: &tools,
+            run_id: &record.run_id,
+            cancel: &cancel,
+        },
+        &context.snapshot,
+        &context.consulted_doc_ids,
+        &mut on_event,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pi_agent::PiRunStatus;
 
     fn known() -> Vec<i64> {
         vec![3, 7, 12]
@@ -1428,6 +1911,151 @@ mod tests {
         assert!(
             parse_page_delivery(content, "监督检查", 42, "r".into(), &existing(), &known(),)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn wiki_context_roundtrip_and_resume_prechecks_for_all_three_jobs() {
+        use super::super::recovery::test_support::{
+            config_dir_guard, fake_config, nonwriting_workspace,
+        };
+        let (temp, _guard) = config_dir_guard();
+        let kb_path = temp.path().join("kb.sqlite");
+        let config = fake_config("model-a");
+
+        // 框架作业上下文往返 + 找回/消费
+        let frame_ws = nonwriting_workspace(
+            FRAME_DOC_KEY,
+            FRAME_KIND,
+            pi_skills::WIKI_FRAME_SKILL,
+            &config,
+            "model-a",
+            "归纳框架请求",
+            &[],
+        );
+        let frame_ctx = FrameJobContext {
+            kind: FRAME_CONTEXT_KIND.to_string(),
+            consulted_doc_ids: vec![3, 7, 12],
+        };
+        super::super::recovery::write_job_context(&frame_ws, &frame_ctx).unwrap();
+        let read_frame: FrameJobContext =
+            super::super::recovery::read_job_context(&frame_ws).unwrap();
+        assert_eq!(read_frame.consulted_doc_ids, vec![3, 7, 12]);
+        assert_eq!(read_frame.kind, FRAME_CONTEXT_KIND);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let found = super::super::recovery::find_recoverable_job_run(FRAME_DOC_KEY, FRAME_KIND)
+            .expect("框架 Failed 记录应可找回");
+        assert_eq!(found.workspace, frame_ws.label);
+
+        // 错用整编 resume 到框架标签：kind 不符直接拒绝（不启动模型）。
+        assert!(
+            resume_write_pages_with_runtime(
+                config.clone(),
+                kb_path.clone(),
+                &frame_ws.label,
+                cancel.clone(),
+                |_| {},
+                None,
+            )
+            .is_err()
+        );
+        // 错技能
+        let mut bad_skill = PiRunRecord::read_from(&frame_ws.run).unwrap();
+        bad_skill.skill = Some(pi_skills::WIKI_WRITE_SKILL.into());
+        bad_skill.write(&frame_ws).unwrap();
+        assert!(
+            resume_induce_frame_with_runtime(
+                config.clone(),
+                kb_path.clone(),
+                &frame_ws.label,
+                cancel.clone(),
+                |_| {},
+                None,
+            )
+            .is_err()
+        );
+        bad_skill.skill = Some(pi_skills::WIKI_FRAME_SKILL.into());
+        bad_skill.write(&frame_ws).unwrap();
+        // 模型不一致
+        let wrong_model = fake_config("model-z");
+        assert!(
+            resume_induce_frame_with_runtime(
+                wrong_model,
+                kb_path.clone(),
+                &frame_ws.label,
+                cancel.clone(),
+                |_| {},
+                None,
+            )
+            .is_err()
+        );
+        // 不存在标签
+        assert!(
+            resume_induce_frame_with_runtime(
+                config.clone(),
+                kb_path.clone(),
+                "pi/workspaces/doc-1/run-missing",
+                cancel.clone(),
+                |_| {},
+                None,
+            )
+            .is_err()
+        );
+
+        // 模拟恢复交付成功后记录转为 Delivered：不再被 find_recoverable_job_run 捞出。
+        let mut delivered = PiRunRecord::read_from(&frame_ws.run).unwrap();
+        delivered.status = PiRunStatus::Delivered;
+        delivered.write(&frame_ws).unwrap();
+        assert_eq!(
+            PiRunRecord::read_from(&frame_ws.run).unwrap().status,
+            PiRunStatus::Delivered
+        );
+        assert!(
+            super::super::recovery::find_recoverable_job_run(FRAME_DOC_KEY, FRAME_KIND).is_none()
+        );
+
+        // 整编上下文（node_id）与更新上下文（UpdateTarget snapshot）serde 往返
+        let write_ctx = WriteJobContext {
+            kind: WRITE_CONTEXT_KIND.to_string(),
+            node_id: 42,
+            consulted_doc_ids: vec![3],
+        };
+        let encoded = serde_json::to_vec(&write_ctx).unwrap();
+        let decoded: WriteJobContext = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.node_id, 42);
+        assert_eq!(decoded.kind, WRITE_CONTEXT_KIND);
+
+        let update_ctx = UpdateJobContext {
+            kind: UPDATE_CONTEXT_KIND.to_string(),
+            snapshot: targets(),
+            consulted_doc_ids: vec![12],
+        };
+        let ws2 = nonwriting_workspace(
+            UPDATE_DOC_KEY,
+            UPDATE_KIND,
+            pi_skills::WIKI_UPDATE_SKILL,
+            &config,
+            "model-a",
+            "更新请求",
+            &[],
+        );
+        super::super::recovery::write_job_context(&ws2, &update_ctx).unwrap();
+        let back: UpdateJobContext = super::super::recovery::read_job_context(&ws2).unwrap();
+        assert_eq!(back.snapshot, targets());
+        assert_eq!(back.consulted_doc_ids, vec![12]);
+
+        // 更新 resume 用错模型被拒。
+        assert!(
+            resume_update_pages_with_runtime(
+                fake_config("model-y"),
+                kb_path,
+                &ws2.label,
+                cancel,
+                |_| {},
+                None,
+            )
+            .is_err()
         );
     }
 }

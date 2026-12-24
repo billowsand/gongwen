@@ -6,11 +6,12 @@ import { Type } from "typebox";
 import { defineTool } from "@earendil-works/pi-durable";
 import { outputLimitsForChars } from "./read.mjs";
 import { PHASED_TOOL_LIMIT } from "./budget.mjs";
+import { WIKI_READ_TOOLS } from "./job-profile.mjs";
 
 /** 一轮最多多少次工具调用（与 Rust 上限一致）。 */
 export const MAX_TOOL_CALLS = 60;
-const WIKI_TOOL_LIMIT = 12;
-const WIKI_TOOLS = new Set(["wiki_search", "wiki_read", "wiki_links", "wiki_doc_read"]);
+export const WIKI_TOOL_LIMIT = 12;
+const WIKI_TOOLS = new Set(WIKI_READ_TOOLS);
 const PAGED_READ_TOOLS = new Set(["kb_read", "ms_read", "wiki_read", "wiki_doc_read"]);
 export const MAX_QUESTION_BATCHES = 2;
 export const MAX_QUESTIONS = 3;

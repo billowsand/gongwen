@@ -4,8 +4,16 @@
 //! 这里只做软件契约层校验：JSON 对象、mode 与本轮技能一致、items / fields 形状与
 //! 体积上限；不判断事实是否真实，也不替模型补字段。
 
+import {
+  SUBMIT_TASK_TOOL,
+  TASK_EXTRACT_SKILL,
+  TASK_FILL_SKILL,
+  WIKI_DELIVERY_BY_SKILL,
+  profileOf,
+} from "./job-profile.mjs";
+
 /** `submit_task` 的工具名；prompt 与 agent 共用，避免两处写死。 */
-export const TASK_SUBMIT_TOOL_NAME = "submit_task";
+export const TASK_SUBMIT_TOOL_NAME = SUBMIT_TASK_TOOL;
 /** 任务交付 JSON 的上限，与 Rust 侧 `MAX_TASK_DELIVERY_BYTES` 一致。 */
 export const TASK_MAX_BYTES = 2 * 1024 * 1024;
 /** 与 Rust 的 MAX_CANDIDATES 一致。超限时让模型在提交前修正。 */
@@ -25,28 +33,23 @@ export const TASK_ITEM_KINDS = [
   "completion_evidence",
 ];
 
-const EXTRACT_SKILL = "gongwen-task-extract";
-const FILL_SKILL = "gongwen-task-fill";
-
 /** host 侧判定：任务作业只看技能名，与 Rust 的 `is_task_skill` 一致。 */
 export function isTaskTask(task) {
-  return task?.skill === EXTRACT_SKILL || task?.skill === FILL_SKILL;
+  const kind = profileOf(task).kind;
+  return kind === "task_extract" || kind === "task_fill";
 }
 
 /** 本轮任务作业的模式：`extract` / `fill`；不是任务作业时返回 `undefined`。 */
 export function taskMode(task) {
-  if (task?.skill === EXTRACT_SKILL) return "extract";
-  if (task?.skill === FILL_SKILL) return "fill";
+  const kind = profileOf(task).kind;
+  if (kind === "task_extract") return "extract";
+  if (kind === "task_fill") return "fill";
   return undefined;
 }
 
 export function wikiDelivery(task) {
-  switch (task?.skill) {
-    case "gongwen-wiki-frame": return { file: "work/frame.json", key: "themes" };
-    case "gongwen-wiki-write":
-    case "gongwen-wiki-update": return { file: "work/pages.json", key: "pages" };
-    default: return undefined;
-  }
+  const entry = WIKI_DELIVERY_BY_SKILL[task?.skill];
+  return entry ? { file: entry.file, key: entry.key } : undefined;
 }
 
 /** 与 Rust 侧 wiki_jobs.rs 的确定性闸门对齐的结构性上限；超出当场打回让模型改。 */
@@ -65,7 +68,7 @@ const WIKI_LIMITS = {
 };
 
 export function isJsonTask(task) {
-  return isTaskTask(task) || Boolean(wikiDelivery(task));
+  return profileOf(task).delivery === "task";
 }
 
 function isPlainObject(value) {

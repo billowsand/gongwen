@@ -273,27 +273,67 @@ impl PiReceipt {
     }
 }
 
+/// `PiRunRecord::start` 的初始化参数（收口原先 17 个位置参数）。
+///
+/// 只用于 fresh（新一轮）开跑前的初始记录；恢复已有记录请用
+/// `PiRunLog::open_existing` / `PiRunLog::from_record` 接回原记录，不要重新 `start`。
+#[derive(Debug, Clone)]
+pub(crate) struct RecordInit<'a> {
+    /// 本轮运行 UUID。
+    pub(crate) run_id: String,
+    /// 本轮请求标识（host 回执与恢复按它对账）。
+    pub(crate) request_id: String,
+    /// 已准备好的 Pi 工作区（其 `label` 写入记录）。
+    pub(crate) workspace: &'a PiWorkspace,
+    /// 开跑时的正式正文快照（非写作作业传 `""`）。
+    pub(crate) formal: &'a str,
+    /// 写作基准快照（无候选稿时与 `formal` 相同）。
+    pub(crate) base: &'a str,
+    /// `input/current.md` 的内容。
+    pub(crate) input: &'a str,
+    /// `input/request.md` 的实际内容（含技能与材料索引）。
+    pub(crate) input_request: &'a str,
+    /// 未采纳候选稿；没有则传 `None`。
+    pub(crate) candidate: Option<&'a str>,
+    /// 交给模型的要求原文（未经 `request.md` 追加索引）。
+    pub(crate) request: &'a str,
+    /// 任务 / 文种中文标签（如「通知」「任务整理」「风格档案」）。
+    pub(crate) kind: &'a str,
+    /// 交付复核用的日期基准（`record.system_date`）。
+    pub(crate) system_date: &'a str,
+    /// 指定技能名；无指定传 `None`。
+    pub(crate) skill: Option<&'a str>,
+    /// 锁定选区（非写作作业为 `None`）。
+    pub(crate) selection: Option<PiRunSelection>,
+    /// 材料索引快照。
+    pub(crate) materials: Vec<PiMaterialMeta>,
+    /// 模型服务商标识。
+    pub(crate) model_provider: &'a str,
+    /// 模型 ID。
+    pub(crate) model: &'a str,
+}
+
 impl PiRunRecord {
     /// 开跑前写一份。`record.write` 必须在启动 host 之前完成。
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn start(
-        run_id: String,
-        request_id: String,
-        workspace: &PiWorkspace,
-        formal: &str,
-        base: &str,
-        input: &str,
-        input_request: &str,
-        candidate: Option<&str>,
-        request: &str,
-        kind: &str,
-        system_date: &str,
-        skill: Option<&str>,
-        selection: Option<PiRunSelection>,
-        materials: Vec<PiMaterialMeta>,
-        model_provider: &str,
-        model: &str,
-    ) -> Self {
+    pub(crate) fn start(init: RecordInit<'_>) -> Self {
+        let RecordInit {
+            run_id,
+            request_id,
+            workspace,
+            formal,
+            base,
+            input,
+            input_request,
+            candidate,
+            request,
+            kind,
+            system_date,
+            skill,
+            selection,
+            materials,
+            model_provider,
+            model,
+        } = init;
         let now = crate::time_util::Local::now().to_rfc3339();
         Self {
             version: RUN_VERSION,
@@ -773,6 +813,155 @@ pub(crate) fn reject_run(run: &PiRunRef) -> Result<(), String> {
     record.delivery_rejected = true;
     record.updated_at = crate::time_util::Local::now().to_rfc3339();
     record.write_to_dir(dir)
+}
+
+/// 非写作作业恢复上下文文件名。
+///
+/// 放在宿主运行目录（`workspace.run`，与 `run.json` 同级），**不放进**模型可见的
+/// `workspace/input/`：这样既不触发 `check_workspace_files` 对 `input/` 快照文件的
+/// 校验，也避免模型或外部工具篡改恢复复核所需的 `source` / `samples` / `node_id`。
+/// 写入与读取仍复用 `crate::vault::write_path` / `read_bounded`，加密工作区同样走 GWA2 密封。
+pub(crate) const JOB_CONTEXT_FILE: &str = "job-context.json";
+
+/// 把非写作作业的恢复上下文原子密封写到宿主运行目录（开跑前、启动 host 之前调用）。
+pub(crate) fn write_job_context<T: Serialize>(
+    workspace: &PiWorkspace,
+    value: &T,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|error| format!("组装作业恢复上下文失败：{error}"))?;
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Err("作业恢复上下文超过大小上限，未写入。".into());
+    }
+    crate::vault::write_path(&workspace.run.join(JOB_CONTEXT_FILE), &bytes)
+        .map_err(|error| format!("保存作业恢复上下文失败：{error:#}"))
+}
+
+/// 从宿主运行目录读回非写作作业恢复上下文；缺失或损坏返回可读中文原因。
+pub(crate) fn read_job_context<T: serde::de::DeserializeOwned>(
+    workspace: &PiWorkspace,
+) -> Result<T, String> {
+    let bytes = read_bounded(&workspace.run.join(JOB_CONTEXT_FILE), MAX_RECORD_BYTES)
+        .map_err(|error| format!("读不到本轮作业恢复上下文，不能恢复；请重新发起作业：{error}"))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| format!("本轮作业恢复上下文格式不正确，不能恢复：{error}"))
+}
+
+/// 通过恢复前确定性校验的非写作作业现场。
+pub(crate) struct JobResume {
+    pub(crate) workspace: PiWorkspace,
+    pub(crate) record: PiRunRecord,
+}
+
+/// 非写作作业恢复前的统一校验（在启动 host 之前调用；返回 Err 就不跑模型）。
+///
+/// 依次核对：标签与目录键、`rust-owner` 无主 `Running` 状态纠正、记录可读、
+/// `kind` 与技能名、可恢复状态（`Failed`/`Interrupted`/`Parked` 且未拒收；显式传入的
+/// `Delivered` 仅在已有回执且未拒收时允许走 host 回执重放）、`check_resume`、
+/// 材料哈希、工作区文件与技能快照，以及当前模型与记录模型一致。
+pub(crate) fn prepare_job_resume(
+    workspace_label: &str,
+    doc_key: u64,
+    kind: &str,
+    skill: &str,
+    model_provider: &str,
+    model_id: &str,
+) -> Result<JobResume, String> {
+    let root = resolve_workspace(workspace_label)?;
+    let workspace = PiWorkspace::reopen(root, workspace_label.to_string())?;
+    let expected_doc_dir = format!("doc-{doc_key}");
+    let actual_doc_dir = workspace
+        .run
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str());
+    if actual_doc_dir != Some(expected_doc_dir.as_str()) {
+        return Err("该工作区不在此作业的保留目录键下，不能恢复。".into());
+    }
+    reconcile_run_record(&workspace.run)?;
+    let record = PiRunRecord::read_from(&workspace.run)?;
+    if record.workspace != workspace_label {
+        return Err("运行记录里的工作区引用与指定标签不一致，不能恢复。".into());
+    }
+    if record.kind != kind {
+        return Err(format!(
+            "这一轮是「{}」作业，不是「{kind}」，不能在这里恢复。",
+            record.kind
+        ));
+    }
+    if record.skill.as_deref() != Some(skill) {
+        return Err("这一轮使用的技能与当前作业类型不一致，不能恢复。".into());
+    }
+    let replayable_delivered = record.status == PiRunStatus::Delivered
+        && record.receipt.is_some()
+        && !record.delivery_rejected;
+    if record.delivery_rejected
+        || !(matches!(
+            record.status,
+            PiRunStatus::Failed | PiRunStatus::Interrupted | PiRunStatus::Parked
+        ) || replayable_delivered)
+    {
+        return Err(
+            "这一轮不在可恢复的中断、失败、挂起或待重放交付状态（或成品已被拒收），不能恢复。"
+                .into(),
+        );
+    }
+    // 非写作作业 fresh 的正文快照为空，基线固定传 "" 与 `start` 时记录的空基线一致。
+    record.check_resume(workspace_label, &record.run_id, "")?;
+    record.check_materials(&workspace)?;
+    check_workspace_files(&workspace, &record)?;
+    if record.model_provider != model_provider || record.model != model_id {
+        return Err(format!(
+            "这一轮用的是 {} / {}，现在配置的是 {model_provider} / {model_id}。\
+             请改回原模型再恢复，或重新发起一轮。",
+            record.model_provider, record.model
+        ));
+    }
+    Ok(JobResume { workspace, record })
+}
+
+/// 按保留目录键与运行种类标签找回最近一条可恢复的非写作运行（已 reconcile）。
+pub(crate) fn find_recoverable_job_run(doc_key: u64, kind_label: &str) -> Option<PiRunRecord> {
+    let base = super::workspace::base_dir().ok()?;
+    let doc_dir = base.join(format!("doc-{doc_key}"));
+    let entries = std::fs::read_dir(&doc_dir).ok()?;
+    let expected_prefix = format!("pi/workspaces/doc-{doc_key}/");
+    let mut best: Option<(String, String, PiRunRecord)> = None;
+    for entry in entries.flatten().take(MAX_RECONCILE_RUNS) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("run-") {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        // 状态纠正或记录读取失败都不 panic，只跳过这一条坏记录。
+        let _ = reconcile_run_record(&path);
+        let Ok(record) = PiRunRecord::read_from(&path) else {
+            continue;
+        };
+        if record.kind != kind_label || record.delivery_rejected {
+            continue;
+        }
+        if !matches!(
+            record.status,
+            PiRunStatus::Failed | PiRunStatus::Interrupted | PiRunStatus::Parked
+        ) {
+            continue;
+        }
+        // 记录内的工作区引用必须与目录一一对应，避免捞出指向别处的坏记录。
+        if record.workspace != format!("{expected_prefix}{name}") {
+            continue;
+        }
+        let candidate = (record.created_at.clone(), name, record);
+        if best.as_ref().is_none_or(|current| {
+            candidate.0 > current.0 || (candidate.0 == current.0 && candidate.1 > current.1)
+        }) {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, _, record)| record)
 }
 
 /// 这一轮上次的成品是不是被交付检查拦下。读不到记录时按否处理，
@@ -1478,24 +1667,24 @@ pub(crate) fn test_log(
         .unwrap_or_else(|_| "# 当前\n".into());
     let request = std::fs::read_to_string(workspace.root.join("input/request.md"))
         .unwrap_or_else(|_| "要求".into());
-    let record = PiRunRecord::start(
-        run_id.into(),
-        request_id.into(),
+    let record = PiRunRecord::start(RecordInit {
+        run_id: run_id.into(),
+        request_id: request_id.into(),
         workspace,
-        &current,
-        &current,
-        &current,
-        &request,
-        None,
-        &request,
-        "通知",
-        "2026-11-01",
-        None,
-        None,
-        Vec::new(),
-        "fixture",
-        "fixture",
-    );
+        formal: &current,
+        base: &current,
+        input: &current,
+        input_request: &request,
+        candidate: None,
+        request: &request,
+        kind: "通知",
+        system_date: "2026-11-01",
+        skill: None,
+        selection: None,
+        materials: Vec::new(),
+        model_provider: "fixture",
+        model: "fixture",
+    });
     std::sync::Arc::new(PiRunLog::open(workspace, record).expect("写得出测试运行记录"))
 }
 
@@ -1627,24 +1816,24 @@ mod tests {
     }
 
     fn record(workspace: &PiWorkspace) -> PiRunRecord {
-        PiRunRecord::start(
-            "run-1".into(),
-            "req-1".into(),
+        PiRunRecord::start(RecordInit {
+            run_id: "run-1".into(),
+            request_id: "req-1".into(),
             workspace,
-            "正式正文",
-            "正式正文",
-            "正式正文",
-            "要求：改短",
-            None,
-            "要求：改短",
-            "通知",
-            "2026-11-01",
-            None,
-            None,
-            Vec::new(),
-            "p1",
-            "pi-model",
-        )
+            formal: "正式正文",
+            base: "正式正文",
+            input: "正式正文",
+            input_request: "要求：改短",
+            candidate: None,
+            request: "要求：改短",
+            kind: "通知",
+            system_date: "2026-11-01",
+            skill: None,
+            selection: None,
+            materials: Vec::new(),
+            model_provider: "p1",
+            model: "pi-model",
+        })
     }
 
     #[test]
@@ -2136,5 +2325,374 @@ mod tests {
             PiRunRecord::read_from(&run).unwrap().status,
             PiRunStatus::Interrupted
         );
+    }
+
+    /// 造一条指定目录键、kind、状态与时间的运行记录（供 `find_recoverable_job_run` 扫描）。
+    fn job_run_under(
+        doc_key: u64,
+        name: &str,
+        kind: &str,
+        status: PiRunStatus,
+        created_at: &str,
+        rejected: bool,
+    ) -> PathBuf {
+        let doc_dir = crate::pi_agent::base_dir()
+            .unwrap()
+            .join(format!("doc-{doc_key}"));
+        std::fs::create_dir_all(doc_dir.join(name).join("workspace")).unwrap();
+        let run_dir = doc_dir.join(name);
+        let workspace = PiWorkspace {
+            root: run_dir.join("workspace"),
+            state: run_dir.join("pi/session"),
+            run: run_dir.clone(),
+            label: format!("pi/workspaces/doc-{doc_key}/{name}"),
+        };
+        let mut rec = record(&workspace);
+        rec.kind = kind.to_string();
+        rec.status = status;
+        rec.created_at = created_at.to_string();
+        rec.delivery_rejected = rejected;
+        rec.write(&workspace).unwrap();
+        run_dir
+    }
+
+    #[test]
+    fn find_recoverable_job_run_filters_kind_status_and_picks_newest() {
+        let (_config, _reset) = reconcile_config_dir();
+        let key = u64::MAX - 20;
+        // 其它 kind 即使状态可恢复、时间更新也不能捞出。
+        job_run_under(
+            key,
+            "run-20261101-000001-aaaa",
+            "任务填写",
+            PiRunStatus::Failed,
+            "2026-11-05T09:00:00+08:00",
+            false,
+        );
+        // 已交付、已接受、被拒收都不能被自动捞出。
+        job_run_under(
+            key,
+            "run-20261101-000002-bbbb",
+            "任务整理",
+            PiRunStatus::Delivered,
+            "2026-11-04T09:00:00+08:00",
+            false,
+        );
+        job_run_under(
+            key,
+            "run-20261101-000003-cccc",
+            "任务整理",
+            PiRunStatus::Accepted,
+            "2026-11-04T10:00:00+08:00",
+            false,
+        );
+        job_run_under(
+            key,
+            "run-20261101-000004-dddd",
+            "任务整理",
+            PiRunStatus::Failed,
+            "2026-11-04T11:00:00+08:00",
+            true,
+        );
+        // 较旧的 Parked 是可恢复候选；无主 Running 应先被 reconcile 成 Interrupted。
+        job_run_under(
+            key,
+            "run-20261101-000005-eeee",
+            "任务整理",
+            PiRunStatus::Parked,
+            "2026-11-01T09:00:00+08:00",
+            false,
+        );
+        let running = job_run_under(
+            key,
+            "run-20261101-000006-ffff",
+            "任务整理",
+            PiRunStatus::Running,
+            "2026-11-03T09:00:00+08:00",
+            false,
+        );
+
+        let found =
+            find_recoverable_job_run(key, "任务整理").expect("应捞到无主 Running 纠正后的中断轮");
+        assert_eq!(found.status, PiRunStatus::Interrupted);
+        assert_eq!(
+            PiRunRecord::read_from(&running).unwrap().status,
+            PiRunStatus::Interrupted,
+            "无主 Running 已被 reconcile 落盘"
+        );
+
+        // 交付成功后状态转 Delivered，下一轮找回退回较早的 Parked。
+        fn mark_delivered(run_dir: &Path) {
+            let ws = PiWorkspace {
+                root: run_dir.join("workspace"),
+                state: run_dir.join("pi/session"),
+                run: run_dir.to_path_buf(),
+                label: String::new(),
+            };
+            let mut rec = PiRunRecord::read_from(run_dir).unwrap();
+            rec.status = PiRunStatus::Delivered;
+            rec.write(&ws).unwrap();
+        }
+        mark_delivered(&running);
+        assert_eq!(
+            PiRunRecord::read_from(&running).unwrap().status,
+            PiRunStatus::Delivered
+        );
+        let second = find_recoverable_job_run(key, "任务整理").expect("还有一条较早的 Parked");
+        assert_eq!(second.status, PiRunStatus::Parked);
+
+        let second_dir = resolve_workspace(&second.workspace)
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        mark_delivered(&second_dir);
+        assert!(
+            find_recoverable_job_run(key, "任务整理").is_none(),
+            "全部交付后不再捞出"
+        );
+        assert!(
+            find_recoverable_job_run(u64::MAX - 99, "任务整理").is_none(),
+            "目录不存在返回 None"
+        );
+    }
+
+    #[test]
+    fn job_context_roundtrips_without_breaking_workspace_hash_checks() {
+        let (_config, _reset) = reconcile_config_dir();
+        let (workspace, metas) = PiWorkspace::prepare(
+            &super::super::base_dir().unwrap(),
+            u64::MAX - 21,
+            "",
+            "整理材料",
+            &[super::super::materials::PiMaterialInput {
+                title: "材料".into(),
+                source: "测试".into(),
+                role: super::super::materials::MaterialRole::Fact,
+                text: "办公室负责本周完成台账整理。".into(),
+            }],
+            &crate::pi_agent::pi_skills::load_catalog(),
+            Some(crate::pi_agent::pi_skills::TASK_EXTRACT_SKILL),
+        )
+        .unwrap();
+        let mut rec = record(&workspace);
+        rec.input = sha256_hex("");
+        rec.baseline = sha256_hex("");
+        rec.base = sha256_hex("");
+        rec.input_request = sha256_hex(&workspace.read_request().unwrap());
+        rec.kind = "任务整理".into();
+        rec.skill = Some(crate::pi_agent::pi_skills::TASK_EXTRACT_SKILL.into());
+        rec.materials = metas;
+        rec.status = PiRunStatus::Failed;
+        rec.write(&workspace).unwrap();
+        std::fs::create_dir_all(&workspace.state).unwrap();
+        std::fs::write(
+            workspace.state.join("main.jsonl"),
+            b"{\"type\":\"session\"}\n",
+        )
+        .unwrap();
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct Ctx {
+            kind: String,
+            source: String,
+            samples: Vec<usize>,
+        }
+        let ctx = Ctx {
+            kind: "demo".into(),
+            source: "原文（含中文与换行\n第二行）".into(),
+            samples: vec![1, 3, 5],
+        };
+        write_job_context(&workspace, &ctx).unwrap();
+        assert!(workspace.run.join(JOB_CONTEXT_FILE).is_file());
+        assert!(!workspace.root.join("input/job-context.json").exists());
+        let read: Ctx = read_job_context(&workspace).unwrap();
+        assert_eq!(read, ctx);
+
+        rec.check_materials(&workspace).unwrap();
+        rec.check_resume(&workspace.label, &rec.run_id, "").unwrap();
+        check_workspace_files(&workspace, &rec).unwrap();
+        // 破坏哈希材料才会被拒绝，恢复上下文文件本身不参与 input/ 白名单。
+        std::fs::write(workspace.run.join(JOB_CONTEXT_FILE), b"{bad").unwrap();
+        assert!(read_job_context::<Ctx>(&workspace).is_err());
+        check_workspace_files(&workspace, &rec).unwrap();
+    }
+}
+
+/// 供本模块及任务/风格/维基适配器测试共用的临时目录、测试模型配置与内联假 host 工具。
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::models::{AppConfig, ModelRef, ProviderConfig};
+    use std::sync::Arc;
+
+    pub(crate) struct ConfigReset;
+
+    impl Drop for ConfigReset {
+        fn drop(&mut self) {
+            crate::storage::set_test_config_dir(None);
+        }
+    }
+
+    /// 线程局部测试配置目录（适配器恢复与 `process::run` 都在调用线程同步执行，不走全局覆盖）。
+    pub(crate) fn config_dir_guard() -> (tempfile::TempDir, ConfigReset) {
+        let temp = tempfile::tempdir().unwrap();
+        crate::storage::set_test_config_dir(Some(temp.path().to_path_buf()));
+        (temp, ConfigReset)
+    }
+
+    pub(crate) fn fake_config(model: &str) -> Arc<AppConfig> {
+        let mut config = AppConfig::default();
+        config.providers.push(ProviderConfig {
+            id: "p-test".into(),
+            name: "测试服务商".into(),
+            base_url: "http://127.0.0.1:9/v1".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        config.pi_model = ModelRef {
+            provider_id: "p-test".into(),
+            model: model.into(),
+        };
+        config.rag.enabled = true;
+        Arc::new(config)
+    }
+
+    fn node_binary() -> Option<PathBuf> {
+        let paths = std::env::var_os("PATH")?;
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join("node"))
+            .find(|candidate| candidate.is_file())
+    }
+
+    const FAKE_HOST_TEMPLATE: &str = r#"
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+let init = null;
+const emit = (o) => process.stdout.write(JSON.stringify({ protocol: __PROTOCOL__, requestId: init?.requestId ?? "r", runId: init?.runId ?? "u", ...o }) + "\n");
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.type !== "init" || init) return;
+  init = msg;
+  fs.mkdirSync(init.workspace.state, { recursive: true });
+  fs.appendFileSync(path.join(init.workspace.state, "main.jsonl"), JSON.stringify({ seq: 1 }) + "\n");
+  emit({ type: "ready", hostVersion: "__HOST_VERSION__", nodeVersion: process.versions.node, model: init.model.modelId });
+  if (init.recovery?.mode !== "resume") {
+    emit({ type: "error", code: "simulated_failure", message: "测试模拟首轮失败" });
+    setTimeout(() => process.exit(1), 20);
+    return;
+  }
+  if (init.task.systemDate !== "__EXPECTED_DATE__") {
+    emit({ type: "error", code: "date_drift", message: "恢复日期与记录不一致：" + init.task.systemDate });
+    setTimeout(() => process.exit(2), 20);
+    return;
+  }
+  const dir = init.workspace.delivery;
+  const receiptFile = path.join(dir, "receipt.json");
+  if (fs.existsSync(receiptFile)) {
+    const receipt = JSON.parse(fs.readFileSync(receiptFile, "utf8"));
+    const finalFile = receipt.kind === "document" ? "final.md" : "final.json";
+    const text = fs.readFileSync(path.join(dir, finalFile), "utf8");
+    emit({ type: "submitted", path: receipt.path, summary: receipt.summary, content: text, sha256: receipt.sha256, bytes: receipt.bytes, recovered: true });
+    emit({ type: "completed", submitted: true });
+    setTimeout(() => process.exit(0), 20);
+    return;
+  }
+  const content = __JSON_LITERAL__;
+  const sha256 = crypto.createHash("sha256").update(content, "utf8").digest("hex");
+  fs.writeFileSync(path.join(dir, "__FINAL_FILE__"), content);
+  fs.writeFileSync(receiptFile, JSON.stringify({
+    version: 1, runId: init.runId, requestId: init.requestId, kind: "__RECEIPT_KIND__",
+    path: "__WORK_PATH__", sha256, bytes: Buffer.byteLength(content, "utf8"), summary: "恢复交付", callId: "resume-call-1",
+    at: "2025-11-10T12:00:00+08:00",
+  }));
+  emit({ type: "submitted", path: "__WORK_PATH__", summary: "恢复交付", content, sha256, bytes: Buffer.byteLength(content, "utf8") });
+  emit({ type: "completed", submitted: true });
+  setTimeout(() => process.exit(0), 20);
+});
+"#;
+
+    /// 写一份内联 JS 假 host：首轮模拟崩溃退出，恢复时核对 `systemDate` 后交付或重放已有回执。
+    /// 本机找不到 node 时返回 None（测试据此跳过）。
+    pub(crate) fn job_resume_fake_runtime(
+        dir: &Path,
+        expected_date: &str,
+        receipt_kind: &str,
+        work_path: &str,
+        delivery_json: &str,
+    ) -> Option<super::super::PiRuntime> {
+        let node = node_binary()?;
+        let final_file = if receipt_kind == "document" {
+            "final.md"
+        } else {
+            "final.json"
+        };
+        let script = FAKE_HOST_TEMPLATE
+            .replace("__PROTOCOL__", &PROTOCOL_VERSION.to_string())
+            .replace("__HOST_VERSION__", HOST_VERSION)
+            .replace("__EXPECTED_DATE__", expected_date)
+            .replace(
+                "__JSON_LITERAL__",
+                &serde_json::to_string(delivery_json).unwrap(),
+            )
+            .replace("__FINAL_FILE__", final_file)
+            .replace("__RECEIPT_KIND__", receipt_kind)
+            .replace("__WORK_PATH__", work_path);
+        let host = dir.join(format!("fake-host-{}.mjs", uuid::Uuid::new_v4()));
+        std::fs::write(&host, script).unwrap();
+        Some(super::super::PiRuntime {
+            node,
+            host,
+            bundled: false,
+        })
+    }
+
+    /// 造一个通过 `check_workspace_files` 的非写作作业现场（Failed 状态 + 非空 JSONL 会话）。
+    pub(crate) fn nonwriting_workspace(
+        doc_key: u64,
+        kind: &str,
+        skill: &str,
+        config: &AppConfig,
+        model: &str,
+        request: &str,
+        materials: &[super::super::materials::PiMaterialInput],
+    ) -> PiWorkspace {
+        let base = super::super::workspace::base_dir().unwrap();
+        let catalog = crate::pi_agent::pi_skills::load_catalog();
+        let (workspace, metas) = PiWorkspace::prepare(
+            &base,
+            doc_key,
+            "",
+            request,
+            materials,
+            &catalog,
+            Some(skill),
+        )
+        .unwrap();
+        std::fs::create_dir_all(&workspace.state).unwrap();
+        std::fs::write(workspace.state.join("main.jsonl"), b"{\"seq\":1}\n").unwrap();
+        let mut rec = PiRunRecord::start(RecordInit {
+            run_id: uuid::Uuid::new_v4().to_string(),
+            request_id: format!("req-{}", uuid::Uuid::new_v4()),
+            workspace: &workspace,
+            formal: "",
+            base: "",
+            input: "",
+            input_request: &workspace.read_request().unwrap(),
+            candidate: None,
+            request,
+            kind,
+            system_date: "2025-11-10",
+            skill: Some(skill),
+            selection: None,
+            materials: metas,
+            model_provider: &config.pi_model.provider_id,
+            model,
+        });
+        rec.status = PiRunStatus::Failed;
+        rec.write(&workspace).unwrap();
+        workspace
     }
 }

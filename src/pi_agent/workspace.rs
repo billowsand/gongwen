@@ -464,24 +464,25 @@ mod tests {
             run: run_dir.clone(),
             label: format!("pi/workspaces/doc-test/{name}"),
         };
-        let mut record = super::super::recovery::PiRunRecord::start(
-            "run-test".into(),
-            "request-test".into(),
-            &workspace,
-            "正文",
-            "正文",
-            "正文",
-            "要求",
-            None,
-            "要求",
-            "通知",
-            "2026-11-04",
-            None,
-            None,
-            Vec::new(),
-            "测试服务商",
-            "测试模型",
-        );
+        let mut record =
+            super::super::recovery::PiRunRecord::start(super::super::recovery::RecordInit {
+                run_id: "run-test".into(),
+                request_id: "request-test".into(),
+                workspace: &workspace,
+                formal: "正文",
+                base: "正文",
+                input: "正文",
+                input_request: "要求",
+                candidate: None,
+                request: "要求",
+                kind: "通知",
+                system_date: "2026-11-04",
+                skill: None,
+                selection: None,
+                materials: Vec::new(),
+                model_provider: "测试服务商",
+                model: "测试模型",
+            });
         record.status = status;
         record.write(&workspace).unwrap();
         run_dir
@@ -940,24 +941,24 @@ mod tests {
         .unwrap();
         assert!(frozen.contains("一句话写清"), "{frozen}");
         std::fs::create_dir_all(&workspace.state).unwrap();
-        let record = super::super::PiRunRecord::start(
-            "run-frozen".into(),
-            "request-frozen".into(),
-            &workspace,
-            "正式正文",
-            "正式正文",
-            "正式正文",
-            &workspace.read_request().unwrap(),
-            None,
-            "按自定义技能写",
-            "通知",
-            "2026-11-02",
-            Some("custom-skill"),
-            None,
-            metas,
-            "测试服务商",
-            "测试模型",
-        );
+        let record = super::super::PiRunRecord::start(super::super::recovery::RecordInit {
+            run_id: "run-frozen".into(),
+            request_id: "request-frozen".into(),
+            workspace: &workspace,
+            formal: "正式正文",
+            base: "正式正文",
+            input: "正式正文",
+            input_request: &workspace.read_request().unwrap(),
+            candidate: None,
+            request: "按自定义技能写",
+            kind: "通知",
+            system_date: "2026-11-02",
+            skill: Some("custom-skill"),
+            selection: None,
+            materials: metas,
+            model_provider: "测试服务商",
+            model: "测试模型",
+        });
         record.write(&workspace).unwrap();
         // 恢复只认原快照，即使全局技能已经停用。
         super::super::recovery::check_workspace_files(&workspace, &record).unwrap();

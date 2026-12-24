@@ -33,8 +33,15 @@ impl WikiRequest {
     }
 
     fn retry(self, app: &mut GongwenApp) {
+        use crate::pi_agent::job_spec::PiJobKind;
         match self {
             Self::Frame => app.start_wiki_frame(),
+            Self::Write { node: 0, docs } if docs.is_empty() => {
+                app.resume_wiki_job(PiJobKind::WikiWrite);
+            }
+            Self::Update { pages, .. } if pages.is_empty() => {
+                app.resume_wiki_job(PiJobKind::WikiUpdate);
+            }
             Self::Write { node, docs } => {
                 app.start_wiki_write(node, docs);
             }
@@ -186,10 +193,51 @@ impl super::WikiUiState {
 pub(crate) fn job_contents(app: &mut GongwenApp, ui: &mut egui::Ui, prefer_frame: bool) {
     let run = app.wiki.run_for_rail(prefer_frame).cloned();
     render_run(app, ui, run);
+    recoverable_job_buttons(app, ui, prefer_frame);
 }
 
 pub(super) fn page_job_contents(app: &mut GongwenApp, ui: &mut egui::Ui) {
     render_run(app, ui, app.wiki.page_run.clone());
+    recoverable_job_buttons(app, ui, false);
+}
+
+/// 存在可恢复的未完成作业时，复用普通按钮样式提供「继续」入口；不改动原有布局。
+pub(super) fn recoverable_job_buttons(app: &mut GongwenApp, ui: &mut egui::Ui, frame_tab: bool) {
+    use crate::pi_agent::job_spec::{self, PiJobKind};
+    if app.wiki.busy() {
+        return;
+    }
+    let candidates: &[PiJobKind] = if frame_tab {
+        &[
+            PiJobKind::WikiFrame,
+            PiJobKind::WikiWrite,
+            PiJobKind::WikiUpdate,
+        ]
+    } else {
+        &[PiJobKind::WikiWrite, PiJobKind::WikiUpdate]
+    };
+    let found: Vec<(PiJobKind, &'static str)> = candidates
+        .iter()
+        .copied()
+        .filter(|kind| job_spec::has_recoverable(*kind))
+        .map(|kind| (kind, kind.spec().kind_label.unwrap_or("")))
+        .collect();
+    if found.is_empty() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        for (kind, label) in found {
+            if ui
+                .button(format!("继续未完成的{label}"))
+                .on_hover_text(
+                    "接着上次中断或失败的本类作业继续；上次已落盘的结果会直接交回，不重跑模型。",
+                )
+                .clicked()
+            {
+                app.resume_wiki_job(kind);
+            }
+        }
+    });
 }
 
 fn render_run(app: &mut GongwenApp, ui: &mut egui::Ui, run: Option<WikiRun>) {

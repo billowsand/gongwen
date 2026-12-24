@@ -536,24 +536,24 @@ pub(crate) fn run_paired_calibration(
         let input = workspace.read_request()?;
         let run_id = uuid::Uuid::new_v4().to_string();
         let request_id = format!("capability-{index}-{}", uuid::Uuid::new_v4());
-        let record = PiRunRecord::start(
-            run_id.clone(),
-            request_id.clone(),
-            &workspace,
-            current,
-            current,
-            current,
-            &input,
-            None,
-            &request,
-            "通知",
-            "2030-01-01",
-            Some("gongwen-draft"),
-            None,
-            metas.clone(),
-            "能力测试",
-            &model.model_id,
-        )
+        let record = PiRunRecord::start(crate::pi_agent::recovery::RecordInit {
+            run_id: run_id.clone(),
+            request_id: request_id.clone(),
+            workspace: &workspace,
+            formal: current,
+            base: current,
+            input: current,
+            input_request: &input,
+            candidate: None,
+            request: &request,
+            kind: "通知",
+            system_date: "2030-01-01",
+            skill: Some("gongwen-draft"),
+            selection: None,
+            materials: metas.clone(),
+            model_provider: "能力测试",
+            model: &model.model_id,
+        })
         .with_strategy(preference);
         let record = Arc::new(PiRunLog::open(&workspace, record)?);
         let tools = Arc::new(PiToolContext::with_all_sources(

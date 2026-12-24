@@ -4,6 +4,7 @@
 // 不猜、不降级。模型密钥与资源 DEK 只出现在 init 输入里，绝不进入任何输出或日志。
 
 import path from "node:path";
+import { resolveJobProfile } from "./job-profile.mjs";
 
 export const PROTOCOL_VERSION = 4;
 export const HOST_VERSION = "0.5.2";
@@ -132,7 +133,23 @@ export function validateInit(value) {
   const systemDate = typeof task.systemDate === "string" ? sanitizeShort(task.systemDate, 100) : "";
   const limits = value.limits && typeof value.limits === "object" ? value.limits : {};
   const recovery = validateRecovery(value.recovery);
+  const normalizedTask = {
+    request,
+    kind,
+    systemDate,
+    writingContext: boundedWritingContext(task.writingContext),
+    skill: optionalText(task.skill, "task.skill", 100),
+    selection: optionalSelection(task.selection),
+    materials: optionalMaterials(task.materials),
+  };
+  let jobProfile;
+  try {
+    jobProfile = resolveJobProfile(normalizedTask, value.jobProfile);
+  } catch (error) {
+    throw new ProtocolError(error instanceof Error ? error.message : String(error));
+  }
   return {
+    jobProfile,
     protocol: PROTOCOL_VERSION,
     requestId,
     runId,
@@ -150,15 +167,7 @@ export function validateInit(value) {
     },
     model: { baseUrl, apiKey, modelId, contextWindow, maxTokens, reasoning, thinkingLevel },
     strategy: validateStrategy(value.strategy),
-    task: {
-      request,
-      kind,
-      systemDate,
-      writingContext: boundedWritingContext(task.writingContext),
-      skill: optionalText(task.skill, "task.skill", 100),
-      selection: optionalSelection(task.selection),
-      materials: optionalMaterials(task.materials),
-    },
+    task: normalizedTask,
     limits: {
       maxFileBytes: optionalLimit(limits.maxFileBytes, 8 * 1024 * 1024),
       maxCandidateBytes: optionalLimit(limits.maxCandidateBytes, 2 * 1024 * 1024),

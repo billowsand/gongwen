@@ -7,12 +7,13 @@
 
 import path from "node:path";
 import { isStyleTask } from "./style.mjs";
+import { DOCUMENT_SKILLS, EXTRACT_REPORT_SKILL, SUBMIT_DOCUMENT_TOOL, FINISH_REPORT_TOOL } from "./job-profile.mjs";
 import { TASK_FIELDS, TASK_ITEM_KINDS, TASK_SUBMIT_TOOL_NAME, isTaskTask, taskMode, wikiDelivery } from "./task.mjs";
 import { sanitizeShort } from "./protocol.mjs";
 import { plaintextFiles } from "./encrypted-files.mjs";
 
-export const SUBMIT_TOOL_NAME = "submit_document";
-export const REPORT_TOOL_NAME = "finish_report";
+export const SUBMIT_TOOL_NAME = SUBMIT_DOCUMENT_TOOL;
+export const REPORT_TOOL_NAME = FINISH_REPORT_TOOL;
 
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const MAX_SKILL_INDEX_BYTES = 512 * 1024;
@@ -290,9 +291,9 @@ export function userPrompt(task) {
   lines.push("", materialBlock(task));
   const selection = selectionBlock(task);
   if (selection) lines.push("", selection);
-  const delivery = task.skill === "gongwen-extract"
+  const delivery = task.skill === EXTRACT_REPORT_SKILL
     ? "本轮是提炼清单任务：调用 finish_report 交清单，不提交正文。"
-    : ["gongwen-draft", "gongwen-revise", "gongwen-imitate", "gongwen-research", "gongwen-reply"].includes(task.skill)
+    : DOCUMENT_SKILLS.includes(task.skill)
       ? "本轮是正文任务：必须调用 submit_document 交完整 Markdown，不能用 finish_report 代替。"
       : "生成/修改正文用 submit_document；用户只要清单且不要正文时用 finish_report。";
   lines.push(

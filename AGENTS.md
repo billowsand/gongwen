@@ -134,8 +134,9 @@ Markdown 标准的正文变成合规的正文」，所以按钮只有规范方�
   建页自动解析 + 空分类整编）；资料库联动（「维基」列、新资料关联提示、圈选整编）；
   写作侧四只读工具 + 任务助手接入（12 次/轮独立额度）；问答改维基优先双层。
   正文使用 Wiki 专用版式，阅读器支持 Markdown 源码与双栏对照，配色全取主题语义槽位。
-  Pi 内置技能共 12 个（含 3 个维基作业技能）。发布前需重建随包 `runtime/pi`
-  （bridge.mjs 加了四个域工具）。
+  Pi 内置技能共 12 个（含 3 个维基作业技能）。**2026-12-24 阶段 3 起维基三作业纳入
+  `begin_writing` 写作门禁**，任务整理/填写仍不占；维基框架工具面收窄为 `kb_search`/`kb_read`/`current_date`
+  （与 host 一致），非写作作业支持恢复与回执重放。发布前需重建随包 `runtime/pi`（含新增 `job-profile.mjs`）。
 
 - **智能体改造现状与退役收尾（2026-11-05）**：权威进度入口见 `docs/pi-current-status.md`，
   全面审查见 `docs/ai-agent-retirement-audit-2026-11-05.md`，本轮修复与实际验证见
@@ -204,6 +205,11 @@ Markdown 标准的正文变成合规的正文」，所以按钮只有规范方�
   512 KiB 分块最多 4 MiB、候选上限 100 条、任务作业不占写作门禁（可与 Pi 写作并行）。
   证据、日期、候选类型与目标 ID 的确定性复核不变；未配 Pi 模型或运行时缺失时任务助手
   不可用。改前读 `docs/pi-runtime.md`「任务助手作业」一节。
+- **Pi 作业统一规格与恢复（架构统一阶段 3，2026-12-24）**：Rust 单表 `src/pi_agent/job_spec.rs` 与 host
+  `pi-host/src/job-profile.mjs` 统一推导七类 Pi 作业的交付通道、回执类型、工具白名单、门禁与保留目录键；
+  init 新增可选 `jobProfile`（协议仍 4、host 0.5.2，host 拒绝与技能推导不一致的显式档案）。任务整理/填写、
+  维基三作业、风格学习开放中断/失败/待答恢复与回执重放（`RecordInit` 收口 `PiRunRecord::start`）。设计见
+  `docs/pi-jobs-unification-design.md`。host `job-profile.mjs` 为新增文件，发布必须重建各平台随包运行时。
 - **Pi 可靠性与写入体验第二轮（2026-11-05，已完成，待真机验收）**：按
   `docs/pi-implementation/reliability-review-2026-11-05.md` 修复——数据接口禁跟随重定向、
   清理只删真孤儿、接口截断如实上报、独立复核不依赖写作配置；停止后域工具在阶段边界收手、

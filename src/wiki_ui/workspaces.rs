@@ -248,6 +248,7 @@ fn frame(app: &mut GongwenApp, ui: &mut egui::Ui) {
     if let Some(error) = &app.wiki.frame_error {
         ui.colored_label(theme::warn(), error);
     }
+    job::recoverable_job_buttons(app, ui, true);
     match app.wiki.frame_tab {
         FrameTab::Existing => framework::existing(app, ui),
         FrameTab::Proposal => frame_proposal(app, ui),

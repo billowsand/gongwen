@@ -43,8 +43,8 @@ const HEARTBEAT_QUIET: Duration = Duration::from_secs(30);
 /// 宿主心跳响应上限。
 const HEARTBEAT_DEAD: Duration = Duration::from_secs(30);
 
-/// 全局只允许一轮 Pi 任务（正文写作 / 风格学习 / 能力测试）同时进行：每篇稿件各自
-/// 起 Node 进程会抢同一个本地模型，最终一起超时。
+/// 全局只允许一轮占门禁的 Pi 任务（正文写作 / 风格学习 / 维基作业 / 能力测试）同时进行：
+/// 每篇稿件各自起 Node 进程会抢同一个本地模型，最终一起超时。任务整理 / 填写不占此门禁。
 static WRITING_RUNS: AtomicUsize = AtomicUsize::new(0);
 
 /// 一轮 Pi 任务的占位令牌，线程结束自动释放。
@@ -75,7 +75,7 @@ pub(crate) fn begin_writing() -> Result<PiWritingGuard, String> {
         if WRITING_RUNS.fetch_add(1, Ordering::AcqRel) > 0 {
             WRITING_RUNS.fetch_sub(1, Ordering::AcqRel);
             return Err(
-                "已有 Pi 任务（写作 / 风格学习 / 能力测试）正在运行，请等它结束后再开始。".into(),
+                "已有 Pi 任务（写作 / 风格学习 / 维基作业 / 能力测试）正在运行，请等它结束后再开始。".into(),
             );
         }
         Ok(PiWritingGuard { counted: true })
@@ -437,17 +437,7 @@ struct Submission {
 }
 
 fn builtin_delivery_kind(skill: Option<&str>) -> Option<&'static str> {
-    match skill? {
-        "gongwen-draft" | "gongwen-revise" | "gongwen-imitate" | "gongwen-research"
-        | "gongwen-reply" => Some("document"),
-        "gongwen-extract" => Some("report"),
-        super::pi_skills::TASK_EXTRACT_SKILL | super::pi_skills::TASK_FILL_SKILL => Some("task"),
-        super::pi_skills::WIKI_FRAME_SKILL
-        | super::pi_skills::WIKI_WRITE_SKILL
-        | super::pi_skills::WIKI_UPDATE_SKILL => Some("task"),
-        super::pi_skills::STYLE_SKILL => Some("style"),
-        _ => None,
-    }
+    super::job_spec::builtin_delivery_kind(skill)
 }
 
 /// 子进程守卫：任何返回路径都 kill + wait，避免孤儿进程与卡住的管道。
@@ -504,17 +494,14 @@ pub(crate) fn run(
     cancel: Arc<AtomicBool>,
     mut on_event: impl FnMut(PiEvent),
 ) -> Result<PiOutcome, String> {
-    if job.task.skill.as_deref() == Some(super::pi_skills::STYLE_SKILL)
-        && job.task.kind != "风格档案"
-    {
+    let job_kind = super::job_spec::classify_skill(job.task.skill.as_deref());
+    if job_kind == super::job_spec::PiJobKind::StyleLearn && job.task.kind != "风格档案" {
         return Err("风格学习只能提交独立风格档案，不能作为正文任务运行。".into());
     }
-    if job
-        .task
-        .skill
-        .as_deref()
-        .is_some_and(super::pi_skills::is_task_skill)
-    {
+    if matches!(
+        job_kind,
+        super::job_spec::PiJobKind::TaskExtract | super::job_spec::PiJobKind::TaskFill
+    ) {
         if job.task.selection.is_some() {
             return Err("任务助手作业没有选区，不能按正文选区运行。".into());
         }
@@ -522,13 +509,7 @@ pub(crate) fn run(
             return Err("任务助手作业至少需要一份材料。".into());
         }
     }
-    if job
-        .task
-        .skill
-        .as_deref()
-        .is_some_and(super::pi_skills::is_wiki_skill)
-        && job.task.selection.is_some()
-    {
+    if job_kind.is_wiki() && job.task.selection.is_some() {
         return Err("维基知识库作业没有选区，不能按正文选区运行。".into());
     }
     // 覆盖 Rust 侧的准备完成后更新、host 退出后落盘窗口；Node 自己另持 SQLite 锁，
@@ -776,6 +757,7 @@ pub(crate) fn run(
             request_id: job.request_id.clone(),
             continuation_id: uuid::Uuid::new_v4().to_string(),
         }),
+        job_profile: super::job_spec::wire_profile(job.task.skill.as_deref()),
     };
     let mut payload =
         serde_json::to_vec(&init).map_err(|error| format!("组装 Pi init 消息失败：{error}"))?;
@@ -1275,26 +1257,11 @@ pub(crate) fn run(
                 let Some(receipt) = read_receipt(&job.workspace.run, &job.run_id)? else {
                     return Err("Pi host 提交了正文却没有落交付回执，已拒绝交付。".into());
                 };
-                let style_task = job.task.skill.as_deref() == Some(super::pi_skills::STYLE_SKILL)
-                    && job.task.kind == "风格档案";
-                let task_job = job
-                    .task
-                    .skill
-                    .as_deref()
-                    .is_some_and(super::pi_skills::is_task_skill);
-                let job_delivery = task_job
-                    || job
-                        .task
-                        .skill
-                        .as_deref()
-                        .is_some_and(super::pi_skills::is_wiki_skill);
-                let expected_kind = if style_task {
-                    "style"
-                } else if job_delivery {
-                    "task"
-                } else {
-                    "document"
-                };
+                let expected_kind = super::job_spec::expected_submission_kind(
+                    job.task.skill.as_deref(),
+                    &job.task.kind,
+                );
+                let job_delivery = expected_kind == "task";
                 if job_delivery && content.len() > super::protocol::MAX_TASK_DELIVERY_BYTES {
                     return Err("作业交付的 JSON 超过上限，已拒绝。".into());
                 }

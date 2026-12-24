@@ -145,6 +145,84 @@ impl super::GongwenApp {
         });
     }
 
+    /// 继续上次未完成的一次表单填写：沿用原工作区恢复，只合并进当前打开的草稿。
+    pub(crate) fn resume_task_fill(&mut self) {
+        use crate::pi_agent::job_spec::PiJobKind;
+        if self.lock_requested {
+            return;
+        }
+        if self.task_fill_rx.is_some() {
+            self.task_ui.fill_error = Some("上一次识别还没结束，请等待后重试。".into());
+            return;
+        }
+        let Some(draft) = self.task_ui.draft.as_ref() else {
+            return;
+        };
+        let draft_id = draft.id.clone();
+        let Some(record) = crate::pi_agent::job_spec::find_recoverable(PiJobKind::TaskFill) else {
+            self.task_ui.fill_error = Some("没有找到可继续的填写作业，请重新识别。".into());
+            return;
+        };
+        let setup = (|| -> Result<_> {
+            if self.task_store.is_none() {
+                bail!("任务数据库不可用");
+            }
+            Ok((
+                Arc::new(self.config.clone()),
+                crate::storage::manuscript_db_path()?,
+            ))
+        })();
+        let (config, path) = match setup {
+            Ok(value) => value,
+            Err(error) => {
+                self.task_ui.fill_error = Some(format!("无法继续填写：{error:#}"));
+                return;
+            }
+        };
+        let workspace_label = record.workspace;
+        // 启动前先在本地核对这条可恢复填写属于哪张草稿（读恢复上下文并校验材料哈希，不启动模型），
+        // 防止用户在草稿 A 中断后切到草稿 B 点「继续」，把 A 的提案填进 B。
+        let (bound_id, text) = match crate::pi_agent::task_jobs::resume_job_source(&workspace_label)
+        {
+            Ok(value) => value,
+            Err(error) => {
+                self.task_ui.fill_error = Some(format!("无法恢复上次填写：{error}"));
+                return;
+            }
+        };
+        if bound_id != draft_id {
+            self.task_ui.fill_error = Some(
+                "这条未完成的填写属于另一项任务，请先打开对应任务的「从文字填写」表单再继续。"
+                    .into(),
+            );
+            return;
+        }
+        let (ui, progress, cancel) = TaskJobUi::start();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.task_fill_rx = Some(rx);
+        self.task_fill_job = Some(ui);
+        self.task_ui.fill_busy = true;
+        self.task_ui.fill_discard = false;
+        self.task_ui.fill_error = None;
+        self.task_ui.fill_progress = None;
+        std::thread::spawn(move || {
+            let result = crate::pi_agent::task_jobs::resume_fill(
+                config,
+                path,
+                &workspace_label,
+                cancel,
+                progress_sink(&progress),
+            )
+            .map(|done| done.fill)
+            .map_err(|error| format!("识别失败，可重试：{error}"));
+            let _ = tx.send(TaskFillOutput {
+                draft_id,
+                text,
+                result,
+            });
+        });
+    }
+
     pub(crate) fn poll_task_fill(&mut self, ctx: &eframe::egui::Context) {
         if let Some(job) = &self.task_fill_job {
             if std::mem::take(&mut self.task_ui.request_stop_fill) || !self.task_ui.fill_busy {
@@ -379,11 +457,7 @@ impl super::GongwenApp {
                         MAX_SOURCE_BYTES / (1024 * 1024)
                     );
                 }
-                use sha2::{Digest, Sha256};
-                let fingerprint = Sha256::digest(format!("{title}\0{source}").as_bytes())
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>();
+                let fingerprint = source_fingerprint(&title, &source);
                 let known = if rerun.is_some() {
                     None
                 } else {
@@ -418,6 +492,86 @@ impl super::GongwenApp {
             let _ = tx.send(result);
         });
     }
+}
+
+impl super::GongwenApp {
+    /// 继续上次未完成的材料整理：fresh 与 resume 最终都走 `Extraction` → `commit_extraction` 同一条链。
+    pub(crate) fn resume_task_extraction(&mut self) {
+        use crate::pi_agent::job_spec::PiJobKind;
+        if self.lock_requested {
+            return;
+        }
+        if self.task_extraction_rx.is_some() {
+            self.task_ui.extraction_error = Some("已有材料正在识别，请等待结束后再整理。".into());
+            return;
+        }
+        let Some(record) = crate::pi_agent::job_spec::find_recoverable(PiJobKind::TaskExtract)
+        else {
+            self.task_ui.extraction_error = Some("没有找到可继续的整理作业，请重新发起。".into());
+            return;
+        };
+        let setup = (|| -> Result<_> {
+            if self.task_store.is_none() {
+                bail!("任务数据库不可用");
+            }
+            Ok((
+                Arc::new(self.config.clone()),
+                crate::storage::manuscript_db_path()?,
+            ))
+        })();
+        let (config, path) = match setup {
+            Ok(value) => value,
+            Err(error) => {
+                self.task_ui.extraction_error =
+                    Some(format!("无法继续识别，请检查任务库：{error:#}"));
+                return;
+            }
+        };
+        let (ui, progress, cancel) = TaskJobUi::start();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.task_extraction_rx = Some(rx);
+        self.task_extraction_job = Some(ui);
+        self.task_ui.extraction_busy = true;
+        self.task_ui.discard_extraction = false;
+        self.task_ui.extraction_error = None;
+        self.task_ui.extraction_progress = None;
+        let workspace_label = record.workspace;
+        std::thread::spawn(move || {
+            let result = (|| -> Result<Extraction> {
+                let (title, source) =
+                    crate::pi_agent::task_jobs::resume_job_source(&workspace_label)
+                        .map_err(|error| anyhow::anyhow!(error))?;
+                let done = crate::pi_agent::task_jobs::resume_extract(
+                    config,
+                    path,
+                    &workspace_label,
+                    cancel,
+                    progress_sink(&progress),
+                )
+                .map_err(|error| anyhow::anyhow!(error))?;
+                Ok(Extraction {
+                    source_fingerprint: source_fingerprint(&title, &source),
+                    source_title: title,
+                    source_text: source,
+                    items: done.proposals,
+                    source_ref: String::new(),
+                    known: None,
+                    rerun: None,
+                })
+            })()
+            .map_err(|error| anyhow::anyhow!("{error:#}"));
+            let _ = tx.send(result);
+        });
+    }
+}
+
+/// fresh 与 resume 共用的材料指纹（`title\0source` 的 SHA-256，十六进制）。
+fn source_fingerprint(title: &str, source: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(format!("{title}\0{source}").as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 #[cfg(test)]

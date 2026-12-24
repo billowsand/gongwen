@@ -4,9 +4,10 @@ import { createHash } from "node:crypto";
 import { Type } from "typebox";
 import { defineTool } from "@earendil-works/pi-durable";
 import { writeDocumentReceipt } from "./delivery.mjs";
+import { SUBMIT_STYLE_TOOL, profileOf } from "./job-profile.mjs";
 
 export function isStyleTask(task) {
-  return task?.skill === "gongwen-style-learn" && task?.kind === "风格档案";
+  return profileOf(task).kind === "style" && task?.kind === "风格档案";
 }
 
 export function validateStyleDraft(text) {
@@ -26,7 +27,7 @@ export function validateStyleDraft(text) {
 
 export function createSubmitStyleTool({guard, limits, state, onSubmitted, deliveryDir, runId, requestId, phase, files, validateCoverage}) {
   return defineTool({
-    name: "submit_style", description: "提交work/下完整的风格JSON文件，只送设置页编辑保存，绝不写正文。",
+    name: SUBMIT_STYLE_TOOL, description: "提交work/下完整的风格JSON文件，只送设置页编辑保存，绝不写正文。",
     parameters: Type.Object({path:Type.String(),summary:Type.String()}),
     execute: async (args, api) => {
       if (!isStyleTask(phase.task)) throw new Error("本轮不允许提交风格档案");

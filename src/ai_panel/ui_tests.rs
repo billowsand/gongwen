@@ -4054,24 +4054,24 @@ fn copying_a_pi_turn_keeps_the_material_roles_and_strategy_of_that_run() {
     )
     .unwrap();
     let request_file = workspace.read_request().unwrap();
-    let mut record = PiRunRecord::start(
-        "pi-run-1".into(),
-        "pi-req-1".into(),
-        &workspace,
-        "正文\n",
-        "正文\n",
-        "正文\n",
-        &request_file,
-        None,
-        "按样稿写一篇通知",
-        "通知",
-        "2026-11-03",
-        None,
-        None,
-        metas,
-        "本机服务商",
-        "本机模型",
-    )
+    let mut record = PiRunRecord::start(crate::pi_agent::recovery::RecordInit {
+        run_id: "pi-run-1".into(),
+        request_id: "pi-req-1".into(),
+        workspace: &workspace,
+        formal: "正文\n",
+        base: "正文\n",
+        input: "正文\n",
+        input_request: &request_file,
+        candidate: None,
+        request: "按样稿写一篇通知",
+        kind: "通知",
+        system_date: "2026-11-03",
+        skill: None,
+        selection: None,
+        materials: metas,
+        model_provider: "本机服务商",
+        model: "本机模型",
+    })
     .with_strategy(PiStrategyPreference::Phased);
     record.user_request = Some("用户原始要求".into());
     record.skill = Some("gongwen-imitate".into());

@@ -11,6 +11,7 @@
 mod activity;
 pub(crate) mod capability;
 mod delivery;
+pub(crate) mod job_spec;
 mod materials;
 mod process;
 mod protocol;

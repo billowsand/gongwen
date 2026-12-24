@@ -85,26 +85,27 @@ pub(crate) const STYLE_SKILL: &str = "gongwen-style-learn";
 /// `submit_task`（JSON 回执，`kind = task`），不写公文正文。
 pub(crate) const TASK_EXTRACT_SKILL: &str = "gongwen-task-extract";
 pub(crate) const TASK_FILL_SKILL: &str = "gongwen-task-fill";
-/// 维基知识库的作业技能：框架归纳（页面整编技能在切片 5 接入）。
+/// 维基知识库的作业技能：框架归纳与页面整编 / 更新。
 ///
-/// 与任务技能同一类：由知识库页面直接指定发起，不占写作门禁，交付走
-/// `submit_task`（JSON 回执，`kind = task`），框架/页面只有用户确认后才写库。
+/// 由知识库页面直接指定发起，自阶段 3 起与正文写作一样纳入 `begin_writing` 门禁，
+/// 交付走 `submit_task`（JSON 回执，`kind = task`），框架/页面只有用户确认后才写库。
 pub(crate) const WIKI_FRAME_SKILL: &str = "gongwen-wiki-frame";
 pub(crate) const WIKI_WRITE_SKILL: &str = "gongwen-wiki-write";
 pub(crate) const WIKI_UPDATE_SKILL: &str = "gongwen-wiki-update";
 
 pub(crate) fn is_task_skill(name: &str) -> bool {
-    matches!(name, TASK_EXTRACT_SKILL | TASK_FILL_SKILL)
-}
-
-pub(crate) fn is_wiki_skill(name: &str) -> bool {
     matches!(
-        name,
-        WIKI_FRAME_SKILL | WIKI_WRITE_SKILL | WIKI_UPDATE_SKILL
+        crate::pi_agent::job_spec::classify_skill(Some(name)),
+        crate::pi_agent::job_spec::PiJobKind::TaskExtract
+            | crate::pi_agent::job_spec::PiJobKind::TaskFill
     )
 }
 
-/// 作业类技能（任务 / 维基）：各有自己的页面入口，不进写作下拉，恢复策略同任务作业。
+pub(crate) fn is_wiki_skill(name: &str) -> bool {
+    crate::pi_agent::job_spec::classify_skill(Some(name)).is_wiki()
+}
+
+/// 作业类技能（任务 / 维基）：各有自己的页面入口，不进写作下拉；恢复策略各自独立。
 pub(crate) fn is_job_skill(name: &str) -> bool {
     is_task_skill(name) || is_wiki_skill(name)
 }

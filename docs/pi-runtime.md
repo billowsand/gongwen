@@ -585,8 +585,14 @@ host 侧适配的破坏性变更（按上游 1.5.0 CHANGELOG）：
   不回落到旧起草模型。各平台发布前按锁文件重新组装随包运行时。
 
 
+## Pi 作业统一规格与非写作恢复（2026-12-24，协议 4 / host 0.5.2 不变）
+
+- init 新增可选 `jobProfile`（`kind`/`delivery`/`submitTool`/`deliverFile`/`domainTools`/`receiptKinds`/`reportLike`/`phasedAllowed`）。Rust `src/pi_agent/job_spec.rs` 与 host `pi-host/src/job-profile.mjs` 各自从 `task.skill` 推导同一规格；host `validateInit` 若收到显式 `jobProfile` 会校验它与推导值完全一致，不一致以 `ProtocolError` 拒绝。内部消费一律 `profileOf(task)` 纯按当前 `task.skill` 推导，不把 `jobProfile` 缓存在 `task` 内（防展开改 skill 后带旧档案）。旧 host 忽略 `jobProfile` 字段，新 host 缺省按 `skill` 推导，因此不升协议与 host 版本号、不切断既有可恢复正文轮次；但 `job-profile.mjs` 是新文件，随包发布必须重建 `runtime/pi`。
+- 维基三作业自本轮起占用 `begin_writing` 门禁（UI 入口同步获取令牌并移入 worker 线程持有）；任务整理/填写不占门禁不变。维基框架在 Rust `PiToolContext` 与 host 两侧都只给 `kb_search`/`kb_read`/`current_date`。
+- 非写作作业（任务整理/填写、维基框架/整编/更新、风格学习）支持恢复：`PiRunRecord::start(RecordInit)` 单结构体入参；fresh 与 resume 共用同一个「运行 → 取 `PiOutcome::Task` → 确定性复核」收尾函数。恢复沿用原 `run_id`/`request_id`/`request`/`system_date`/`skill`/`materials`/`strategy`/`capability` 与 `PiWorkspace::reopen`，日志走 `PiRunLog::open_existing`；仅 `Failed`/`Interrupted`/`Parked` 且未 `delivery_rejected` 可被 `recovery::find_recoverable_job_run` 找回。若上次中断前 host 已落盘匹配回执，host 在 `expectedKinds`（`["style"]` / `["task"]`）与 `requestId` 核对后直接重放、0 模型请求返回。恢复所需的额外上下文（如整理原文、整编目标参数）持久化在工作区上下文文件里，不解析中文提示串。
+
 ## 维基作业宿主接线（2026-11-11，host 0.5.2 / 协议 4）
 
-- 归纳、整编、更新各自只开放所需的只读域工具，均走 `submit_task` 交 JSON。宿主按技能检查 `themes` 或 `pages` 的外层结构，Rust 负责核对引用和写入权限。维基作业要求一次读完当前目标页，容量不足时按目标页缩小批次。
+- 归纳、整编、更新各自只开放所需的只读域工具（框架只给 `kb_search`/`kb_read`/`current_date`；整编/更新另给四个维基只读工具），均走 `submit_task` 交 JSON。宿主按技能检查 `themes` 或 `pages` 的外层结构，Rust 负责核对引用和写入权限。维基作业要求一次读完当前目标页，容量不足时按目标页缩小批次。
 - 任务助手开放四个维基只读工具。维基内容用于理解背景，任务候选与表单字段的连续原文证据仍取本轮材料。
 - 维基工具独立限 12 次，宿主和 Rust 分别计数。维基正文和来源原文分页读取时遵循宿主的读取预算。升级时同步重建随包运行时。

@@ -232,6 +232,18 @@ impl GongwenApp {
                 text,
             );
         }
+        if page.learning.is_none()
+            && page.message.as_ref().is_some_and(|(ok, _)| !*ok)
+            && crate::pi_agent::job_spec::has_recoverable(
+                crate::pi_agent::job_spec::PiJobKind::StyleLearn,
+            )
+            && ui
+                .button("继续上次未完成的风格学习")
+                .on_hover_text("接着上次中断或失败的风格学习继续；结果仍只进编辑器，保存后才生效")
+                .clicked()
+        {
+            action = Some(PageAction::ResumeStyleLearning);
+        }
         if page.learning.is_some() {
             ui.horizontal(|ui| {
                 theme::spinner(ui, 14.0, theme::accent());
@@ -428,6 +440,50 @@ impl GongwenApp {
                 }
             }
         }
+    }
+
+    /// 继续上次未完成的风格学习（保存前只进编辑器，`keep` 传 None 作为新草稿展示）。
+    fn resume_style_learning(&mut self) {
+        if self.styles_page.learning.is_some() {
+            return;
+        }
+        if self.lock_requested {
+            return;
+        }
+        let Some(record) = crate::pi_agent::job_spec::find_recoverable(
+            crate::pi_agent::job_spec::PiJobKind::StyleLearn,
+        ) else {
+            self.styles_page.message = Some((false, "没有找到可继续的风格学习作业。".into()));
+            return;
+        };
+        let writing = match crate::pi_agent::begin_writing() {
+            Ok(writing) => writing,
+            Err(error) => {
+                self.styles_page.message = Some((false, error));
+                return;
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.styles_page.cancel = Some(cancel.clone());
+        self.styles_page.learning = Some(rx);
+        self.styles_page.phase = "继续上次风格学习…".into();
+        self.styles_page.message = None;
+        let config = Arc::new(self.config.clone());
+        let workspace_label = record.workspace;
+        std::thread::spawn(move || {
+            let _writing = writing;
+            let result = crate::pi_agent::style_learning::resume_learn(
+                config,
+                &workspace_label,
+                cancel,
+                |message| {
+                    let _ = tx.send(LearnOutcome::Phase(message));
+                },
+            )
+            .map(|learned| (learned, None));
+            let _ = tx.send(LearnOutcome::Done(Box::new(result)));
+        });
     }
 
     fn start_style_learning(
@@ -686,6 +742,7 @@ impl GongwenApp {
                     self.start_style_learning(ctx, picker.chosen, picker.files, picker.relearn);
                 }
             }
+            PageAction::ResumeStyleLearning => self.resume_style_learning(),
             PageAction::Relearn => {
                 if let Some(editor) = &page.editor {
                     let chosen = editor
@@ -816,6 +873,7 @@ enum PageAction {
     CloseEditor,
     Learn,
     Relearn,
+    ResumeStyleLearning,
     /// 上传样稿，路径经应用层异步文件对话框返回。
     ChooseSamples,
     /// 导入已有风格档案。

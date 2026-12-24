@@ -668,6 +668,9 @@ pub(crate) struct PiToolContext {
     /// 任务助手作业：只开放只读任务工具与词库/日期，拒绝知识库、稿件库、接口与正文工具。
     task_only: bool,
     wiki_job: bool,
+    /// 维基框架归纳只开放资料库检索/读取与日期（与 host `jobProfile` 的
+    /// `domainTools` 对齐，不给 wiki_search 等页面浏览工具）。
+    wiki_frame: bool,
     wiki_doc_hits: Mutex<std::collections::HashSet<i64>>,
     /// 任务数据库路径；只有任务作业才有。
     task_db: Option<std::path::PathBuf>,
@@ -807,6 +810,7 @@ impl PiToolContext {
             seq: Arc::new(AtomicUsize::new(0)),
             task_only: false,
             wiki_job: false,
+            wiki_frame: false,
             wiki_doc_hits: Mutex::new(std::collections::HashSet::new()),
             task_db: None,
             cancel: OnceLock::new(),
@@ -847,6 +851,12 @@ impl PiToolContext {
 
     pub(super) fn wiki_job(mut self) -> Self {
         self.wiki_job = true;
+        self
+    }
+
+    pub(super) fn wiki_frame_job(mut self) -> Self {
+        self.wiki_job = true;
+        self.wiki_frame = true;
         self
     }
 
@@ -1027,7 +1037,7 @@ impl PiToolContext {
         }
         if self.wiki_job
             && !matches!(name, "kb_search" | "kb_read" | "current_date")
-            && !(self.wiki.enabled() && Self::is_wiki_tool(name))
+            && !(self.wiki.enabled() && !self.wiki_frame && Self::is_wiki_tool(name))
         {
             return Err(format!("维基制作作业不开放工具：{name}"));
         }

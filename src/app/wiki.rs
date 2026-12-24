@@ -16,19 +16,49 @@ pub(crate) struct WikiFrameOutput {
     pub(crate) result: Result<FrameProposal, String>,
 }
 
+type WikiUpdateLaunchInput = (Vec<(String, String)>, Option<i64>);
+
 impl GongwenApp {
     /// 发起「从资料归纳框架」：Pi 浏览资料库，归纳两级框架提案。
     pub(crate) fn start_wiki_frame(&mut self) {
+        self.launch_wiki_frame(None);
+    }
+
+    /// 继续未完成的维基作业（框架 / 整编 / 更新）。复用原有通道、进度卡与审核入口。
+    pub(crate) fn resume_wiki_job(&mut self, kind: crate::pi_agent::job_spec::PiJobKind) {
+        use crate::pi_agent::job_spec::PiJobKind;
+        match kind {
+            PiJobKind::WikiFrame => self.launch_wiki_frame(Some(kind)),
+            PiJobKind::WikiWrite | PiJobKind::WikiUpdate => {
+                self.launch_wiki_write(Some(kind), 0, Vec::new(), None);
+            }
+            _ => {}
+        }
+    }
+
+    fn launch_wiki_frame(&mut self, resume: Option<crate::pi_agent::job_spec::PiJobKind>) {
+        use crate::pi_agent::job_spec;
         if self.lock_requested {
             return;
         }
         if self.wiki_frame_rx.is_some()
             || self.wiki_write_rx.is_some()
-            || self.wiki.frame_proposal.is_some()
+            || (resume.is_none() && self.wiki.frame_proposal.is_some())
         {
             self.wiki.frame_error = Some("请先结束当前维基作业或处理待确认的框架提案。".into());
             return;
         }
+        let resume_label = match resume {
+            Some(kind) => match job_spec::find_recoverable(kind) {
+                Some(record) => Some(record.workspace),
+                None => {
+                    self.wiki.frame_error =
+                        Some("没有找到可继续的维基框架作业，请重新发起。".into());
+                    return;
+                }
+            },
+            None => None,
+        };
         let setup: anyhow::Result<(Arc<crate::models::AppConfig>, std::path::PathBuf)> = (|| {
             Ok((
                 Arc::new(self.config.clone()),
@@ -43,19 +73,37 @@ impl GongwenApp {
                 return;
             }
         };
+        let writing_guard = match crate::pi_agent::begin_writing() {
+            Ok(guard) => guard,
+            Err(error) => {
+                self.wiki.frame_error = Some(error);
+                return;
+            }
+        };
         let (ui, _, cancel) = TaskJobUi::start();
         let (tx, rx) = std::sync::mpsc::channel();
         self.wiki_frame_rx = Some(rx);
         self.wiki_frame_job = Some(ui);
         self.wiki.frame_error = None;
-        let run = WikiRun::new(WikiRequest::Frame, "资料库".into());
+        let scope = if resume_label.is_some() {
+            "继续未完成的框架归纳".into()
+        } else {
+            "资料库".into()
+        };
+        let run = WikiRun::new(WikiRequest::Frame, scope);
         let events = run.sink();
         self.wiki.frame_run = Some(run);
         self.wiki.open_frame_proposal();
         self.wiki.show_job();
         std::thread::spawn(move || {
-            let result = crate::pi_agent::wiki_jobs::induce_frame(config, path, cancel, events)
-                .map_err(|error| format!("归纳失败，可重试：{error}"));
+            let _writing_guard = writing_guard;
+            let outcome = match resume_label {
+                Some(label) => crate::pi_agent::wiki_jobs::resume_induce_frame(
+                    config, path, &label, cancel, events,
+                ),
+                None => crate::pi_agent::wiki_jobs::induce_frame(config, path, cancel, events),
+            };
+            let result = outcome.map_err(|error| format!("归纳失败，可重试：{error}"));
             let _ = tx.send(WikiFrameOutput { result });
         });
     }
@@ -222,6 +270,17 @@ pub(crate) struct WikiWriteOutput {
 impl GongwenApp {
     /// 发起节点整编，圈选资料可作为优先读物。
     pub(crate) fn start_wiki_write(&mut self, node_id: i64, doc_hints: Vec<i64>) -> bool {
+        self.launch_wiki_write(None, node_id, doc_hints, None)
+    }
+
+    fn launch_wiki_write(
+        &mut self,
+        resume: Option<crate::pi_agent::job_spec::PiJobKind>,
+        node_id: i64,
+        doc_hints: Vec<i64>,
+        update: Option<WikiUpdateLaunchInput>,
+    ) -> bool {
+        use crate::pi_agent::job_spec;
         if self.lock_requested {
             return false;
         }
@@ -243,6 +302,26 @@ impl GongwenApp {
                 return false;
             }
         };
+        let resume_kind = resume;
+        let resume_label = match resume_kind {
+            Some(kind) => match job_spec::find_recoverable(kind) {
+                Some(record) => Some(record.workspace),
+                None => {
+                    self.wiki.write_error = Some("没有找到可继续的维基作业，请重新发起。".into());
+                    return false;
+                }
+            },
+            None => None,
+        };
+        let writing_guard = match crate::pi_agent::begin_writing() {
+            Ok(guard) => guard,
+            Err(error) => {
+                self.wiki.write_error = Some(error);
+                return false;
+            }
+        };
+        let is_fresh_update = update.is_some();
+        let (targets, source) = update.unwrap_or_default();
         let config = Arc::new(self.config.clone());
         let (ui, _, cancel) = TaskJobUi::start();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -271,21 +350,70 @@ impl GongwenApp {
         } else {
             format!("{scope} · 已选 {} 篇", doc_hints.len())
         };
-        let run = WikiRun::new(
-            WikiRequest::Write {
-                node: node_id,
-                docs: doc_hints.clone(),
-            },
-            scope,
-        );
+        let (request, scope) = match resume_kind {
+            Some(job_spec::PiJobKind::WikiUpdate) => (
+                WikiRequest::Update {
+                    pages: Vec::new(),
+                    source: None,
+                },
+                "继续未完成的维基更新".into(),
+            ),
+            Some(job_spec::PiJobKind::WikiWrite) => (
+                WikiRequest::Write {
+                    node: 0,
+                    docs: Vec::new(),
+                },
+                "继续未完成的页面整编".into(),
+            ),
+            _ if is_fresh_update => (
+                WikiRequest::Update {
+                    pages: targets.clone(),
+                    source,
+                },
+                targets
+                    .iter()
+                    .map(|(_, title)| title.as_str())
+                    .collect::<Vec<_>>()
+                    .join("、"),
+            ),
+            _ => (
+                WikiRequest::Write {
+                    node: node_id,
+                    docs: doc_hints.clone(),
+                },
+                scope,
+            ),
+        };
+        let run = WikiRun::new(request, scope);
         let events = run.sink();
         self.wiki.page_run = Some(run);
         self.wiki.show_job();
         std::thread::spawn(move || {
-            let result = crate::pi_agent::wiki_jobs::write_pages(
-                config, path, node_id, doc_hints, cancel, events,
-            )
-            .map_err(|error| format!("整编失败，可重试：{error}"));
+            let _writing_guard = writing_guard;
+            let outcome = match (resume_label, resume_kind) {
+                (Some(label), Some(job_spec::PiJobKind::WikiWrite)) => {
+                    crate::pi_agent::wiki_jobs::resume_write_pages(
+                        config, path, &label, cancel, events,
+                    )
+                }
+                (Some(label), Some(job_spec::PiJobKind::WikiUpdate)) => {
+                    crate::pi_agent::wiki_jobs::resume_update_pages(
+                        config, path, &label, cancel, events,
+                    )
+                }
+                (_, _) if is_fresh_update => crate::pi_agent::wiki_jobs::update_pages(
+                    config, path, targets, source, cancel, events,
+                ),
+                _ => crate::pi_agent::wiki_jobs::write_pages(
+                    config, path, node_id, doc_hints, cancel, events,
+                ),
+            };
+            let verb = if is_fresh_update || resume_kind == Some(job_spec::PiJobKind::WikiUpdate) {
+                "更新"
+            } else {
+                "整编"
+            };
+            let result = outcome.map_err(|error| format!("{verb}失败，可重试：{error}"));
             let _ = tx.send(WikiWriteOutput { result });
         });
         true
@@ -308,58 +436,10 @@ impl GongwenApp {
         targets: Vec<(String, String)>,
         source: Option<i64>,
     ) -> bool {
-        if self.lock_requested {
-            return false;
-        }
         if targets.is_empty() {
             return false;
         }
-        if let Err(error) = self.wiki_can_start_page_job() {
-            self.wiki.write_error = Some(error);
-            return false;
-        }
-        let setup: anyhow::Result<(Arc<crate::models::AppConfig>, std::path::PathBuf)> = (|| {
-            Ok((
-                Arc::new(self.config.clone()),
-                crate::storage::manuscript_db_path()?,
-            ))
-        })(
-        );
-        let (config, path) = match setup {
-            Ok(value) => value,
-            Err(error) => {
-                self.wiki.write_error = Some(format!("无法开始更新：{error:#}"));
-                return false;
-            }
-        };
-        let (ui, _, cancel) = TaskJobUi::start();
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.wiki_write_rx = Some(rx);
-        self.wiki_write_job = Some(ui);
-        self.wiki.write_error = None;
-        let scope = targets
-            .iter()
-            .map(|(_, title)| title.as_str())
-            .collect::<Vec<_>>()
-            .join("、");
-        let run = WikiRun::new(
-            WikiRequest::Update {
-                pages: targets.clone(),
-                source,
-            },
-            scope,
-        );
-        let events = run.sink();
-        self.wiki.page_run = Some(run);
-        self.wiki.show_job();
-        std::thread::spawn(move || {
-            let result = crate::pi_agent::wiki_jobs::update_pages(
-                config, path, targets, source, cancel, events,
-            )
-            .map_err(|error| format!("更新失败，可重试：{error}"));
-            let _ = tx.send(WikiWriteOutput { result });
-        });
-        true
+        self.launch_wiki_write(None, 0, Vec::new(), Some((targets, source)))
     }
 
     /// 每帧轮询页面整编作业：进度、停止、提案进审核台或失败原因。

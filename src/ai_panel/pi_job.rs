@@ -914,28 +914,28 @@ fn prepare_start(
     let capability = matched_capability(&model, &skill_snapshot_digest(&workspace)?);
     let run_id = uuid::Uuid::new_v4().to_string();
     let request_id = format!("gongwen-{key}-{seq}");
-    let mut record = PiRunRecord::start(
-        run_id.clone(),
-        request_id.clone(),
-        &workspace,
-        &before,
-        &base,
-        &before,
-        &input_request,
-        (base != before).then_some(base.as_str()),
-        &prompt,
-        &kind,
-        &system_date,
-        skill.as_deref(),
-        selection.map(|selection| PiRunSelection {
+    let mut record = PiRunRecord::start(crate::pi_agent::recovery::RecordInit {
+        run_id: run_id.clone(),
+        request_id: request_id.clone(),
+        workspace: &workspace,
+        formal: &before,
+        base: &base,
+        input: &before,
+        input_request: &input_request,
+        candidate: (base != before).then_some(base.as_str()),
+        request: &prompt,
+        kind: &kind,
+        system_date: &system_date,
+        skill: skill.as_deref(),
+        selection: selection.map(|selection| crate::pi_agent::PiRunSelection {
             start: selection.start,
             end: selection.end,
             sha256: crate::pi_agent::sha256_hex(selection.text(&before)),
         }),
-        metas.clone(),
-        &model_provider,
-        &model_id,
-    )
+        materials: metas.clone(),
+        model_provider: &model_provider,
+        model: &model_id,
+    })
     .with_strategy(strategy)
     .with_capability(capability.clone());
     record.user_request = raw_request;
@@ -1054,28 +1054,28 @@ fn prepare_resume(
             .collect();
         let run_id = uuid::Uuid::new_v4().to_string();
         let request_id = format!("gongwen-{key}-{seq}");
-        let mut new_record = PiRunRecord::start(
-            run_id.clone(),
-            request_id.clone(),
-            &workspace,
-            &before,
-            &base,
-            &before,
-            &input_request,
-            (base != before).then_some(base.as_str()),
-            &record.request,
-            &kind,
-            &system_date,
-            record.skill.as_deref(),
-            selection.map(|selection| PiRunSelection {
+        let mut new_record = PiRunRecord::start(crate::pi_agent::recovery::RecordInit {
+            run_id: run_id.clone(),
+            request_id: request_id.clone(),
+            workspace: &workspace,
+            formal: &before,
+            base: &base,
+            input: &before,
+            input_request: &input_request,
+            candidate: (base != before).then_some(base.as_str()),
+            request: &record.request,
+            kind: &kind,
+            system_date: &system_date,
+            skill: record.skill.as_deref(),
+            selection: selection.map(|selection| crate::pi_agent::PiRunSelection {
                 start: selection.start,
                 end: selection.end,
                 sha256: crate::pi_agent::sha256_hex(selection.text(&before)),
             }),
-            metas.clone(),
-            &model_provider,
-            &model_id,
-        )
+            materials: metas.clone(),
+            model_provider: &model_provider,
+            model: &model_id,
+        })
         .with_strategy(record.strategy)
         .with_capability(capability.clone());
         new_record.user_request = record.user_request.clone();
@@ -1555,24 +1555,24 @@ mod tests {
             None,
         )
         .unwrap();
-        let record = PiRunRecord::start(
-            "old-run".into(),
-            "old-request".into(),
-            &workspace,
-            "旧正文",
-            "旧正文",
-            "旧正文",
-            &workspace.read_request().unwrap(),
-            None,
-            "保留的原要求",
-            "通知",
-            "2026-10-01",
-            None,
-            None,
-            metas,
-            "原服务商",
-            "原模型",
-        )
+        let record = PiRunRecord::start(crate::pi_agent::recovery::RecordInit {
+            run_id: "old-run".into(),
+            request_id: "old-request".into(),
+            workspace: &workspace,
+            formal: "旧正文",
+            base: "旧正文",
+            input: "旧正文",
+            input_request: &workspace.read_request().unwrap(),
+            candidate: None,
+            request: "保留的原要求",
+            kind: "通知",
+            system_date: "2026-10-01",
+            skill: None,
+            selection: None,
+            materials: metas,
+            model_provider: "原服务商",
+            model: "原模型",
+        })
         .with_strategy(PiStrategyPreference::Phased)
         .with_capability(crate::pi_agent::PiCapabilitySnapshot {
             verified_work_budget: Some(12_000),
@@ -1635,24 +1635,24 @@ mod tests {
         .unwrap();
         // 恢复会校验 Durable JSONL 目录还在。
         std::fs::create_dir_all(&workspace.state).unwrap();
-        let record = PiRunRecord::start(
-            "old-run".into(),
-            "old-request".into(),
-            &workspace,
-            "当前正文",
-            "当前正文",
-            "当前正文",
-            &workspace.read_request().unwrap(),
-            None,
-            "保留的原要求",
-            "研究报告",
-            "2026-11-02",
-            None,
-            None,
-            metas,
-            "当前服务商",
-            "当前模型",
-        )
+        let record = PiRunRecord::start(crate::pi_agent::recovery::RecordInit {
+            run_id: "old-run".into(),
+            request_id: "old-request".into(),
+            workspace: &workspace,
+            formal: "当前正文",
+            base: "当前正文",
+            input: "当前正文",
+            input_request: &workspace.read_request().unwrap(),
+            candidate: None,
+            request: "保留的原要求",
+            kind: "研究报告",
+            system_date: "2026-11-02",
+            skill: None,
+            selection: None,
+            materials: metas,
+            model_provider: "当前服务商",
+            model: "当前模型",
+        })
         .with_strategy(PiStrategyPreference::Phased)
         .with_capability(crate::pi_agent::PiCapabilitySnapshot {
             verified_work_budget: Some(12_000),

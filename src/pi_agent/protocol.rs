@@ -43,6 +43,8 @@ pub(crate) struct InitMessage {
     /// 恢复模式：重新打开同一个 Durable 库，用同一份 requestId 找回原来的提交。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) recovery: Option<InitRecovery>,
+    /// 作业规格单表推导出的交付与工具档案；旧 host 忽略，新 host 校验后与自身推导核对。
+    pub(crate) job_profile: super::job_spec::JobProfileWire,
 }
 
 #[derive(Debug, Serialize)]

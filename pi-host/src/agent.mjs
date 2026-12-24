@@ -57,6 +57,7 @@ import { createBoundedReadTool } from "./read.mjs";
 import { observeActivity } from "./activity.mjs";
 
 import { isStyleTask, createSubmitStyleTool } from "./style.mjs";
+import { EXTRACT_REPORT_SKILL, isDocumentSkill, profileOf } from "./job-profile.mjs";
 import { TASK_MAX_BYTES, TASK_SUBMIT_TOOL_NAME, isJsonTask, isTaskTask, validateTaskPayload, wikiDelivery } from "./task.mjs";
 
 const PROVIDER_ID = "gongwen";
@@ -177,7 +178,7 @@ function createSubmitTool({ guard, limits, state, onSubmitted, emit, deliveryDir
       if (state.report) {
         throw new AgentError("本轮已经交了侧栏清单；同一轮不能再提交正文。", "submit_duplicate");
       }
-      if (phase?.task?.skill === "gongwen-extract") {
+      if (phase?.task?.skill === EXTRACT_REPORT_SKILL) {
         throw new AgentError("本技能只交侧栏清单，不提交正文文件。请调用 finish_report({summary,items})，不要调用 submit_document。", "report_required");
       }
       if (phase?.phased && phase.id !== "deliver") {
@@ -487,18 +488,6 @@ function requiredPhaseUses(phase, spec) {
   return spec.uses ?? [];
 }
 
-const DOCUMENT_SKILLS = new Set([
-  "gongwen-draft",
-  "gongwen-revise",
-  "gongwen-imitate",
-  "gongwen-research",
-  "gongwen-reply",
-]);
-
-function isDocumentSkill(skill) {
-  return DOCUMENT_SKILLS.has(skill);
-}
-
 /**
  * 中间成果登记。模型只能提交「阶段 + 单元 + 路径 + 可回查引文」，由宿主核验文件、
  * 哈希、原文定位与依赖后写入运行目录；它不能写正文，也不能代替最终提交。
@@ -669,14 +658,11 @@ function createExtension({
       createSubmitStyleTool({guard,limits,state,onSubmitted,deliveryDir,runId,requestId,phase,files,validateCoverage:validatePhaseDelivery}),
     ]});
   }
-  const wiki = wikiDelivery(phase.task);
-  if (isJsonTask(phase.task)) {
-    const wikiTools = ["wiki_search", "wiki_read", "wiki_links", "wiki_doc_read"];
+  const profile = profileOf(phase.task);
+  if (profile.delivery === "task") {
     return defineExtension({ name: "gongwen-writing", tools: [
       ...createDomainTools(bridge, {
-        only: wiki
-          ? ["kb_search", "kb_read", "current_date", ...(wiki.key === "pages" ? wikiTools : [])]
-          : ["task_search", "task_read", "vocab_search", "current_date", ...wikiTools],
+        only: [...profile.domainTools],
         onResult: (name, result) => registry.cacheEvidence(name, result, guard),
         readChars,
       }),

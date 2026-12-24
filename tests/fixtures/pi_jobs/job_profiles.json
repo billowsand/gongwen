@@ -1,0 +1,274 @@
+[
+  {
+    "skill": null,
+    "profile": {
+      "kind": "writing",
+      "delivery": null,
+      "submitTool": null,
+      "deliverFile": "work/final.md",
+      "domainTools": null,
+      "receiptKinds": [
+        "document",
+        "report"
+      ],
+      "reportLike": false,
+      "phasedAllowed": true
+    }
+  },
+  {
+    "skill": "",
+    "profile": {
+      "kind": "writing",
+      "delivery": null,
+      "submitTool": null,
+      "deliverFile": "work/final.md",
+      "domainTools": null,
+      "receiptKinds": [
+        "document",
+        "report"
+      ],
+      "reportLike": false,
+      "phasedAllowed": true
+    }
+  },
+  {
+    "skill": "gongwen-draft",
+    "profile": {
+      "kind": "writing",
+      "delivery": "document",
+      "submitTool": "submit_document",
+      "deliverFile": "work/final.md",
+      "domainTools": null,
+      "receiptKinds": [
+        "document",
+        "report"
+      ],
+      "reportLike": false,
+      "phasedAllowed": true
+    }
+  },
+  {
+    "skill": "gongwen-revise",
+    "profile": {
+      "kind": "writing",
+      "delivery": "document",
+      "submitTool": "submit_document",
+      "deliverFile": "work/final.md",
+      "domainTools": null,
+      "receiptKinds": [
+        "document",
+        "report"
+      ],
+      "reportLike": false,
+      "phasedAllowed": true
+    }
+  },
+  {
+    "skill": "gongwen-imitate",
+    "profile": {
+      "kind": "writing",
+      "delivery": "document",
+      "submitTool": "submit_document",
+      "deliverFile": "work/final.md",
+      "domainTools": null,
+      "receiptKinds": [
+        "document",
+        "report"
+      ],
+      "reportLike": false,
+      "phasedAllowed": true
+    }
+  },
+  {
+    "skill": "gongwen-research",
+    "profile": {
+      "kind": "writing",
+      "delivery": "document",
+      "submitTool": "submit_document",
+      "deliverFile": "work/final.md",
+      "domainTools": null,
+      "receiptKinds": [
+        "document",
+        "report"
+      ],
+      "reportLike": false,
+      "phasedAllowed": true
+    }
+  },
+  {
+    "skill": "gongwen-reply",
+    "profile": {
+      "kind": "writing",
+      "delivery": "document",
+      "submitTool": "submit_document",
+      "deliverFile": "work/final.md",
+      "domainTools": null,
+      "receiptKinds": [
+        "document",
+        "report"
+      ],
+      "reportLike": false,
+      "phasedAllowed": true
+    }
+  },
+  {
+    "skill": "gongwen-extract",
+    "profile": {
+      "kind": "writing",
+      "delivery": "report",
+      "submitTool": "finish_report",
+      "deliverFile": "work/final.md",
+      "domainTools": null,
+      "receiptKinds": [
+        "document",
+        "report"
+      ],
+      "reportLike": true,
+      "phasedAllowed": true
+    }
+  },
+  {
+    "skill": "my-custom-skill",
+    "profile": {
+      "kind": "custom",
+      "delivery": null,
+      "submitTool": null,
+      "deliverFile": "work/final.md",
+      "domainTools": null,
+      "receiptKinds": [
+        "document",
+        "report"
+      ],
+      "reportLike": false,
+      "phasedAllowed": true
+    }
+  },
+  {
+    "skill": "gongwen-task-extract",
+    "profile": {
+      "kind": "task_extract",
+      "delivery": "task",
+      "submitTool": "submit_task",
+      "deliverFile": "work/task.json",
+      "domainTools": [
+        "task_search",
+        "task_read",
+        "vocab_search",
+        "current_date",
+        "wiki_search",
+        "wiki_read",
+        "wiki_links",
+        "wiki_doc_read"
+      ],
+      "receiptKinds": [
+        "task"
+      ],
+      "reportLike": true,
+      "phasedAllowed": true
+    }
+  },
+  {
+    "skill": "gongwen-task-fill",
+    "profile": {
+      "kind": "task_fill",
+      "delivery": "task",
+      "submitTool": "submit_task",
+      "deliverFile": "work/task.json",
+      "domainTools": [
+        "task_search",
+        "task_read",
+        "vocab_search",
+        "current_date",
+        "wiki_search",
+        "wiki_read",
+        "wiki_links",
+        "wiki_doc_read"
+      ],
+      "receiptKinds": [
+        "task"
+      ],
+      "reportLike": true,
+      "phasedAllowed": true
+    }
+  },
+  {
+    "skill": "gongwen-wiki-frame",
+    "profile": {
+      "kind": "wiki_frame",
+      "delivery": "task",
+      "submitTool": "submit_task",
+      "deliverFile": "work/frame.json",
+      "domainTools": [
+        "kb_search",
+        "kb_read",
+        "current_date"
+      ],
+      "receiptKinds": [
+        "task"
+      ],
+      "reportLike": true,
+      "phasedAllowed": false
+    }
+  },
+  {
+    "skill": "gongwen-wiki-write",
+    "profile": {
+      "kind": "wiki_write",
+      "delivery": "task",
+      "submitTool": "submit_task",
+      "deliverFile": "work/pages.json",
+      "domainTools": [
+        "kb_search",
+        "kb_read",
+        "current_date",
+        "wiki_search",
+        "wiki_read",
+        "wiki_links",
+        "wiki_doc_read"
+      ],
+      "receiptKinds": [
+        "task"
+      ],
+      "reportLike": true,
+      "phasedAllowed": false
+    }
+  },
+  {
+    "skill": "gongwen-wiki-update",
+    "profile": {
+      "kind": "wiki_update",
+      "delivery": "task",
+      "submitTool": "submit_task",
+      "deliverFile": "work/pages.json",
+      "domainTools": [
+        "kb_search",
+        "kb_read",
+        "current_date",
+        "wiki_search",
+        "wiki_read",
+        "wiki_links",
+        "wiki_doc_read"
+      ],
+      "receiptKinds": [
+        "task"
+      ],
+      "reportLike": true,
+      "phasedAllowed": false
+    }
+  },
+  {
+    "skill": "gongwen-style-learn",
+    "profile": {
+      "kind": "style",
+      "delivery": "style",
+      "submitTool": "submit_style",
+      "deliverFile": "work/style.json",
+      "domainTools": [],
+      "receiptKinds": [
+        "style"
+      ],
+      "reportLike": true,
+      "phasedAllowed": true
+    }
+  }
+]

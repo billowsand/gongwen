@@ -155,6 +155,12 @@ pub(crate) struct State {
     pub extraction_error: Option<String>,
     #[cfg(feature = "ai-workbench")]
     pub request_fill: Option<FillRequest>,
+    /// 界面请求恢复上次未完成的表单填写（由应用层取走后执行）。
+    #[cfg(feature = "ai-workbench")]
+    pub request_resume_fill: bool,
+    /// 界面请求恢复上次未完成的材料整理。
+    #[cfg(feature = "ai-workbench")]
+    pub request_resume_extract: bool,
     #[cfg(feature = "ai-workbench")]
     pub fill_text: String,
     /// 后台 Pi 作业的最近一条进度；没有作业时为空。
@@ -299,6 +305,7 @@ impl State {
     #[cfg(feature = "ai-workbench")]
     fn clear_fill(&mut self) {
         self.request_fill = None;
+        self.request_resume_fill = false;
         self.fill_text.clear();
         self.fill_progress = None;
         self.request_stop_fill = false;

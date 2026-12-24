@@ -457,6 +457,18 @@ fn material(
                 state.extraction_error = None;
             }
         }
+        if !state.extraction_busy
+            && !state.request_resume_extract
+            && crate::pi_agent::job_spec::has_recoverable(
+                crate::pi_agent::job_spec::PiJobKind::TaskExtract,
+            )
+            && ui
+                .small_button("继续上次未完成的材料整理")
+                .on_hover_text("接着上次中断或失败的整理作业继续，通过复核的建议照常进入待整理列表")
+                .clicked()
+        {
+            state.request_resume_extract = true;
+        }
         ui.add_space(6.0);
         theme::hairline(ui);
         ui.add_space(6.0);

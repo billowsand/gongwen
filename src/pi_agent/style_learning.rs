@@ -3,14 +3,22 @@ use super::{
     MaterialRole, PiBridge, PiEvent, PiJob, PiMaterialInput, PiOutcome, PiRunLog, PiRunRecord,
     PiRuntime, PiTask, PiToolContext, PiWorkspace, pi_skills,
 };
+use crate::ai_services::references::RefSource;
 use crate::ai_services::style::{self, Learned, Sample, StyleProfile, StyleSource};
 use crate::models::{AppConfig, DraftInput, TemplateKind};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
+
+/// 风格学习保留的工作区目录键（与稿件标签键及其它保留键区分）。
+pub(crate) const STYLE_DOC_KEY: u64 = 0;
+/// 风格学习运行记录里的固定 `kind` 标签。
+const STYLE_KIND: &str = "风格档案";
+const STYLE_CONTEXT_KIND: &str = "style_learn";
+const TIMEOUT: Duration = Duration::from_secs(1800);
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -186,7 +194,7 @@ pub(crate) fn learn(
     let catalog = pi_skills::load_catalog();
     let (workspace, metas) = PiWorkspace::prepare(
         &super::base_dir()?,
-        0,
+        STYLE_DOC_KEY,
         "",
         &request,
         &materials,
@@ -197,28 +205,32 @@ pub(crate) fn learn(
     let guide = serde_json::to_vec(&guide).map_err(|e| e.to_string())?;
     crate::vault::write_path(&workspace.root.join("input/style-guide.json"), &guide)
         .map_err(|e| format!("保存风格学习数据失败：{e:#}"))?;
-    let label = workspace.label.clone();
+    let context = StyleJobContext {
+        kind: STYLE_CONTEXT_KIND.to_string(),
+        samples: samples.iter().map(SampleSnapshot::from_sample).collect(),
+    };
+    super::recovery::write_job_context(&workspace, &context)?;
     let run_id = uuid::Uuid::new_v4().to_string();
     let request_id = format!("style-{}", uuid::Uuid::new_v4());
     let today = crate::prompt::TimeContext::now().today;
-    let record = PiRunRecord::start(
-        run_id.clone(),
-        request_id.clone(),
-        &workspace,
-        "",
-        "",
-        "",
-        &workspace.read_request()?,
-        None,
-        &request,
-        "风格档案",
-        &today,
-        Some(pi_skills::STYLE_SKILL),
-        None,
-        metas.clone(),
-        &config.pi_model.provider_id,
-        &model.model_id,
-    );
+    let record = PiRunRecord::start(super::recovery::RecordInit {
+        run_id: run_id.clone(),
+        request_id: request_id.clone(),
+        workspace: &workspace,
+        formal: "",
+        base: "",
+        input: "",
+        input_request: &workspace.read_request()?,
+        candidate: None,
+        request: &request,
+        kind: STYLE_KIND,
+        system_date: &today,
+        skill: Some(pi_skills::STYLE_SKILL),
+        selection: None,
+        materials: metas.clone(),
+        model_provider: &config.pi_model.provider_id,
+        model: &model.model_id,
+    });
     let record = Arc::new(PiRunLog::open(&workspace, record)?);
     // 风格学习只用选择的样稿，host不注册知识库/表单/正文工具，也不注入真实组织背景。
     let tools = Arc::new(PiToolContext::new(
@@ -232,49 +244,226 @@ pub(crate) fn learn(
         Vec::new(),
     ));
     on_phase("Pi 正在阅读样稿并学习风格…".into());
-    let outcome = super::run(
+    let outcome = run_style_host(
+        runtime,
+        workspace,
+        model,
+        PiTask {
+            request,
+            kind: STYLE_KIND.into(),
+            system_date: today,
+            skill: Some(pi_skills::STYLE_SKILL.into()),
+            strategy: Default::default(),
+            capability: Default::default(),
+            selection: None,
+            materials: metas,
+        },
+        tools,
+        record,
+        false,
+        request_id,
+        run_id,
+        &config,
+        &cancel,
+        on_phase,
+    )?;
+    finish_learn(outcome, &samples, &cancel)
+}
+
+/// 风格样稿快照：只额外存来源元数据，`title`/`text` 恢复时与哈希材料逐项核对。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SampleSnapshot {
+    source: RefSource,
+    id: i64,
+    title: String,
+    kind: Option<TemplateKind>,
+    text: String,
+}
+
+impl SampleSnapshot {
+    fn from_sample(sample: &Sample) -> Self {
+        Self {
+            source: sample.source,
+            id: sample.id,
+            title: sample.title.clone(),
+            kind: sample.kind,
+            text: sample.text.clone(),
+        }
+    }
+
+    fn to_sample(&self) -> Sample {
+        Sample {
+            source: self.source,
+            id: self.id,
+            title: self.title.clone(),
+            kind: self.kind,
+            text: self.text.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StyleJobContext {
+    kind: String,
+    samples: Vec<SampleSnapshot>,
+}
+
+/// fresh 与 resume 共用的风格 host 启动（`resume` 区分是否接回原会话）。
+#[allow(clippy::too_many_arguments)]
+fn run_style_host(
+    runtime: PiRuntime,
+    workspace: PiWorkspace,
+    model: super::PiModel,
+    task: PiTask,
+    tools: Arc<PiToolContext>,
+    record: Arc<PiRunLog>,
+    resume: bool,
+    request_id: String,
+    run_id: String,
+    config: &Arc<AppConfig>,
+    cancel: &Arc<AtomicBool>,
+    mut on_phase: impl FnMut(String),
+) -> Result<PiOutcome, String> {
+    let label = workspace.label.clone();
+    super::run(
         PiJob {
             runtime,
             workspace,
             model,
-            task: PiTask {
-                request,
-                kind: "风格档案".into(),
-                system_date: today,
-                skill: Some(pi_skills::STYLE_SKILL.into()),
-                strategy: Default::default(),
-                capability: Default::default(),
-                selection: None,
-                materials: metas,
-            },
+            task,
             before: String::new(),
             base: String::new(),
             tools,
             bridge: Arc::new(PiBridge::default()),
             record,
-            resume: false,
+            resume,
             request_id,
             run_id,
-            timeout: Duration::from_secs(1800),
+            timeout: TIMEOUT,
             proxy_env: crate::net::proxy_env(&config.proxy),
         },
-        cancel.clone(),
+        Arc::clone(cancel),
         |event| match event {
             PiEvent::Progress(message) | PiEvent::Tool(message) => on_phase(message),
             PiEvent::Activity(activity) if activity.outcome.is_none() => on_phase(activity.action),
             _ => {}
         },
     )
-    .map_err(|e| format!("{e}；工作文件保留在 {label}"))?;
+    .map_err(|e| format!("{e}；工作文件保留在 {label}"))
+}
+
+/// fresh 与 resume 共用的收尾：`profile_from_draft` 复核范例编号与来源统计。
+fn finish_learn(
+    outcome: PiOutcome,
+    samples: &[Sample],
+    cancel: &Arc<AtomicBool>,
+) -> Result<Learned, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("风格学习已停止，未采纳本轮结果。".into());
     }
     match outcome {
         PiOutcome::Style(delivery) => {
-            profile_from_draft(&delivery.content, &samples, &delivery.workspace_label)
+            profile_from_draft(&delivery.content, samples, &delivery.workspace_label)
         }
         _ => Err("Pi 没有明确提交风格文件，未创建档案。".into()),
     }
+}
+
+/// 恢复中断/失败/挂起的风格学习：不改写原 `input/`（含 `style-guide.json`），沿用原记录参数。
+///
+/// `workspace_label` 传 `record.workspace`（`pi/workspaces/doc-…/run-…` 相对引用）。
+/// 产出 `Learned.profile.learning_workspace` 与 fresh `learn` 一样取 `delivery.workspace_label`，
+/// 保存风格档案后可照旧受 `prune_workspaces` 保护。
+pub(crate) fn resume_learn(
+    config: Arc<AppConfig>,
+    workspace_label: &str,
+    cancel: Arc<AtomicBool>,
+    on_phase: impl FnMut(String),
+) -> Result<Learned, String> {
+    resume_learn_with_runtime(config, workspace_label, cancel, on_phase, None)
+}
+
+fn resume_learn_with_runtime(
+    config: Arc<AppConfig>,
+    workspace_label: &str,
+    cancel: Arc<AtomicBool>,
+    mut on_phase: impl FnMut(String),
+    runtime: Option<PiRuntime>,
+) -> Result<Learned, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("风格学习已停止。".into());
+    }
+    let chat = config.pi_chat().map_err(|e| e.to_string())?;
+    let model = crate::ai_panel::pi_job::pi_model(&chat)?;
+    let resumed = super::recovery::prepare_job_resume(
+        workspace_label,
+        STYLE_DOC_KEY,
+        STYLE_KIND,
+        pi_skills::STYLE_SKILL,
+        &config.pi_model.provider_id,
+        &model.model_id,
+    )?;
+    let workspace = resumed.workspace;
+    let record = resumed.record;
+    let context: StyleJobContext = super::recovery::read_job_context(&workspace)?;
+    if context.kind != STYLE_CONTEXT_KIND {
+        return Err("风格学习恢复上下文类型不符，不能恢复。".into());
+    }
+    let samples: Vec<Sample> = context
+        .samples
+        .iter()
+        .map(SampleSnapshot::to_sample)
+        .collect();
+    // 样稿正文与标题必须与哈希材料快照逐项一致，防止工作区外上下文被换内容。
+    let samples_valid = !samples.is_empty()
+        && samples.len() == record.materials.len()
+        && samples.iter().zip(&record.materials).all(|(sample, meta)| {
+            sample.title == meta.title && super::sha256_hex(&sample.text) == meta.sha256
+        });
+    if !samples_valid {
+        return Err("风格样稿上下文与本轮材料快照对不上，不能恢复。".into());
+    }
+    let runtime = match runtime {
+        Some(runtime) => runtime,
+        None => PiRuntime::locate()?,
+    };
+    let log = PiRunLog::open_existing(&workspace, record.clone())?;
+    // 工具面与 fresh 完全一致：只用选择的样稿，不挂知识库/表单/正文工具，也不注入真实组织背景。
+    let tools = Arc::new(PiToolContext::new(
+        Arc::new(AppConfig::default()),
+        DraftInput {
+            kind: TemplateKind::PlainDocument,
+            ..Default::default()
+        },
+        String::new(),
+        String::new(),
+        Vec::new(),
+    ));
+    on_phase("Pi 正在接着学习风格…".into());
+    let outcome = run_style_host(
+        runtime,
+        workspace,
+        model,
+        PiTask {
+            request: record.request.clone(),
+            kind: record.kind.clone(),
+            system_date: record.system_date.clone(),
+            skill: record.skill.clone(),
+            strategy: record.strategy,
+            capability: record.capability.clone(),
+            selection: None,
+            materials: record.materials.clone(),
+        },
+        tools,
+        Arc::new(log),
+        true,
+        record.request_id.clone(),
+        record.run_id.clone(),
+        &config,
+        &cancel,
+        on_phase,
+    )?;
+    finish_learn(outcome, &samples, &cancel)
 }
 
 #[cfg(test)]
@@ -363,31 +552,31 @@ mod tests {
         }];
         let (workspace, metas) = PiWorkspace::prepare_with_snapshot(
             &super::super::base_dir().unwrap(),
-            0,
+            STYLE_DOC_KEY,
             "",
             "学风格",
             &materials,
             &skills,
         )
         .unwrap();
-        let record = PiRunRecord::start(
-            "run".into(),
-            "request".into(),
-            &workspace,
-            "",
-            "",
-            "",
-            &workspace.read_request().unwrap(),
-            None,
-            "学风格",
-            "风格档案",
-            "2031-03-16",
-            Some(pi_skills::STYLE_SKILL),
-            None,
-            metas,
-            "test",
-            "test",
-        );
+        let record = PiRunRecord::start(super::super::recovery::RecordInit {
+            run_id: "run".into(),
+            request_id: "request".into(),
+            workspace: &workspace,
+            formal: "",
+            base: "",
+            input: "",
+            input_request: &workspace.read_request().unwrap(),
+            candidate: None,
+            request: "学风格",
+            kind: "风格档案",
+            system_date: "2031-03-16",
+            skill: Some(pi_skills::STYLE_SKILL),
+            selection: None,
+            materials: metas,
+            model_provider: "test",
+            model: "test",
+        });
         record.write(&workspace).unwrap();
         let loaded = uploaded_samples(&workspace.label).unwrap();
         assert_eq!(loaded[0].text, "原始样稿");
@@ -395,5 +584,153 @@ mod tests {
         std::fs::write(workspace.root.join("input/materials/01.md"), "样稿被替换").unwrap();
         assert!(uploaded_samples(&workspace.label).is_err());
         assert!(uploaded_samples("../../outside").is_err());
+    }
+
+    #[test]
+    fn resume_learn_prechecks_reject_wrong_kind_skill_label_and_model() {
+        let (_temp, _guard) = super::super::recovery::test_support::config_dir_guard();
+        let config = super::super::recovery::test_support::fake_config("model-a");
+        let samples = samples();
+        let materials: Vec<PiMaterialInput> = samples
+            .iter()
+            .map(|sample| PiMaterialInput {
+                title: sample.title.clone(),
+                source: "上传样稿".into(),
+                role: MaterialRole::StyleSample,
+                text: sample.text.clone(),
+            })
+            .collect();
+        let ws = super::super::recovery::test_support::nonwriting_workspace(
+            STYLE_DOC_KEY,
+            STYLE_KIND,
+            pi_skills::STYLE_SKILL,
+            &config,
+            "model-a",
+            "学风格请求",
+            &materials,
+        );
+        let context = StyleJobContext {
+            kind: STYLE_CONTEXT_KIND.to_string(),
+            samples: samples.iter().map(SampleSnapshot::from_sample).collect(),
+        };
+        super::super::recovery::write_job_context(&ws, &context).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // 不存在标签
+        assert!(
+            resume_learn_with_runtime(
+                config.clone(),
+                "pi/workspaces/doc-0/run-none",
+                cancel.clone(),
+                |_| {},
+                None
+            )
+            .is_err()
+        );
+        // 模型不一致
+        let wrong_model = super::super::recovery::test_support::fake_config("other-model");
+        assert!(
+            resume_learn_with_runtime(wrong_model, &ws.label, cancel.clone(), |_| {}, None)
+                .is_err()
+        );
+        // 错误 kind / skill：把记录改成别的 kind 或 skill 都拒绝
+        let mut rec = PiRunRecord::read_from(&ws.run).unwrap();
+        let saved_kind = rec.kind.clone();
+        rec.kind = "通知".into();
+        rec.write(&ws).unwrap();
+        assert!(
+            resume_learn_with_runtime(config.clone(), &ws.label, cancel.clone(), |_| {}, None)
+                .is_err()
+        );
+        rec.kind = saved_kind;
+        rec.skill = Some(pi_skills::TASK_EXTRACT_SKILL.into());
+        rec.write(&ws).unwrap();
+        assert!(resume_learn_with_runtime(config, &ws.label, cancel, |_| {}, None).is_err());
+    }
+
+    #[test]
+    fn resume_learn_with_fake_host_keeps_input_files_untouched_and_returns_profile() {
+        let (temp, _guard) = super::super::recovery::test_support::config_dir_guard();
+        let config = super::super::recovery::test_support::fake_config("model-a");
+        let samples = samples();
+        let materials: Vec<PiMaterialInput> = samples
+            .iter()
+            .map(|sample| PiMaterialInput {
+                title: sample.title.clone(),
+                source: if sample.id > 0 {
+                    sample.source.label().into()
+                } else {
+                    "上传样稿".into()
+                },
+                role: MaterialRole::StyleSample,
+                text: sample.text.clone(),
+            })
+            .collect();
+        let ws = super::super::recovery::test_support::nonwriting_workspace(
+            STYLE_DOC_KEY,
+            STYLE_KIND,
+            pi_skills::STYLE_SKILL,
+            &config,
+            "model-a",
+            "学风格原请求（不可改写）",
+            &materials,
+        );
+        let guide_path = ws.root.join("input/style-guide.json");
+        std::fs::write(&guide_path, b"{\"original\":true}").unwrap();
+        let context = StyleJobContext {
+            kind: STYLE_CONTEXT_KIND.to_string(),
+            samples: samples.iter().map(SampleSnapshot::from_sample).collect(),
+        };
+        super::super::recovery::write_job_context(&ws, &context).unwrap();
+
+        let content = r#"{"name":"简洁部署","note":"任务导向","description":"先目的后安排，段落简洁。","occasions":["部署"],"example_numbers":[1]}"#;
+        let Some(runtime) = super::super::recovery::test_support::job_resume_fake_runtime(
+            temp.path(),
+            "2025-11-10",
+            "style",
+            "work/style.json",
+            content,
+        ) else {
+            eprintln!("跳过：本机没有 Node");
+            return;
+        };
+        // 也预置回执路径由别的测试覆盖；这里走恢复时新生成交付并核对原 input/ 原封不动。
+        let learned = resume_learn_with_runtime(
+            config,
+            &ws.label,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+            Some(runtime),
+        )
+        .expect("恢复风格学习应成功");
+        assert_eq!(learned.profile.name, "简洁部署");
+        assert_eq!(learned.profile.learning_workspace, ws.label);
+        assert_eq!(
+            std::fs::read(&guide_path).unwrap(),
+            b"{\"original\":true}",
+            "原 input/style-guide.json 不得改写"
+        );
+        assert_eq!(
+            workspace_style_guide_hash(&ws),
+            PiRunRecord::read_from(&ws.run).unwrap().input_request,
+            "request.md 哈希应与记录保持一致"
+        );
+        for (text, sample) in ws_materials_check(&ws).into_iter().zip(&samples) {
+            assert_eq!(text, sample.text);
+        }
+    }
+
+    fn workspace_style_guide_hash(ws: &super::PiWorkspace) -> String {
+        super::super::sha256_hex(
+            &String::from_utf8(std::fs::read(ws.root.join("input/request.md")).unwrap()).unwrap(),
+        )
+    }
+
+    fn ws_materials_check(ws: &super::PiWorkspace) -> Vec<String> {
+        super::super::PiWorkspace::read_material_texts(ws)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.text)
+            .collect()
     }
 }
