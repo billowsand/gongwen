@@ -10,7 +10,6 @@ use crate::app::export_flow::{DestinationOffer, ExportRequest, PasswordOffer, Se
 use crate::app::jobs::WorkerResult;
 use crate::app::widgets::{SelectOption, single_select};
 use crate::export::pipeline::policy::Sensitivity;
-use crate::export::pipeline::seal::SealMode;
 use crate::manuscript::ManuscriptStore;
 use crate::manuscript::ledger::{
     self, DuplicateGroup, GapGroup, IssueEntry, IssueFilter, NewIssue,
@@ -581,14 +580,9 @@ impl GongwenApp {
         entries: Vec<IssueEntry>,
         vocabulary: Vec<VocabularyEntry>,
     ) {
-        // 台账里任一行涉密就默认原生加密；全是「内部」或未标密时默认明文（会话内确认风险）。
+        // 默认档交给统一策略矩阵：非涉密本机默认明文（D5）、涉密默认原生加密、介质默认加密。
         let sensitivity =
             Sensitivity::from_markings(entries.iter().map(|entry| entry.security.as_str()));
-        let default_mode = if sensitivity.is_classified() {
-            SealMode::NativeFile
-        } else {
-            SealMode::Plaintext
-        };
         let request = ExportRequest::new(
             "导出发文登记簿 Excel",
             "导出发文登记簿 Excel（含当前筛选下的全部条目）",
@@ -603,8 +597,7 @@ impl GongwenApp {
         request.expected_single = true;
         request.destination_offer = DestinationOffer::Local;
         request.password_offer = PasswordOffer::Export;
-        request.seal_offer = SealOffer::Choose {
-            default: default_mode,
+        request.seal_offer = SealOffer::Auto {
             allow_native: true,
             allow_archive7z: true,
         };

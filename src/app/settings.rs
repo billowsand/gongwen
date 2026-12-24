@@ -1667,6 +1667,7 @@ impl GongwenApp {
         let can_change_export = !self.any_busy()
             && self.export_session.is_none()
             && self.export_quick_risk.is_none()
+            && self.export_quick_risk_queue.is_empty()
             && self.inbound_password.is_none()
             && self.pending_file_dialogs.is_empty();
         ui.add_enabled_ui(can_change_export, |ui| {

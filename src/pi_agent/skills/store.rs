@@ -640,31 +640,6 @@ fn install_packages(packages: BTreeMap<String, Package>) -> Result<Vec<String>, 
     Ok(packages.keys().cloned().collect())
 }
 
-pub(crate) fn export(name: &str, target: &Path) -> Result<PathBuf, String> {
-    let package = load_package(name)?;
-    if target
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            extension.eq_ignore_ascii_case("zip") || extension.eq_ignore_ascii_case("skill")
-        })
-    {
-        no_link(target).map_err(|error| format!("{error:#}"))?;
-        package
-            .write_zip(target, name)
-            .map_err(|error| format!("导出失败：{error:#}"))?;
-        Ok(target.to_path_buf())
-    } else {
-        let root = target.join(name);
-        no_link(target).map_err(|error| format!("{error:#}"))?;
-        no_link(&root).map_err(|error| format!("{error:#}"))?;
-        package
-            .write_dir(&root)
-            .map_err(|error| format!("导出失败：{error:#}"))?;
-        Ok(root.join("SKILL.md"))
-    }
-}
-
 /// 旧流程技能目录是否还存在。只作界面提示，不读取、不迁移、不删除。
 pub(crate) fn legacy_flow_present() -> bool {
     crate::storage::config_dir()
@@ -712,6 +687,16 @@ mod tests {
             crate::storage::set_test_config_dir(None);
             let _ = &self.dir;
         }
+    }
+
+    fn write_zip_for_test(name: &str, target: &Path) {
+        let package = load_package(name).unwrap();
+        let bytes = package.zip_bytes(name).unwrap();
+        crate::storage::atomic_write(target, |file| {
+            std::io::Write::write_all(file, &bytes)?;
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
@@ -781,7 +766,7 @@ mod tests {
         let relative = "a/b/c/d/e/f/g/file.txt";
         save_text("deep", relative, "最深的合法文件").unwrap();
         let zip = config.dir.path().join("deep.zip");
-        export("deep", &zip).unwrap();
+        write_zip_for_test("deep", &zip);
         delete("deep").unwrap();
         import(&zip).unwrap();
         assert_eq!(read_text("deep", relative).unwrap(), "最深的合法文件");
@@ -826,9 +811,22 @@ mod tests {
         // 复制为用户副本：参考文件一起复制。
         copy_builtin("gongwen-revise").unwrap();
         assert_eq!(load_package("gongwen-revise").unwrap().files, builtin.files);
-        // 导出 ZIP：参考文件在包里。
+        // 导出 ZIP：参考文件在包里；走内置静态公开的 PublicStatic 封装与原子写通道。
         let zip = config.dir.path().join("revise.zip");
-        export("gongwen-revise", &zip).unwrap();
+        let zip_bytes = builtin
+            .zip_bytes("gongwen-revise")
+            .map_err(|error| format!("{error:#}"))
+            .unwrap();
+        let batch = crate::export::pipeline::seal::seal_public_static_batch(
+            vec![("gongwen-revise.zip".to_owned(), zip_bytes)],
+            crate::export::pipeline::policy::Sensitivity::PublicStatic,
+        )
+        .unwrap();
+        crate::export::pipeline::sink::write_local(
+            batch,
+            crate::export::pipeline::sink::LocalTarget::SingleFile(zip.clone()),
+        )
+        .unwrap();
         let archive = Package::read_zip_with(
             &zip,
             Limits {
@@ -902,7 +900,7 @@ mod tests {
         save_text("with-files", "scripts/check.py", "print('不执行')").unwrap();
         save_text("with-files", "assets/示例.txt", "assets").unwrap();
         let zip = dir.path().join("with-files.zip");
-        export("with-files", &zip).unwrap();
+        write_zip_for_test("with-files", &zip);
         let original = load_package("with-files").unwrap().files;
         delete("with-files").unwrap();
         assert_eq!(import(&zip).unwrap(), vec!["with-files".to_string()]);
@@ -911,9 +909,14 @@ mod tests {
         let error = import(&zip).unwrap_err();
         assert!(error.contains("不会覆盖"), "{error}");
         assert_eq!(load_package("with-files").unwrap().files, original);
-        // 文件夹导出与导入。
+        // 文件夹导入（按 `<目录>/<技能名>/SKILL.md` 布局展开后导入）。
         let folder = dir.path().join("out");
-        export("with-files", &folder).unwrap();
+        let folder_root = folder.join("with-files");
+        for (relative, bytes) in &original {
+            let target = folder_root.join(relative);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(target, bytes).unwrap();
+        }
         delete("with-files").unwrap();
         assert_eq!(import(&folder).unwrap(), vec!["with-files".to_string()]);
         delete("with-files").unwrap();

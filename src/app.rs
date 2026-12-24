@@ -242,6 +242,8 @@ pub struct GongwenApp {
     pending_file_dialogs: Vec<file_dialog::PendingFileDialog>,
     pub(crate) export_session: Option<export_flow::ExportSession>,
     pub(crate) export_quick_risk: Option<export_flow::QuickRiskConfirm>,
+    /// 快速风险确认弹窗的 FIFO 等待队列：避免后到的确认覆盖正在显示的弹窗。
+    pub(crate) export_quick_risk_queue: std::collections::VecDeque<export_flow::QuickRiskConfirm>,
     pub(crate) inbound_password: Option<export_flow::InboundPasswordPrompt>,
     pub(crate) import_sessions: Vec<import_flow::ImportSession>,
     pub(crate) background_tasks: Vec<std::sync::mpsc::Receiver<import_flow::BackgroundTaskMessage>>,
@@ -859,6 +861,7 @@ impl GongwenApp {
             pending_file_dialogs: Vec::new(),
             export_session: None,
             export_quick_risk: None,
+            export_quick_risk_queue: std::collections::VecDeque::new(),
             inbound_password: None,
             import_sessions: Vec::new(),
             background_tasks: Vec::new(),

@@ -46,6 +46,7 @@ pub(crate) fn fixture() -> GongwenApp {
         pending_file_dialogs: Vec::new(),
         export_session: None,
         export_quick_risk: None,
+        export_quick_risk_queue: std::collections::VecDeque::new(),
         inbound_password: None,
         import_sessions: Vec::new(),
         background_tasks: Vec::new(),

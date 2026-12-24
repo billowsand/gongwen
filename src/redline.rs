@@ -135,11 +135,8 @@ fn write_files(
     // 文件名里绝不能出现私用区字符。
     let title = export::strip_redline(&export::document_title(input, markdown));
     let stem = format!("{}-花脸稿", export::safe_filename(&title));
+    // 纯内存渲染：产物由调用方在 capture_outputs 内收集并统一封装写出。
     let dir = output_dir.join(&stem);
-    if !mdx::memory_files::output_is_captured() {
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("无法创建花脸稿目录：{}", dir.display()))?;
-    }
 
     let mut files = Vec::new();
     if formats.docx {

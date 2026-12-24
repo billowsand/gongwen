@@ -182,14 +182,7 @@ pub(crate) fn write_package_with_base(
         zip.write_all(bytes)?;
     }
     let bytes = zip.finish()?.into_inner();
-    if mdx::memory_files::output_is_captured() {
-        mdx::memory_files::write_output(path, &bytes)?;
-    } else {
-        crate::storage::atomic_write(path, |file| {
-            file.write_all(&bytes)?;
-            Ok(())
-        })?;
-    }
+    mdx::memory_files::write_output(path, &bytes)?;
     Ok(prepared.warnings)
 }
 
@@ -385,17 +378,15 @@ mod tests {
     use crate::models::{DraftInput, NumberingConfig, TemplateKind};
     use crate::typst_engine::{Template, TypstJob};
 
-    fn zip_entries(path: &Path) -> Vec<String> {
-        let file = fs::File::open(path).unwrap();
-        let mut archive = zip::ZipArchive::new(file).unwrap();
+    fn zip_entries(bytes: &[u8]) -> Vec<String> {
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
         (0..archive.len())
             .map(|index| archive.by_index(index).unwrap().name().unwrap().to_string())
             .collect()
     }
 
-    fn read_entry(path: &Path, name: &str) -> Vec<u8> {
-        let file = fs::File::open(path).unwrap();
-        let mut archive = zip::ZipArchive::new(file).unwrap();
+    fn read_entry(bytes: &[u8], name: &str) -> Vec<u8> {
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
         let mut entry = archive.by_name(name).unwrap();
         let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes).unwrap();
@@ -403,9 +394,8 @@ mod tests {
     }
 
     /// 解压到临时目录，模拟拿到包的人在同一目录里编译。
-    fn extract(path: &Path, dir: &Path) {
-        let file = fs::File::open(path).unwrap();
-        let mut archive = zip::ZipArchive::new(file).unwrap();
+    fn extract(bytes: &[u8], dir: &Path) {
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
         for index in 0..archive.len() {
             let mut entry = archive.by_index(index).unwrap();
             let target = dir.join(entry.name().unwrap().as_ref());
@@ -464,19 +454,24 @@ mod tests {
                         | 区域 | 站点数 |\n| --- | ---: |\n| 东城区 | 120 |\n\n\
                         ![改造图](images/chart.png)\n";
         let path = base.path().join("pkg.zip");
-        let warnings = write_package_with_base(
-            &path,
-            &official_input(),
-            markdown,
-            &UnitDisplay::new(&[]),
-            &NumberingConfig::default(),
-            &ElementMarks::default(),
-            base.path(),
-        )
-        .unwrap();
+        let (result, captured) = mdx::memory_files::capture_outputs(|| {
+            write_package_with_base(
+                &path,
+                &official_input(),
+                markdown,
+                &UnitDisplay::new(&[]),
+                &NumberingConfig::default(),
+                &ElementMarks::default(),
+                base.path(),
+            )
+        });
+        let warnings = result.unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(captured.len(), 1);
+        assert!(!path.exists(), "内存捕获不应把 Typst 包写到磁盘");
+        let zip_bytes = &captured[&path];
 
-        let entries = zip_entries(&path);
+        let entries = zip_entries(zip_bytes);
         for expected in ["gongwen.typ", "doc.json", "README.txt", "images/chart.png"] {
             assert!(
                 entries.iter().any(|name| name == expected),
@@ -484,7 +479,7 @@ mod tests {
             );
         }
 
-        let data = String::from_utf8(read_entry(&path, "doc.json")).unwrap();
+        let data = String::from_utf8(read_entry(zip_bytes, "doc.json")).unwrap();
         let value: Value = serde_json::from_str(&data).unwrap();
         let fonts = &value["fonts"];
         assert!(fonts["body"].is_array(), "{fonts}");
@@ -503,7 +498,7 @@ mod tests {
 
         // 空字体集：本机字体一律没有，仍然排得出来，说明模板接受数组取值。
         let extracted = tempfile::tempdir().unwrap();
-        extract(&path, extracted.path());
+        extract(zip_bytes, extracted.path());
         let outcome = typst_engine::compile(
             &TypstJob::official(data, extracted.path()),
             &typst_engine::empty_font_set_for_test(),
@@ -529,19 +524,24 @@ mod tests {
                         ![总体架构](images/arch.png)\n\n\
                         <!-- [参考文献] -->\n\n## 参考文献\n";
         let path = base.path().join("pkg.zip");
-        let warnings = write_package_with_base(
-            &path,
-            &research_input(),
-            markdown,
-            &UnitDisplay::new(&[]),
-            &NumberingConfig::default(),
-            &ElementMarks::default(),
-            base.path(),
-        )
-        .unwrap();
+        let (result, captured) = mdx::memory_files::capture_outputs(|| {
+            write_package_with_base(
+                &path,
+                &research_input(),
+                markdown,
+                &UnitDisplay::new(&[]),
+                &NumberingConfig::default(),
+                &ElementMarks::default(),
+                base.path(),
+            )
+        });
+        let warnings = result.unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(captured.len(), 1);
+        assert!(!path.exists(), "内存捕获不应把 Typst 包写到磁盘");
+        let zip_bytes = &captured[&path];
 
-        let entries = zip_entries(&path);
+        let entries = zip_entries(zip_bytes);
         for expected in [
             "research.typ",
             "doc.json",
@@ -565,7 +565,7 @@ mod tests {
             "交给 mdx 的源 Markdown 不应进包：{entries:?}"
         );
 
-        let data = String::from_utf8(read_entry(&path, "doc.json")).unwrap();
+        let data = String::from_utf8(read_entry(zip_bytes, "doc.json")).unwrap();
         let value: Value = serde_json::from_str(&data).unwrap();
         let fonts = &value["fonts"];
         for key in [
@@ -588,7 +588,7 @@ mod tests {
         );
 
         let extracted = tempfile::tempdir().unwrap();
-        extract(&path, extracted.path());
+        extract(zip_bytes, extracted.path());
         let outcome = typst_engine::compile(
             &TypstJob {
                 data,
@@ -619,19 +619,24 @@ mod tests {
             wps: false,
             ofd: false,
         };
-        let artifacts = crate::export::export_artifacts(
-            temp.path(),
-            &official_input(),
-            "# 标题\n\n<!-- [正文] -->\n\n正文。\n\n![缺图](images/不存在.png)",
-            &selection,
-            &UnitDisplay::new(&[]),
-            &crate::models::FontConfig::default(),
-            &NumberingConfig::default(),
-            None,
-            &crate::models::TransmitDefaults::default(),
-        )
-        .unwrap();
+        let (result, captured) = mdx::memory_files::capture_outputs(|| {
+            crate::export::export_artifacts(
+                temp.path(),
+                &official_input(),
+                "# 标题\n\n<!-- [正文] -->\n\n正文。\n\n![缺图](images/不存在.png)",
+                &selection,
+                &UnitDisplay::new(&[]),
+                &crate::models::FontConfig::default(),
+                &NumberingConfig::default(),
+                None,
+                &crate::models::TransmitDefaults::default(),
+            )
+        });
+        let artifacts = result.unwrap();
         assert_eq!(artifacts.files.len(), 1);
+        assert_eq!(captured.len(), 1);
+        assert!(captured[&artifacts.files[0]].starts_with(b"PK"));
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
         assert!(
             artifacts.files[0]
                 .to_string_lossy()
@@ -707,6 +712,6 @@ mod tests {
         .unwrap();
         assert!(second.compile_error.is_some());
         assert_eq!(second.files, first.files);
-        assert!(zip_entries(package).contains(&"gongwen.typ".to_string()));
+        assert!(zip_entries(&fs::read(package).unwrap()).contains(&"gongwen.typ".to_string()));
     }
 }

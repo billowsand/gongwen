@@ -598,6 +598,23 @@ Markdown 标准的正文变成合规的正文」，所以按钮只有规范方�
 
 **2026-12-06 密级闸门（2026-12-23 统一导出后按现行代码核对）**：策略矩阵统一在 `src/export/pipeline/policy.rs` 的 `PolicyEngine`（`Sensitivity` / `PlaintextPermit` / `RiskFlags`），界面会话在 `src/app/export_flow.rs`（`ExportSession`），封装在 `src/export/pipeline/{seal,sink}.rs`，底层密级判断与明文凭据在 `src/export/protection.rs`（`marking_requires_password` / `PlaintextGrant`）；旧 `output_guard.rs` 与 `DocumentGuard` 已删除。现行规则：①持有解锁密钥的工作区，本机导出时「秘密/机密/绝密及认不出的非空密级」（`Classified`）不允许明文、必须用导出密码，公开/内部/未标密按 `allow_plaintext_local` 允许明文并默认明文、确认一次风险；介质导出默认加密，明文介质受 `allow_plaintext_media` 开关与介质权限控制。②无锁普通工作区（D4）本机明文受 `allow_plaintext_local` 控制（非备份类默认明文并确认一次），介质不允许明文。③全量备份（`DisasterBackup`）永不提供明文，用独立备份密码 + 内层 DEK 密文；`.gwx` 稿件包恒加密，刻介质只刻加密容器本身。多件合成的成品（送批材料、销毁审批表、发文登记簿、批量 PDF）敏感性由源稿件密级集合计算。所有文档出口统一经 `DraftInput::security_marking()` 取密级（研究报告读 `research.security`，不是隐藏的通用 `profile.security_level`），见 `docs/unified-export-design.md` 与 `docs/encrypted-export-design.md`。
 
+**2026-12-24 统一导出收尾口径（架构统一阶段 5，优先于旧过渡写法）**：默认封装档与模式收敛只走
+`PolicyEngine::mode_decision` / `clamp_mode` / `switch_target_mode`（`policy.rs`）——文档类用
+`SealOffer::Auto` 由 D5/D2 决定默认档（非涉密本机默认明文、介质默认加密，花脸稿与批量 PDF 不再硬编码
+`NativeFile`），有特定格式默认档的用 `SealOffer::Choose` 但也过同一收敛阶梯，调用方不要再写
+`if is_classified { NativeFile } else { Plaintext }` 局部阶梯。`PlaintextPermit::issue(risks, on_medium)`
+绑定目标类型（本机 `PLAINTEXT_FILE` / 介质 `PLAINTEXT_MEDIA`）并在 `write_local` / `burn_sealed` 交付前
+**单次消费**，只含 `EXTERNAL_OPEN` 等其它风险的确认签不出明文许可；打印/剪贴板/已存在文件外部打开的
+QuickRisk 回调签名是 `FnOnce(&mut GongwenApp)`，不签发也不持有 `PlaintextPermit`，多个 QuickRisk 进
+`export_quick_risk_queue` FIFO 队列（绝不覆盖当前弹窗，锁定连队列一起清空）。导出后动作建模在
+`ExportRequest.after: AfterExportAction`，`session_risks` 把 `EXTERNAL_OPEN` 合并进向导 Risk 页一次确认；
+加密外部打开确认后只记 `FlowOutcome.external_open_confirmed` 布尔位，**禁止再弹导出成功后的第二个确认
+模态框，也禁止用外部打开确认充当明文写盘许可**（`open_export_risk_confirm_after_success` 已删除）。
+`Sensitivity::PublicStatic`（纯内置静态公开技能包等）不弹业务明文确认、不签 `PlaintextPermit`，走
+`seal_public_static_batch` + `write_local` 或 `storage::atomic_write` 原子落盘，不进介质刻录。介质容量
+预检在 `seal_batch` 加密前调 `Medium::precheck_entries_capacity`（仅对尺寸可预知条目），封装后
+`ensure_capacity` 终检保留。详见 `docs/unified-export-design.md` 第 16 节。
+
 ## 约定
 
 - **存储与后台任务单一入口**（架构统一阶段 2，2026-12-24）：槽位密封/擦除/托管目录名单只改 `src/storage/slot_catalog.rs` 的 `SLOT_CATALOG`；GWA2 文件读写走 `SlotStorage` 或 `vault::read_path` / `write_path`（AAD kind 内部推导，禁手传）；业务库开库走 `platform::db::open_connection` 与 `with_transaction` / `ensure_column`（SQLCipher raw key 最先应用）；后台 worker 禁止调 `set_key_handle_for_slot`（会换 `unlock_id` 并污染全局句柄），改用 `WorkerContextSnapshot` 或 `spawn_guarded_task` 注入父线程句柄并在主线程过 `WorkspaceGuard`。详见 `docs/unified-storage-design.md`。

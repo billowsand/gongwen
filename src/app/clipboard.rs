@@ -329,7 +329,7 @@ impl GongwenApp {
         self.open_export_risk_confirm(
             "复制内容到系统剪贴板",
             crate::export::pipeline::policy::RiskFlags::CLIPBOARD,
-            move |app, _permit| app.clipboard.approved_copy = Some(command),
+            move |app| app.clipboard.approved_copy = Some(command),
         );
     }
 

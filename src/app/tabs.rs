@@ -3,7 +3,9 @@
 //! 由 src/app.rs 拆分而来：本文件是模块 `app::tabs`，与其它子模块共享
 //! `app` 根模块的私有可见性（`GongwenApp` 结构体与根模块常量仍在 app.rs 中）。
 
-use crate::app::export_flow::{DestinationOffer, ExportRequest, FlowOutcome, SealOffer};
+use crate::app::export_flow::{
+    AfterExportAction, DestinationOffer, ExportRequest, FlowOutcome, SealOffer,
+};
 use crate::app::{DraftAction, GongwenApp, open_in_os, reveal_in_os};
 use crate::draft_page::{DocKey, DraftPage, DraftSession, ExportKind};
 use crate::export::pipeline::policy::{RiskFlags, Sensitivity};
@@ -339,7 +341,7 @@ impl GongwenApp {
                     self.open_export_risk_confirm(
                         format!("用系统程序打开 PDF：{}", path.display()),
                         RiskFlags::EXTERNAL_OPEN,
-                        move |app, _permit| {
+                        move |app| {
                             app.status = match open_in_os(&path) {
                                 Ok(()) => format!("已用系统程序打开 {}。", path.display()),
                                 Err(error) => format!("打开 PDF 失败：{error}"),
@@ -377,12 +379,8 @@ impl GongwenApp {
                         .find(|pdf| Some(pdf.key) == request.pdf_key && pdf.is_memory())
                         .map(PdfSession::export_sensitivity)
                         .unwrap_or(Sensitivity::Classified);
-                    let default_mode = if sensitivity.is_classified() {
-                        SealMode::NativeFile
-                    } else {
-                        SealMode::Plaintext
-                    };
-                    // 大小写不敏感地去掉 .pdf 后缀（原 trim_end_matches 会把「报告.PDF」变成「报告.PDF.pdf」）。
+                    // 默认档由 PolicyEngine 按密级与 D4/D5 统一裁决。
+                    // 大小写不敏感地去掉 .pdf 后缀（避免「报告.PDF」变成「报告.PDF.pdf」）。
                     let stem = pdf_attachment_stem(&name);
                     let export_title = request.title.clone();
                     let mut request = ExportRequest::new(
@@ -397,8 +395,11 @@ impl GongwenApp {
                     self.open_export_request_with(
                         ctx,
                         request,
-                        default_mode,
-                        true,
+                        SealOffer::Auto {
+                            allow_native: true,
+                            allow_archive7z: true,
+                        },
+                        AfterExportAction::OpenExternal,
                         move |app, outcome| {
                             let Some(path) = outcome.files.first().cloned() else {
                                 return;
@@ -421,18 +422,24 @@ impl GongwenApp {
                                 };
                                 return;
                             }
-                            if !outcome.is_encrypted {
+                            if !outcome.is_encrypted || outcome.external_open_confirmed {
+                                let encrypted_note = if outcome.is_encrypted {
+                                    "（如提示密码请输入导出密码）"
+                                } else {
+                                    ""
+                                };
                                 app.status = match open_in_os(&path) {
-                                    Ok(()) => "已保存 PDF 附件并用系统程序打开。".into(),
+                                    Ok(()) => {
+                                        format!("已保存 PDF 附件并用系统程序打开。{encrypted_note}")
+                                    }
                                     Err(error) => format!("PDF 已保存，但系统打开失败：{error}"),
                                 };
                             } else {
-                                let success = app.status.clone();
-                                app.open_export_risk_confirm_after_success(
+                                // 防御性兜底：正常流程在向导 Risk 页已确认外部打开，不会走到这里。
+                                app.open_export_risk_confirm(
                                     format!("用系统程序打开 PDF 附件：{}", path.display()),
                                     RiskFlags::EXTERNAL_OPEN,
-                                    &success,
-                                    move |app, _permit| {
+                                    move |app| {
                                         app.status = match open_in_os(&path) {
                                             Ok(()) => "已保存 PDF 附件并用系统程序打开。".into(),
                                             Err(error) => {
@@ -625,7 +632,7 @@ impl GongwenApp {
                     self.open_export_risk_confirm(
                         "复制导出文件到系统剪贴板",
                         RiskFlags::CLIPBOARD,
-                        move |app, _permit| app.start_file_copy(path, wake),
+                        move |app| app.start_file_copy(path, wake),
                     );
                 }
 
@@ -669,11 +676,6 @@ impl GongwenApp {
                     let sensitivity = marking
                         .as_deref()
                         .map_or(Sensitivity::Classified, |m| Sensitivity::from_markings([m]));
-                    let default_mode = if sensitivity.is_classified() {
-                        SealMode::NativeFile
-                    } else {
-                        SealMode::Plaintext
-                    };
                     let file_name = if name.ends_with(".md") {
                         name.clone()
                     } else {
@@ -689,7 +691,16 @@ impl GongwenApp {
                     .with_memory_job(move |_, _| Ok(vec![(file_name, text.into_bytes())]));
                     request.native_ext = "md";
                     request.expected_single = true;
-                    self.open_export_request_with(ctx, request, default_mode, false, |_, _| {});
+                    self.open_export_request_with(
+                        ctx,
+                        request,
+                        SealOffer::Auto {
+                            allow_native: true,
+                            allow_archive7z: true,
+                        },
+                        AfterExportAction::None,
+                        |_, _| {},
+                    );
                 }
                 DraftAction::InsertImages { key } => {
                     self.request_files(crate::images::pick_files_spec(), move |app, files| {
@@ -726,21 +737,17 @@ impl GongwenApp {
         }
     }
 
-    /// 统一补齐 ExportRequest 的封装与回调字段并打开会话。
+    /// 统一补齐 ExportRequest 的封装与导出后动作字段并打开会话。
     fn open_export_request_with(
         &mut self,
         ctx: &egui::Context,
         mut request: ExportRequest,
-        default_mode: SealMode,
-        external_open_after: bool,
+        seal_offer: SealOffer,
+        after: AfterExportAction,
         on_done: impl FnOnce(&mut GongwenApp, &FlowOutcome) + Send + 'static,
     ) {
-        request.seal_offer = SealOffer::Choose {
-            default: default_mode,
-            allow_native: true,
-            allow_archive7z: true,
-        };
-        request.external_open_after = external_open_after;
+        request.seal_offer = seal_offer;
+        request.after = after;
         request.on_done = Some(Box::new(on_done));
         self.open_export_session(ctx, request);
     }
@@ -767,11 +774,6 @@ impl GongwenApp {
         let input = self.docs[index].draft.clone();
         let markdown = self.docs[index].generated_markdown.clone();
         let sensitivity = Sensitivity::from_markings([input.security_marking().0]);
-        let default_mode = if sensitivity.is_classified() {
-            SealMode::NativeFile
-        } else {
-            SealMode::Plaintext
-        };
         let title = crate::export::document_title(&input, &markdown);
         // 7z 文件名用带文种前缀的文稿目录名（如「公文-标题」），避免纯标题同名跨文种互相覆盖，
         // 并与本机文稿目录命名一致；包内条目本身仍保留文稿目录层级。
@@ -781,9 +783,14 @@ impl GongwenApp {
             config.vocabulary.clear();
         }
         let default_dir = PathBuf::from(&self.config.output_dir);
-        let external_open_after = open.is_some_and(|kind| {
-            matches!(kind, ExportKind::Word | ExportKind::Wps | ExportKind::Ofd)
-        });
+        let after = match open {
+            None => AfterExportAction::None,
+            Some(ExportKind::Pdf) => AfterExportAction::OpenInAppMemory,
+            Some(ExportKind::Typst) => AfterExportAction::Reveal,
+            Some(ExportKind::Word | ExportKind::Wps | ExportKind::Ofd) => {
+                AfterExportAction::OpenExternal
+            }
+        };
 
         // 不在打开向导时清空 output_files：用户取消或导出失败时保留上一次成品列表，
         // 成功后在 on_done 里一次性替换。
@@ -821,8 +828,11 @@ impl GongwenApp {
         self.open_export_request_with(
             ctx,
             request,
-            default_mode,
-            external_open_after,
+            SealOffer::Auto {
+                allow_native: true,
+                allow_archive7z: true,
+            },
+            after,
             move |app, outcome| {
                 let Some(index) = app.doc_index_of_key(key) else {
                     return;
@@ -926,11 +936,6 @@ impl GongwenApp {
         let input = self.docs[index].draft.clone();
         let markdown = self.docs[index].generated_markdown.clone();
         let sensitivity = Sensitivity::from_markings([input.security_marking().0]);
-        let default_mode = if sensitivity.is_classified() {
-            SealMode::NativeFile
-        } else {
-            SealMode::Plaintext
-        };
         let mut config = self.config.clone();
         if self.docs[index].record_status == ManuscriptStatus::Archived {
             config.vocabulary.clear();
@@ -968,12 +973,21 @@ impl GongwenApp {
         request.default_dir = Some(default_dir);
         request.prefer_default_dir = false;
         request.busy_doc = Some(key);
-        self.open_export_request_with(ctx, request, default_mode, false, move |app, outcome| {
-            if let Some(index) = app.doc_index_of_key(key) {
-                app.docs[index].output_files = outcome.files.clone();
-            }
-            app.export_links.invalidate();
-        });
+        self.open_export_request_with(
+            ctx,
+            request,
+            SealOffer::Auto {
+                allow_native: true,
+                allow_archive7z: true,
+            },
+            AfterExportAction::None,
+            move |app, outcome| {
+                if let Some(index) = app.doc_index_of_key(key) {
+                    app.docs[index].output_files = outcome.files.clone();
+                }
+                app.export_links.invalidate();
+            },
+        );
     }
 
     /// 花脸稿本机导出：纯内存渲染后经统一会话加密/明文落盘，PDF 用内存字节直接预览。
@@ -1033,8 +1047,11 @@ impl GongwenApp {
         self.open_export_request_with(
             ctx,
             request,
-            SealMode::NativeFile,
-            false,
+            SealOffer::Auto {
+                allow_native: true,
+                allow_archive7z: true,
+            },
+            AfterExportAction::None,
             move |app, outcome| {
                 if outcome.is_medium {
                     return;
@@ -1259,19 +1276,17 @@ fn open_draft_kind_after_export(
                         .push_str(" 已在文件管理器里定位（OFD 在密码 7z 内，请解压后打开）。"),
                     Err(error) => app.status.push_str(&format!(" 定位失败：{error}")),
                 }
-            } else if !outcome.is_encrypted {
+            } else if !outcome.is_encrypted || outcome.external_open_confirmed {
                 match open_in_os(&path) {
                     Ok(()) => app.status.push_str(" 已用系统程序打开。"),
                     Err(error) => app.status.push_str(&format!(" 打开失败：{error}")),
                 }
             } else {
                 let label = kind.label();
-                let success = app.status.clone();
-                app.open_export_risk_confirm_after_success(
+                app.open_export_risk_confirm(
                     format!("用系统程序打开 {label}：{}", path.display()),
                     RiskFlags::EXTERNAL_OPEN,
-                    &success,
-                    move |app, _permit| match open_in_os(&path) {
+                    move |app| match open_in_os(&path) {
                         Ok(()) => app.status.push_str(" 已用系统程序打开。"),
                         Err(error) => app.status.push_str(&format!(" 打开失败：{error}")),
                     },

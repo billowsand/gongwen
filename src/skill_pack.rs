@@ -53,38 +53,50 @@ pub(crate) const FILES: &[(&str, &str)] = &[
 
 /// 写出 `.skill` 文件。格式就是 zip，顶层一个 `gongwen-markdown/` 文件夹——
 /// Claude 的技能上传认这个结构；别的工具解压后得到的也正好是技能目录。
+///
+/// 内置公开静态技能包属 `Sensitivity::PublicStatic`，无需明文许可；文件先在内存
+/// 压缩（`FILES` 内置内容有界且体积小），再同目录原子替换落盘。
 pub(crate) fn write_archive(path: &Path) -> Result<()> {
-    let file = fs::File::create(path)
-        .with_context(|| format!("无法创建技能包文件：{}", path.display()))?;
-    let mut zip = zip::ZipWriter::new(file);
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
-    for (relative, content) in FILES {
-        // 脚本给可执行位，解压到 Linux / macOS 上能直接跑。
-        let mode = if relative.ends_with(".py") {
-            0o755
-        } else {
-            0o644
-        };
-        zip.start_file(
-            format!("{SKILL_NAME}/{relative}"),
-            options.unix_permissions(mode),
-        )?;
-        zip.write_all(content.as_bytes())?;
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut cursor);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (relative, content) in FILES {
+            // 脚本给可执行位，解压到 Linux / macOS 上能直接跑。
+            let mode = if relative.ends_with(".py") {
+                0o755
+            } else {
+                0o644
+            };
+            zip.start_file(
+                format!("{SKILL_NAME}/{relative}"),
+                options.unix_permissions(mode),
+            )?;
+            zip.write_all(content.as_bytes())?;
+        }
+        zip.finish().context("无法压缩技能包内容")?;
     }
-    zip.finish()
-        .with_context(|| format!("无法写完技能包文件：{}", path.display()))?;
+    let bytes = cursor.into_inner();
+    crate::storage::atomic_write(path, |file| {
+        file.write_all(&bytes)?;
+        Ok(())
+    })
+    .with_context(|| format!("无法写出技能包文件：{}", path.display()))?;
     Ok(())
 }
 
 /// 在 `parent` 下展开成 `gongwen-markdown/` 技能目录，返回该目录。给 Codex、
 /// OpenCode、pi 这类直接读技能目录的工具用：选中它们的 skills 目录即可。
 ///
-/// 只覆盖技能包自己的文件，目录里用户另放的东西不动。
+/// 只覆盖技能包自己的文件，目录里用户另放的东西不动；逐文件原子替换。
 pub(crate) fn write_directory(parent: &Path) -> Result<PathBuf> {
     write_directory_with(parent, |target, content| {
-        fs::write(target, content)
-            .with_context(|| format!("无法写入技能文件：{}", target.display()))
+        crate::storage::atomic_write(target, |file| {
+            file.write_all(content)?;
+            Ok(())
+        })
+        .with_context(|| format!("无法写入技能文件：{}", target.display()))
     })
 }
 
@@ -174,8 +186,10 @@ mod tests {
 
     #[test]
     fn archive_holds_every_file_under_the_skill_folder() {
+        crate::storage::set_writes_blocked(false);
         let temp = tempfile::tempdir().expect("临时目录");
         let path = temp.path().join(ARCHIVE_FILE_NAME);
+        fs::write(&path, b"old-content").expect("预置旧文件");
         write_archive(&path).expect("写出技能包");
         let mut archive = zip::ZipArchive::new(fs::File::open(&path).expect("打开")).expect("zip");
         assert_eq!(archive.len(), FILES.len());
@@ -676,6 +690,7 @@ mod tests {
 
     #[test]
     fn directory_export_writes_the_skill_folder() {
+        crate::storage::set_writes_blocked(false);
         let temp = tempfile::tempdir().expect("临时目录");
         let root = write_directory(temp.path()).expect("展开技能目录");
         assert_eq!(root, temp.path().join(SKILL_NAME));

@@ -15,6 +15,7 @@ use crate::app::file_dialog::FileDialogSpec;
 use crate::app::media_export::{MediaScan, Medium, start_scan};
 use crate::app::{GongwenApp, WorkerResult};
 use crate::export::pipeline::credential::ExportKey;
+pub(crate) use crate::export::pipeline::policy::{AfterExportAction, SealOffer};
 use crate::export::pipeline::policy::{
     PlaintextPermit, PolicyEngine, RiskFlags, Sensitivity, WorkspaceScope,
 };
@@ -67,16 +68,6 @@ pub(crate) struct ExportJob {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SealOffer {
-    Choose {
-        default: SealMode,
-        allow_native: bool,
-        allow_archive7z: bool,
-    },
-    ArchiveOnly,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DestinationOffer {
     Local,
     LocalAndMedium,
@@ -96,13 +87,18 @@ pub(crate) struct FlowOutcome {
     pub seal_mode: SealMode,
     /// 本机写出的 `(原始逻辑路径, 实际路径)` 映射；介质与流式直写为空。
     pub mapping: Vec<(PathBuf, PathBuf)>,
+    /// 加密成品随后外部打开的风险是否已在向导 Risk 页确认（确认过则无需二次弹窗）。
+    pub external_open_confirmed: bool,
 }
 
 pub(crate) type BeforeRunFn = Box<dyn FnOnce(&mut GongwenApp) -> anyhow::Result<()> + Send>;
 pub(crate) type OnFlowDoneFn = Box<dyn FnOnce(&mut GongwenApp, &FlowOutcome) + Send>;
 pub(crate) type OnFlowErrorFn = Box<dyn FnOnce(&mut GongwenApp, &str) + Send>;
 pub(crate) type OnFlowCancelFn = Box<dyn FnOnce(&mut GongwenApp) + Send>;
-type QuickRiskActionFn = Box<dyn FnOnce(&mut GongwenApp, PlaintextPermit) + 'static>;
+type QuickRiskActionFn = Box<dyn FnOnce(&mut GongwenApp) + 'static>;
+
+/// 模态确认队列共用上限：防止后台/重复事件无限堆积弹窗。
+const MAX_QUEUED_PROMPTS: usize = 16;
 
 pub(crate) struct ExportRequest {
     pub title: String,
@@ -121,7 +117,7 @@ pub(crate) struct ExportRequest {
     pub prefer_default_dir: bool,
     pub pdf_options: Option<manuscript_io::PdfExportOptions>,
     pub package_send_option: bool,
-    pub external_open_after: bool,
+    pub after: AfterExportAction,
     pub busy_doc: Option<crate::draft_page::DocKey>,
     pub before_run: Option<BeforeRunFn>,
     pub on_done: Option<OnFlowDoneFn>,
@@ -147,8 +143,7 @@ impl ExportRequest {
             file_stem,
             native_ext: "pdf",
             expected_single: true,
-            seal_offer: SealOffer::Choose {
-                default: SealMode::NativeFile,
+            seal_offer: SealOffer::Auto {
                 allow_native: true,
                 allow_archive7z: true,
             },
@@ -159,7 +154,7 @@ impl ExportRequest {
             prefer_default_dir: false,
             pdf_options: None,
             package_send_option: false,
-            external_open_after: false,
+            after: AfterExportAction::None,
             busy_doc: None,
             before_run: None,
             on_done: None,
@@ -249,6 +244,10 @@ pub(crate) struct ExportSession {
     use_default_dir: bool,
     use_saved_password: bool,
     permit: Option<PlaintextPermit>,
+    /// 本次会话是否已在 Risk 页完成确认；切换模式/目标介质或收敛档位后重置。
+    risk_confirmed: bool,
+    /// 加密成品交给外部程序打开的风险是否已确认（不签发明文许可）。
+    external_open_confirmed: bool,
     key: Option<ExportKey>,
     medium_scan: Option<MediaScan>,
     scan_rx: Option<mpsc::Receiver<MediaScan>>,
@@ -351,8 +350,6 @@ pub(crate) struct QuickRiskConfirm {
     operation: String,
     risks: RiskFlags,
     scope: WorkspaceScope,
-    /// 用户在二次确认点「取消」时的状态提示；None 用默认「已取消操作。」。
-    cancel_status: Option<String>,
     action: QuickRiskActionFn,
 }
 
@@ -429,50 +426,20 @@ impl GongwenApp {
             self.status = "当前工作区未解锁，已取消导出。".into();
             return false;
         }
-        let default_mode = match request.seal_offer {
-            SealOffer::ArchiveOnly => SealMode::Archive7z,
-            SealOffer::Choose {
-                default,
-                allow_native,
-                allow_archive7z,
-            } => {
-                if default == SealMode::Plaintext && !policy.default_plaintext(false) {
-                    if allow_native && scope.unlock.is_some() {
-                        SealMode::NativeFile
-                    } else {
-                        SealMode::Archive7z
-                    }
-                } else if default == SealMode::NativeFile
-                    && (!allow_native || scope.unlock.is_none())
-                {
-                    if scope.unlock.is_none() && policy.allow_plaintext(false) {
-                        SealMode::Plaintext
-                    } else if allow_archive7z {
-                        SealMode::Archive7z
-                    } else {
-                        SealMode::Plaintext
-                    }
-                } else if default == SealMode::Archive7z && !allow_archive7z {
-                    if allow_native && scope.unlock.is_some() {
-                        SealMode::NativeFile
-                    } else if policy.allow_plaintext(false) {
-                        SealMode::Plaintext
-                    } else {
-                        SealMode::Archive7z
-                    }
-                } else {
-                    default
-                }
-            }
-        };
+        let initial_target_medium = request.target_medium_default
+            && request.destination_offer == DestinationOffer::LocalAndMedium
+            && scope.unlock.is_some();
+        let decision = policy.mode_decision(
+            request.seal_offer,
+            initial_target_medium,
+            request.after.opens_external_program(),
+        );
+        let default_mode = decision.default_mode;
         let default_dir_ok = request.default_dir.is_some();
         let use_default_dir = default_dir_ok && request.prefer_default_dir;
         // 已保存导出密码依赖解锁句柄读取；无锁普通工作区默认直接用「本次密码」，不再卡在无密码框的坏状态。
         let use_saved_password =
             request.password_offer == PasswordOffer::Export && scope.unlock.is_some();
-        let initial_target_medium = request.target_medium_default
-            && request.destination_offer == DestinationOffer::LocalAndMedium
-            && scope.unlock.is_some();
         let mut archive_stem = request.archive_stem.clone();
         archive_stem = archive_stem.trim_end_matches(".7z").to_owned();
         let mut request = request;
@@ -488,6 +455,8 @@ impl GongwenApp {
             use_default_dir,
             use_saved_password,
             permit: None,
+            risk_confirmed: false,
+            external_open_confirmed: false,
             key: None,
             medium_scan: None,
             scan_rx: None,
@@ -517,47 +486,26 @@ impl GongwenApp {
     }
 
     /// 快速风险确认（打印、剪贴板、已存在成品外部打开等无需选 SealMode 的出口）。
+    /// 多个确认按 FIFO 排队，绝不覆盖正在显示的确认框；回调不持有明文许可。
     pub(crate) fn open_export_risk_confirm(
         &mut self,
         operation: impl Into<String>,
         risks: RiskFlags,
-        action: impl FnOnce(&mut GongwenApp, PlaintextPermit) + 'static,
+        action: impl FnOnce(&mut GongwenApp) + 'static,
     ) {
-        self.open_export_risk_confirm_inner(operation.into(), risks, None, action);
-    }
-
-    /// 导出成功后的二次风险确认（如自动外部打开）：取消时不把导出成功提示抹成「已取消操作」。
-    pub(crate) fn open_export_risk_confirm_after_success(
-        &mut self,
-        operation: impl Into<String>,
-        risks: RiskFlags,
-        success_status: &str,
-        action: impl FnOnce(&mut GongwenApp, PlaintextPermit) + 'static,
-    ) {
-        self.open_export_risk_confirm_inner(
-            operation.into(),
-            risks,
-            Some(format!(
-                "{success_status}（已取消后续打开操作，文件已导出成功）"
-            )),
-            action,
-        );
-    }
-
-    fn open_export_risk_confirm_inner(
-        &mut self,
-        operation: String,
-        risks: RiskFlags,
-        cancel_status: Option<String>,
-        action: impl FnOnce(&mut GongwenApp, PlaintextPermit) + 'static,
-    ) {
-        self.export_quick_risk = Some(QuickRiskConfirm {
-            operation,
+        let prompt = QuickRiskConfirm {
+            operation: operation.into(),
             risks,
             scope: WorkspaceScope::capture(),
-            cancel_status,
             action: Box::new(action),
-        });
+        };
+        if self.export_quick_risk.is_none() {
+            self.export_quick_risk = Some(prompt);
+        } else if self.export_quick_risk_queue.len() < MAX_QUEUED_PROMPTS {
+            self.export_quick_risk_queue.push_back(prompt);
+        } else {
+            self.status = "风险确认请求过多，请先处理当前确认窗口后再试。".into();
+        }
     }
 
     pub(crate) fn export_windows_ui(&mut self, ctx: &egui::Context) {
@@ -617,7 +565,6 @@ impl GongwenApp {
         on_submit: InboundSubmitFn,
         on_cancel: Option<InboundCancelFn>,
     ) {
-        const MAX_QUEUED_PROMPTS: usize = 16;
         let prompt = InboundPasswordPrompt {
             title,
             subtitle,
@@ -730,11 +677,21 @@ impl GongwenApp {
     }
 
     fn export_quick_risk_window(&mut self, ctx: &egui::Context) {
+        // 导出向导或其它密码模态打开时让步：不叠画也不消费状态，当前项保留原地等待。
+        if self.export_session.is_some()
+            || self.inbound_password.is_some()
+            || self.other_modal_password_open()
+        {
+            return;
+        }
+        if self.export_quick_risk.is_none() {
+            self.export_quick_risk = self.export_quick_risk_queue.pop_front();
+        }
         let Some(pending) = self.export_quick_risk.as_ref() else {
             return;
         };
         if pending.scope.verify().is_err() {
-            self.export_quick_risk = None;
+            self.export_quick_risk = self.export_quick_risk_queue.pop_front();
             self.status = "加密状态已变化，本次操作已取消。".into();
             return;
         }
@@ -761,23 +718,19 @@ impl GongwenApp {
             },
         );
         if cancel || response.dismissed {
-            let cancel_status = self
-                .export_quick_risk
-                .take()
-                .and_then(|pending| pending.cancel_status);
-            self.status = cancel_status.unwrap_or_else(|| "已取消操作。".into());
+            self.export_quick_risk = None;
+            self.status = "已取消操作。".into();
+            self.export_quick_risk = self.export_quick_risk_queue.pop_front();
             return;
         }
         if ok && let Some(pending) = self.export_quick_risk.take() {
             if pending.scope.verify().is_err() {
                 self.status = "工作区状态已变化，本次操作已取消。".into();
             } else {
-                let risks = pending.risks;
-                let action = pending.action;
-                match PlaintextPermit::issue(risks) {
-                    Ok(permit) => action(self, permit),
-                    Err(error) => self.status = format!("已取消操作：{error:#}"),
-                }
+                (pending.action)(self);
+            }
+            if self.export_quick_risk.is_none() {
+                self.export_quick_risk = self.export_quick_risk_queue.pop_front();
             }
         }
     }
@@ -903,7 +856,7 @@ impl GongwenApp {
             SessionUiAction::BackFromRisk => {
                 if let Some(session) = self.export_session.as_mut() {
                     session.step = Step::Configure;
-                    session.permit = None;
+                    reset_risk_confirmation(session);
                 }
             }
             SessionUiAction::Primary => self.start_session_from_configure(ctx),
@@ -954,18 +907,24 @@ impl GongwenApp {
             session.scope.unlock.is_some(),
             workspace_blocked_for_scope(&session.scope),
         );
-        let risks =
-            policy.plaintext_risks(session.target_medium, session.request.external_open_after);
-        match PlaintextPermit::issue(risks) {
-            Ok(permit) => {
-                session.permit = Some(permit);
-                self.continue_session_after_gates(session, ctx);
+        let external_open = session.request.after.opens_external_program();
+        let risks = policy.session_risks(session.mode, session.target_medium, external_open);
+        if session.mode == SealMode::Plaintext {
+            match PlaintextPermit::issue(risks, session.target_medium) {
+                Ok(permit) => session.permit = Some(permit),
+                Err(error) => {
+                    session.notice = Some(format!("无法确认明文权限：{error:#}"));
+                    self.export_session = Some(session);
+                    return;
+                }
             }
-            Err(error) => {
-                session.notice = Some(format!("无法确认明文权限：{error:#}"));
-                self.export_session = Some(session);
-            }
+        } else {
+            // 加密导出（含加密后外部打开）绝不签发明文许可。
+            session.permit = None;
         }
+        session.external_open_confirmed = risks.contains(RiskFlags::EXTERNAL_OPEN);
+        session.risk_confirmed = true;
+        self.continue_session_after_gates(session, ctx);
     }
 
     fn start_session_from_configure(&mut self, ctx: &egui::Context) {
@@ -1102,25 +1061,43 @@ impl GongwenApp {
         mut session: ExportSession,
         ctx: &egui::Context,
     ) {
-        if session.mode == SealMode::Plaintext {
-            let policy = PolicyEngine::new(
-                session.request.sensitivity,
-                self.config.export_policy,
-                session.scope.unlock.is_some(),
-                workspace_blocked_for_scope(&session.scope),
+        let policy = PolicyEngine::new(
+            session.request.sensitivity,
+            self.config.export_policy,
+            session.scope.unlock.is_some(),
+            workspace_blocked_for_scope(&session.scope),
+        );
+        let clamped = policy.clamp_mode(
+            session.request.seal_offer,
+            session.mode,
+            session.target_medium,
+        );
+        if clamped != session.mode {
+            session.mode = clamped;
+            reset_risk_confirmation(&mut session);
+        }
+        if session.mode == SealMode::Plaintext && !policy.allow_plaintext(session.target_medium) {
+            session.mode = policy.clamp_mode(
+                session.request.seal_offer,
+                SealMode::NativeFile,
+                session.target_medium,
             );
-            if !policy.allow_plaintext(session.target_medium) {
-                session.mode = match session.request.seal_offer {
-                    SealOffer::Choose {
-                        allow_native: true, ..
-                    } if session.scope.unlock.is_some() => SealMode::NativeFile,
-                    _ => SealMode::Archive7z,
-                };
-            } else if session.permit.is_none() {
-                session.step = Step::Risk;
-                self.export_session = Some(session);
-                return;
-            }
+            reset_risk_confirmation(&mut session);
+            session.notice =
+                Some("当前设置或密级策略不允许明文导出，已退回加密方式，请重新确认。".into());
+            session.step = Step::Configure;
+            self.export_session = Some(session);
+            return;
+        }
+        let risks = policy.session_risks(
+            session.mode,
+            session.target_medium,
+            session.request.after.opens_external_program(),
+        );
+        if !session.risk_confirmed && !risks.is_empty() {
+            session.step = Step::Risk;
+            self.export_session = Some(session);
+            return;
         }
         if session.target_medium {
             let Some(medium) = session
@@ -1176,7 +1153,7 @@ impl GongwenApp {
             let mut session = app.export_session.take().expect("已校验存在");
             session.picking_path = false;
             let Some(path) = path else {
-                session.permit = None;
+                reset_risk_confirmation(&mut session);
                 session.notice = None;
                 app.status = "已取消选择位置，返回导出设置。".into();
                 app.export_session = Some(session);
@@ -1231,6 +1208,7 @@ impl GongwenApp {
         let native_ext = session.request.native_ext;
         let key = session.key.take();
         let permit = session.permit.take();
+        let external_open_confirmed = session.external_open_confirmed;
         let scope = session.scope.clone();
         let memory_fn = session.request.job.memory.take();
         let stream_fn = session.request.job.stream_file.take();
@@ -1313,6 +1291,7 @@ impl GongwenApp {
                             is_encrypted: true,
                             seal_mode: mode,
                             mapping: Vec::new(),
+                            external_open_confirmed,
                         });
                     }
                 }
@@ -1321,10 +1300,20 @@ impl GongwenApp {
                 } else {
                     let memory_fn = memory_fn.expect("已检查 memory_fn 存在");
                     let entries = memory_fn(&options, &mut progress)?;
+                    if let Some((medium, _)) = medium_target.as_ref() {
+                        medium.precheck_entries_capacity(&entries, mode)?;
+                    }
                     if mode != SealMode::Plaintext {
                         progress("正在加密导出文件…");
                     }
-                    seal_batch(entries, mode, &archive_stem, key.as_ref(), permit)?
+                    seal_batch(
+                        entries,
+                        mode,
+                        &archive_stem,
+                        key.as_ref(),
+                        permit,
+                        is_medium,
+                    )?
                 };
                 let extra_note = batch.extra_note();
                 let is_encrypted = batch.is_encrypted();
@@ -1356,6 +1345,7 @@ impl GongwenApp {
                         is_encrypted,
                         seal_mode: mode,
                         mapping: Vec::new(),
+                        external_open_confirmed,
                     });
                 }
                 let target = local_target.context("缺少本机导出位置")?;
@@ -1400,6 +1390,7 @@ impl GongwenApp {
                     is_encrypted,
                     seal_mode: mode,
                     mapping,
+                    external_open_confirmed,
                 })
             })();
             let result = result.map_err(|error| {
@@ -1482,6 +1473,7 @@ impl GongwenApp {
     pub(crate) fn cancel_export_session_on_lock(&mut self) {
         self.export_session = None;
         self.export_quick_risk = None;
+        self.export_quick_risk_queue.clear();
         self.inbound_password = None;
         self.inbound_password_queue.clear();
     }
@@ -1493,37 +1485,21 @@ impl GongwenApp {
     }
 }
 
+fn reset_risk_confirmation(session: &mut ExportSession) {
+    session.permit = None;
+    session.risk_confirmed = false;
+    session.external_open_confirmed = false;
+}
+
 fn normalize_choices(session: &mut ExportSession, policy: &PolicyEngine) {
-    match session.request.seal_offer {
-        SealOffer::ArchiveOnly => session.mode = SealMode::Archive7z,
-        SealOffer::Choose {
-            allow_native,
-            allow_archive7z,
-            ..
-        } => {
-            if session.mode == SealMode::Plaintext && !policy.allow_plaintext(session.target_medium)
-            {
-                session.mode = if allow_native && policy.has_unlock_key {
-                    SealMode::NativeFile
-                } else {
-                    SealMode::Archive7z
-                };
-            }
-            if session.mode == SealMode::NativeFile && (!allow_native || !policy.has_unlock_key) {
-                session.mode = if policy.allow_plaintext(session.target_medium) {
-                    SealMode::Plaintext
-                } else {
-                    SealMode::Archive7z
-                };
-            }
-            if session.mode == SealMode::Archive7z && !allow_archive7z {
-                session.mode = if allow_native && policy.has_unlock_key {
-                    SealMode::NativeFile
-                } else {
-                    SealMode::Plaintext
-                };
-            }
-        }
+    let next = policy.clamp_mode(
+        session.request.seal_offer,
+        session.mode,
+        session.target_medium,
+    );
+    if next != session.mode {
+        session.mode = next;
+        reset_risk_confirmation(session);
     }
 }
 
@@ -1535,6 +1511,9 @@ fn render_configure(
     _settings: crate::models::ExportPolicySettings,
 ) -> SessionUiAction {
     let mut action = SessionUiAction::None;
+    let initial_mode = session.mode;
+    let initial_medium = session.target_medium;
+    let external_open = session.request.after.opens_external_program();
     let title = session.request.title.clone();
     let response = modal::dialog(
         ctx,
@@ -1566,6 +1545,7 @@ fn render_configure(
                 if !policy.has_unlock_key {
                     session.target_medium = false;
                 }
+                let prev_medium = session.target_medium;
                 ui.horizontal(|ui| {
                     ui.radio_value(&mut session.target_medium, false, "本机文件");
                     let medium_radio = ui.add_enabled(
@@ -1582,21 +1562,14 @@ fn render_configure(
                     if medium_radio.clicked() && policy.has_unlock_key {
                         session.target_medium = true;
                     }
-                    if session.target_medium
-                        && session.mode == SealMode::Plaintext
-                        && medium_radio.changed()
-                    {
-                        // 介质刻录默认加密（D2）：从本机明文切到介质时回到 NativeFile（无锁时退回 7z）。
-                        session.mode = match session.request.seal_offer {
-                            SealOffer::Choose { allow_native, .. }
-                                if allow_native && policy.has_unlock_key =>
-                            {
-                                SealMode::NativeFile
-                            }
-                            _ => SealMode::Archive7z,
-                        };
-                    }
                 });
+                if session.target_medium != prev_medium {
+                    session.mode = policy.switch_target_mode(
+                        session.request.seal_offer,
+                        session.mode,
+                        session.target_medium,
+                    );
+                }
             }
             if session.target_medium {
                 render_media_picker(ui, session, &mut action);
@@ -1612,6 +1585,11 @@ fn render_configure(
 
             ui.separator();
             ui.strong("加密与封装方式");
+            let decision = policy.mode_decision(
+                session.request.seal_offer,
+                session.target_medium,
+                external_open,
+            );
             match session.request.seal_offer {
                 SealOffer::ArchiveOnly => {
                     session.mode = SealMode::Archive7z;
@@ -1621,10 +1599,14 @@ fn render_configure(
                     allow_native,
                     allow_archive7z,
                     ..
+                }
+                | SealOffer::Auto {
+                    allow_native,
+                    allow_archive7z,
                 } => {
                     if allow_native {
                         let native_radio = ui.add_enabled(
-                            policy.has_unlock_key,
+                            decision.allowed_native,
                             egui::RadioButton::new(
                                 session.mode == SealMode::NativeFile,
                                 "文件本身加密（PDF/Office 保留扩展名）",
@@ -1640,13 +1622,15 @@ fn render_configure(
                         }
                     }
                     if allow_archive7z {
-                        ui.radio_value(
-                            &mut session.mode,
-                            SealMode::Archive7z,
-                            "整批打成密码 7z 包（文件名也加密）",
-                        );
+                        ui.add_enabled_ui(decision.allowed_archive7z, |ui| {
+                            ui.radio_value(
+                                &mut session.mode,
+                                SealMode::Archive7z,
+                                "整批打成密码 7z 包（文件名也加密）",
+                            );
+                        });
                     }
-                    let allow_pw = policy.allow_plaintext(session.target_medium);
+                    let allow_pw = decision.allowed_plaintext;
                     let label = if session.target_medium {
                         "不加密刻录（介质上为明文文件）"
                     } else {
@@ -1732,11 +1716,20 @@ fn render_configure(
 
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                let primary_label = match (session.mode, session.target_medium) {
-                    (SealMode::Plaintext, true) => "下一步：确认明文刻录",
-                    (SealMode::Plaintext, false) => "下一步：确认明文导出",
-                    (_, true) => "下一步：加密刻录",
-                    (_, false) => "下一步：加密导出",
+                let flags =
+                    policy.session_risks(session.mode, session.target_medium, external_open);
+                let primary_label = if flags.contains(RiskFlags::PLAINTEXT_MEDIA) {
+                    "下一步：确认明文刻录"
+                } else if flags.contains(RiskFlags::PLAINTEXT_FILE) {
+                    "下一步：确认明文导出"
+                } else if !flags.is_empty() {
+                    "下一步：确认外部打开风险"
+                } else if session.target_medium {
+                    "下一步：加密刻录"
+                } else if session.mode == SealMode::Plaintext {
+                    "下一步：确认明文导出"
+                } else {
+                    "下一步：加密导出"
                 };
                 if ui
                     .add_enabled(
@@ -1759,6 +1752,9 @@ fn render_configure(
             }
         },
     );
+    if session.mode != initial_mode || session.target_medium != initial_medium {
+        reset_risk_confirmation(session);
+    }
     if response.dismissed {
         action = SessionUiAction::Close;
     }
@@ -1869,17 +1865,31 @@ fn render_risk(
     policy: &PolicyEngine,
 ) -> SessionUiAction {
     let mut action = SessionUiAction::None;
-    let flags = policy.plaintext_risks(session.target_medium, session.request.external_open_after);
+    let flags = policy.session_risks(
+        session.mode,
+        session.target_medium,
+        session.request.after.opens_external_program(),
+    );
+    let is_plaintext =
+        flags.contains(RiskFlags::PLAINTEXT_FILE) || flags.contains(RiskFlags::PLAINTEXT_MEDIA);
+    let title = if is_plaintext {
+        "确认明文导出风险"
+    } else {
+        "确认外部打开风险"
+    };
+    let headline = if is_plaintext {
+        format!("{}（明文）", session.request.operation)
+    } else {
+        session.request.operation.clone()
+    };
     let response = modal::dialog(
         ctx,
         egui::Id::unique("unified_export_risk"),
-        "确认明文导出风险",
+        title,
         540.0,
         Dismiss::EscOnly,
         |ui| {
-            ui.label(
-                egui::RichText::new(format!("{}（明文）", session.request.operation)).strong(),
-            );
+            ui.label(egui::RichText::new(&headline).strong());
             ui.add_space(6.0);
             for text in flags.descriptions() {
                 ui.label(format!("• {text}"));
@@ -2224,13 +2234,9 @@ mod tests {
     fn quick_risk_and_inbound_password_dialogs_dispatch_or_cancel() {
         let (_dir, _reset) = plain_workspace();
         let mut app = crate::app::management_samples::fixture();
-        app.open_export_risk_confirm(
-            "测试剪贴板风险",
-            RiskFlags::CLIPBOARD,
-            |app, _permit| {
-                app.status = "quick-confirmed".into();
-            },
-        );
+        app.open_export_risk_confirm("测试剪贴板风险", RiskFlags::CLIPBOARD, |app| {
+            app.status = "quick-confirmed".into();
+        });
         {
             let mut harness = harness_ui_state(
                 |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_windows_ui(ui.ctx()),
@@ -2421,16 +2427,15 @@ mod tests {
     }
 
     #[test]
-    fn cancel_after_export_open_confirm_keeps_export_success_status() {
+    fn cancel_quick_risk_confirm_clears_prompt_and_sets_cancel_status() {
         let (_dir, _reset) = plain_workspace();
         let mut app = crate::app::management_samples::fixture();
-        let success = "已导出到 /tmp/out/公文.docx。".to_owned();
-        app.status = success.clone();
-        app.open_export_risk_confirm_after_success(
+        app.open_export_risk_confirm(
             "用系统程序打开 Word",
             RiskFlags::EXTERNAL_OPEN,
-            &success,
-            |_app, _permit| {},
+            |_app| {
+                panic!("取消确认后回调不应执行");
+            },
         );
         {
             let mut harness = harness_ui_state(
@@ -2442,12 +2447,215 @@ mod tests {
             harness.run_steps(2);
         }
         assert!(app.export_quick_risk.is_none());
-        assert!(
-            app.status.contains(&success),
-            "取消二次确认不能抹掉导出成功提示：{}",
-            app.status
+        assert!(app.export_quick_risk_queue.is_empty());
+        assert_eq!(app.status, "已取消操作。");
+    }
+
+    #[test]
+    fn quick_risk_queue_never_overwrites_and_drains_in_fifo_order() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_dir, _reset) = plain_workspace();
+        let mut app = crate::app::management_samples::fixture();
+        let first_count = Arc::new(AtomicUsize::new(0));
+        let second_count = Arc::new(AtomicUsize::new(0));
+        let first_cb = Arc::clone(&first_count);
+        let second_cb = Arc::clone(&second_count);
+
+        app.open_export_risk_confirm("第一个风险确认", RiskFlags::CLIPBOARD, move |_app| {
+            first_cb.fetch_add(1, Ordering::SeqCst);
+        });
+        app.open_export_risk_confirm(
+            "第二个风险确认",
+            RiskFlags::PRINT_QUEUE,
+            move |_app| {
+                second_cb.fetch_add(1, Ordering::SeqCst);
+            },
         );
-        assert!(app.status.contains("已取消后续打开"), "{}", app.status);
+        assert_eq!(
+            app.export_quick_risk.as_ref().map(|p| p.operation.as_str()),
+            Some("第一个风险确认"),
+            "后到的确认不得覆盖正在显示的弹窗"
+        );
+        assert_eq!(app.export_quick_risk_queue.len(), 1);
+
+        // 取消第一个：第二个按 FIFO 顶上，两者回调都未执行。
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| {
+                    app.export_quick_risk_window(ui.ctx())
+                },
+                &mut app,
+            );
+            harness.run_steps(2);
+            assert!(harness.query_by_label("第一个风险确认").is_some());
+            harness.get_by_label("取消").click();
+            harness.run_steps(2);
+        }
+        assert_eq!(first_count.load(Ordering::SeqCst), 0);
+        assert_eq!(second_count.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            app.export_quick_risk.as_ref().map(|p| p.operation.as_str()),
+            Some("第二个风险确认")
+        );
+        assert!(app.export_quick_risk_queue.is_empty());
+
+        // 确认第二个：只执行第二个回调一次，随后队列清空。
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| {
+                    app.export_quick_risk_window(ui.ctx())
+                },
+                &mut app,
+            );
+            harness.run_steps(2);
+            harness.get_by_label("确认并继续").click();
+            harness.run_steps(2);
+        }
+        assert_eq!(first_count.load(Ordering::SeqCst), 0);
+        assert_eq!(second_count.load(Ordering::SeqCst), 1);
+        assert!(app.export_quick_risk.is_none());
+
+        // 锁定/清理工作区时当前项与队列项一并清空。
+        app.open_export_risk_confirm("锁定前确认一", RiskFlags::CLIPBOARD, |_app| {});
+        app.open_export_risk_confirm("锁定前确认二", RiskFlags::CLIPBOARD, |_app| {});
+        assert!(app.export_quick_risk.is_some());
+        assert_eq!(app.export_quick_risk_queue.len(), 1);
+        app.cancel_export_session_on_lock();
+        assert!(app.export_quick_risk.is_none());
+        assert!(app.export_quick_risk_queue.is_empty());
+    }
+
+    #[test]
+    fn quick_risk_does_not_overlap_open_export_session() {
+        let (_dir, _reset) = plain_workspace();
+        let mut app = crate::app::management_samples::fixture();
+        let request = ExportRequest::new(
+            "测试导出",
+            "测试导出会话与快速确认互斥",
+            Sensitivity::Classified,
+            "t",
+        )
+        .with_memory_job(|_, _| Ok(vec![("t.txt".to_owned(), b"x".to_vec())]));
+        assert!(app.open_export_session(&egui::Context::default(), request));
+        app.export_session.as_mut().unwrap().scan_rx = None;
+
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&called);
+        app.open_export_risk_confirm(
+            "向导期间的外部打开确认",
+            RiskFlags::EXTERNAL_OPEN,
+            move |_| {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+        );
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_windows_ui(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(4);
+            assert!(
+                harness.query_by_label("向导期间的外部打开确认").is_none(),
+                "导出向导打开时 QuickRisk 不得叠画"
+            );
+        }
+        assert!(app.export_session.is_some());
+        assert_eq!(
+            app.export_quick_risk.as_ref().map(|p| p.operation.as_str()),
+            Some("向导期间的外部打开确认"),
+            "QuickRisk 必须保留原项等待向导关闭"
+        );
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn encrypted_external_open_session_confirms_risk_once_inside_wizard() {
+        use crate::export::protection::ExportPolicy;
+        let (dir, _reset) = plain_workspace();
+        crate::vault::set_key_handle([57; 32], true);
+        ExportPolicy {
+            enabled: true,
+            password: "Jade!River7Cloud".into(),
+        }
+        .save(&crate::vault::key_handle().unwrap())
+        .unwrap();
+
+        let mut app = crate::app::management_samples::fixture();
+        let ctx = egui::Context::default();
+        let req = ExportRequest {
+            native_ext: "txt",
+            after: AfterExportAction::OpenExternal,
+            seal_offer: SealOffer::Choose {
+                default: SealMode::NativeFile,
+                allow_native: true,
+                allow_archive7z: true,
+            },
+            default_dir: Some(dir.path().to_path_buf()),
+            prefer_default_dir: true,
+            ..ExportRequest::new("加密导出", "导出并外部打开", Sensitivity::Classified, "doc")
+        }
+        .with_memory_job(|_, _| Ok(vec![("doc.txt".to_owned(), b"encrypted export".to_vec())]));
+        assert!(app.open_export_session(&ctx, req));
+        assert_eq!(
+            app.export_session.as_ref().unwrap().mode,
+            SealMode::NativeFile
+        );
+
+        // Configure → 密码门禁通过 → 因 EXTERNAL_OPEN 进入 Risk（即便当前是加密档）。
+        app.start_session_from_configure(&ctx);
+        assert_eq!(app.export_session.as_ref().unwrap().step, Step::Risk);
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_session_window(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(2);
+            assert!(harness.query_by_label("确认外部打开风险").is_some());
+            assert!(harness.query_by_label("确认明文导出风险").is_none());
+        }
+
+        // 确认后：标记 external_open_confirmed / risk_confirmed，但绝不签发明文许可；
+        // 默认目录路径直接启动后台任务，不弹系统文件框、不回 Risk 页。
+        app.confirm_session_risk(&ctx);
+        {
+            let session = app.export_session.as_ref().unwrap();
+            assert!(session.risk_confirmed);
+            assert!(session.external_open_confirmed);
+            assert!(session.permit.is_none(), "加密外部打开不得签发明文许可");
+            assert_eq!(session.step, Step::Running);
+        }
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_session_window(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(3);
+        }
+        assert_ne!(
+            app.export_session.as_ref().map(|s| s.step),
+            Some(Step::Risk),
+            "确认一次后不应再回到 Risk 页"
+        );
+        assert!(
+            app.export_quick_risk.is_none(),
+            "不应再弹出二次外部打开确认"
+        );
+        // NativeFile 下 .txt 封装为 7z 密码包落盘（含文件名加密），等待后台批次完成。
+        let sealed_file = dir.path().join("doc.7z");
+        for _ in 0..150 {
+            if sealed_file.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            sealed_file.exists(),
+            "确认后应完成加密写出，找到 {}",
+            sealed_file.display()
+        );
+        crate::vault::clear_key_handle();
     }
 
     #[test]

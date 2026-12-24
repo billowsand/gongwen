@@ -349,10 +349,22 @@ impl Package {
         Ok(files)
     }
 
-    /// 写成 ZIP；`prefix` 是包内统一前缀（通常是技能名），空串表示直接放根下。
+    /// 在内存里生成 ZIP 字节；`prefix` 是包内统一前缀（通常是技能名），空串表示直接放根下。
+    pub(crate) fn zip_bytes(&self, prefix: &str) -> Result<Vec<u8>> {
+        Ok(self
+            .zip_into(std::io::Cursor::new(Vec::new()), prefix)?
+            .into_inner())
+    }
+
+    /// 写成 ZIP；先内存压缩再同目录暂存原子替换，避免半途失败留下半个压缩包。
+    /// 目前仅测试模块（含 `#[cfg(test)]` 的旧流程技能包模块）使用。
+    #[cfg(test)]
     pub(crate) fn write_zip(&self, target: &Path, prefix: &str) -> Result<()> {
-        self.zip_into(std::fs::File::create(target)?, prefix)?;
-        Ok(())
+        let bytes = self.zip_bytes(prefix)?;
+        crate::storage::atomic_write(target, |file| {
+            file.write_all(&bytes)?;
+            Ok(())
+        })
     }
 
     fn zip_into<W: Write + std::io::Seek>(&self, writer: W, prefix: &str) -> Result<W> {
@@ -371,11 +383,16 @@ impl Package {
     }
 
     /// 写到目录下；目标目录可以不存在，但每个已存在的前缀都必须是目录且不是链接。
+    /// 逐文件走同目录原子替换；目前仅 `#[cfg(test)]` 的旧流程技能包模块使用。
+    #[cfg(test)]
     pub(crate) fn write_dir(&self, root: &Path) -> Result<()> {
         for (name, bytes) in &self.files {
             let path = destination_with(root, name, Limits::LEGACY)?;
             std::fs::create_dir_all(path.parent().expect("技能目录"))?;
-            std::fs::write(path, bytes)?;
+            crate::storage::atomic_write(&path, |file| {
+                file.write_all(bytes)?;
+                Ok(())
+            })?;
         }
         Ok(())
     }

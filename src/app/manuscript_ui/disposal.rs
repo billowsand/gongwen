@@ -4,7 +4,6 @@ use crate::app::export_flow::{DestinationOffer, ExportRequest, PasswordOffer, Se
 use crate::app::manuscript_ui::large_dialog_size;
 use crate::app::{GongwenApp, WorkerResult, centered_cell_text, centered_header, warn};
 use crate::export::pipeline::policy::Sensitivity;
-use crate::export::pipeline::seal::SealMode;
 use crate::manuscript::ManuscriptStore;
 use crate::manuscript::disposal::{DisposalBatch, FormKind};
 use crate::modal::{self, Dismiss};
@@ -150,11 +149,6 @@ impl GongwenApp {
         let reject_slot = slot;
 
         let sensitivity = Sensitivity::from_markings(markings.iter().map(String::as_str));
-        let default_mode = if sensitivity.is_classified() {
-            SealMode::NativeFile
-        } else {
-            SealMode::Plaintext
-        };
         let stamp = crate::time_util::Local::now()
             .format("%Y%m%d-%H%M%S")
             .to_string();
@@ -182,8 +176,7 @@ impl GongwenApp {
         request.expected_single = false;
         request.destination_offer = DestinationOffer::Local;
         request.password_offer = PasswordOffer::Export;
-        request.seal_offer = SealOffer::Choose {
-            default: default_mode,
+        request.seal_offer = SealOffer::Auto {
             allow_native: true,
             allow_archive7z: true,
         };

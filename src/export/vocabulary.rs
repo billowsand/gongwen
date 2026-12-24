@@ -49,15 +49,8 @@ pub(crate) fn workbook(entries: &[VocabularyEntry]) -> anyhow::Result<Option<Vec
     crate::vocabulary_xlsx::xlsx_bytes(&entries, &codes).map(Some)
 }
 
-/// 纯渲染器辅助：虚拟捕获目录下写虚拟文件，非捕获时写原始 xlsx 字节（最终落盘加密由会话负责）。
+/// 纯渲染器辅助：往捕获目录写词库 xlsx 字节，最终落盘与封装由统一导出会话负责。
 pub(crate) fn write_workbook(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    if mdx::memory_files::output_is_captured() {
-        mdx::memory_files::write_output(path, bytes)?;
-    } else {
-        crate::storage::atomic_write(path, |file| {
-            std::io::Write::write_all(file, bytes)?;
-            Ok(())
-        })?;
-    }
+    mdx::memory_files::write_output(path, bytes)?;
     Ok(())
 }

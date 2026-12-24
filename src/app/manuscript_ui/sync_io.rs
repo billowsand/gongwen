@@ -13,7 +13,6 @@ use crate::app::{GongwenApp, NavPage, WorkerResult};
 use crate::doc_import;
 use crate::draft_page::DraftSession;
 use crate::export::pipeline::policy::Sensitivity;
-use crate::export::pipeline::seal::SealMode;
 use crate::manuscript::{ManuscriptFilter, ManuscriptStore, ManuscriptUpdate};
 use crate::manuscript_io;
 use crate::modal::{self, Dismiss};
@@ -374,8 +373,7 @@ impl GongwenApp {
             stamped: true,
             compiled: true,
         });
-        request.seal_offer = SealOffer::Choose {
-            default: SealMode::NativeFile,
+        request.seal_offer = SealOffer::Auto {
             allow_native: true,
             allow_archive7z: true,
         };
@@ -1339,11 +1337,6 @@ impl GongwenApp {
             Some(marking) => Sensitivity::from_markings([marking]),
             None => Sensitivity::Classified,
         };
-        let default_mode = if sensitivity.is_classified() {
-            SealMode::NativeFile
-        } else {
-            SealMode::Plaintext
-        };
         let stem = Path::new(&file_name)
             .file_stem()
             .and_then(|part| part.to_str())
@@ -1367,8 +1360,7 @@ impl GongwenApp {
         request.expected_single = true;
         request.destination_offer = DestinationOffer::Local;
         request.password_offer = PasswordOffer::Export;
-        request.seal_offer = SealOffer::Choose {
-            default: default_mode,
+        request.seal_offer = SealOffer::Auto {
             allow_native: true,
             allow_archive7z: true,
         };

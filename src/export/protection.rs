@@ -190,7 +190,7 @@ pub(crate) fn marking_requires_password(marking: &str) -> bool {
 
 /// 加密工作区里获准明文写出的凭据。
 ///
-/// 只能由 [`DocumentGuard`] 构造；写出前仍要核对槽位与解锁状态，锁定、切槽或
+/// 只能由 `PlaintextPermit`（风险确认后签发）内部构造；写出前仍要核对槽位与解锁状态，锁定、切槽或
 /// 解锁身份变了就整批取消，不会把明文写进另一个工作区。
 pub(crate) struct PlaintextGrant {
     handle: Option<crate::vault::KeyHandle>,
@@ -501,11 +501,11 @@ mod tests {
         }
         let key = protection.map(|p| ExportKey::from_protection(p.clone()));
         let permit = if mode == crate::export::pipeline::seal::SealMode::Plaintext {
-            Some(PlaintextPermit::issue(RiskFlags::PLAINTEXT_FILE)?)
+            Some(PlaintextPermit::issue(RiskFlags::PLAINTEXT_FILE, false)?)
         } else {
             None
         };
-        let batch = seal_batch(entries, mode, "测试导出", key.as_ref(), permit)?;
+        let batch = seal_batch(entries, mode, "测试导出", key.as_ref(), permit, false)?;
         let written = write_local(batch, LocalTarget::Directory(dir.to_path_buf()))?;
         outcome.files = written.files;
         crate::export::record_draft_export_manifest(
@@ -1025,6 +1025,7 @@ mod tests {
             "测试导出",
             Some(&key),
             None,
+            false,
         )
         .unwrap();
         let written = write_local(batch, LocalTarget::Directory(root.clone())).unwrap();
@@ -1254,6 +1255,7 @@ mod tests {
             "测试导出",
             Some(&key),
             None,
+            false,
         );
         assert!(sealed.is_err());
         assert!(!root.exists());
@@ -1304,6 +1306,7 @@ mod tests {
             );
             let permit = crate::export::pipeline::policy::PlaintextPermit::issue(
                 crate::export::pipeline::policy::RiskFlags::PLAINTEXT_FILE,
+                false,
             )
             .unwrap();
             permit
@@ -1355,6 +1358,7 @@ mod tests {
         let workspace = Workspace::new();
         let permit = crate::export::pipeline::policy::PlaintextPermit::issue(
             crate::export::pipeline::policy::RiskFlags::PLAINTEXT_FILE,
+            false,
         )
         .unwrap();
         crate::vault::clear_key_handle();

@@ -1635,13 +1635,7 @@ impl GongwenApp {
         request.expected_single = !with_vocabulary;
         request.destination_offer = crate::app::export_flow::DestinationOffer::LocalAndMedium;
         request.password_offer = crate::app::export_flow::PasswordOffer::Export;
-        request.seal_offer = crate::app::export_flow::SealOffer::Choose {
-            // 非涉密默认明文（仍需风险确认），涉密默认原生加密（D4 / 起草页一致）。
-            default: if sensitivity.is_classified() {
-                crate::export::pipeline::seal::SealMode::NativeFile
-            } else {
-                crate::export::pipeline::seal::SealMode::Plaintext
-            },
+        request.seal_offer = crate::app::export_flow::SealOffer::Auto {
             allow_native: true,
             allow_archive7z: true,
         };
@@ -1885,6 +1879,7 @@ mod receipt_classification_tests {
             is_encrypted: mode != SealMode::Plaintext,
             seal_mode: mode,
             mapping: Vec::new(),
+            external_open_confirmed: false,
         }
     }
 

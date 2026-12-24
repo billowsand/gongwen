@@ -22,6 +22,9 @@ pub(crate) struct LocalWriteResult {
 
 pub(crate) fn write_local(batch: SealedBatch, target: LocalTarget) -> Result<LocalWriteResult> {
     ensure!(batch.len() > 0, "导出批次为空");
+    // 整批交付前消费一次明文许可（多文件共用同一次确认），后续逐文件由
+    // `PlaintextGrant::write` 继续做槽位与锁定核对；锁定中会在写出前失败。
+    batch.consume_sink_permit(false)?;
     let (files, permit, origins) = batch.into_sink_parts();
     match target {
         LocalTarget::SingleFile(path) => {
@@ -77,8 +80,7 @@ fn write_one(
     permit: Option<&crate::export::pipeline::policy::PlaintextPermit>,
 ) -> Result<()> {
     if let Some(permit) = permit {
-        // 明文写出必须走 PlaintextGrant 自带的槽位、解锁身份与锁定检查。
-        permit.verify()?;
+        // 许可已在 write_local 入口按批次消费；逐文件仍走 PlaintextGrant 自带的槽位、解锁身份与锁定检查。
         permit.grant().write(path, bytes)?;
         return Ok(());
     }
@@ -148,13 +150,74 @@ mod tests {
             ("Note.txt".to_owned(), b"one".to_vec()),
             ("note.txt".to_owned(), b"two".to_vec()),
         ];
-        let permit = PlaintextPermit::issue(RiskFlags::PLAINTEXT_FILE).unwrap();
-        let batch = seal_batch(entries, SealMode::Plaintext, "测试", None, Some(permit)).unwrap();
+        let permit = PlaintextPermit::issue(RiskFlags::PLAINTEXT_FILE, false).unwrap();
+        let batch = seal_batch(
+            entries,
+            SealMode::Plaintext,
+            "测试",
+            None,
+            Some(permit),
+            false,
+        )
+        .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let err = write_local(batch, LocalTarget::Directory(dir.path().to_path_buf()))
             .err()
             .expect("仅大小写不同的文件名应被拒绝")
             .to_string();
         assert!(err.contains("大小写"), "{err}");
+    }
+
+    #[test]
+    fn plaintext_permit_target_and_consumption_are_enforced_at_sink() {
+        crate::storage::set_writes_blocked(false);
+        // 本机许可不能封装介质目标，也不能在消费后二次使用。
+        let permit = PlaintextPermit::issue(RiskFlags::PLAINTEXT_FILE, false).unwrap();
+        assert!(
+            seal_batch(
+                vec![("a.txt".to_owned(), b"1".to_vec())],
+                SealMode::Plaintext,
+                "测试",
+                None,
+                Some(permit),
+                true,
+            )
+            .is_err()
+        );
+
+        let permit = PlaintextPermit::issue(RiskFlags::PLAINTEXT_FILE, false).unwrap();
+        let batch = seal_batch(
+            vec![
+                ("a.txt".to_owned(), b"1".to_vec()),
+                ("b.txt".to_owned(), b"2".to_vec()),
+            ],
+            SealMode::Plaintext,
+            "测试",
+            None,
+            Some(permit),
+            false,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let written = write_local(batch, LocalTarget::Directory(dir.path().to_path_buf())).unwrap();
+        assert_eq!(written.files.len(), 2, "同一次确认应允许同批多文件写出");
+
+        // PublicStatic 批次无许可走原子写且 is_encrypted 为 false，不能拿去做介质批次语义。
+        let public_batch = super::super::seal::seal_public_static_batch(
+            vec![("SKILL.md".to_owned(), b"public".to_vec())],
+            crate::export::pipeline::policy::Sensitivity::PublicStatic,
+        )
+        .unwrap();
+        assert!(!public_batch.is_encrypted());
+        public_batch.consume_sink_permit(true).unwrap_err();
+        let public_dir = tempfile::tempdir().unwrap();
+        let target = public_dir.path().join("out.md");
+        let public_batch = super::super::seal::seal_public_static_batch(
+            vec![("SKILL.md".to_owned(), b"public".to_vec())],
+            crate::export::pipeline::policy::Sensitivity::PublicStatic,
+        )
+        .unwrap();
+        write_local(public_batch, LocalTarget::SingleFile(target.clone())).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"public");
     }
 }

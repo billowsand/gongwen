@@ -155,7 +155,7 @@ impl GongwenApp {
                         app.agent_settings.skills.message =
                             Some((false, format!("导出失败：{error}")));
                     }));
-                    self.open_export_session(&eframe::egui::Context::default(), request);
+                    self.open_export_session(ctx, request);
                     return;
                 }
                 let spec = FileDialogSpec::save_file()
@@ -405,8 +405,31 @@ impl PiSkillsPage {
     }
 
     fn export_skill(&mut self, name: &str, path: &Path) {
-        match pi_skills::store::export(name, path) {
-            Ok(path) => self.message = Some((true, format!("已导出到 {}", path.display()))),
+        // 内置公开技能属于 Sensitivity::PublicStatic（纯内置静态公开内容）：不弹明文
+        // 风险确认、无需 PlaintextPermit；内存压缩后经 PublicStatic 批次原子落盘。
+        // 内置包体积小，回调内仅做内存压缩 + 单次原子写（与 ai_manage 的 write_archive 一致）。
+        let result = pi_skills::store::load_package(name).and_then(|package| {
+            let bytes = package
+                .zip_bytes(name)
+                .map_err(|error| format!("压缩技能包失败：{error:#}"))?;
+            let batch = crate::export::pipeline::seal::seal_public_static_batch(
+                vec![(format!("{name}.zip"), bytes)],
+                crate::export::pipeline::policy::Sensitivity::PublicStatic,
+            )
+            .map_err(|error| format!("封装技能包失败：{error:#}"))?;
+            let written = crate::export::pipeline::sink::write_local(
+                batch,
+                crate::export::pipeline::sink::LocalTarget::SingleFile(path.to_path_buf()),
+            )
+            .map_err(|error| format!("{error:#}"))?;
+            written
+                .files
+                .into_iter()
+                .next()
+                .ok_or_else(|| "没有写出技能包文件".to_owned())
+        });
+        match result {
+            Ok(written) => self.message = Some((true, format!("已导出到 {}", written.display()))),
             Err(error) => self.message = Some((false, format!("导出失败：{error}"))),
         }
     }
@@ -1175,4 +1198,45 @@ fn badge(ui: &mut egui::Ui, text: &str) {
                     .color(theme::text_soft()),
             );
         });
+}
+
+#[cfg(test)]
+mod builtin_export_tests {
+    use super::*;
+
+    #[test]
+    fn builtin_skill_exports_public_static_zip_atomically() {
+        crate::storage::set_writes_blocked(false);
+        let config = tempfile::tempdir().unwrap();
+        crate::storage::set_test_config_dir(Some(config.path().to_path_buf()));
+        struct ResetConfig;
+        impl Drop for ResetConfig {
+            fn drop(&mut self) {
+                crate::storage::set_test_config_dir(None);
+            }
+        }
+        let _reset = ResetConfig;
+
+        let out_dir = tempfile::tempdir().unwrap();
+        // 故意不带扩展名，验证 write_local 会把单文件后缀对齐为 .zip。
+        let chosen = out_dir.path().join("builtin-export");
+        let mut page = PiSkillsPage::default();
+        page.export_skill("gongwen-revise", &chosen);
+
+        let (ok, message) = page.message.expect("导出后应有提示消息");
+        assert!(ok, "内置技能导出应成功：{message}");
+        let zip_path = out_dir.path().join("builtin-export.zip");
+        assert!(zip_path.is_file(), "应原子写出对齐后的 .zip 文件");
+        let read = Package::read_zip_bytes_with(
+            &std::fs::read(&zip_path).unwrap(),
+            crate::ai_services::skill_package::Limits::PI,
+        )
+        .unwrap();
+        assert!(
+            read.files
+                .contains_key("gongwen-revise/references/condense.md"),
+            "{:?}",
+            read.files.keys().collect::<Vec<_>>()
+        );
+    }
 }

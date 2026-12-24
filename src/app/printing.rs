@@ -241,7 +241,7 @@ impl GongwenApp {
                     self.open_export_risk_confirm(
                         format!("打印 PDF：{}", job.title),
                         crate::export::pipeline::policy::RiskFlags::PRINT_QUEUE,
-                        move |app, _permit| {
+                        move |app| {
                             app.start_confirmed_print(
                                 job,
                                 printer_prefs,
@@ -258,7 +258,7 @@ impl GongwenApp {
                 self.open_export_risk_confirm(
                     "通过系统对话框打印 PDF",
                     crate::export::pipeline::policy::RiskFlags::PRINT_QUEUE,
-                    move |app, _permit| {
+                    move |app| {
                         app.print_dialog = None;
                         app.start_system_dialog_print(path, &ctx);
                     },

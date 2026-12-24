@@ -566,3 +566,150 @@ pub fn open_inbound(
 - **已打开的未保存工作稿**：`.gwx` 导出前现有 `save_open_manuscripts_for_zip` 会把打开的脏草稿写回库（非草稿拒绝）。新会话把这一步放在 `AuthorizedExport` 之前的准备阶段（主线程确认，后台只读快照），不能为了纯函数让导出悄悄漏掉正在编辑的最新正文。
 - **后台线程 SQLCipher / 资源库密钥句柄**：单测里 `KeyHandle` 是线程局部的，现有 worker 都有 `#[cfg(test)]` 传播 key handle 的代码块。新框架把「后台任务上下文」封装成一个统一的 `spawn_export_worker(scope, move |ctx| ...)`，在内部处理测试句柄传播、正式环境作用域校验和 `request_repaint`，各业务不再复制粘贴这段样板。
 - **GTK 与 portal 文件框差异**：选目录（NativeFile 批量 PDF / 销毁表）同样走 `file_dialog::request_file` 体系（`FileDialogSpec::pick_folder()` 在 `src/app/file_dialog.rs:58` 已有，直接复用），不能在页面里直接调 `rfd` 阻塞 Wayland 主线程（AGENTS 明确红线）。
+
+---
+
+## 16. 收尾收口：单一模式裁决、用途绑定许可与动作合并确认（2026-12-24，架构统一阶段 5）
+
+本节是阶段 4 审查后对第 6–8 节落地差距的统一收口，优先级高于上文过渡期的散落实现描述。
+依据跟踪文档 `docs/architecture-unification-plan-2026-12-24.md` 已确认决策 1：默认封装档统一对齐 D5，
+花脸稿、批量 PDF 不再硬编码默认 `NativeFile`。
+
+### 16.1 单一 `ModeDecision` 与唯一收敛阶梯（`src/export/pipeline/policy.rs`）
+
+- `SealOffer` 从 `export_flow.rs` 移入 `policy.rs`（`export_flow.rs` 以 `pub(crate) use` 保持原路径不断）：
+  - `Auto { allow_native, allow_archive7z }`：默认档完全由 `PolicyEngine` 按 D4/D5 与目标介质推导。
+    文档类入口（定稿导出、另存、花脸稿、写作成果 MD、内存 PDF 附件另存、发文登记簿、送批合并、
+    销毁审批表、批量 PDF、单篇 PDF）统一改用 `Auto`；本机非涉密默认明文、介质默认加密，
+    涉密有锁本机默认原生加密且禁明文。
+  - `Choose { default, allow_native, allow_archive7z }`：保留给有明确业务默认档的特定格式
+    （词表 `.xlsx` 原生加密、用户技能 7z/目录、输入法 7z 等），`default` 仍须经同一收敛阶梯过滤。
+  - `ArchiveOnly`：永不提供明文选项。
+- `PolicyEngine::mode_decision(offer, on_medium, external_open) -> ModeDecision` 同时给出
+  `default_mode`、`allowed_native` / `allowed_archive7z` / `allowed_plaintext` 与 `risk_flags`。
+  `clamp_mode`（当前档不可用时的唯一收敛顺序：`default_plaintext(on_medium)` → `NativeFile` →
+  `Archive7z` → 允许的 `Plaintext`，原档仍合法时原样保留）与 `switch_target_mode`（本机明文切到介质
+  退回加密默认档）取代原先 `open_export_session`、`normalize_choices`、
+  `continue_session_after_gates_inner` 与 `render_configure` 介质 radio 四处各写一套的阶梯。
+
+### 16.2 `PlaintextPermit` 用途绑定与单次消费（堵跨用途越权）
+
+- 结构字段绑定 `on_medium: bool` 与 `used: AtomicBool`，持有 `grant`、`scope`。
+- `PlaintextPermit::issue(risks, on_medium)` 强制要求风险位含对应目标的明文位
+  （本机 `PLAINTEXT_FILE`、介质 `PLAINTEXT_MEDIA`）；只含 `EXTERNAL_OPEN` / `PII_CONTENT` 的确认
+  无法再签出明文许可（原先 `seal_batch(Plaintext)` 只调 `permit.verify()` 造成越权写明文）。
+- `seal_batch(..., on_medium)` 在 `Plaintext` 分支校验 `permit.verify_for(on_medium)`；
+  `SealedBatch` 内部显式记录 `BatchProtection::{Encrypted, Plaintext, PublicStatic}`（不再用
+  `permit.is_none()` 反推是否加密），并在 Sink/刻录真正交付前调用一次 `consume_sink_permit`：
+  - `sink::write_local` 在整批写出前 `permit.consume(false)` 一次（多文件共用一次确认），逐文件仍由
+    `PlaintextGrant::write` 做槽位/锁定复核与原子写；第二次使用同一许可立即报错。
+  - `Medium::burn_sealed` 在刻录前 `permit.consume(true)`，本机明文许可不能拿去刻录。
+- QuickRisk（打印、剪贴板、打开已存在文件）不再持有或签发 `PlaintextPermit`：回调签名改为
+  `FnOnce(&mut GongwenApp)`，确认通过只做当前风险动作本身。
+
+### 16.3 `AfterExportAction` 与向导内一次合并确认
+
+- `ExportRequest` 用 `after: AfterExportAction`（`None` / `OpenInAppMemory` / `OpenExternal` / `Reveal`）
+  取代布尔 `external_open_after`；`AfterExportAction::opens_external_program()` 决定是否加
+  `RiskFlags::EXTERNAL_OPEN`。
+- `PolicyEngine::session_risks(mode, on_medium, external_open)` 统一汇总向导风险位：明文方式叠加
+  明文风险位，任何封装方式只要 `external_open` 为真都叠加 `EXTERNAL_OPEN`（修复旧代码只在明文分支
+  拼 `EXTERNAL_OPEN`、加密方式永远进不了 Risk 页的问题）。
+- 进入 Risk 页的判据改为 `!session.risk_confirmed && !session_risks.is_empty()`：加密导出但需外部打开
+  也进一次 Risk 页；确认后加密分支只置 `session.external_open_confirmed = true`（布尔状态随
+  `FlowOutcome.external_open_confirmed` 交给完成回调），**不签许可、导出完成后不再弹第二个模态框**。
+  旧 `open_export_risk_confirm_after_success` 已删除；回调里仅保留「未在向导确认过」的防御性兜底。
+
+### 16.4 QuickRisk 互斥 FIFO 队列
+
+- `GongwenApp` 新增 `export_quick_risk_queue: VecDeque<QuickRiskConfirm>`（上限 `MAX_QUEUED_PROMPTS = 16`）：
+  已有活动 QuickRisk 时新请求排入队尾，不再直接覆盖当前弹窗与闭包；取消/确认/当前项作用域失效后按
+  FIFO 弹出下一项；锁定/切槽时当前项与队列一起清空。
+- `export_quick_risk_window` 在导出向导、导入密码框或旧压缩包密码框打开时直接让步不渲染，杜绝同帧
+  叠放模态。
+
+### 16.5 `PublicStatic`、介质容量预检与非捕获脚手架清理
+
+- `Sensitivity::PublicStatic` 补齐第五变体：纯内置静态公开内容（内置 Pi 技能 zip、`skill_pack` 的
+  `.skill` 归档与 `gongwen-markdown` 目录展开）不弹业务明文确认、不签 `PlaintextPermit`。其中内置
+  Pi 技能 zip 经 `seal_public_static_batch(entries, Sensitivity::PublicStatic)`（内部显式校验传入
+  的敏感性确为 `PublicStatic`，防止把其它敏感性塞进免许可通道）+ `write_local` 原子落盘；`skill_pack`
+  的归档与目录展开用内存压缩 / `storage::atomic_write` 原子落盘。`PublicStatic` 不进介质刻录，
+  `write_local` / `burn_sealed` 也会拒绝对 `PublicStatic` 批次刻介质。因内置技能包属 AI 版专有功能，
+  `Sensitivity::PublicStatic`、`BatchProtection::PublicStatic` 与 `seal_public_static_batch` 标
+  `#[cfg(any(test, feature = "ai-workbench"))]`（沿用 `FieldId` 惯例）：AI 生产真实构造与使用、
+  默认非 AI 生产构建零死代码告警、两版测试都照常覆盖。遗留无调用方的旧直写接口已清理（见 16.6）。
+- 介质容量预检前移：worker 在 `seal_batch` 加密前调用 `Medium::precheck_entries_capacity`，对
+  `Plaintext`（字节精确）与 `NativeFile` 下不压缩的原生加密格式（`.pdf`/`.docx`/`.xlsx`/`.wps`，按
+  +1% + 32 KiB 上界）先 fail-fast；`Archive7z` 与转 7z 压缩的扩展名因压缩率未知跳过预估（避免误杀高
+  压缩率文本），封装后 `ensure_capacity` 与刻录内终检原样保留。
+- 非捕获（`!mdx::memory_files::output_is_captured()`）直接写盘的遗留脚手架按「先证无非捕获生产调用方，
+  再纯化」原则逐函数清理（明细见本节末尾落地记录），过期注释（`seal.rs` 头部「第 3 期再接入」、
+  `protection.rs` 引用已删除的 `DocumentGuard`）同步清理。
+
+### 16.6 落地记录与验证数字（2026-12-24）
+
+**三工作面实际落地**
+
+1. **策略与流程面（`policy.rs` / `seal.rs` / `sink.rs` / `export_flow.rs` / `media_export.rs` / 调用方）**：
+   - 文档类 5 组入口（`tabs.rs` 定稿导出、写作成果、起草页导出/另存、花脸稿导出）及 `issue_ledger.rs`
+     （发文登记簿）、`send_package_ui.rs`（送批合并）、`manuscript_ui/disposal.rs`（销毁审批表）、
+     `manuscript_ui/sync_io.rs`（批量 PDF 与单篇 PDF）默认 `seal_offer` 统一 `SealOffer::Auto`。
+   - `open_export_session` 默认档、`normalize_choices` 归一、`continue_session_after_gates_inner`、
+     `render_configure` 模式可用性与本机/介质切换全部改调 `mode_decision` / `clamp_mode` /
+     `switch_target_mode`；切换模式或介质即 `reset_risk_confirmation` 清空旧许可与确认布尔位。
+   - `PlaintextPermit` 全链路单次消费（`write_local` 整批消费一次、`burn_sealed` 刻录前消费）与
+     `on_medium` 绑定；`QuickRiskActionFn` 改 `Box<dyn FnOnce(&mut GongwenApp)>`（`printing.rs`、
+     `clipboard.rs`、`tabs.rs` 三处调用方同步更新），`export_quick_risk_queue` 队列上限 16，
+     设置页 `can_change_export` 同时检查队列非空；锁定同时清空当前 QuickRisk 与队列。
+2. **纯内存渲染与非捕获脚手架清理面（先逐一核查非捕获生产调用点，确认在 `capture_outputs` 内再纯化）**：
+   - `redline.rs::write_files`：删除非捕获 `create_dir_all` 分支，唯一调用方在 `capture_outputs` 内。
+   - `export/vocabulary.rs::write_workbook`：统一走 `mdx::memory_files::write_output`。
+   - `export/typst/package.rs::write_package_with_base`：统一 `write_output`。
+   - `export/print_trace.rs::stamp_outputs`：统一 `write_output`，删除非捕获失败删盘补偿（内存 map 整批失败即弃）。
+   - `export/mod.rs::export_artifacts`：删除非捕获 `fs::create_dir_all` 与非捕获 `naming::record_outputs`
+     分支（正式份号清单统一由落盘完成后的 `record_draft_export_manifest` 写）；保留 `write_pdf` 内的
+     `output_is_captured` 分支——`sample_tests.rs` / `layout_checks.rs` / `identity_tests.rs` 及 `redline.rs`
+     调用外部 `pdftotext` 的 ignored 样张/版面测试是真实的非捕获测试调用方，需真实 PDF 文件。
+   - 非测试生产旁路 `export_all` / `export_all_with_numbering` 确认所有调用点均在 `#[cfg(test)]` 模块后，
+     去掉 `#[allow(dead_code)]` 改为显式 `#[cfg(test)]` 封死生产旁路（不再新增 `#[allow]`）。
+3. **公开静态技能与旧直写接口收口面**：
+   - `pi_skill_manager/mod.rs::export_skill`（内置技能 zip）改为 `package.zip_bytes(name)` 内存压缩 →
+     `seal_public_static_batch(..., Sensitivity::PublicStatic)` → `write_local(SingleFile)` 原子落盘；
+     同文件用户技能导出从误传 `Context::default()` 修正为传入真实 `ctx` 打开 `ExportSession`。
+   - 删除 `pi_agent/skills/store.rs` 旧非原子直写 `export`（生产唯一调用方已改走 `PublicStatic` 通道）。
+   - `ai_services/skill_package.rs` 新增 `Package::zip_bytes` 内存压缩；`write_zip` 改 `zip_bytes` +
+     `storage::atomic_write`、`write_dir` 逐文件 `atomic_write`；核实仅测试与 `#[cfg(test)]` 模块
+     `agent/skill_files/package.rs` 使用后，标为 `#[cfg(test)]`（原任务书以为 `agent/skill_files/package.rs`
+     是生产模块，核实其为 `#[cfg(test)]` 挂载，保留作测试辅助，无生产死代码）。
+   - `skill_pack.rs::write_archive` 先在 `Cursor<Vec<u8>>` 内存压缩再 `storage::atomic_write`，
+     `write_directory` 默认闭包改 `atomic_write`（保留 GWA2 密封写闭包路径）。
+
+**主线程汇合验证数字（macOS，全部实测）**
+
+- `cargo fmt --all -- --check` 零 diff；两特性 `cargo check --locked --all-targets` 0 error。
+- 两特性 `cargo clippy --locked --all-targets --message-format short`：bin 25 条、test 13 条
+  （与阶段 4 精确基线一致，逐条核对全部落在 `optical_image`/`optical_burn`/`macos_window`/
+  `file_clipboard`/`theme/icons` 基线文件，阶段 5 改动文件 0 告警、无 `#[allow(dead_code)]` 压告警）。
+- 串行全量 `cargo test --locked --all-targets -- --test-threads=1`：
+  默认非 AI 版 **2560 通过 / 1 失败 / 68 忽略**；AI 版 `--features ai` **3652 通过 / 1 失败 / 100 忽略**。
+  唯一失败均为既有基线 `draft_page::tests::ribbon_output_does_not_scroll_when_the_row_fits`
+  （宽 760 溢出 6.59375 点，未改动未放宽）；阶段 5 新增策略/许可/队列/预检/内置技能原子导出单测
+  在两版串行全局句柄环境下全部通过。
+- 定向抽查确认已实际执行并通过：`mode_decision_unifies_d5_d2_defaults_and_fallback_ladders`、
+  `plaintext_permit_enforces_target_risk_binding_and_single_use`、`public_static_skips_plaintext_permit_policy`、
+  `precheck_before_sealing_is_exact_for_plaintext_and_skips_compressible_7z`、
+  `quick_risk_queue_never_overwrites_and_drains_in_fifo_order`、`quick_risk_does_not_overlap_open_export_session`、
+  `encrypted_external_open_session_confirms_risk_once_inside_wizard`、
+  `builtin_skill_exports_public_static_zip_atomically`；`export_flow` 定向 17 通过 / 1 忽略。
+- Python 自检 `check_gongwen_md.py --selftest`：`自查 48/48 条通过。`；Node pi-host 165 例
+  （164 通过 / 1 跳过 / 0 失败）、离线写作判据 22/22；`typst_samples -- --ignored --skip us_defense`
+  15 通过（`us_defense` 因硬编码本机 xlsx 路径不存在跳过）；`cargo build --release --locked` 通过。
+
+**待真机验收（GUI）**
+
+1. D5 默认档：非涉密定稿/花脸稿/批量 PDF 本机默认明文并只确认一次风险；切到光盘/IS903 自动退回加密默认档；
+   秘密及以上有锁本机仍默认原生加密且不可选明文。
+2. 加密导出并外部打开：向导 Risk 页合并显示一次「确认外部打开风险」，确认后不再弹第二个模态框。
+3. QuickRisk 连续触发（如打印风险与打开已存在文件风险紧邻）：FIFO 逐项弹出、不覆盖当前弹窗，锁定后全部清空。
+4. 内置技能 zip 导出与 `.skill` 包导出覆盖同名旧文件时原子替换，明文介质导出超容在加密前即拦截提示。

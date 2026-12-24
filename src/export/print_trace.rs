@@ -168,7 +168,8 @@ fn page_resources(doc: &Document, id: lopdf::ObjectId) -> Result<Dictionary> {
     Ok(resources)
 }
 
-/// 只处理本轮已生成的 PDF。失败时移除本轮 PDF，不把无标识文件当成成功成品。
+/// 只处理本轮已生成的 PDF。任一份失败即整批报错，由调用方放弃本批捕获产物，
+/// 不把无标识文件当成成功成品。
 pub(crate) fn stamp_outputs(
     files: &[PathBuf],
     config: &PrintTraceConfig,
@@ -202,24 +203,11 @@ pub(crate) fn stamp_outputs(
                 source_hash: source_hash.clone(),
                 pdf_hash: sha256_hex(&stamped),
             };
-            if mdx::memory_files::output_is_captured() {
-                mdx::memory_files::write_output(path, &stamped)?;
-            } else {
-                crate::storage::atomic_write(path, |file| {
-                    use std::io::Write as _;
-                    file.write_all(&stamped)?;
-                    Ok(())
-                })?;
-            }
+            mdx::memory_files::write_output(path, &stamped)?;
             store.register_print_trace(&record)?;
         }
         Ok(())
     })();
-    if result.is_err() && !mdx::memory_files::output_is_captured() {
-        for path in pdfs {
-            let _ = std::fs::remove_file(path);
-        }
-    }
     result.context("印制追溯登记失败，本轮 PDF 未保留")
 }
 

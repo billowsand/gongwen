@@ -1,8 +1,7 @@
-//! 单条目纯内存保护封装：把原先 `Protection::encode` 内的编码分发收进纯逻辑层。
+//! 单条目纯内存保护封装与整批封装执行器：把 `Protection::encode` 的编码分发收进纯逻辑层。
 //!
-//! 当前入口仍按目标扩展名决定原生加密或转 7z，以保持与第 1 期前完全一致的
-//! 文件命名和密码格式；第 3 期接入统一向导后再由显式 `SealMode` 驱动，
-//! 本函数届时作为 `SealMode` 已解析完成后的执行器使用。
+//! 本模块按调用方给定的显式 `SealMode` 执行封装（原生加密扩展名映射规则集中在
+//! [`encode_entry`]，与 `Protection::encode` 共用同一份实现），不写磁盘。
 
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
@@ -99,6 +98,14 @@ type SinkParts = (
     BTreeMap<String, String>,
 );
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchProtection {
+    Encrypted,
+    Plaintext,
+    #[cfg(any(test, feature = "ai-workbench"))]
+    PublicStatic,
+}
+
 /// 已完成封装（或经许可明文）的交付批次：字段私有，外部无法伪造或篡改明文内容。
 /// 本地写出接口与介质刻录接口只接受这个类型。
 pub(crate) struct SealedBatch {
@@ -106,6 +113,7 @@ pub(crate) struct SealedBatch {
     /// 实际落盘相对键 -> 原始逻辑相对名（用于替换旧明文同名文件与清单登记）。
     origins: BTreeMap<String, String>,
     permit: Option<PlaintextPermit>,
+    protection_kind: BatchProtection,
     pre_encrypted: Vec<String>,
 }
 
@@ -115,7 +123,27 @@ impl SealedBatch {
     }
 
     pub(crate) fn is_encrypted(&self) -> bool {
-        self.permit.is_none()
+        matches!(self.protection_kind, BatchProtection::Encrypted)
+    }
+
+    /// 交付前由 Sink / 介质刻录各自调用一次：明文批次核对目标类型并单次消费许可；
+    /// 加密批次与公开静态批次无需许可（公开静态内容只允许本机写出）。
+    pub(crate) fn consume_sink_permit(&self, on_medium: bool) -> Result<()> {
+        match self.protection_kind {
+            BatchProtection::Encrypted => Ok(()),
+            BatchProtection::Plaintext => {
+                let permit = self
+                    .permit
+                    .as_ref()
+                    .context("明文批次缺少明文风险确认许可")?;
+                permit.consume(on_medium)
+            }
+            #[cfg(any(test, feature = "ai-workbench"))]
+            BatchProtection::PublicStatic => {
+                ensure!(!on_medium, "公开静态内置内容请使用本机导出，不走介质刻录");
+                Ok(())
+            }
+        }
     }
 
     /// 可直接显示的中文补充说明（例如盖章附件沿用了原密码）。
@@ -164,6 +192,37 @@ pub(crate) fn sealed_container_file(
         files,
         origins,
         permit: None,
+        protection_kind: BatchProtection::Encrypted,
+        pre_encrypted: Vec::new(),
+    })
+}
+
+/// 纯内置静态公开内容（`Sensitivity::PublicStatic`）专用封装：无需 `PlaintextPermit`
+/// 与业务风险确认，产出的 `SealedBatch` 经 `write_local` 走原子写落盘。
+#[cfg(any(test, feature = "ai-workbench"))]
+pub(crate) fn seal_public_static_batch(
+    entries: Vec<(String, Vec<u8>)>,
+    sensitivity: super::policy::Sensitivity,
+) -> Result<SealedBatch> {
+    ensure!(
+        matches!(sensitivity, super::policy::Sensitivity::PublicStatic),
+        "仅纯内置公开静态内容可走 PublicStatic 免许可批次"
+    );
+    ensure!(!entries.is_empty(), "没有可导出的文件内容");
+    let mut files = BTreeMap::new();
+    for (name, bytes) in entries {
+        ensure!(!name.is_empty(), "导出文件名不能为空");
+        ensure!(
+            files.insert(name.clone(), bytes).is_none(),
+            "导出文件名重复：{name}"
+        );
+    }
+    let origins = files.keys().map(|k| (k.clone(), k.clone())).collect();
+    Ok(SealedBatch {
+        files,
+        origins,
+        permit: None,
+        protection_kind: BatchProtection::PublicStatic,
         pre_encrypted: Vec::new(),
     })
 }
@@ -176,12 +235,13 @@ pub(crate) fn seal_batch(
     archive_name: &str,
     key: Option<&ExportKey>,
     permit: Option<PlaintextPermit>,
+    on_medium: bool,
 ) -> Result<SealedBatch> {
     ensure!(!entries.is_empty(), "没有可导出的文件内容");
     match mode {
         SealMode::Plaintext => {
             let permit = permit.context("明文导出缺少有效的明文风险确认许可")?;
-            permit.verify()?;
+            permit.verify_for(on_medium)?;
             let mut files = BTreeMap::new();
             for (name, bytes) in entries {
                 ensure!(!name.is_empty(), "导出文件名不能为空");
@@ -195,6 +255,7 @@ pub(crate) fn seal_batch(
                 files,
                 origins,
                 permit: Some(permit),
+                protection_kind: BatchProtection::Plaintext,
                 pre_encrypted: Vec::new(),
             })
         }
@@ -214,6 +275,7 @@ pub(crate) fn seal_batch(
                 files,
                 origins,
                 permit: None,
+                protection_kind: BatchProtection::Encrypted,
                 pre_encrypted: Vec::new(),
             })
         }
@@ -252,6 +314,7 @@ pub(crate) fn seal_batch(
                 files,
                 origins,
                 permit: None,
+                protection_kind: BatchProtection::Encrypted,
                 pre_encrypted,
             })
         }

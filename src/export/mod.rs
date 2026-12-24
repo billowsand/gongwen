@@ -39,7 +39,6 @@ use crate::models::{
 use crate::typst_engine;
 use crate::units::UnitDisplay;
 use anyhow::{Context, Result};
-use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -317,7 +316,7 @@ fn write_markdown_archive(
     Ok(())
 }
 
-#[allow(dead_code)] // 默认编号的兼容入口，测试与部分旧调用使用。
+#[cfg(test)] // 默认编号的兼容入口，仅测试使用；生产统一走 ExportSession。
 pub fn export_all(
     output_dir: &Path,
     input: &DraftInput,
@@ -338,6 +337,7 @@ pub fn export_all(
 }
 
 /// 与 [`export_all`] 相同，另按设置里的编号样式生成标题与列表编号。
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn export_all_with_numbering(
     output_dir: &Path,
@@ -449,7 +449,7 @@ pub(crate) fn export_artifacts(
     if crate::storage::writes_blocked() {
         anyhow::bail!("工作区正在锁定或切换，已取消导出");
     }
-    // 本函数是纯渲染器：只在给定目录（或调用方捕获的虚拟内存目录）产原始成品字节；
+    // 本函数是纯渲染器：只在调用方捕获的虚拟内存目录产原始成品字节，不建目录、不写清单；
     // 加密/明文选择与最终落盘由统一导出会话 `seal_batch` + `sink` 负责。
     let mut live_input = input.clone();
     crate::units::identity::complete_live_export(&mut live_input, display.entries());
@@ -466,15 +466,7 @@ pub(crate) fn export_artifacts(
         selection.print_trace.validate()?;
     }
     let file_stem = export_file_stem(input, &title, version_name, "")?;
-    if !mdx::memory_files::output_is_captured() {
-        fs::create_dir_all(output_dir)
-            .with_context(|| format!("无法创建输出目录：{}", output_dir.display()))?;
-    }
     let document_dir = output_dir.join(&export_stem);
-    if !mdx::memory_files::output_is_captured() {
-        fs::create_dir_all(&document_dir)
-            .with_context(|| format!("无法创建文稿导出目录：{}", document_dir.display()))?;
-    }
     let mut files = Vec::new();
     // 公函两类随行单据的份数；非公函或没勾选时保持为零。
     let mut sheet_outputs = SheetOutputs::default();
@@ -694,16 +686,6 @@ pub(crate) fn export_artifacts(
         let path = document_dir.join(format!("{file_stem}{}", vocabulary::FILE_SUFFIX));
         vocabulary::write_workbook(&path, &bytes).context("写入随文引用词库失败")?;
         files.push(path);
-    }
-    if !files.is_empty() && !mdx::memory_files::output_is_captured() {
-        naming::record_outputs(
-            &document_dir,
-            input,
-            &file_stem,
-            &files,
-            receipt,
-            compile_error.is_none(),
-        )?;
     }
     Ok(ExportArtifacts {
         files,
@@ -2107,13 +2089,40 @@ mod tests {
 
     /// 把源码包里某个条目读成字符串；条目不存在返回 None。
     fn archive_entry(path: &Path, name: &str) -> Option<String> {
+        archive_entry_bytes(&std::fs::read(path).unwrap(), name)
+    }
+
+    fn archive_entry_bytes(bytes: &[u8], name: &str) -> Option<String> {
         use std::io::Read as _;
-        let file = std::fs::File::open(path).unwrap();
-        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
         let mut entry = archive.by_name(name).ok()?;
         let mut text = String::new();
         entry.read_to_string(&mut text).unwrap();
         Some(text)
+    }
+
+    /// 在内存捕获中运行导出渲染，断言磁盘目录未新增任何文件。
+    fn render_artifacts_in_memory(
+        output_dir: &Path,
+        input: &DraftInput,
+        markdown: &str,
+        selection: &ExportSelection,
+        version_name: Option<&str>,
+    ) -> (ExportArtifacts, std::collections::HashMap<PathBuf, Vec<u8>>) {
+        let (result, captured) = mdx::memory_files::capture_outputs(|| {
+            export_artifacts(
+                output_dir,
+                input,
+                markdown,
+                selection,
+                &UnitDisplay::new(&[]),
+                &FontConfig::default(),
+                &NumberingConfig::default(),
+                version_name,
+                &TransmitDefaults::default(),
+            )
+        });
+        (result.unwrap(), captured)
     }
 
     #[test]
@@ -2426,19 +2435,33 @@ mod tests {
             ofd: false,
         };
         let run = |input: &DraftInput, body: &str| {
-            export_artifacts(
-                dir.path(),
-                input,
-                body,
-                &selection,
-                &UnitDisplay::new(&[]),
-                &FontConfig::default(),
-                &NumberingConfig::default(),
-                Some("历史版本名称"),
-                &TransmitDefaults::default(),
-            )
-            .unwrap()
-            .files
+            // 纯渲染只产捕获字节；随后按统一导出链路由 Sink 落盘并调正式清单登记入口。
+            let (artifacts, captured) = mdx::memory_files::capture_outputs(|| {
+                export_artifacts(
+                    dir.path(),
+                    input,
+                    body,
+                    &selection,
+                    &UnitDisplay::new(&[]),
+                    &FontConfig::default(),
+                    &NumberingConfig::default(),
+                    Some("历史版本名称"),
+                    &TransmitDefaults::default(),
+                )
+            });
+            let artifacts = artifacts.unwrap();
+            assert_eq!(captured.len(), artifacts.files.len());
+            for path in &artifacts.files {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, &captured[path]).unwrap();
+            }
+            let mapping: Vec<_> = artifacts
+                .files
+                .iter()
+                .map(|p| (p.clone(), p.clone()))
+                .collect();
+            record_draft_export_manifest(input, body, &mapping, false, true).unwrap();
+            artifacts.files
         };
         input.profile.letter_version = LetterVersion::Preview;
         let signed = run(&input, "# 通知\n\n签字正文。");
@@ -2485,7 +2508,7 @@ mod tests {
             wps: false,
             ofd: false,
         };
-        let artifacts = export_artifacts(
+        let (artifacts, captured) = render_artifacts_in_memory(
             temp.path(),
             &input,
             &format!(
@@ -2495,13 +2518,10 @@ mod tests {
 "
             ),
             &selection,
-            &UnitDisplay::new(&[]),
-            &FontConfig::default(),
-            &NumberingConfig::default(),
             Some("送审稿"),
-            &TransmitDefaults::default(),
-        )
-        .unwrap();
+        );
+        assert_eq!(captured.len(), artifacts.files.len());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
         let names = artifacts
             .files
             .iter()
@@ -2533,18 +2553,15 @@ mod tests {
             referenced_vocabulary: false,
             overwrite: true,
         };
-        let artifacts = export_artifacts(
+        let (artifacts, captured) = render_artifacts_in_memory(
             temp.path(),
             &input,
             "# 关于 WPS 导出的通知\n\n正文。\n",
             &selection,
-            &UnitDisplay::new(&[]),
-            &FontConfig::default(),
-            &NumberingConfig::default(),
             None,
-            &TransmitDefaults::default(),
-        )
-        .unwrap();
+        );
+        assert_eq!(captured.len(), artifacts.files.len());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
         let wps = artifacts
             .files
             .iter()
@@ -2556,11 +2573,11 @@ mod tests {
             .find(|path| path.extension().is_some_and(|ext| ext == "docx"))
             .expect("应同时生成 .docx");
         assert_eq!(
-            std::fs::read(wps).unwrap(),
-            std::fs::read(docx).unwrap(),
+            &captured[wps], &captured[docx],
             "WPS 兼容文件必须与 DOCX 字节完全相同"
         );
-        let mut archive = zip::ZipArchive::new(std::fs::File::open(wps).unwrap()).unwrap();
+        let mut archive =
+            zip::ZipArchive::new(std::io::Cursor::new(captured[wps].as_slice())).unwrap();
         let mut xml = String::new();
         use std::io::Read as _;
         archive
@@ -2595,31 +2612,26 @@ mod tests {
             referenced_vocabulary: false,
             overwrite: true,
         };
-        let artifacts = export_artifacts(
+        let (artifacts, captured) = render_artifacts_in_memory(
             temp.path(),
             &input,
             "# 关于同时导出 PDF 与 OFD 的通知\n\n正文。\n",
             &selection,
-            &UnitDisplay::new(&[]),
-            &FontConfig::default(),
-            &NumberingConfig::default(),
             None,
-            &TransmitDefaults::default(),
-        )
-        .unwrap();
+        );
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
         assert!(
             artifacts.compile_error.is_none(),
             "{:?}",
             artifacts.compile_error
         );
         for ext in ["pdf", "ofd"] {
-            assert!(
-                artifacts
-                    .files
-                    .iter()
-                    .any(|path| path.extension().is_some_and(|e| e == ext)),
-                "缺少 .{ext}"
-            );
+            let path = artifacts
+                .files
+                .iter()
+                .find(|path| path.extension().is_some_and(|e| e == ext))
+                .unwrap_or_else(|| panic!("缺少 .{ext}"));
+            assert!(!captured[path].is_empty(), "捕获的 .{ext} 不应为空");
         }
     }
 
@@ -2644,18 +2656,15 @@ mod tests {
             referenced_vocabulary: false,
             overwrite: true,
         };
-        let artifacts = export_artifacts(
+        let (artifacts, captured) = render_artifacts_in_memory(
             temp.path(),
             &input,
             "# 关于 WPS 签收单的通知\n\n正文。\n",
             &selection,
-            &UnitDisplay::new(&[]),
-            &FontConfig::default(),
-            &NumberingConfig::default(),
             None,
-            &TransmitDefaults::default(),
-        )
-        .unwrap();
+        );
+        assert_eq!(captured.len(), artifacts.files.len());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
         let names = artifacts
             .files
             .iter()
@@ -2694,18 +2703,10 @@ mod tests {
             wps: false,
             ofd: false,
         };
-        let artifacts = export_artifacts(
-            temp.path(),
-            &input,
-            &markdown,
-            &selection,
-            &UnitDisplay::new(&[]),
-            &FontConfig::default(),
-            &NumberingConfig::default(),
-            Some("送审稿"),
-            &TransmitDefaults::default(),
-        )
-        .unwrap();
+        let (artifacts, captured) =
+            render_artifacts_in_memory(temp.path(), &input, &markdown, &selection, Some("送审稿"));
+        assert_eq!(captured.len(), artifacts.files.len());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
         assert_eq!(artifacts.files.len(), 3);
         for path in &artifacts.files {
             assert!(path.file_name().unwrap().to_string_lossy().chars().count() <= 42);
@@ -2718,12 +2719,17 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(format!("{archive_stem}.md").chars().count() <= 42);
-        let source = archive_entry(&artifacts.files[0], &format!("{archive_stem}.md"))
-            .expect("源码包缺少 Markdown 正文");
+        let source = archive_entry_bytes(
+            &captured[&artifacts.files[0]],
+            &format!("{archive_stem}.md"),
+        )
+        .expect("源码包缺少 Markdown 正文");
         assert!(source.contains(&title));
 
-        let file = std::fs::File::open(&artifacts.files[1]).unwrap();
-        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(
+            captured[&artifacts.files[1]].as_slice(),
+        ))
+        .unwrap();
         let mut xml = String::new();
         use std::io::Read;
         archive
@@ -2760,18 +2766,21 @@ mod tests {
             wps: false,
             ofd: false,
         };
-        let result = export_artifacts(
-            &output,
-            &input,
-            "# 标题\n\n正文。",
-            &selection,
-            &UnitDisplay::new(&[]),
-            &FontConfig::default(),
-            &NumberingConfig::default(),
-            Some(&"版本".repeat(40)),
-            &TransmitDefaults::default(),
-        );
+        let (result, captured) = mdx::memory_files::capture_outputs(|| {
+            export_artifacts(
+                &output,
+                &input,
+                "# 标题\n\n正文。",
+                &selection,
+                &UnitDisplay::new(&[]),
+                &FontConfig::default(),
+                &NumberingConfig::default(),
+                Some(&"版本".repeat(40)),
+                &TransmitDefaults::default(),
+            )
+        });
         assert!(result.is_err());
+        assert!(captured.is_empty());
         assert!(!output.exists());
     }
 
@@ -3189,18 +3198,15 @@ mod tests {
             wps: false,
             ofd: false,
         };
-        let artifacts = export_artifacts(
+        let (artifacts, captured) = render_artifacts_in_memory(
             temp.path(),
             &input,
             "# 关于商洽的函\n\n甲单位、乙单位：\n\n现就有关事项函告如下。",
             &selection,
-            &UnitDisplay::new(&[]),
-            &FontConfig::default(),
-            &NumberingConfig::default(),
             None,
-            &TransmitDefaults::default(),
-        )
-        .unwrap();
+        );
+        assert_eq!(captured.len(), artifacts.files.len());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
         assert_eq!(artifacts.sheets.receipt, 1);
         assert_eq!(artifacts.sheets.transmit, 2);
         assert_eq!(
