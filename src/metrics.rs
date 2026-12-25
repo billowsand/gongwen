@@ -54,7 +54,7 @@ impl SourceStat {
     /// 显示「0%」会被当成「很差」。
     pub fn adoption(&self) -> Option<f32> {
         let total = self.decisions();
-        (total > 0).then(|| self.accepted as f32 / total as f32)
+        (total > 0).then_some(self.accepted as f32 / total as f32)
     }
 
     /// 样本够多且采纳率过低。这是「建议停用」的唯一判据。
