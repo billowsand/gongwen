@@ -8,8 +8,8 @@
 
 use super::OPENAPI_VERSION;
 use super::schema::{identifier, infer};
-use crate::agent::api::ApiMethod;
 use crate::ai_services::text::value_to_text;
+use crate::api_workbench::api::ApiMethod;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
@@ -274,7 +274,7 @@ fn auth_scheme(
             let key = field("key").unwrap_or_else(|| "X-API-Key".into());
             let place = field("in").unwrap_or_else(|| "header".into());
             let place = if place == "query" { "query" } else { "header" };
-            let fallback = crate::agent::api_import::redact::secret_name(&key);
+            let fallback = crate::api_workbench::api_import::redact::secret_name(&key);
             let (name, value) = secret(&field("value").unwrap_or_default(), &fallback);
             Some((
                 json!({"type": "apiKey", "in": place, "name": key}),
@@ -591,7 +591,7 @@ fn request_op(
             || secret_like(key)
             || whole_var(&value).is_some_and(secret_like)
         {
-            let fallback = crate::agent::api_import::redact::secret_name(key);
+            let fallback = crate::api_workbench::api_import::redact::secret_name(key);
             let (secret, secret_value) = match whole_var(&value) {
                 Some(var) => (
                     identifier(var, &fallback),

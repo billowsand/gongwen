@@ -2,7 +2,7 @@
 
 use super::import::import_files;
 use super::*;
-use crate::agent::api::{
+use crate::api_workbench::api::{
     self, ApiDestination, ApiEndpoint, ApiExample, ApiHeader, ApiInput, ApiMapping, ApiSecrets,
     ApiSuccess, BodyKind, InputKind,
 };

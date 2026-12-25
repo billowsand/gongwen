@@ -9,7 +9,6 @@
 
 use super::history::{self, HistoryPlan};
 use super::{ReplyDraft, ResearchSnapshot, TurnRequest, TurnState, locate_selection};
-use crate::agent::api::{ApiSecrets, ApiStore};
 use crate::agent::board::{Board, Finding};
 use crate::agent::checkpoint::StepPath;
 use crate::agent::clarify::{self, Question, Reply, Target};
@@ -21,6 +20,7 @@ use crate::agent::tools::{Env, Permission, ToolUse};
 use crate::ai_services::backend::{LmBackend, ModelBackend};
 use crate::ai_services::knowledge::RagSearch;
 use crate::ai_services::manuscripts::SqliteManuscripts;
+use crate::api_workbench::api::{ApiSecrets, ApiStore};
 use crate::app::{DocJob, GongwenApp, WorkerResult};
 use crate::draft_page::DraftPage;
 use crate::models::GeneratedDraft;

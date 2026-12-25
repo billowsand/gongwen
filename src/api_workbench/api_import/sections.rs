@@ -5,7 +5,7 @@
 //! 只认结构，不猜意思：地址、方法、参数名都取自原文。
 
 use super::scan::{DocParam, ParamPlace, RawRequest, method_of};
-use crate::agent::api::{ApiMethod, InputKind};
+use crate::api_workbench::api::{ApiMethod, InputKind};
 use regex::Regex;
 use std::sync::LazyLock;
 

@@ -17,12 +17,12 @@ mod service;
 
 use super::agent_settings::code_block;
 use super::file_dialog::FileDialogSpec;
-use crate::agent::api::{
+use crate::api_workbench::api::{
     self, ApiEndpoint, ApiMethod, ApiSecrets, ApiStore, ApiTestLog, TestRecord, TestStatus, Trial,
 };
-use crate::agent::api_import::auth::{AuthPlace, AuthSpec};
-use crate::agent::api_import::redact;
-use crate::agent::apidef;
+use crate::api_workbench::api_import::auth::{AuthPlace, AuthSpec};
+use crate::api_workbench::api_import::redact;
+use crate::api_workbench::apidef;
 use crate::app::GongwenApp;
 use crate::models::AppConfig;
 use crate::theme;
@@ -1327,7 +1327,7 @@ pub(super) fn trial_ui(ui: &mut egui::Ui, trial: &Trial, salt: &str) {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::agent::api::{ApiHeader, ApiInput, MappedItem, RawResponse};
+    use crate::api_workbench::api::{ApiHeader, ApiInput, MappedItem, RawResponse};
 
     /// 在一个 egui 帧里画一遍，返回画面上的文字。
     pub(in crate::app) fn render(add: impl FnMut(&mut egui::Ui)) -> Vec<String> {
@@ -1401,7 +1401,7 @@ pub(super) mod tests {
 
         const PW: &str = "Jade!River7Cloud";
         let yaml = "openapi: 3.0.0\ninfo:\n  title: 测试服务\n  version: 1.0.0\npaths:\n  /hello:\n    get:\n      summary: 问好\n      operationId: hello\n      responses:\n        '200':\n          description: ok\n";
-        let mut source_store = crate::agent::api::ApiStore::default();
+        let mut source_store = crate::api_workbench::api::ApiStore::default();
         let imported = apidef::import::import_files(
             &mut source_store,
             &[("demo.openapi.yaml".to_owned(), yaml.to_owned())],
@@ -1833,9 +1833,9 @@ pub(super) mod tests {
 
     /// 用户给的 TypeSafe 文档（Mintlify）：一个接口、几种问题类型，各有请求示例。
     fn typesafe_endpoint() -> ApiEndpoint {
-        let doc = include_str!("../agent/api_import/fixtures/typesafe.md");
-        let material = crate::agent::api_import::Material::new(doc);
-        let mut endpoint = crate::agent::api_import::analyze(&material, None, &[])
+        let doc = include_str!("../api_workbench/api_import/fixtures/typesafe.md");
+        let material = crate::api_workbench::api_import::Material::new(doc);
+        let mut endpoint = crate::api_workbench::api_import::analyze(&material, None, &[])
             .drafts
             .remove(0)
             .endpoint;
@@ -1878,10 +1878,12 @@ pub(super) mod tests {
     #[test]
     fn the_ai_way_of_trying_explains_what_it_needs() {
         let mut endpoint = typesafe_endpoint();
-        endpoint.ai_cases.push(crate::agent::api::ApiAiCase {
-            question: "这段话急不急".into(),
-            expect_args: [("model".to_string(), serde_json::json!("jev-latest"))].into(),
-        });
+        endpoint
+            .ai_cases
+            .push(crate::api_workbench::api::ApiAiCase {
+                question: "这段话急不急".into(),
+                expect_args: [("model".to_string(), serde_json::json!("jev-latest"))].into(),
+            });
         let mut page = page_with(vec![endpoint]);
         let texts = draw(&mut page);
         let has = |needle: &str| texts.iter().any(|t| t.contains(needle));
@@ -1906,7 +1908,7 @@ pub(super) mod tests {
 
     #[test]
     fn running_every_example_reports_each_result() {
-        let server = crate::agent::api::test_server::TestServer::start(vec![
+        let server = crate::api_workbench::api::test_server::TestServer::start(vec![
             (
                 200,
                 serde_json::json!({"answers": {"q": {"type": "noul", "noul": 0.9}}}).to_string(),

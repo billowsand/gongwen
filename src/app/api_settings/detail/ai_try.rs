@@ -6,8 +6,8 @@
 
 use super::try_tab::{code_view, pretty, status_line};
 use super::*;
-use crate::agent::apidef::tooling;
 use crate::ai_services::text::value_to_text;
+use crate::api_workbench::apidef::tooling;
 
 /// 写作模型的名字，记进测试记录（换模型可以对比）。
 fn model_name(config: &AppConfig) -> String {

@@ -1,6 +1,6 @@
 //! 试调结果分类：失败卡在哪一步、谁能修。程序先判断，模型只处理要对照资料改配置的那几类。
 
-use crate::agent::api::{ApiEndpoint, Trial, looks_like_html};
+use crate::api_workbench::api::{ApiEndpoint, Trial, looks_like_html};
 
 /// 一次试调的结论。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,7 +121,7 @@ fn short(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::api::RawResponse;
+    use crate::api_workbench::api::RawResponse;
 
     fn failed(status: u16, body: &str, error: &str) -> Trial {
         Trial {

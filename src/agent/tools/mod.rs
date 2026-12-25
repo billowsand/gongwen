@@ -34,7 +34,6 @@ pub(crate) use crate::ai_services::manuscripts::ManuscriptSource;
 #[cfg(test)]
 pub(crate) use crate::ai_services::manuscripts::SqliteManuscripts;
 
-use super::api::{ApiSecrets, ApiStore};
 use super::backend::ModelBackend;
 use super::board::Board;
 use super::clarify::Question;
@@ -42,6 +41,7 @@ use super::engine::Event;
 use super::evidence::EvidenceDoc;
 use super::skill::Skill;
 pub(crate) use crate::ai_services::text::parse_number;
+use crate::api_workbench::api::{ApiSecrets, ApiStore};
 use crate::models::{AppConfig, TemplateKind, VocabularyEntry};
 use serde_json::{Map, Value, json};
 
@@ -368,7 +368,7 @@ pub(crate) fn check_args(
     if problems.is_empty() {
         return Ok(());
     }
-    Err(crate::agent::argcheck::reject(
+    Err(crate::api_workbench::argcheck::reject(
         &problems,
         &format!("工具「{}」", tool.id()),
         &schema(tool),
@@ -418,7 +418,7 @@ pub(crate) fn call_as(
     };
     let allowed = match (tool.id(), args.get("api").and_then(Value::as_str)) {
         ("http.call", Some(api)) => {
-            crate::agent::apidef::tooling::allowed(&ctx.env.skill.tools, api, ctx.env.apis)
+            crate::api_workbench::apidef::tooling::allowed(&ctx.env.skill.tools, api, ctx.env.apis)
         }
         _ => ctx.env.skill.allows_tool(&checked),
     };

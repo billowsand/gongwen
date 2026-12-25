@@ -726,7 +726,10 @@ pub(crate) fn builtin_text(id: &str) -> Option<&'static str> {
 }
 
 /// 技能声明了、但「数据接口」里还没配的接口 id；配了但不能给 AI 调的注明原因。
-pub(crate) fn missing_apis(skill: &Skill, apis: &crate::agent::api::ApiStore) -> Vec<String> {
+pub(crate) fn missing_apis(
+    skill: &Skill,
+    apis: &crate::api_workbench::api::ApiStore,
+) -> Vec<String> {
     let mut missing: Vec<String> = skill
         .tools
         .iter()
@@ -842,7 +845,7 @@ mod tests {
 
     #[test]
     fn declared_but_unconfigured_apis_are_reported() {
-        use crate::agent::api::{ApiEndpoint, ApiStore};
+        use crate::api_workbench::api::{ApiEndpoint, ApiStore};
         let skill = parse(
             "t",
             "---\nname: x\ntools: [http.call:stat, http.call:policy]\n---\n",

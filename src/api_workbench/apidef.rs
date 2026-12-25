@@ -23,7 +23,7 @@ mod schema;
 mod tests;
 pub(crate) mod tooling;
 
-use crate::agent::api::{ApiEndpoint, ApiMethod, ApiStore};
+use crate::api_workbench::api::{ApiEndpoint, ApiMethod, ApiStore};
 pub(crate) use lower::base_url;
 pub(crate) use raise::absorb;
 use serde::{Deserialize, Serialize};
@@ -230,7 +230,7 @@ pub(crate) fn load_store() -> anyhow::Result<ApiStore> {
             services: serde_json::from_slice(&bytes)?,
             ..Default::default()
         };
-        store.envs = crate::agent::api::read_json("api-envs.json")?;
+        store.envs = crate::api_workbench::api::read_json("api-envs.json")?;
         store.endpoints = lower_all(&store);
         // 上次写好容器但还未删完旧文件时，重新核对后继续清理。
         for (id, path) in service_files(&dir) {
@@ -256,7 +256,7 @@ pub(crate) fn load_store() -> anyhow::Result<ApiStore> {
         let doc = read_service_file(&path)?;
         store.services.push(Service { id, doc });
     }
-    store.envs = crate::agent::api::read_json("api-envs.json")?;
+    store.envs = crate::api_workbench::api::read_json("api-envs.json")?;
     store.endpoints = lower_all(&store);
     if !store.services.is_empty() {
         write_store(&store)?;
@@ -266,7 +266,7 @@ pub(crate) fn load_store() -> anyhow::Result<ApiStore> {
 
 /// 旧版 `apis.json` → OpenAPI：按服务器分组写成服务文件，原文件保留为 `apis.json.bak`。
 fn migrate(legacy: &Path) -> anyhow::Result<ApiStore> {
-    let mut store: ApiStore = crate::agent::api::read_json("apis.json")?;
+    let mut store: ApiStore = crate::api_workbench::api::read_json("apis.json")?;
     absorb(&mut store);
     write_store(&store)?;
     let backup = legacy.with_extension("json.bak");
@@ -307,7 +307,7 @@ fn write_store(store: &ApiStore) -> anyhow::Result<()> {
     let mut envs = store.envs.clone();
     envs.services
         .retain(|id, _| store.services.iter().any(|service| service.id == *id));
-    crate::agent::api::write_json("api-envs.json", &envs)
+    crate::api_workbench::api::write_json("api-envs.json", &envs)
 }
 
 /// 导出：先把没存的修改写回一份副本，再按服务给出 (文件名, 文档)。环境与密钥不导出。

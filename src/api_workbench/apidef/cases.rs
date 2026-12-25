@@ -6,8 +6,8 @@
 //!
 //! 「存为用例」时程序按这次的真实返回建议几条期望（[`suggest`]），人勾了才存；模型不写期望。
 
-use crate::agent::api::{self, ApiEndpoint, ApiExample, ApiSecrets, Trial};
 use crate::ai_services::text::value_to_text;
+use crate::api_workbench::api::{self, ApiEndpoint, ApiExample, ApiSecrets, Trial};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -372,7 +372,7 @@ fn token(key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::api::{ApiMapping, ApiSuccess, RawResponse};
+    use crate::api_workbench::api::{ApiMapping, ApiSuccess, RawResponse};
     use serde_json::json;
 
     fn trial(body: Value) -> Trial {

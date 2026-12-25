@@ -6,7 +6,7 @@
 //! 说明一长就被截成几个字。
 
 use super::super::settings::setting_row;
-use crate::agent::api::{
+use crate::api_workbench::api::{
     ApiDestination, ApiEndpoint, ApiHeader, ApiInput, ApiMethod, BodyKind, InputKind,
 };
 use crate::theme;

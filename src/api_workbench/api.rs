@@ -6,7 +6,7 @@
 //!
 //! - 接口定义存在 `配置目录/apis.json`，**不写进技能文件**（技能可以分享，地址不能）；
 //! - 密钥存在 `配置目录/api-secrets.json`，模板里写 `{secret:名字}` 引用，导出接口时不带；
-//! - 接口的「真身」是 `apis/<服务>.openapi.json`（见 [`crate::agent::apidef`]）；这里的
+//! - 接口的「真身」是 `apis/<服务>.openapi.json`（见 [`crate::api_workbench::apidef`]）；这里的
 //!   [`ApiEndpoint`] 是从 OpenAPI 编译出来的运行时结构，界面改完再写回 OpenAPI；
 //! - 方法不限于 GET / POST，但只有标了只查询（`readonly`）的接口给 AI 调；会改数据的接口
 //!   只在调试台由人发。
@@ -234,7 +234,7 @@ pub(crate) struct ApiExample {
     pub(crate) args: BTreeMap<String, String>,
     /// 期望：调通之外还要满足的条件（`apidef::cases`）；空表示只看调通。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) expect: Vec<crate::agent::apidef::cases::Expect>,
+    pub(crate) expect: Vec<crate::api_workbench::apidef::cases::Expect>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,16 +316,16 @@ impl Default for ApiEndpoint {
 /// 全部接口：OpenAPI 服务文件 + 编译出来的接口清单。
 ///
 /// `endpoints` 是界面与技能用的平铺视图；`services`、`envs` 是落盘的真身。读的时候从
-/// OpenAPI 编译出 `endpoints`，存的时候把改过的接口写回 OpenAPI（[`crate::agent::apidef::absorb`]）。
+/// OpenAPI 编译出 `endpoints`，存的时候把改过的接口写回 OpenAPI（[`crate::api_workbench::apidef::absorb`]）。
 /// 序列化只带 `endpoints`，是旧版 `apis.json` 与「导入配置」的格式。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct ApiStore {
     pub(crate) endpoints: Vec<ApiEndpoint>,
     #[serde(skip)]
-    pub(crate) services: Vec<crate::agent::apidef::Service>,
+    pub(crate) services: Vec<crate::api_workbench::apidef::Service>,
     #[serde(skip)]
-    pub(crate) envs: crate::agent::apidef::EnvStore,
+    pub(crate) envs: crate::api_workbench::apidef::EnvStore,
 }
 
 /// 密钥（`api-secrets.json`）：名字 → 值。
@@ -338,12 +338,12 @@ pub(crate) struct ApiSecrets {
 impl ApiStore {
     /// 读 `apis/` 下的 OpenAPI 并编译；只有旧版 `apis.json` 时先迁移。
     pub(crate) fn load() -> anyhow::Result<Self> {
-        crate::agent::apidef::load_store()
+        crate::api_workbench::apidef::load_store()
     }
 
     /// 把改过的接口写回 OpenAPI 并落盘；`endpoints` 随之换成重新编译的结果（顺序不变）。
     pub(crate) fn save(&mut self) -> anyhow::Result<()> {
-        crate::agent::apidef::save_store(self)
+        crate::api_workbench::apidef::save_store(self)
     }
 
     pub(crate) fn get(&self, id: &str) -> Option<&ApiEndpoint> {

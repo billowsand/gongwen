@@ -8,8 +8,8 @@ use super::{
     ApisPage, AuthForm, Health, View, auth_form_ui, host_of, key_chip, key_field, key_state,
     list_row, method_tag, path_of, secret_for,
 };
-use crate::agent::api::TestStatus;
-use crate::agent::api_import::{auth, rename_secret_refs};
+use crate::api_workbench::api::TestStatus;
+use crate::api_workbench::api_import::{auth, rename_secret_refs};
 use crate::theme;
 use eframe::egui;
 use std::collections::BTreeMap;

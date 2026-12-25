@@ -5,7 +5,7 @@
 //! 认不出的交给人在界面上补（[`apply`]）；要签名或要先登录换令牌的，程序做不了，说清楚。
 
 use super::redact::is_secret_key;
-use crate::agent::api::{ApiEndpoint, ApiHeader};
+use crate::api_workbench::api::{ApiEndpoint, ApiHeader};
 use regex::Regex;
 use std::sync::LazyLock;
 

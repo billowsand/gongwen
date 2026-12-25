@@ -14,7 +14,7 @@ use super::lower::{
 };
 use super::schema::{deref, example_value, identifier, kind_of, percent_decode, schema_of_kind};
 use super::{Service, base_url, default_id, empty_doc, lower_all, service_id, unique};
-use crate::agent::api::{
+use crate::api_workbench::api::{
     self, ApiDestination, ApiEndpoint, ApiInput, ApiMapping, ApiMethod, ApiStore, BodyKind,
     InputKind, OpOrigin,
 };
@@ -992,7 +992,7 @@ fn scheme_for(doc: &mut Value, spec: &Value, secret: &str) -> String {
         .expect("securitySchemes 是对象");
     let name = unique(secret, |candidate| schemes.contains_key(candidate), "_");
     let mut scheme = spec.clone();
-    if crate::agent::api_import::redact::secret_name(&name) != secret {
+    if crate::api_workbench::api_import::redact::secret_name(&name) != secret {
         scheme[X_SECRET] = json!(secret);
     }
     schemes.insert(name.clone(), scheme);

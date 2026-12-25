@@ -1,7 +1,6 @@
 //! 技能夹具测试的共用件：按提示词回话的假模型、按关键词返回片段的假知识库，以及「在黑板上
 //! 跑技能、挂起时代用户回答、接着跑」的驱动。
 
-use super::api::ApiStore;
 use super::backend::{Completion, ModelBackend, ModelRole};
 use super::board::Board;
 use super::checkpoint::{Checkpoint, CheckpointSink, StepPath};
@@ -10,6 +9,7 @@ use super::engine::{self, Event, Outcome, Suspension};
 use super::skill::Skill;
 use super::tools::testing::FakeManuscripts;
 use super::tools::{Env, KnowledgeSearch};
+use crate::api_workbench::api::ApiStore;
 use crate::lmstudio::StreamDelta;
 use crate::models::{AppConfig, TemplateKind};
 use crate::rag::RetrievedChunk;

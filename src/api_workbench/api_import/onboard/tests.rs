@@ -1,9 +1,9 @@
 //! 接入循环的夹具测试：假服务按请求回应，假桌面按问题作答，脚本模型按提示调工具。
 
 use super::*;
-use crate::agent::api::{Prepared, RawResponse, trial_via};
-use crate::agent::api_import::{Material, analyze};
 use crate::agent::testkit::ScriptedModel;
+use crate::api_workbench::api::{Prepared, RawResponse, trial_via};
+use crate::api_workbench::api_import::{Material, analyze};
 use serde_json::json;
 
 type Respond = Box<dyn Fn(&Prepared) -> Result<RawResponse, String>>;
@@ -359,11 +359,11 @@ fn patches_are_checked_against_the_material() {
         id: "s".into(),
         name: "检索".into(),
         url: "http://h/api/search?q={q}".into(),
-        inputs: vec![crate::agent::api::ApiInput {
+        inputs: vec![crate::api_workbench::api::ApiInput {
             name: "q".into(),
             ..Default::default()
         }],
-        headers: vec![crate::agent::api::ApiHeader {
+        headers: vec![crate::api_workbench::api::ApiHeader {
             name: "Authorization".into(),
             value: "Bearer {secret:token}".into(),
         }],
@@ -410,7 +410,10 @@ fn patches_are_checked_against_the_material() {
     }))
     .unwrap();
     assert_eq!(changed, ["地址", "请求头", "参数", "列表位置"]);
-    assert_eq!(fixed.inputs[1].kind, crate::agent::api::InputKind::Number);
+    assert_eq!(
+        fixed.inputs[1].kind,
+        crate::api_workbench::api::InputKind::Number
+    );
     let reply = json!({"data": {"items": []}});
     assert!(
         fix::apply_patch(

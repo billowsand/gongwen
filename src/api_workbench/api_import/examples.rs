@@ -10,8 +10,8 @@
 
 use super::model::ModelExample;
 use super::scan::{BlockRole, JsonBlock, balanced_end};
-use crate::agent::api::{ApiEndpoint, ApiExample, InputKind};
 use crate::ai_services::backend::{ModelBackend, ModelRole};
+use crate::api_workbench::api::{ApiEndpoint, ApiExample, InputKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -256,8 +256,8 @@ fn parse(reply: &str) -> Option<Vec<ModelExample>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::api::ApiInput;
     use crate::agent::testkit::ScriptedModel;
+    use crate::api_workbench::api::ApiInput;
 
     fn endpoint() -> ApiEndpoint {
         ApiEndpoint {

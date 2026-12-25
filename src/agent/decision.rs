@@ -256,8 +256,8 @@ mod tests {
         let config = crate::models::AppConfig::default();
         let kb = KeywordKb::disabled();
         let manuscripts = crate::agent::tools::testing::FakeManuscripts { docs: vec![] };
-        let apis = crate::agent::api::ApiStore::default();
-        let secrets = crate::agent::api::ApiSecrets::default();
+        let apis = crate::api_workbench::api::ApiStore::default();
+        let secrets = crate::api_workbench::api::ApiSecrets::default();
         let checkpoints = crate::agent::checkpoint::NoCheckpoint;
         let env = crate::agent::tools::Env {
             config: &config,

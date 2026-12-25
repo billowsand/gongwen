@@ -8,11 +8,11 @@ use super::schema::{
     self, deref, example_of, example_text, fixed, flatten, identifier, kind_of, resolve_deep,
 };
 use super::{Service, ServiceEnv, default_id, unique};
-use crate::agent::api::{
+use crate::ai_services::text::value_to_text;
+use crate::api_workbench::api::{
     ApiDestination, ApiEndpoint, ApiExample, ApiHeader, ApiInput, ApiMapping, ApiMethod,
     ApiSuccess, BodyKind, DEFAULT_TIMEOUT, InputKind, OpOrigin, percent_encode,
 };
-use crate::ai_services::text::value_to_text;
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::sync::LazyLock;
@@ -77,7 +77,7 @@ pub(super) fn lower_service(service: &Service, env: Option<&ServiceEnv>) -> Vec<
 
 /// 按方法与地址默认算不算只查询。
 pub(super) fn default_readonly(method: ApiMethod, path: &str) -> bool {
-    method.reads() && crate::agent::api_import::write_word(path).is_none()
+    method.reads() && crate::api_workbench::api_import::write_word(path).is_none()
 }
 
 /// 鉴权方式没写 `x-gongwen-secret` 时用的密钥名。
@@ -86,7 +86,7 @@ pub(super) fn secret_of(scheme_name: &str, scheme: &Value) -> String {
         .get(X_SECRET)
         .and_then(Value::as_str)
         .map(str::to_string)
-        .unwrap_or_else(|| crate::agent::api_import::redact::secret_name(scheme_name))
+        .unwrap_or_else(|| crate::api_workbench::api_import::redact::secret_name(scheme_name))
 }
 
 /// JSON 指针里的一段要转义。
@@ -437,7 +437,7 @@ pub(crate) fn lower_op(
         .into_iter()
         .flatten()
         .filter_map(|case| {
-            Some(crate::agent::api::ApiAiCase {
+            Some(crate::api_workbench::api::ApiAiCase {
                 question: case.get("question")?.as_str()?.to_string(),
                 expect_args: case
                     .pointer("/expect/args")

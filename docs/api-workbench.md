@@ -372,10 +372,10 @@ AI 用例跑不过，多数是工具说明不够。这一期把第一期留下�
 
 | 位置 | 内容 |
 |---|---|
-| `src/agent/apidef.rs` 与 `apidef/`（第一期已建） | `apidef.rs`（服务、环境、读写、迁移、导出）、`lower.rs`（编译：操作 → `ApiEndpoint`）、`raise.rs`（写回：`absorb`）、`normalize.rs`、`postman.rs`、`import.rs`、`schema.rs`、`tests.rs` 与 `fixtures/` |
-| `src/agent/apidef/`（第二期） | `cases.rs`：期望的判定、按真实返回建议期望；`x-gongwen-tests` 的 `expect` 读写（编译进 `ApiExample`，写回时保留） |
-| `src/agent/apidef/`（第三期） | `ai_cases.rs`：`x-gongwen-ai-tests` 读写、AI 试调（组工具 → 调模型 → 比对 → 实际调用）与判定；`validate.rs`：schema 子集校验 |
-| `src/agent/api.rs` | `TestRecord` 加 `cases`；`ApiExample` 加 `expect`；执行、成功判据、映射、`Trial` 不变 |
+| `src/api_workbench/apidef.rs` 与 `apidef/`（第一期已建） | `apidef.rs`（服务、环境、读写、迁移、导出）、`lower.rs`（编译：操作 → `ApiEndpoint`）、`raise.rs`（写回：`absorb`）、`normalize.rs`、`postman.rs`、`import.rs`、`schema.rs`、`tests.rs` 与 `fixtures/` |
+| `src/api_workbench/apidef/`（第二期） | `cases.rs`：期望的判定、按真实返回建议期望；`x-gongwen-tests` 的 `expect` 读写（编译进 `ApiExample`，写回时保留） |
+| `src/api_workbench/apidef/`（第三期） | `ai_cases.rs`：`x-gongwen-ai-tests` 读写、AI 试调（组工具 → 调模型 → 比对 → 实际调用）与判定；`validate.rs`：schema 子集校验 |
+| `src/api_workbench/api.rs` | `TestRecord` 加 `cases`；`ApiExample` 加 `expect`；执行、成功判据、映射、`Trial` 不变 |
 | `src/agent/tools/http.rs`、`toolcall.rs`、`ops/agent.rs` | 第三期：`ToolSpec` 带 schema、新工具名、调用前校验、`api.search` 两级、返回进证据 |
 | `src/agent/skill.rs` | 第三期：`api:<服务>.<operationId>` / `api:<服务>.*` 写法，`http.call:<id>` 继续认 |
 | `src/app/api_settings/detail.rs` | 「试一下」：期望小区、存为用例的候选期望、按类型的输入控件、写接口确认发送、AI 试调切换与「存为 AI 用例」；「接口说明」页顶的通过情况。**开工前先按功能拆**（已近 1800 行，见 `split-rust-module`） |
@@ -587,7 +587,7 @@ DeepSeek-V4-Flash 与 MiniMax-M2.7 全部跑一遍看正确率；把一个参数
 - 授权口径只认 `readonly && ai && unsupported 为空` 的接口（红线不变）：会改数据的、没开放给
   AI 的、配置不受支持的接口，`api_search` 不列出、`api_call` 明确拒绝。
 - 实现：`src/pi_agent/tools.rs` 的 `PiApis` 窄接口 + `ApiCatalog` 生产实现（复用
-  `ApiStore::load` / `ApiSecrets::load` / `agent::api::call` 与 `apidef::tooling` 的
+  `ApiStore::load` / `ApiSecrets::load` / `api_workbench::api::call` 与 `apidef::tooling` 的
   `usable` / `search` / `validate`）；host 侧在 `pi-host/src/bridge.mjs` 注册这两个工具。
 - 证据：每次调用返回的条目按 `http:<id>:<条目标题>` 进 Pi 证据台账（`role=资料`、`fact=true`），
   进而写进本轮 `sources/`；正文仍由 Pi 自己写，交付检查不做事实核查。

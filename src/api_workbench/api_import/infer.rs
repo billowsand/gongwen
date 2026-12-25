@@ -3,7 +3,7 @@
 //! 纯程序判断：找条目列表、按常见字段名认标题 / 正文 / 编号 / 出处、按常见写法认成功字段。
 //! 只填还空着的项，不覆盖文档或人填过的。
 
-use crate::agent::api::{ApiMapping, ApiSuccess};
+use crate::api_workbench::api::{ApiMapping, ApiSuccess};
 use serde_json::Value;
 
 /// 推断结果。

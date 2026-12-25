@@ -17,10 +17,6 @@
 //! 提案，由用户在侧栏接受才落入正文；工具与算子都不碰 `DraftInput`，文种切换由用户点选后在
 //! 界面线程执行。
 
-pub(crate) mod api;
-pub(crate) mod api_import;
-pub(crate) mod apidef;
-pub(crate) mod argcheck;
 pub(crate) mod backend;
 pub(crate) mod board;
 pub(crate) mod budget;

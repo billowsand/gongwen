@@ -5,12 +5,12 @@
 //! 候选接口由它改，界面锁住编辑；停下以后交回给人，人还可以改完再让它接着试。
 
 use super::key_field;
-use crate::agent::api::ApiSecrets;
-use crate::agent::api_import::Material;
-use crate::agent::api_import::onboard::{
+use crate::ai_services::backend::{LmBackend, ModelBackend};
+use crate::api_workbench::api::ApiSecrets;
+use crate::api_workbench::api_import::Material;
+use crate::api_workbench::api_import::onboard::{
     Answer, Answers, Ask, Desk, Event, Item, Question, Report, Run,
 };
-use crate::ai_services::backend::{LmBackend, ModelBackend};
 use crate::models::AppConfig;
 use crate::theme;
 use eframe::egui;

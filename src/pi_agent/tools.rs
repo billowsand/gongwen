@@ -10,11 +10,11 @@
 //! 并用在途槽位（`ToolSlot`）限制同时最多几个慢工具，避免反复停止重开无限叠加资源。
 //! 不要把这里当成「已经强杀请求」——请求本身仍会跑完，只是结果被丢弃。
 
-use crate::agent::api::{ApiEndpoint, ApiSecrets, ApiStore};
-use crate::agent::apidef::tooling;
 use crate::ai_services::knowledge::{KnowledgeSearch, RagSearch};
 use crate::ai_services::manuscripts::ManuscriptSource;
 use crate::ai_services::style::{self, StyleBook};
+use crate::api_workbench::api::{ApiEndpoint, ApiSecrets, ApiStore};
+use crate::api_workbench::apidef::tooling;
 use crate::manuscript::ManuscriptFilter;
 use crate::models::{AppConfig, DraftInput, TemplateKind};
 use serde_json::{Map, Value, json};
@@ -422,7 +422,7 @@ impl PiApis for ApiCatalog {
         tooling::validate(endpoint, args)?;
         let secrets =
             ApiSecrets::load().map_err(|error| format!("读数据接口密钥失败：{error:#}"))?;
-        let called = crate::agent::api::call(endpoint, args, &secrets)?;
+        let called = crate::api_workbench::api::call(endpoint, args, &secrets)?;
         Ok(PiApiCall {
             name: endpoint.name.clone(),
             total: called.total,

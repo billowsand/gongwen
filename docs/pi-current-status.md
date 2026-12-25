@@ -35,7 +35,7 @@
 
 5D 达标后按顺序退出：停止旧恢复/重跑 → 退旧检查点写入与执行 → 退 skill_job → 退 engine/router/ops。删除前先解耦共享引用；旧 JSON、历史成果、提案权限和必要 DTO 仍可读，不把旧检查点解释为 Pi 检查点，不自动删除用户技能或数据库历史表。
 
-数据接口工作台及 agent::api/api_import/apidef、ai_services、知识库与确定性检查是现役共享能力，不随旧引擎退役删除。
+数据接口工作台及 `src/api_workbench/`（`api` / `api_import` / `apidef` / `argcheck`，2026-12-25 架构统一阶段 9 起独立于旧 `agent`）、ai_services、知识库与确定性检查是现役共享能力，不随旧引擎退役删除。
 
 以下旧设计不再继续实施：旧 DSL 内核第 5 期预算/算子并行、goto/loop/子图、固定清单确认与证据取舍流程、字段抽取生成链路。当前需求由 Pi 阶段/预算/ask_user 承担；要素抽取按已确认决定直接退役，保留旧回放与采纳。
 

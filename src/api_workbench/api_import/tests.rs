@@ -1,8 +1,8 @@
 //! 自动填报的夹具测试：程序解析、模型整理的核对与合并、实测补全、密钥合并。
 
 use super::*;
-use crate::agent::api::{ApiSecrets, InputKind};
 use crate::agent::testkit::ScriptedModel;
+use crate::api_workbench::api::{ApiSecrets, InputKind};
 use serde_json::json;
 
 const CURL_DOC: &str = "## 政策检索\n\n按关键词检索政策原文。\n\n\
@@ -224,7 +224,7 @@ fn found_secrets_merge_without_overwriting() {
     assert_eq!(store.secrets["key"], "");
 
     let mut endpoint = ApiEndpoint {
-        headers: vec![crate::agent::api::ApiHeader {
+        headers: vec![crate::api_workbench::api::ApiHeader {
             name: "Authorization".into(),
             value: "Bearer {secret:token}".into(),
         }],
@@ -446,11 +446,12 @@ fn mintlify_docs_keep_map_parameters_whole_and_every_request_example() {
         "按问题名返回的答案每条一项"
     );
     // 每组样例都能组出请求。
-    let mut secrets = crate::agent::api::ApiSecrets::default();
+    let mut secrets = crate::api_workbench::api::ApiSecrets::default();
     secrets.secrets.insert("token".into(), "k".into());
     for example in &endpoint.examples {
         let prepared =
-            crate::agent::api::prepare(endpoint, &endpoint.args_of(example), &secrets).unwrap();
+            crate::api_workbench::api::prepare(endpoint, &endpoint.args_of(example), &secrets)
+                .unwrap();
         assert!(
             prepared.body.unwrap()["questions"].is_object(),
             "{}",

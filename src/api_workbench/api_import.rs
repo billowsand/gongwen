@@ -24,8 +24,10 @@ pub(crate) mod redact;
 mod scan;
 mod sections;
 
-use crate::agent::api::{ApiEndpoint, ApiInput, ApiMethod, ApiSecrets, ApiSuccess, InputKind};
 use crate::ai_services::backend::{ModelBackend, ModelRole};
+use crate::api_workbench::api::{
+    ApiEndpoint, ApiInput, ApiMethod, ApiSecrets, ApiSuccess, InputKind,
+};
 use auth::AuthSpec;
 use model::ModelEndpoint;
 use redact::Secrets;

@@ -163,7 +163,7 @@ pub(super) fn uncovered(text: &str, drafts: &[Draft]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::api_import::Material;
+    use crate::api_workbench::api_import::Material;
 
     #[test]
     fn long_documents_are_split_at_section_boundaries() {

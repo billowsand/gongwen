@@ -8,9 +8,11 @@ use super::super::chunk::around;
 use super::super::redact::Secrets;
 use super::super::{mentioned, path_key, write_word};
 use super::{Answer, Ask, Desk, Event, MAX_TRIALS, Question, Run, State, Verdict, host_of};
-use crate::agent::api::{ApiEndpoint, ApiHeader, ApiInput, ApiMethod, ApiSecrets, InputKind};
 use crate::ai_services::backend::{ModelBackend, ModelRole};
 use crate::ai_services::toolcall::{Protocol, ToolSpec, Turn};
+use crate::api_workbench::api::{
+    ApiEndpoint, ApiHeader, ApiInput, ApiMethod, ApiSecrets, InputKind,
+};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::sync::LazyLock;

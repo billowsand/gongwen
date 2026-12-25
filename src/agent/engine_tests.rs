@@ -1160,8 +1160,8 @@ fn conditions_cover_kind_variables_and_negation() {
 
 #[test]
 fn an_api_feeds_evidence_that_is_cited_verified_and_gap_checked() {
-    use crate::agent::api::test_server::TestServer;
-    use crate::agent::api::{ApiEndpoint, ApiInput, ApiMapping, ApiStore, InputKind};
+    use crate::api_workbench::api::test_server::TestServer;
+    use crate::api_workbench::api::{ApiEndpoint, ApiInput, ApiMapping, ApiStore, InputKind};
     let item =
         serde_json::json!({"items": [{"id": 7, "region": "全省", "year": 2025, "count": 12}]})
             .to_string();
@@ -1292,7 +1292,7 @@ fn an_api_feeds_evidence_that_is_cited_verified_and_gap_checked() {
 
 #[test]
 fn undeclared_apis_are_refused_even_inside_operators() {
-    use crate::agent::api::{ApiEndpoint, ApiStore};
+    use crate::api_workbench::api::{ApiEndpoint, ApiStore};
     let apis = ApiStore {
         endpoints: vec![ApiEndpoint {
             id: "stat".into(),

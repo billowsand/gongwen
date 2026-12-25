@@ -1,6 +1,6 @@
 //! schema 小工具：`$ref` 解析、schema 与输入类型互转、从例子推断 schema、样例文字与值互转。
 
-use crate::agent::api::InputKind;
+use crate::api_workbench::api::InputKind;
 use serde_json::{Map, Value, json};
 
 /// 跟 `$ref` 最多几层（防循环引用）。

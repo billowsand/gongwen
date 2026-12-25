@@ -30,13 +30,13 @@ use super::{
     ApisPage, AuthForm, Health, RAW_PREVIEW_CHARS, View, auth_form_ui, host_of, key_field,
     secret_for, spawn_trial,
 };
-use crate::agent::api::{
+use crate::ai_services::backend::LmBackend;
+use crate::api_workbench::api::{
     self, ApiAiCase, ApiEndpoint, ApiExample, ApiSecrets, InputKind, MappedItem, TestStatus, Trial,
 };
-use crate::agent::api_import::{auth, examples, infer};
-use crate::agent::apidef::ai_cases::{self, Attempt};
-use crate::agent::apidef::cases::{self, ExpectKind};
-use crate::ai_services::backend::LmBackend;
+use crate::api_workbench::api_import::{auth, examples, infer};
+use crate::api_workbench::apidef::ai_cases::{self, Attempt};
+use crate::api_workbench::apidef::cases::{self, ExpectKind};
 use crate::models::AppConfig;
 use crate::theme;
 use eframe::egui;

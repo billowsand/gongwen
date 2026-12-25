@@ -256,7 +256,7 @@ Markdown 标准的正文变成合规的正文」，所以按钮只有规范方�
   `api_search`（按用途搜只读接口）、`api_call`（按签名填参、调用前校验、返回进证据）与
   `api_read`（按 `result_id` 列出全部条目、分页读单条全文；结果缓存落盘到运行目录，恢复后可续读），
   只开放 `readonly && ai && 配置受支持` 的接口；旧 `http.call` 仍只服务旧会话。接口存在
-  `配置目录/apis/<服务>.openapi.json`，代码在 `src/agent/apidef/`，`ApiEndpoint` 是编译产物、
+  `配置目录/apis/<服务>.openapi.json`，代码在 `src/api_workbench/`（`api` / `api_import` / `apidef`，独立于旧 `agent`，Pi 与界面直接引用），`ApiEndpoint` 是编译产物、
   存盘时写回（`apidef::absorb`）。方案、各期进度、出入与已知坑见 `docs/api-workbench.md`
   （第十二节是交接）；替代 `docs/http-skill-design.md` 第一节起的接口类技能方案。
 - **送批材料**（呈批件挂随行件、按提交版合并成一个 PDF、归档钉版、随同步 ZIP 携带）：

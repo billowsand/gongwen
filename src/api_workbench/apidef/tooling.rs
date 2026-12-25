@@ -10,10 +10,10 @@
 //!
 //! 只有「只查询且给 AI 用」的接口会编成工具（[`usable`]），这是红线，不在这里放宽。
 
-use crate::agent::api::{ApiEndpoint, ApiStore, InputKind};
-use crate::agent::argcheck;
 use crate::ai_services::text::value_to_text;
 use crate::ai_services::toolcall::{ToolCall, ToolSpec, wire_name};
+use crate::api_workbench::api::{ApiEndpoint, ApiStore, InputKind};
+use crate::api_workbench::argcheck;
 use serde_json::{Map, Value, json};
 
 /// 一次能用的接口超过这么多，就改成两级访问。
@@ -566,7 +566,7 @@ pub(crate) fn search(ids: &[String], apis: &ApiStore, query: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::api::{ApiExample, ApiInput};
+    use crate::api_workbench::api::{ApiExample, ApiInput};
 
     fn endpoint() -> ApiEndpoint {
         ApiEndpoint {
@@ -705,10 +705,10 @@ mod tests {
             let mut e = endpoint();
             e.id = id.into();
             e.readonly = readonly;
-            e.origin = Some(crate::agent::api::OpOrigin {
+            e.origin = Some(crate::api_workbench::api::OpOrigin {
                 service: service.into(),
                 path: "/".into(),
-                method: crate::agent::api::ApiMethod::Get,
+                method: crate::api_workbench::api::ApiMethod::Get,
                 op: Value::Null,
             });
             apis.endpoints.push(e);

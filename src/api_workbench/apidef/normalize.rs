@@ -3,7 +3,7 @@
 use super::OPENAPI_VERSION;
 use super::schema::{deref, slug_segment};
 use super::unique;
-use crate::agent::api::{ApiMethod, ApiStore};
+use crate::api_workbench::api::{ApiMethod, ApiStore};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 

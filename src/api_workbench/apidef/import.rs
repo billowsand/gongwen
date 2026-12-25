@@ -5,8 +5,8 @@
 
 use super::normalize::{self, Detected};
 use super::{Service, ServiceEnv, base_url, lower, postman, service_id};
-use crate::agent::api::{ApiEndpoint, ApiStore};
-use crate::agent::api_import::{self, Access, Material};
+use crate::api_workbench::api::{ApiEndpoint, ApiStore};
+use crate::api_workbench::api_import::{self, Access, Material};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -111,7 +111,7 @@ fn add_service(
     let mut renamed = 0;
     if let Some(paths) = doc.get_mut("paths").and_then(Value::as_object_mut) {
         for item in paths.values_mut() {
-            for method in crate::agent::api::ApiMethod::ALL {
+            for method in crate::api_workbench::api::ApiMethod::ALL {
                 if let Some(op) = item.get_mut(method.key()).and_then(Value::as_object_mut)
                     && op
                         .get(lower::X_ID)
@@ -156,7 +156,7 @@ fn summary_line(file: &str, title: &str, endpoints: &[ApiEndpoint]) -> String {
     let writes: Vec<&ApiEndpoint> = endpoints.iter().filter(|e| !e.readonly).collect();
     let posts = writes
         .iter()
-        .filter(|e| e.method == crate::agent::api::ApiMethod::Post)
+        .filter(|e| e.method == crate::api_workbench::api::ApiMethod::Post)
         .count();
     let blocked: Vec<String> = endpoints
         .iter()

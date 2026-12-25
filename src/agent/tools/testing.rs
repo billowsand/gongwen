@@ -152,8 +152,8 @@ pub(crate) struct Fixture {
     pub(crate) manuscripts: FakeManuscripts,
     pub(crate) model: EchoModel,
     pub(crate) events: Vec<Event>,
-    pub(crate) apis: crate::agent::api::ApiStore,
-    pub(crate) secrets: crate::agent::api::ApiSecrets,
+    pub(crate) apis: crate::api_workbench::api::ApiStore,
+    pub(crate) secrets: crate::api_workbench::api::ApiSecrets,
 }
 
 impl Fixture {

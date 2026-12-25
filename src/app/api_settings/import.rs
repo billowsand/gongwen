@@ -15,14 +15,14 @@ use super::{
     ApisPage, AuthForm, View, auth_form_ui, auth_hint, code_block, key_field, secret_for,
     spawn_trial, trial_ui,
 };
-use crate::agent::api::{ApiSecrets, Trial};
-use crate::agent::api_import::auth;
-use crate::agent::api_import::onboard::{Item, State};
-use crate::agent::api_import::{
+use crate::ai_services::backend::{LmBackend, ModelBackend};
+use crate::api_workbench::api::{ApiSecrets, Trial};
+use crate::api_workbench::api_import::auth;
+use crate::api_workbench::api_import::onboard::{Item, State};
+use crate::api_workbench::api_import::{
     self, Access, Analysis, Draft, Material, merge_secrets, refine_with_reply, rename_secret_refs,
     secret_refs,
 };
-use crate::ai_services::backend::{LmBackend, ModelBackend};
 use crate::models::AppConfig;
 use crate::theme;
 use eframe::egui;
@@ -304,7 +304,7 @@ fn body_ui(
     ui: &mut egui::Ui,
     flow: &mut ImportFlow,
     config: &AppConfig,
-    store: &crate::agent::api::ApiStore,
+    store: &crate::api_workbench::api::ApiStore,
 ) {
     if flow.outcome.is_some() {
         egui::CollapsingHeader::new("原始资料与识别备注")
@@ -435,7 +435,7 @@ fn input_ui(
     ui: &mut egui::Ui,
     flow: &mut ImportFlow,
     config: &AppConfig,
-    store: &crate::agent::api::ApiStore,
+    store: &crate::api_workbench::api::ApiStore,
 ) {
     match model_name(config) {
         Some(model) => theme::caption(
@@ -537,7 +537,7 @@ fn read_file(path: PathBuf) -> Receiver<Result<(String, String), String>> {
     rx
 }
 
-fn start(flow: &mut ImportFlow, config: &AppConfig, store: &crate::agent::api::ApiStore) {
+fn start(flow: &mut ImportFlow, config: &AppConfig, store: &crate::api_workbench::api::ApiStore) {
     let (tx, rx) = std::sync::mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let text = flow.text.clone();
@@ -1043,7 +1043,7 @@ fn basis(text: &str) -> String {
     }
 }
 
-fn label_of(input: &crate::agent::api::ApiInput) -> String {
+fn label_of(input: &crate::api_workbench::api::ApiInput) -> String {
     if input.description.trim().is_empty() {
         input.name.clone()
     } else {
@@ -1204,7 +1204,7 @@ mod tests {
             };
             let ctx = egui::Context::default();
             let config = AppConfig::default();
-            let store = crate::agent::api::ApiStore::default();
+            let store = crate::api_workbench::api::ApiStore::default();
             for _ in 0..2 {
                 let _ = crate::test_support::run_ui(
                     &ctx,
@@ -1338,7 +1338,7 @@ mod tests {
         let mut candidates: Vec<Candidate> =
             analysis.drafts.into_iter().map(Candidate::new).collect();
         candidates[0].trial = Some(Trial {
-            raw: Some(crate::agent::api::RawResponse {
+            raw: Some(crate::api_workbench::api::RawResponse {
                 status: 401,
                 body: "{\"msg\": \"未授权\"}".into(),
             }),
@@ -1417,7 +1417,7 @@ mod tests {
 
     #[test]
     fn confirmed_and_complete_candidates_are_tried_then_added() {
-        let server = crate::agent::api::test_server::TestServer::start(vec![(
+        let server = crate::api_workbench::api::test_server::TestServer::start(vec![(
             200,
             serde_json::json!({"code": 0, "data": {"list": [{"id": 7, "title": "意见", "content": "正文"}]}})
                 .to_string(),
@@ -1461,7 +1461,7 @@ mod tests {
         assert_eq!(page.secrets.secrets["token"], "real");
         assert!(matches!(
             page.log.status(&page.store.endpoints[0]),
-            crate::agent::api::TestStatus::Passed(_)
+            crate::api_workbench::api::TestStatus::Passed(_)
         ));
         assert!(
             page.message.as_ref().unwrap().1.contains("已加入并保存"),

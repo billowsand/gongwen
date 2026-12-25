@@ -19,6 +19,8 @@ mod ai_guard;
 mod ai_panel;
 #[cfg(feature = "ai-workbench")]
 mod ai_services;
+#[cfg(feature = "ai-workbench")]
+mod api_workbench;
 mod app;
 mod cn_num;
 mod content_hash;

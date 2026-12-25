@@ -16,15 +16,15 @@
 
 use super::catalog::{self, Catalog, Route};
 use super::{Flow, check_cancel, note, param, phase, prompt};
-use crate::agent::api::ApiStore;
-use crate::agent::apidef::tooling;
-use crate::agent::argcheck;
 use crate::agent::backend::ModelRole;
 use crate::agent::board::value_to_text;
 use crate::agent::engine::Event;
 use crate::agent::skill::StepSpec;
 use crate::agent::toolcall::{Protocol, ToolSpec, Turn, wire_name};
 use crate::agent::tools::{self, ArgKind, Caller, Permission, ToolCtx, ToolUse};
+use crate::api_workbench::api::ApiStore;
+use crate::api_workbench::apidef::tooling;
+use crate::api_workbench::argcheck;
 use crate::lmstudio::StreamDelta;
 use serde_json::Value;
 
@@ -604,8 +604,8 @@ fn finish(ctx: &mut ToolCtx<'_, '_>, summary: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::api::{ApiEndpoint, ApiInput, InputKind};
-    use crate::agent::apidef::tooling::ApiTools;
+    use crate::api_workbench::api::{ApiEndpoint, ApiInput, InputKind};
+    use crate::api_workbench::apidef::tooling::ApiTools;
 
     #[test]
     fn built_in_tools_are_described_with_types() {

@@ -2,7 +2,7 @@
 //! 样例，凭据换成 `{secret:名字}`。
 
 use super::redact::{Secrets, is_secret_key};
-use crate::agent::api::{ApiHeader, ApiInput, InputKind};
+use crate::api_workbench::api::{ApiHeader, ApiInput, InputKind};
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::sync::LazyLock;

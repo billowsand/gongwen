@@ -417,6 +417,7 @@ impl ImportSession {
         let ctx = self.ctx.clone();
         let budget = self.budget;
         let prepare = Arc::clone(&self.prepare);
+        let worker_ctx = WorkerContextSnapshot::capture();
         let full_path = self
             .active
             .as_ref()
@@ -444,6 +445,7 @@ impl ImportSession {
             None => return,
         };
         std::thread::spawn(move || {
+            let _worker_scope = worker_ctx.enter();
             let raw: Arc<[u8]> = if let Some(cached) = cached_raw {
                 cached
             } else if let Some(mem) = source_mem_bytes {
@@ -1067,6 +1069,37 @@ mod tests {
         run_until_idle(&mut app, &ctx, 5000);
         assert_eq!(app.status, "读到 5 字节");
         assert!(app.inbound_password.is_none(), "空密码可开的包不应弹密码框");
+    }
+
+    #[test]
+    fn import_worker_inherits_parent_test_config_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected = dir.path().to_path_buf();
+        storage::set_test_config_dir(Some(expected.clone()));
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        let session = ImportSession::new(
+            ctx.clone(),
+            "测试导入",
+            vec![ImportSource::Bytes {
+                label: "a.txt".into(),
+                bytes: Arc::from(&b"hello"[..]),
+            }],
+            InboundBudget::text_table(),
+            CredentialPolicy {
+                try_saved_password: false,
+                ..Default::default()
+            },
+            |payload| {
+                let _ = payload.body.into_raw();
+                storage::config_dir().map_err(|error| ImportFailure::Business(format!("{error:#}")))
+            },
+            |_app, seen: std::path::PathBuf, _guard| Ok(seen.display().to_string()),
+        );
+        app.start_import_session(session);
+        run_until_idle(&mut app, &ctx, 5000);
+        storage::set_test_config_dir(None);
+        assert_eq!(app.status, expected.display().to_string());
     }
 
     #[test]

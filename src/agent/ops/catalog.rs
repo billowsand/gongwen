@@ -9,12 +9,12 @@
 //! 数据接口原来自带的 `api_search` / `api_call` 在自主步骤里并进这两个元工具，不出现两套。
 //! **权限不变**：搜只搜这一步能用的工具，`tool_call` 调的工具照样经 `tools::call` 查技能白名单。
 
-use crate::agent::api::ApiStore;
-use crate::agent::apidef::tooling::{self, ApiTools, Resolved};
-use crate::agent::argcheck;
 use crate::agent::board::value_to_text;
 use crate::agent::toolcall::{ToolCall, ToolSpec, wire_name};
 use crate::agent::tools;
+use crate::api_workbench::api::ApiStore;
+use crate::api_workbench::apidef::tooling::{self, ApiTools, Resolved};
+use crate::api_workbench::argcheck;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
@@ -258,7 +258,7 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::api::{ApiEndpoint, ApiInput};
+    use crate::api_workbench::api::{ApiEndpoint, ApiInput};
 
     fn ids(list: &[&str]) -> Vec<String> {
         list.iter().map(|id| id.to_string()).collect()

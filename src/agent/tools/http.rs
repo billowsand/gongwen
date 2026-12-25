@@ -4,8 +4,8 @@
 //! 声明具体能调哪几个（`tools::call` 按「工具:接口」查白名单）。
 
 use super::{Input, Permission, Tool, ToolCtx, ToolOutput, arg_str, required};
-use crate::agent::api::{self, ApiDestination};
 use crate::agent::evidence::EvidenceDoc;
+use crate::api_workbench::api::{self, ApiDestination};
 use serde_json::{Map, Value};
 
 pub(super) const TOOLS: [&dyn Tool; 1] = [&HttpCall];
@@ -54,7 +54,7 @@ impl Tool for HttpCall {
         let mut inputs = args.clone();
         inputs.remove("api");
         // 参数先按 schema 校验，不合格不发请求，错误连同参数签名与正确示例回给模型自己改。
-        crate::agent::apidef::tooling::validate(endpoint, &inputs)?;
+        crate::api_workbench::apidef::tooling::validate(endpoint, &inputs)?;
         let api::Called { items, total, .. } = api::call(endpoint, &inputs, ctx.env.secrets)?;
         let mut summary = format!("调用接口「{}」→ {} 条", endpoint.name, items.len());
         if total > items.len() {
@@ -90,8 +90,8 @@ impl Tool for HttpCall {
 #[cfg(test)]
 mod tests {
     use super::super::testing::Fixture;
-    use crate::agent::api::test_server::TestServer;
-    use crate::agent::api::{ApiEndpoint, ApiInput, ApiMapping};
+    use crate::api_workbench::api::test_server::TestServer;
+    use crate::api_workbench::api::{ApiEndpoint, ApiInput, ApiMapping};
     use serde_json::json;
 
     fn endpoint(url: &str) -> ApiEndpoint {
