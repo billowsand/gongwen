@@ -193,3 +193,56 @@ fn print_trace_rendered_portrait_and_rotated_landscape_codes_are_readable() {
         );
     }
 }
+
+#[test]
+fn stamp_outputs_returns_stamped_main_pdf_without_reading_it_back() {
+    if crate::portable_runtime::find_font_dir().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    crate::storage::set_test_config_dir(Some(dir.path().to_path_buf()));
+    let pdf =
+        crate::typst_engine::compile_source_for_test("#set page(paper: \"a4\")\nMain").unwrap();
+    let root = dir.path().join("captured");
+    let main_path = root.join("main.pdf");
+    let side_path = root.join("side.pdf");
+    let input = DraftInput {
+        kind: crate::models::TemplateKind::PlainDocument,
+        title_hint: "文件汇编".into(),
+        ..Default::default()
+    };
+    let config = PrintTraceConfig {
+        enabled: true,
+        unit: "示例办公室".into(),
+    };
+    let (result, files) = crate::memory_io::capture_outputs(|| {
+        crate::memory_io::write_output(&main_path, &pdf)?;
+        crate::memory_io::write_output(&side_path, &pdf)?;
+        stamp_outputs(
+            &[main_path.clone(), side_path.clone()],
+            &config,
+            &input,
+            "# 文件汇编\n\n正文",
+            Some(&main_path),
+        )
+    });
+    let returned = result.unwrap().expect("主 PDF 应回传加码后的字节");
+    crate::storage::set_test_config_dir(None);
+    assert_eq!(returned, files[&main_path]);
+    assert_ne!(returned, pdf);
+    assert_ne!(files[&side_path], pdf);
+    let stamped = Document::load_mem(&returned).unwrap();
+    let page_id = *stamped.get_pages().values().next().unwrap();
+    assert!(
+        stamped
+            .get_page_resources(page_id)
+            .unwrap()
+            .0
+            .unwrap()
+            .get(b"XObject")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .has(b"GWPrintTrace")
+    );
+}

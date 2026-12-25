@@ -884,33 +884,15 @@ pub(crate) fn collect_document_bytes_batch(
     app.start_import_session(session);
 }
 
-/// 后台任务完成后投递回主线程执行的消息。
-pub(crate) type BackgroundTaskMessage = Box<dyn FnOnce(&mut GongwenApp) + Send>;
-
 impl GongwenApp {
-    /// 在后台线程执行耗时纯计算/读盘 `work`，完成后回主线程执行 `on_done`。
-    /// 与导入会话共用 `poll_import_sessions` 的每帧泵点，worker 结束主动 `request_repaint`。
-    /// 需要工作区隔离时由调用方在 `on_done` 内校验 `WorkspaceGuard`（以便失败时做资源回滚）。
+    /// 后台一次性任务的兼容入口，实现已收口到 [`super::task_center::TaskCenter`]。
     pub(crate) fn spawn_background_task<R: Send + 'static>(
         &mut self,
         ctx: &egui::Context,
         work: impl FnOnce() -> R + Send + 'static,
         on_done: impl FnOnce(&mut GongwenApp, R) + Send + 'static,
     ) {
-        let worker_ctx = WorkerContextSnapshot::capture();
-        let (tx, rx) = std::sync::mpsc::channel::<BackgroundTaskMessage>();
-        self.background_tasks.push(rx);
-        let wake = ctx.clone();
-        std::thread::spawn(move || {
-            let value = {
-                let _worker_scope = worker_ctx.enter();
-                work()
-            };
-            let message: BackgroundTaskMessage = Box::new(move |app| on_done(app, value));
-            if tx.send(message).is_ok() {
-                wake.request_repaint();
-            }
-        });
+        self.task_center.spawn(ctx, work, on_done);
     }
 
     /// 强制 `WorkspaceGuard` 的后台任务助手：worker 自动绑定父线程句柄（保留
@@ -924,21 +906,14 @@ impl GongwenApp {
         on_done: impl FnOnce(&mut GongwenApp, R) + Send + 'static,
         on_stale: impl FnOnce(&mut GongwenApp, R) + Send + 'static,
     ) {
-        let guard = WorkspaceGuard::capture();
-        self.spawn_background_task(ctx, work, move |app, value| {
-            if guard.verify().is_ok() {
-                on_done(app, value);
-            } else {
-                on_stale(app, value);
-            }
-        });
+        self.task_center.spawn_guarded(ctx, work, on_done, on_stale);
     }
 
     pub(crate) fn poll_background_tasks(&mut self, ctx: &egui::Context) {
-        if self.background_tasks.is_empty() {
+        if self.task_center.is_empty() {
             return;
         }
-        let mut pending = std::mem::take(&mut self.background_tasks);
+        let mut pending = self.task_center.take_pending();
         let mut keep = Vec::new();
         for rx in pending.drain(..) {
             match rx.try_recv() {
@@ -949,9 +924,10 @@ impl GongwenApp {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
             }
         }
-        keep.extend(std::mem::take(&mut self.background_tasks));
-        self.background_tasks = keep;
-        if !self.background_tasks.is_empty() {
+        // 回调里新投递的任务落在空的 `task_center` 上，一并接回避免丢失。
+        keep.extend(self.task_center.take_pending());
+        self.task_center.set_pending(keep);
+        if !self.task_center.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }

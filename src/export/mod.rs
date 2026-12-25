@@ -674,10 +674,15 @@ pub(crate) fn export_artifacts(
         sheet_outputs = sheets;
     }
     if selection.print_trace.enabled && (selection.pdf || receipt) {
-        print_trace::stamp_outputs(&files, &selection.print_trace, input, markdown)?;
-        if let Some(main) = typst.as_mut().filter(|main| !main.pdf.is_empty()) {
-            main.pdf =
-                crate::memory_io::read_output(&document_dir.join(format!("{file_stem}.pdf")))?;
+        let main_pdf_path = document_dir.join(format!("{file_stem}.pdf"));
+        let main_pdf = typst
+            .as_ref()
+            .filter(|main| !main.pdf.is_empty())
+            .map(|_| main_pdf_path.as_path());
+        let stamped_main =
+            print_trace::stamp_outputs(&files, &selection.print_trace, input, markdown, main_pdf)?;
+        if let (Some(bytes), Some(main)) = (stamped_main, typst.as_mut()) {
+            main.pdf = bytes;
         }
     }
     if !files.is_empty()

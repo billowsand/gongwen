@@ -23,12 +23,23 @@ pub(crate) enum SourceRef {
     ExternalPdf(PathBuf),
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RenderOptions {
     pub with_toc: bool,
     pub page_numbers: bool,
     pub copies: u32,
     pub header: Option<String>,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            with_toc: false,
+            page_numbers: false,
+            copies: 1,
+            header: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,4 +72,37 @@ pub(crate) struct Artifact {
 pub(crate) struct BatchPlan {
     pub items: Vec<RenderPlan>,
     pub with_toc: bool,
+}
+
+impl BatchPlan {
+    /// 按给定顺序把多篇稿件排成一个 PDF 批次。每项仍保留自己的 `RenderPlan`，
+    /// 适配器逐项渲染后再合并；目录是否加在批次层统一声明，避免各项各写一份。
+    pub(crate) fn manuscripts(
+        ids: Vec<i64>,
+        options: RenderOptions,
+        protection: Protection,
+    ) -> Self {
+        let with_toc = options.with_toc;
+        let items = ids
+            .into_iter()
+            .map(|id| RenderPlan {
+                source: SourceRef::Manuscript(id),
+                format: OutputFormat::Pdf,
+                options: options.clone(),
+                protection: protection.clone(),
+            })
+            .collect();
+        Self { items, with_toc }
+    }
+
+    /// 批次内稿件 id（按渲染顺序）；非稿件来源不参与稿件库查询。
+    pub(crate) fn manuscript_ids(&self) -> Vec<i64> {
+        self.items
+            .iter()
+            .filter_map(|item| match &item.source {
+                SourceRef::Manuscript(id) => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
 }

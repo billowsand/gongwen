@@ -170,23 +170,28 @@ fn page_resources(doc: &Document, id: lopdf::ObjectId) -> Result<Dictionary> {
 
 /// 只处理本轮已生成的 PDF。任一份失败即整批报错，由调用方放弃本批捕获产物，
 /// 不把无标识文件当成成功成品。
+///
+/// `main_pdf` 指向主 PDF（若本轮出了主 PDF）：加码后的字节同时回传，调用方直接
+/// 更新内存里的排版结果，不再从内存输出或磁盘二次读回整份 PDF。
 pub(crate) fn stamp_outputs(
     files: &[PathBuf],
     config: &PrintTraceConfig,
     input: &DraftInput,
     markdown: &str,
-) -> Result<()> {
+    main_pdf: Option<&std::path::Path>,
+) -> Result<Option<Vec<u8>>> {
     let pdfs: Vec<_> = files
         .iter()
         .filter(|p| p.extension().is_some_and(|e| e == "pdf"))
         .collect();
     if pdfs.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    let result: Result<()> = (|| {
+    let result: Result<Option<Vec<u8>>> = (|| {
         let store = ManuscriptStore::open(&crate::storage::manuscript_db_path()?)?;
         let source_hash = sha256_hex(&serde_json::to_vec(&(input, markdown))?);
-        for path in &pdfs {
+        let mut stamped_main = None;
+        for path in pdfs.iter().copied() {
             let code = loop {
                 let code = new_code();
                 if store.find_print_traces(&code)?.is_empty() {
@@ -205,8 +210,11 @@ pub(crate) fn stamp_outputs(
             };
             crate::memory_io::write_output(path, &stamped)?;
             store.register_print_trace(&record)?;
+            if main_pdf.is_some_and(|main| main == path.as_path()) {
+                stamped_main = Some(stamped);
+            }
         }
-        Ok(())
+        Ok(stamped_main)
     })();
     result.context("印制追溯登记失败，本轮 PDF 未保留")
 }

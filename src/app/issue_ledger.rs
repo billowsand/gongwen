@@ -7,7 +7,6 @@
 use crate::app::GongwenApp;
 use crate::app::NavPage;
 use crate::app::export_flow::{DestinationOffer, ExportRequest, PasswordOffer, SealOffer};
-use crate::app::jobs::WorkerResult;
 use crate::app::widgets::{SelectOption, single_select};
 use crate::export::pipeline::policy::Sensitivity;
 use crate::manuscript::ManuscriptStore;
@@ -557,17 +556,31 @@ impl GongwenApp {
         };
         self.issue_ledger.syncing = true;
         self.status = "正在从稿件库同步发文登记簿…".into();
-        let tx = self.sender.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let result = (|| -> anyhow::Result<usize> {
+        self.spawn_guarded_task(
+            ctx,
+            move || -> anyhow::Result<usize> {
                 let mut store = ManuscriptStore::open(&path)?;
                 store.sync_issue_register()
-            })()
-            .map_err(|error| format!("{error:#}"));
-            let _ = tx.send(WorkerResult::IssueLedgerSynced(result));
-            ctx.request_repaint();
-        });
+            },
+            move |app, result| {
+                app.issue_ledger.syncing = false;
+                match result {
+                    Ok(count) => {
+                        app.issue_ledger.notice =
+                            Some(format!("已从稿件库同步 {count} 篇有文号的稿件。"));
+                        app.issue_ledger.needs_load = true;
+                        app.status = "发文登记簿已同步。".into();
+                    }
+                    Err(error) => {
+                        app.issue_ledger.notice = Some(format!("同步稿件库失败：{error:#}"));
+                    }
+                }
+            },
+            |app, _| {
+                app.issue_ledger.syncing = false;
+                app.issue_ledger.notice = Some("工作区已切换或锁定，已放弃同步结果。".into());
+            },
+        );
     }
 
     fn resolve_issue_unit(&self, raw: &str) -> String {

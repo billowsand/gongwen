@@ -79,6 +79,7 @@ mod style_settings;
 mod tabs;
 #[cfg(feature = "ai-workbench")]
 mod task_assistant;
+mod task_center;
 mod vault_settings;
 mod versioning;
 mod vocabulary;
@@ -246,7 +247,7 @@ pub struct GongwenApp {
     pub(crate) export_quick_risk_queue: std::collections::VecDeque<export_flow::QuickRiskConfirm>,
     pub(crate) inbound_password: Option<export_flow::InboundPasswordPrompt>,
     pub(crate) import_sessions: Vec<import_flow::ImportSession>,
-    pub(crate) background_tasks: Vec<std::sync::mpsc::Receiver<import_flow::BackgroundTaskMessage>>,
+    pub(crate) task_center: task_center::TaskCenter,
     /// 并发导入任务同时请求密码时的排队队列：避免后到的请求直接覆盖前一个回调。
     pub(crate) inbound_password_queue:
         std::collections::VecDeque<export_flow::InboundPasswordPrompt>,
@@ -864,7 +865,7 @@ impl GongwenApp {
             export_quick_risk_queue: std::collections::VecDeque::new(),
             inbound_password: None,
             import_sessions: Vec::new(),
-            background_tasks: Vec::new(),
+            task_center: Default::default(),
             inbound_password_queue: std::collections::VecDeque::new(),
             clipboard: clipboard::Clipboard::default(),
             send_package: None,

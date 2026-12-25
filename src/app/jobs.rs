@@ -44,15 +44,6 @@ use std::thread;
 pub(crate) enum WorkerResult {
     /// 启动时发现正文索引缺篇，后台补建的结果（补建篇数）。
     ManuscriptSearchIndexed(Result<usize, String>),
-    /// 发文登记簿从稿件库重建自动行的结果（同步篇数）。
-    IssueLedgerSynced(Result<usize, String>),
-    /// 文件汇编：编译合并后的内存 PDF。
-    CompilationMerged(Result<(Vec<u8>, crate::export::pipeline::policy::Sensitivity), String>),
-    /// 外部程序把文件放进系统剪贴板的结果，后台线程执行。
-    FileCopied {
-        path: PathBuf,
-        result: Result<(), String>,
-    },
     /// 稿件包已复制到私有暂存目录；导入只在主线程继续排队。
     ImportPackageStaged(Result<PathBuf, String>),
     /// 起草页「插入图片」后台按图注/页码入库完成：返回待插入的图片 Markdown 行。
@@ -384,12 +375,21 @@ impl GongwenApp {
                 .and_then(|name| name.to_str())
                 .unwrap_or("文件")
         );
-        let tx = self.sender.clone();
-        thread::spawn(move || {
-            let result = crate::file_clipboard::copy_file(&path);
-            let _ = tx.send(WorkerResult::FileCopied { path, result });
-            wake.request_repaint();
-        });
+        let work_path = path.clone();
+        self.spawn_background_task(
+            &wake,
+            move || crate::file_clipboard::copy_file(&work_path),
+            move |app, result| {
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("文件");
+                app.status = match result {
+                    Ok(()) => format!("已复制到剪贴板 {name}。"),
+                    Err(error) => format!("复制到剪贴板失败：{error}"),
+                };
+            },
+        );
     }
 
     /// 探测一家提供商：测试连接并把已加载模型清单缓存进配置。
@@ -605,42 +605,6 @@ impl GongwenApp {
                     }
                     Err(error) => self.status = format!("正文索引补建失败：{error}"),
                 },
-                WorkerResult::CompilationMerged(result) => match result {
-                    Ok((bytes, sensitivity)) => {
-                        self.open_pdf_memory(
-                            -(self.next_pdf_key as i64) - 1,
-                            "文件汇编".into(),
-                            bytes,
-                            sensitivity,
-                        );
-                    }
-                    Err(error) => self.status = format!("合并失败：{error}"),
-                },
-                WorkerResult::IssueLedgerSynced(result) => {
-                    self.issue_ledger.syncing = false;
-                    match result {
-                        Ok(count) => {
-                            self.issue_ledger.notice =
-                                Some(format!("已从稿件库同步 {count} 篇有文号的稿件。"));
-                            self.issue_ledger.needs_load = true;
-                            self.status = "发文登记簿已同步。".into();
-                        }
-                        Err(error) => {
-                            self.issue_ledger.notice = Some(format!("同步稿件库失败：{error}"));
-                        }
-                    }
-                    ctx.request_repaint();
-                }
-                WorkerResult::FileCopied { path, result } => {
-                    let name = path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("文件");
-                    self.status = match result {
-                        Ok(()) => format!("已复制到剪贴板 {name}。"),
-                        Err(error) => format!("复制到剪贴板失败：{error}"),
-                    };
-                }
                 WorkerResult::ImportPackageStaged(result) => {
                     self.package_staging_busy = false;
                     ctx.request_repaint();
