@@ -474,15 +474,25 @@ mod tests {
     fn ensure_module_schema_immediate_second_connection_sees_fresh_commit_and_skips_apply() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("concurrent-schema.db");
+        // WAL 切换必须在主线程串行完成：SQLite 并发切入 WAL 时第二连接会不走 busy
+        // handler 直接返回 SQLITE_BUSY，若放进子线程 panic 会把对端永久卡在 Barrier 上。
+        let open_conn = || -> Connection {
+            let conn = Connection::open(&path).unwrap();
+            conn.busy_timeout(Duration::from_secs(30)).unwrap();
+            conn.execute_batch("PRAGMA journal_mode = WAL").unwrap();
+            conn
+        };
+        let c1 = open_conn();
+        let c2 = open_conn();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
         let applied = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-        let run = |path: std::path::PathBuf,
+        // 子线程进闭包先过 Barrier（此前无任何可 panic 步骤），Barrier 后的锁等待受
+        // 30 秒 busy_timeout 约束，任何失败都走返回值而不是把对端挂死。
+        let run = |conn: Connection,
                    barrier: std::sync::Arc<std::sync::Barrier>,
-                   applied: std::sync::Arc<std::sync::atomic::AtomicUsize>| {
-            let conn = Connection::open(path).unwrap();
-            conn.busy_timeout(Duration::from_secs(5)).unwrap();
-            conn.execute_batch("PRAGMA journal_mode = WAL").unwrap();
+                   applied: std::sync::Arc<std::sync::atomic::AtomicUsize>|
+         -> Result<()> {
             barrier.wait();
             ensure_module_schema(&conn, "demo-module", 3, |c| {
                 applied.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -491,12 +501,12 @@ mod tests {
             })
         };
         let h1 = std::thread::spawn({
-            let (path, barrier, applied) = (path.clone(), barrier.clone(), applied.clone());
-            move || run(path, barrier, applied)
+            let (barrier, applied) = (barrier.clone(), applied.clone());
+            move || run(c1, barrier, applied)
         });
         let h2 = std::thread::spawn({
-            let (path, barrier, applied) = (path.clone(), barrier.clone(), applied.clone());
-            move || run(path, barrier, applied)
+            let applied = applied.clone();
+            move || run(c2, barrier, applied)
         });
         h1.join().unwrap().unwrap();
         h2.join().unwrap().unwrap();
