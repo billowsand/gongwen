@@ -428,12 +428,13 @@ pub(crate) fn induce_frame(
     let track_workspace = workspace.clone();
     let track_tools = Arc::clone(&tools);
     let mut saved_count = 0usize;
+    let record_log = Arc::clone(&record);
     let outcome = run_wiki(
         WikiPrepared {
             workspace,
             model,
             tools,
-            record,
+            record: record_log.clone(),
             task: PiTask {
                 request,
                 kind: FRAME_KIND.to_string(),
@@ -481,6 +482,7 @@ pub(crate) fn induce_frame(
         &[],
         &cancel,
         &mut on_event,
+        &record_log,
     )
 }
 
@@ -492,6 +494,7 @@ fn finish_frame(
     prior_hits: &[i64],
     cancel: &Arc<AtomicBool>,
     on_event: &mut impl FnMut(PiEvent),
+    record_log: &PiRunLog,
 ) -> Result<FrameProposal, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("已停止归纳框架，未采纳本轮结果。".into());
@@ -505,11 +508,10 @@ fn finish_frame(
             delivery.summary.trim()
         )));
     }
-    parse_frame_delivery(
-        &delivery.content,
-        &consulted_docs(store_path, tools, prior_hits.iter().copied())?,
-    )
-    .map_err(|error| format!("框架提案未通过复核：{error}"))
+    let known = consulted_docs(store_path, tools, prior_hits.iter().copied())?;
+    parse_frame_delivery(&delivery.content, &known).map_err(|error| {
+        super::recovery::semantic_delivery_error(record_log, format!("框架提案未通过复核：{error}"))
+    })
 }
 
 /// 恢复中断/失败/挂起的框架归纳作业。
@@ -557,14 +559,14 @@ fn resume_induce_frame_with_runtime(
         Some(runtime) => runtime,
         None => PiRuntime::locate()?,
     };
-    let log = PiRunLog::open_existing(&workspace, record.clone())?;
+    let log = Arc::new(PiRunLog::open_existing(&workspace, record.clone())?);
     let tools = Arc::new(wiki_base_tools(&config, &record.request).wiki_frame_job());
     let outcome = run_wiki(
         WikiPrepared {
             workspace,
             model,
             tools: Arc::clone(&tools),
-            record: Arc::new(log),
+            record: Arc::clone(&log),
             task: task_from_record(&record),
             request_id: record.request_id.clone(),
             run_id: record.run_id.clone(),
@@ -582,6 +584,7 @@ fn resume_induce_frame_with_runtime(
         &context.consulted_doc_ids,
         &cancel,
         &mut on_event,
+        &log,
     )
 }
 
@@ -942,12 +945,13 @@ pub(crate) fn write_pages(
     let track_workspace = workspace.clone();
     let track_tools = Arc::clone(&tools);
     let mut saved_count = 0usize;
+    let record_log = Arc::clone(&record);
     let outcome = run_wiki(
         WikiPrepared {
             workspace,
             model,
             tools: Arc::clone(&tools),
-            record,
+            record: record_log.clone(),
             task: PiTask {
                 request,
                 kind: WRITE_KIND.to_string(),
@@ -996,6 +1000,7 @@ pub(crate) fn write_pages(
             tools: &track_tools,
             run_id: &run_id,
             cancel: &cancel,
+            record_log: &record_log,
         },
         node_id,
         &[],
@@ -1009,6 +1014,7 @@ struct PageJobFinishContext<'a> {
     tools: &'a PiToolContext,
     run_id: &'a str,
     cancel: &'a Arc<AtomicBool>,
+    record_log: &'a PiRunLog,
 }
 
 fn finish_write_pages(
@@ -1023,6 +1029,7 @@ fn finish_write_pages(
         tools,
         run_id,
         cancel,
+        record_log,
     } = *ctx;
     if cancel.load(Ordering::Relaxed) {
         return Err("已停止整编页面，未采纳本轮结果。".into());
@@ -1073,23 +1080,29 @@ fn finish_write_pages(
         &existing_titles,
         &known,
     )
-    .map_err(|error| format!("页面提案未通过复核：{error}"))?;
+    .map_err(|error| {
+        super::recovery::semantic_delivery_error(record_log, format!("页面提案未通过复核：{error}"))
+    })?;
     let guides = proposal
         .pages
         .iter()
         .filter(|page| page.kind == "guide")
         .count();
     if (guide_only && proposal.pages.len() != 1) || guides != usize::from(!node_has_guide) {
-        return Err("交付的导览页不符合本次整编范围。".into());
+        return Err(super::recovery::semantic_delivery_error(
+            record_log,
+            "交付的导览页不符合本次整编范围。".into(),
+        ));
     }
     // 分类整编不能只交一篇导览页：导览只是入口，分类没有条目页时既无法被问答
     // 逐条引用，也会一直被缺口清单判为「没有条目覆盖」。
     if !guide_only && !proposal.pages.iter().any(|page| page.kind == "normal") {
-        return Err(
+        return Err(super::recovery::semantic_delivery_error(
+            record_log,
             "分类整编至少要交一篇条目页（kind=normal）：只交导览页等于该分类没有条目知识，\
              请按「一页一主题」拆出至少一篇条目页后重试。"
                 .into(),
-        );
+        ));
     }
     Ok(proposal)
 }
@@ -1139,7 +1152,7 @@ fn resume_write_pages_with_runtime(
         Some(runtime) => runtime,
         None => PiRuntime::locate()?,
     };
-    let log = PiRunLog::open_existing(&workspace, record.clone())?;
+    let log = Arc::new(PiRunLog::open_existing(&workspace, record.clone())?);
     let tools = Arc::new(
         wiki_base_tools(&config, &record.request)
             .wiki_job()
@@ -1150,7 +1163,7 @@ fn resume_write_pages_with_runtime(
             workspace,
             model,
             tools: Arc::clone(&tools),
-            record: Arc::new(log),
+            record: Arc::clone(&log),
             task: task_from_record(&record),
             request_id: record.request_id.clone(),
             run_id: record.run_id.clone(),
@@ -1168,6 +1181,7 @@ fn resume_write_pages_with_runtime(
             tools: &tools,
             run_id: &record.run_id,
             cancel: &cancel,
+            record_log: &log,
         },
         context.node_id,
         &context.consulted_doc_ids,
@@ -1466,12 +1480,13 @@ pub(crate) fn update_pages(
     let track_workspace = workspace.clone();
     let track_tools = Arc::clone(&tools);
     let mut saved_count = 0usize;
+    let record_log = Arc::clone(&record);
     let outcome = run_wiki(
         WikiPrepared {
             workspace,
             model,
             tools: Arc::clone(&tools),
-            record,
+            record: record_log.clone(),
             task: PiTask {
                 request,
                 kind: UPDATE_KIND.to_string(),
@@ -1520,6 +1535,7 @@ pub(crate) fn update_pages(
             tools: &track_tools,
             run_id: &run_id,
             cancel: &cancel,
+            record_log: &record_log,
         },
         &snapshot,
         &[],
@@ -1540,6 +1556,7 @@ fn finish_update_pages(
         tools,
         run_id,
         cancel,
+        record_log,
     } = *ctx;
     if cancel.load(Ordering::Relaxed) {
         return Err("已停止更新页面，未采纳本轮结果。".into());
@@ -1559,8 +1576,14 @@ fn finish_update_pages(
         .chain(prior_hits.iter().copied())
         .collect();
     let known = consulted_docs(store_path, tools, previous)?;
-    parse_update_delivery(&delivery.content, run_id.to_string(), &known, snapshot)
-        .map_err(|error| format!("页面更新提案未通过复核：{error}"))
+    parse_update_delivery(&delivery.content, run_id.to_string(), &known, snapshot).map_err(
+        |error| {
+            super::recovery::semantic_delivery_error(
+                record_log,
+                format!("页面更新提案未通过复核：{error}"),
+            )
+        },
+    )
 }
 
 /// 恢复中断/失败/挂起的页面更新作业（目标页快照与依据范围从恢复上下文读回）。
@@ -1608,7 +1631,7 @@ fn resume_update_pages_with_runtime(
         Some(runtime) => runtime,
         None => PiRuntime::locate()?,
     };
-    let log = PiRunLog::open_existing(&workspace, record.clone())?;
+    let log = Arc::new(PiRunLog::open_existing(&workspace, record.clone())?);
     let tools = Arc::new(
         wiki_base_tools(&config, &record.request)
             .wiki_job()
@@ -1619,7 +1642,7 @@ fn resume_update_pages_with_runtime(
             workspace,
             model,
             tools: Arc::clone(&tools),
-            record: Arc::new(log),
+            record: Arc::clone(&log),
             task: task_from_record(&record),
             request_id: record.request_id.clone(),
             run_id: record.run_id.clone(),
@@ -1637,6 +1660,7 @@ fn resume_update_pages_with_runtime(
             tools: &tools,
             run_id: &record.run_id,
             cancel: &cancel,
+            record_log: &log,
         },
         &context.snapshot,
         &context.consulted_doc_ids,

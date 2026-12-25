@@ -350,7 +350,8 @@ enum DraftImportPlanKind {
     },
     LocalMarkdown {
         markdown: String,
-        base: PathBuf,
+        prepared: Vec<crate::images::PreparedLocalImage>,
+        skipped: Vec<String>,
     },
 }
 
@@ -384,33 +385,62 @@ impl DraftImportPlan {
                 created_images: Vec::new(),
                 is_pdf,
             },
-            DraftImportPlanKind::LocalMarkdown { markdown, base } => {
-                // Markdown 原文引用的本地图片也在主线程采用时才入库。
-                let images = embedded::ImageReport::default();
-                match crate::images::import_referenced_from_tracked(&markdown, &base) {
-                    Ok((rewritten, _skipped, created)) if !rewritten.trim().is_empty() => {
+            DraftImportPlanKind::LocalMarkdown {
+                markdown,
+                prepared,
+                mut skipped,
+            } => {
+                // 原图字节已在后台 worker 预读完毕；主线程只把字节交给 store 入库并替换引用。
+                if prepared.is_empty() || markdown.trim().is_empty() {
+                    return DraftImport {
+                        markdown,
+                        images: embedded::ImageReport::default(),
+                        created_images: Vec::new(),
+                        is_pdf,
+                    };
+                }
+                let items: Vec<(String, Vec<u8>)> = prepared
+                    .iter()
+                    .map(|item| (item.name.clone(), item.bytes.clone()))
+                    .collect();
+                match store(&items) {
+                    Ok(paths) if paths.len() == prepared.len() => {
+                        let replacements: std::collections::HashMap<String, String> = prepared
+                            .iter()
+                            .map(|item| item.src.clone())
+                            .zip(paths.iter().cloned())
+                            .collect();
+                        let rewritten =
+                            crate::images::rewrite_referenced_image_refs(&markdown, &replacements);
+                        let imported = prepared.len();
                         DraftImport {
                             markdown: rewritten,
-                            images,
-                            created_images: created,
+                            images: embedded::ImageReport { imported, skipped },
+                            created_images: paths,
                             is_pdf,
                         }
                     }
-                    Ok((rewritten, _skipped, created)) => {
-                        crate::images::discard_refs(&created);
+                    Ok(_) => DraftImport {
+                        markdown,
+                        images: embedded::ImageReport {
+                            imported: 0,
+                            skipped,
+                        },
+                        created_images: Vec::new(),
+                        is_pdf,
+                    },
+                    Err(error) => {
+                        skipped.push(format!("本地图片（写库失败：{error}）"));
                         DraftImport {
-                            markdown: rewritten,
-                            images,
+                            markdown,
+                            images: embedded::ImageReport {
+                                imported: 0,
+                                skipped,
+                            },
                             created_images: Vec::new(),
                             is_pdf,
                         }
                     }
-                    Err(_) => DraftImport {
-                        markdown,
-                        images,
-                        created_images: Vec::new(),
-                        is_pdf,
-                    },
                 }
             }
         }
@@ -438,10 +468,12 @@ pub(crate) fn to_draft_plan_with_bytes(
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        let (prepared, skipped) = crate::images::prepare_referenced_images(&markdown, base);
         return Ok(DraftImportPlan {
             kind: DraftImportPlanKind::LocalMarkdown {
                 markdown,
-                base: base.to_path_buf(),
+                prepared,
+                skipped,
             },
             is_pdf: false,
         });
@@ -1012,6 +1044,41 @@ mod tests {
             "起草导入表格不应塌成单列：{}",
             imported.markdown
         );
+    }
+
+    /// Word 自动目录（`w:hyperlink w:anchor="_Toc…"` + tab + 页码）在模型层压平链接前剔除，
+    /// 起草导入与知识库导入都不再漏进正文或误升标题；正文里的书签引用不受影响。
+    #[test]
+    fn docx_toc_paragraphs_removed_on_draft_and_knowledge_paths() {
+        let body = concat!(
+            "<w:p><w:pPr><w:pStyle w:val=\"TOC1\"/></w:pPr><w:hyperlink w:anchor=\"_Toc100\">",
+            "<w:r><w:t>一、总则</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>1</w:t></w:r></w:hyperlink></w:p>",
+            "<w:p><w:hyperlink w:anchor=\"_Toc101\"><w:r><w:t>二、分则</w:t></w:r></w:hyperlink>",
+            "<w:r><w:tab/></w:r><w:r><w:t>3</w:t></w:r></w:p>",
+            "<w:p><w:r><w:t>详见</w:t></w:r><w:hyperlink w:anchor=\"_Toc100\"><w:r><w:t>一、总则</w:t></w:r></w:hyperlink>",
+            "<w:r><w:t>的具体要求。</w:t></w:r></w:p>",
+            "<w:p><w:r><w:t>按照</w:t></w:r><w:hyperlink w:anchor=\"_Toc101\"><w:r><w:t>二、分则</w:t></w:r></w:hyperlink>",
+            "<w:r><w:t>的要求执行。</w:t></w:r></w:p>",
+        );
+        let path = Path::new("带目录.docx");
+        let bytes = minimal_docx_bytes(&docx_document(body), "", &[]);
+
+        let draft = to_draft_markdown_with_bytes(path, &bytes, false)
+            .expect("起草导入")
+            .markdown;
+        let knowledge = to_knowledge_markdown_with_bytes(path, &bytes).expect("知识库导入");
+        for md in [draft.as_str(), knowledge.as_str()] {
+            assert!(!md.contains("_Toc"), "{md}");
+            assert!(
+                !md.lines().any(|line| {
+                    let t = line.trim_start_matches('#').trim();
+                    t == "一、总则1" || t == "一、总则 1" || t == "二、分则3" || t == "二、分则 3"
+                }),
+                "目录条目不应混入正文：{md}"
+            );
+            assert!(md.contains("详见一、总则的具体要求。"), "{md}");
+            assert!(md.contains("按照二、分则的要求执行。"), "{md}");
+        }
     }
 
     #[test]
@@ -2165,6 +2232,58 @@ mod tests {
             .markdown;
         assert!(markdown.contains("正文。"), "{markdown}");
         assert!(markdown.contains("missing.png"), "{markdown}");
+    }
+
+    /// 本地 Markdown 引用的图片在第一阶段后台预读字节，commit 只写已读字节、不再读原图磁盘。
+    #[test]
+    fn draft_markdown_prereads_local_images_before_commit() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let figures = dir.path().join("figures");
+        std::fs::create_dir_all(&figures).expect("建图片目录");
+        let png_bytes = b"\x89PNG\r\n\x1a\nlocal-image-payload".to_vec();
+        std::fs::write(figures.join("a.png"), &png_bytes).expect("写图片");
+        let path = dir.path().join("带图.md");
+        std::fs::write(
+            &path,
+            "# 标题\n\n![甲](figures/a.png)\n\n![缺](figures/missing.png)\n",
+        )
+        .expect("写 md");
+
+        let plan = to_draft_plan_with_bytes(&path, &std::fs::read(&path).unwrap(), true)
+            .expect("第一阶段准备成功");
+        // 第一阶段结束后把原图目录整个删掉，模拟 commit 阶段磁盘原文件已不可用。
+        std::fs::remove_dir_all(&figures).expect("删除原图目录");
+
+        let imported_plan = plan.commit_with(|items: &[(String, Vec<u8>)]| {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].0, "a.png");
+            assert_eq!(items[0].1, b"\x89PNG\r\n\x1a\nlocal-image-payload".to_vec());
+            Ok(vec!["images/staged-a".to_string()])
+        });
+        assert!(
+            imported_plan.markdown.contains("](images/staged-a)"),
+            "{}",
+            imported_plan.markdown
+        );
+        assert!(
+            !imported_plan.markdown.contains("figures/a.png"),
+            "{}",
+            imported_plan.markdown
+        );
+        assert_eq!(
+            imported_plan.created_images,
+            vec!["images/staged-a".to_string()]
+        );
+        assert_eq!(imported_plan.images.imported, 1);
+        assert!(
+            imported_plan
+                .images
+                .skipped
+                .iter()
+                .any(|reason| reason.contains("missing.png")),
+            "{:?}",
+            imported_plan.images.skipped
+        );
     }
 
     /// 真实公文样例目录。生成与更新办法见同目录 generate_samples.py。

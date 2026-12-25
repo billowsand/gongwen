@@ -71,6 +71,13 @@ pub(crate) fn security_line(
             &mark.marked(),
             text_format(heiti.clone(), metrics.line),
         );
+        // `mark.marked()` 只标注密级本体；指人专办后缀不进标注，但当前仍标密时要照常追加。
+        if line_text.is_some() {
+            let suffix = crate::export::element_display::special_handling_suffix(input);
+            if !suffix.is_empty() {
+                job.append(suffix, 0.0, text_format(heiti, metrics.line));
+            }
+        }
     } else {
         // `line_text` 已含密级、保密期限与指人专办后缀，同一黑体格式一次排入。
         job.append(
@@ -278,5 +285,45 @@ mod tests {
         assert_eq!(document_number(&input), "某函〔2025〕\u{2003}号");
         input.kind = TemplateKind::OfficialLetter;
         assert_eq!(document_number(&input), "某函〔2025〕\u{2003} 号");
+    }
+
+    #[test]
+    fn changed_security_line_keeps_special_handling_suffix_outside_marks() {
+        let mut old = DraftInput {
+            kind: TemplateKind::OfficialLetter,
+            ..Default::default()
+        };
+        old.profile.security_level = "秘密".into();
+        let mut new = old.clone();
+        new.profile.security_level = "机密".into();
+        new.profile.special_handling = true;
+        let display = UnitDisplay::new(&[]);
+        let marks = crate::visual_diff::elements::element_marks(&old, &new, &display);
+        assert!(marks.security().changed());
+
+        let ctx = egui::Context::default();
+        crate::theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+        let mut rendered_texts = Vec::new();
+        let output = crate::test_support::run_ui(&ctx, egui::RawInput::default(), |ui| {
+            let metrics = Metrics::new(1000.0, Some(1.0));
+            security_line(ui, &metrics, &new, marks.security());
+        });
+        for shape in &output.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                rendered_texts.push(text.galley.text());
+            }
+        }
+        let all_text = rendered_texts.join("|");
+        assert!(
+            all_text.contains("指人专办"),
+            "密级有标注时仍须排指人专办后缀：{all_text}"
+        );
+        assert!(
+            !crate::visual_diff::elements::element_marks(&old, &new, &display)
+                .security()
+                .marked()
+                .contains("指人专办"),
+            "指人专办后缀本身不进删除/新增标注"
+        );
     }
 }

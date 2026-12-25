@@ -81,10 +81,21 @@ pub(crate) fn document_with_fonts(
     numbering: &NumberingConfig,
     fonts: Value,
 ) -> Result<Prepared> {
-    let doc = crate::mdx::typst_research::build_with_block_builder(source, |body| {
-        super::research_body::blocks(body, numbering)
-    })
-    .context("研究报告转换失败")?;
+    document_with_fonts_for_source(source, input, numbering, fonts, None)
+}
+
+fn document_with_fonts_for_source(
+    source: &Path,
+    input: &DraftInput,
+    numbering: &NumberingConfig,
+    fonts: Value,
+    original_markdown: Option<&str>,
+) -> Result<Prepared> {
+    let doc =
+        crate::mdx::typst_research::build_with_block_builder(source, original_markdown, |body| {
+            super::research_body::blocks(body, numbering)
+        })
+        .context("研究报告转换失败")?;
     let mut warnings = doc.warnings.clone();
     let mut data = serde_json::to_value(&doc).context("无法序列化研究报告排版数据")?;
     let mut files = HashMap::new();
@@ -151,8 +162,20 @@ fn compile_pdf_with_base_using(
         base_dir,
     )?;
     let (data, files, warnings) = bundle.with_mdx(|| match fonts {
-        Some(fonts) => document_with_fonts(&bundle.markdown, input, numbering, fonts),
-        None => document(&bundle.markdown, input, numbering),
+        Some(fonts) => document_with_fonts_for_source(
+            &bundle.markdown,
+            input,
+            numbering,
+            fonts,
+            Some(markdown),
+        ),
+        None => document_with_fonts_for_source(
+            &bundle.markdown,
+            input,
+            numbering,
+            self::fonts()?,
+            Some(markdown),
+        ),
     })?;
     let set = typst_engine::font_set(&crate::models::FontConfig::default())?;
     let mut outcome = typst_engine::compile(
@@ -247,7 +270,15 @@ pub(crate) fn document_json(
         base_dir,
     )?;
     Ok(bundle
-        .with_mdx(|| document(&bundle.markdown, input, numbering))?
+        .with_mdx(|| {
+            document_with_fonts_for_source(
+                &bundle.markdown,
+                input,
+                numbering,
+                fonts()?,
+                Some(markdown),
+            )
+        })?
         .0)
 }
 
@@ -1178,5 +1209,197 @@ mod official_subtitle_pdf_tests {
             sub.iter().any(|r| r.get("m").is_some()),
             "副标题花脸稿标注在 official-subtitle 上：{sub:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod refactor_regression_tests {
+    use super::*;
+    use crate::export::block_span_for_line;
+    use crate::mdx::typst_research::Item;
+
+    #[test]
+    fn unnumbered_subtree_numbering_matches_in_pdf_and_word() {
+        let source = concat!(
+            "# 题名\n\n<!-- [正文] -->\n\n",
+            "<!-- [不编号] -->\n\n## 不编号章\n\n说明段落。\n\n",
+            "### 子标题\n\n#### 小小节\n\n## 恢复编号章\n\n### 正常节\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let input = DraftInput {
+            kind: crate::models::TemplateKind::ResearchReport,
+            title_hint: "不编号测试".into(),
+            ..Default::default()
+        };
+        let numbering = NumberingConfig::default();
+        let bundle = ResearchSourceBundle::create(
+            &input,
+            source,
+            &numbering,
+            crate::mermaid::Format::Png,
+            dir.path(),
+        )
+        .unwrap();
+
+        // PDF 块序列（宿主块构建器路径）。
+        let doc = bundle
+            .with_mdx(|| {
+                crate::mdx::typst_research::build_with_block_builder(
+                    &bundle.markdown,
+                    Some(source),
+                    |body| crate::export::typst::research_body::blocks(body, &numbering),
+                )
+            })
+            .unwrap();
+        let pdf_sections: Vec<(Option<String>, String)> = doc
+            .blocks
+            .iter()
+            .filter_map(|item| match item {
+                Item::Section { number, text, .. } => {
+                    let mut s = String::new();
+                    for run in text {
+                        if let crate::mdx::typst_research::Run::S { v } = run {
+                            s.push_str(v);
+                        }
+                    }
+                    Some((number.clone(), s))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            pdf_sections,
+            [
+                (None, "子标题".to_string()),
+                (None, "小小节".to_string()),
+                (Some("1.1".into()), "正常节".to_string()),
+            ]
+        );
+
+        // Word document.xml：同一棵不编号子树不出 `0.1`，正常节出 `1.1`。
+        let out = dir.path().join("research.docx");
+        bundle
+            .with_mdx(|| {
+                crate::mdx::convert_research_docx_with_blocks(&bundle.markdown, &out, |body| {
+                    crate::export::typst::research_body::blocks(body, &numbering)
+                })
+            })
+            .unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut xml = String::new();
+        std::io::Read::read_to_string(&mut archive.by_name("word/document.xml").unwrap(), &mut xml)
+            .unwrap();
+        let paragraphs: Vec<&str> = xml.split("</w:p>").collect();
+        for heading in ["子标题", "小小节"] {
+            let para = paragraphs
+                .iter()
+                .find(|p| p.contains(&format!(">{heading}<")))
+                .unwrap_or_else(|| panic!("Word 应含标题 {heading}：{xml}"));
+            assert!(
+                !para.contains("0.1"),
+                "不编号子标题 {heading} 不应编 0.1：{para}"
+            );
+        }
+        let normal = paragraphs
+            .iter()
+            .find(|p| p.contains("正常节"))
+            .expect("Word 应含正常节");
+        assert!(normal.contains("1.1"), "正常节应编 1.1：{normal}");
+    }
+
+    #[test]
+    fn heading_lines_map_to_original_user_markdown_through_bundle() {
+        let user_md = concat!(
+            "\n\n",
+            "# 报告题名\n\n",
+            "前言。\n\n",
+            "```text\n### 代码里的假标题\n```\n\n",
+            "## 第一章\n\n正文。\n\n",
+            "### 页尾接排标题\n\n后文。\n\n",
+            "### 页尾接排标题\n\n末段。\n",
+        );
+        let expected_lines: Vec<usize> = user_md
+            .lines()
+            .enumerate()
+            .filter_map(|(i, line)| {
+                if line.starts_with("## ") || line.starts_with("### ") {
+                    let n = i + 1;
+                    (line == "### 页尾接排标题").then_some(n)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(expected_lines.len(), 2);
+
+        for toc in [Some(true), Some(false), None] {
+            for crlf in [false, true] {
+                let md = if crlf {
+                    user_md.replace('\n', "\r\n")
+                } else {
+                    user_md.to_string()
+                };
+                let mut input = DraftInput {
+                    kind: crate::models::TemplateKind::ResearchReport,
+                    title_hint: "报告题名".into(),
+                    ..Default::default()
+                };
+                input.research.toc = toc;
+                let numbering = NumberingConfig::default();
+                let dir = tempfile::tempdir().unwrap();
+                let bundle = ResearchSourceBundle::create(
+                    &input,
+                    &md,
+                    &numbering,
+                    crate::mermaid::Format::Pdf,
+                    dir.path(),
+                )
+                .unwrap();
+                let (data, _, _) = bundle
+                    .with_mdx(|| {
+                        document_with_fonts_for_source(
+                            &bundle.markdown,
+                            &input,
+                            &numbering,
+                            serde_json::json!({}),
+                            Some(&md),
+                        )
+                    })
+                    .unwrap();
+                let value: Value = serde_json::from_str(&data).unwrap();
+                let got_lines: Vec<usize> = value["blocks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|b| b["k"] == "section")
+                    .map(|b| b["line"].as_u64().unwrap() as usize)
+                    .collect();
+                assert_eq!(
+                    got_lines, expected_lines,
+                    "toc={toc:?} crlf={crlf} 标题行号应映射回用户原始 markdown 行号"
+                );
+                for line in &expected_lines {
+                    let span = block_span_for_line(&md, *line)
+                        .unwrap_or_else(|| panic!("按用户原行应找到选区：line={line}"));
+                    assert!(md[span.clone()].contains("页尾接排标题"));
+                    let note = crate::orphan_probe::heading_warning(
+                        &crate::orphan_probe::HangingHeading {
+                            source_line: *line,
+                            page: 3,
+                            following_page: 4,
+                        },
+                        &md,
+                    );
+                    assert_eq!(note.span.as_ref(), Some(&span));
+                    assert!(
+                        note.message.contains(&format!("Markdown 第 {line} 行"))
+                            && note.message.contains("页尾接排标题"),
+                        "提示文本应含正确行号与标题预览：{}",
+                        note.message
+                    );
+                }
+            }
+        }
     }
 }

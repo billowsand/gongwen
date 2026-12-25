@@ -19,6 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 正文检索后台任务代次：每次需求变化都换新号，晚到的旧结果直接丢弃。
 static BODY_SEARCH_TOKEN: AtomicU64 = AtomicU64::new(1);
+/// 正文检索串行执行：排队中的任务拿到锁后先核对代次，已过期的直接跳过不再扫库。
+static BODY_SEARCH_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// 输入停顿多久后才真正发起正文检索，避免逐键全库 FTS。
 const BODY_SEARCH_DEBOUNCE_SECS: f64 = 0.12;
 
@@ -150,6 +152,8 @@ impl QuickFind {
 
     /// 作废待发/在途的正文检索；之后到达的旧任务结果不再写回列表。
     fn cancel_body_search(&mut self) {
+        // 同时推进全局代次，让已出队但尚未拿到检索锁的旧 worker 提前退出。
+        BODY_SEARCH_TOKEN.fetch_add(1, Ordering::Relaxed);
         self.body_token = 0;
         self.body_scheduled = None;
         self.body_due_at = None;
@@ -460,6 +464,8 @@ impl GongwenApp {
                 ctx.request_repaint();
             }
         } else if state.content_query != query && self.manuscript_store.is_some() {
+            // 新词还没查完前先撤下旧词的正文命中，避免回车打开旧关键词定位。
+            state.clear_content_hits();
             if state.body_scheduled.as_deref() == Some(query.as_str()) {
                 if let Some((due_query, token)) = state.take_due_body_search(now) {
                     launch = Some((due_query, token));
@@ -499,7 +505,17 @@ impl GongwenApp {
             self.spawn_guarded_task(
                 ctx,
                 move || {
-                    let store = crate::manuscript::ManuscriptStore::open(&path)?;
+                    if BODY_SEARCH_TOKEN.load(Ordering::Relaxed) != token {
+                        return Ok(Vec::new());
+                    }
+                    let _serial = BODY_SEARCH_MUTEX
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if BODY_SEARCH_TOKEN.load(Ordering::Relaxed) != token {
+                        return Ok(Vec::new());
+                    }
+                    let store =
+                        crate::manuscript::ManuscriptStore::open_readonly_for_search(&path)?;
                     store.search_content(&work_query, 20)
                 },
                 move |app, result| {
@@ -660,6 +676,30 @@ mod tests {
         state.clear_content_hits();
         assert_eq!(state.entries.len(), 1);
         assert_eq!(state.content_query, "");
+    }
+
+    #[test]
+    fn switching_body_query_drops_old_hits_and_cancel_invalidates_worker_token() {
+        let mut state = QuickFind::new(Vec::new(), None);
+        state.query = "防汛".into();
+        state.set_content_hits("防汛", vec![body_hit(2, "正文：防汛值班")]);
+        state.schedule_body_search("防汛", 1.0);
+        let (_, inflight_token) = state.take_due_body_search(2.0).unwrap();
+
+        // 改词重新登记后撤下旧命中：旧正文条目不可再选，新调度不受影响。
+        state.query = "安全生产".into();
+        state.schedule_body_search("安全生产", 2.1);
+        state.clear_content_hits();
+        assert_eq!(state.selected_target(), None);
+        assert_eq!(state.entries.len(), state.base_count);
+        assert_eq!(state.body_scheduled.as_deref(), Some("安全生产"));
+
+        state.cancel_body_search();
+        assert_ne!(
+            BODY_SEARCH_TOKEN.load(Ordering::Relaxed),
+            inflight_token,
+            "取消后全局代次必须推进，使排队中的旧 worker 跳过执行"
+        );
     }
 
     #[test]

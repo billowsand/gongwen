@@ -57,11 +57,42 @@ pub(crate) fn entries_to_map(entries: Vec<ImportEntry>) -> BTreeMap<String, Vec<
         .collect()
 }
 
+/// 把 sevenz 打开头部/读取数据块的错误映射为导入错误分类。
+/// 只有密码缺失或疑似密码不符才归 `WrongPassword`（触发密码框）；
+/// 限额超限归 `TooLarge`；其余未加密头损坏、CRC/结构损坏归 `CorruptArchive`。
+fn classify_sevenz_error(error: &sevenz_rust2::Error) -> ImportFailure {
+    use sevenz_rust2::Error;
+    match error {
+        Error::PasswordRequired | Error::MaybeBadPassword(_) => ImportFailure::WrongPassword,
+        Error::MaxMemLimited { .. }
+        | Error::EntryLimitExceeded { .. }
+        | Error::TotalSizeLimitExceeded { .. } => ImportFailure::TooLarge(format!("{error:#}")),
+        _ => ImportFailure::CorruptArchive(format!("{error:#}")),
+    }
+}
+
+/// 7z 文件目录头（NextHeader）是否加密：SignatureHeader 固定 32 字节，NextHeaderOffset
+/// 在 12..20；偏移处 NID 为 0x17（`K_ENCODED_HEADER`）表示头加密，0x01 为未加密明文头。
+/// 头加密的包用非空密码成功打开即证明密码正确；头未加密的包密码尚未经过任何验证。
+fn is_sevenz_header_encrypted(raw: &[u8]) -> bool {
+    let offset: [u8; 8] = match raw.get(12..20).and_then(|s| s.try_into().ok()) {
+        Some(value) => value,
+        None => return false,
+    };
+    let Ok(offset) = usize::try_from(u64::from_le_bytes(offset)) else {
+        return false;
+    };
+    offset
+        .checked_add(32)
+        .and_then(|pos| raw.get(pos))
+        .is_some_and(|&nid| nid == 0x17)
+}
+
 /// 在内存中按预算解开 7z（加密或未加密）为条目列表。
 ///
 /// 错误分类：
-/// - 文件头用该密码解不开 → [`ImportFailure::WrongPassword`]（唯一会触发密码框的）；
-/// - 头解开后条目 CRC / 数据块损坏 → [`ImportFailure::CorruptArchive`]；
+/// - 文件头或加密条目数据块用该密码解不开 → [`ImportFailure::WrongPassword`]（唯一会触发密码框的）；
+/// - 头解开后非加密条目 CRC / 数据块损坏、未加密头 CRC 损坏 → [`ImportFailure::CorruptArchive`]；
 /// - 条目数 / 单条目 / 总解压超限 → [`ImportFailure::TooLarge`]；
 /// - 路径非法、符号链接、重名 → [`ImportFailure::WrongFormat`]。
 pub(crate) fn read_7z(
@@ -74,13 +105,15 @@ pub(crate) fn read_7z(
         Password::from(password),
         64 * 1024,
     )
-    .map_err(|_| ImportFailure::WrongPassword)?;
+    .map_err(|error| classify_sevenz_error(&error))?;
     reader.set_thread_count(1);
+    let header_encrypted = is_sevenz_header_encrypted(bytes);
     let file_entries: Vec<_> = reader
         .archive()
         .files
         .iter()
-        .filter(|entry| !entry.is_directory() && !entry.is_anti_item())
+        .enumerate()
+        .filter(|(_, entry)| !entry.is_directory() && !entry.is_anti_item())
         .collect();
     if file_entries.len() > budget.max_entries {
         return Err(ImportFailure::TooLarge(format!(
@@ -90,7 +123,7 @@ pub(crate) fn read_7z(
     }
     let mut names = BTreeMap::new();
     let mut total = 0u64;
-    for entry in file_entries {
+    for (file_index, entry) in file_entries {
         if is_symlink_entry(entry) {
             return Err(ImportFailure::WrongFormat(format!(
                 "压缩包包含符号链接条目，拒绝导入：{}",
@@ -115,28 +148,59 @@ pub(crate) fn read_7z(
         if total > budget.max_total_bytes {
             return Err(ImportFailure::TooLarge("压缩包解压后超过大小上限".into()));
         }
-        if names.insert(entry.name().to_owned(), ()).is_some() {
+        if names.insert(entry.name().to_owned(), file_index).is_some() {
             return Err(ImportFailure::WrongFormat(format!(
                 "压缩包内文件名重复：{}",
                 entry.name()
             )));
         }
     }
+    // 头未加密但数据加密的 7z（如 7-Zip 默认选项）：空密码能打开头，但不代表密码正确。
+    if password.is_empty()
+        && names
+            .values()
+            .any(|&idx| reader.archive().is_file_encrypted(idx))
+    {
+        return Err(ImportFailure::WrongPassword);
+    }
     let mut out = Vec::with_capacity(names.len());
-    for name in names.keys() {
-        // 走到这里文件头已用该密码成功解开，密码已确认正确；条目读取再失败是数据块损坏。
-        let content = reader
-            .read_file(name)
-            .map_err(|error| ImportFailure::CorruptArchive(format!("{name}（{error:#}）")))?;
-        if content.len() as u64 > budget.max_entry_bytes {
-            return Err(ImportFailure::TooLarge(format!(
-                "包内文件解压后过大：{name}"
-            )));
+    for (name, &file_index) in &names {
+        match reader.read_file(name) {
+            Ok(content) => {
+                if content.len() as u64 > budget.max_entry_bytes {
+                    return Err(ImportFailure::TooLarge(format!(
+                        "包内文件解压后过大：{name}"
+                    )));
+                }
+                out.push(ImportEntry {
+                    name: name.clone(),
+                    bytes: content,
+                });
+            }
+            Err(error) => {
+                if reader.archive().is_file_encrypted(file_index) {
+                    // 加密条目数据解码失败在 sevenz 回调层可能被重新包装成不带文件名的
+                    // `Error::Io(_, "")` 而不带 MaybeBadPassword。仅当头未加密（密码尚未
+                    // 被文件头 CRC 验证过）时才把它当作密码错误以触发换密码重试；头已加密
+                    // 且已用当前密码解开时密码已确认正确，数据损坏仍报 CorruptArchive。
+                    let classified = classify_sevenz_error(&error);
+                    let unverified_password_io = !header_encrypted
+                        && !password.is_empty()
+                        && matches!(&error, sevenz_rust2::Error::Io(_, s) if s.is_empty());
+                    return Err(match classified {
+                        ImportFailure::CorruptArchive(_) if unverified_password_io => {
+                            ImportFailure::WrongPassword
+                        }
+                        other => other,
+                    });
+                }
+                let classified = classify_sevenz_error(&error);
+                return Err(match classified {
+                    ImportFailure::TooLarge(_) => classified,
+                    _ => ImportFailure::CorruptArchive(format!("{name}（{error:#}）")),
+                });
+            }
         }
-        out.push(ImportEntry {
-            name: name.clone(),
-            bytes: content,
-        });
     }
     Ok(out)
 }
@@ -264,6 +328,59 @@ mod tests {
         }
         assert!(matches!(
             read_7z(&bytes, "Jade!River7Cloud", &InboundBudget::text_table()),
+            Err(ImportFailure::CorruptArchive(_))
+        ));
+    }
+
+    #[test]
+    fn data_only_encrypted_7z_prompts_password_and_unencrypted_bad_header_does_not() {
+        use crate::export::pipeline::archive7z::entry_methods;
+
+        // 7-Zip 默认样式：文件名/头不加密、条目数据 AES 加密。
+        let password = Password::from("DataOnly!Pass9");
+        let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        writer.set_encrypt_header(false);
+        writer.set_content_methods(entry_methods(&password, true));
+        writer
+            .push_archive_entry(
+                ArchiveEntry::new_file("正文.txt"),
+                Some("正文内容".as_bytes()),
+            )
+            .unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let budget = InboundBudget::text_table();
+
+        assert!(
+            matches!(
+                read_7z(&bytes, "", &budget),
+                Err(ImportFailure::WrongPassword)
+            ),
+            "空密码探测遇到数据加密包必须触发密码框"
+        );
+        let wrong_result = read_7z(&bytes, "wrong-pass", &budget);
+        assert!(
+            matches!(wrong_result, Err(ImportFailure::WrongPassword)),
+            "wrong-pass actual: {wrong_result:?}"
+        );
+        let ok = read_7z(&bytes, "DataOnly!Pass9", &budget).unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].name, "正文.txt");
+        assert_eq!(ok[0].bytes, "正文内容".as_bytes());
+
+        // 未加密 7z 头 CRC 字段损坏：不能当成密码错反复索要密码。
+        let mut plain_writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        plain_writer.set_encrypt_header(false);
+        plain_writer
+            .push_archive_entry::<&[u8]>(ArchiveEntry::new_file("plain.txt"), Some(b"plain body"))
+            .unwrap();
+        let mut plain = plain_writer.finish().unwrap().into_inner();
+        assert!(read_7z(&plain, "", &budget).is_ok());
+        // SignatureHeader: 32 字节；NextHeaderOffset u64 在 12..20，NextHeaderSize u64 在 20..28，NextHeaderCRC 在 28..32。
+        let next_header_size = u64::from_le_bytes(plain[20..28].try_into().unwrap());
+        assert!(next_header_size > 0);
+        plain[28] ^= 0x5A;
+        assert!(matches!(
+            read_7z(&plain, "", &budget),
             Err(ImportFailure::CorruptArchive(_))
         ));
     }

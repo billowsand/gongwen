@@ -428,6 +428,18 @@ impl ManuscriptStore {
         self.source_path.as_deref()
     }
 
+    /// 后台纯只读检索专用：按统一参数只读打开并设置当前槽位密钥，不跑迁移或重建台账。
+    pub(crate) fn open_readonly_for_search(path: &Path) -> Result<Self> {
+        let conn = crate::platform::db::open_connection(
+            path,
+            &crate::platform::db::DbOpenOptions::read_only(),
+        )?;
+        Ok(Self {
+            conn,
+            source_path: Some(path.to_path_buf()),
+        })
+    }
+
     /// 资源对象：把一份内容写到逻辑引用下。调用方若已开 SAVEPOINT/事务，
     /// 对象与别名会跟着一起提交或回滚（稿件包导入走这条路）。
     pub(crate) fn put_resource(
@@ -1521,29 +1533,32 @@ impl ManuscriptStore {
         Ok(Some((snapshot, content)))
     }
 
-    /// 引用来源所需的稿件信息：活稿快照/正文、最新提交版序号与对应版本内容。
-    /// 一次查询取齐，避免引用索引加载时逐篇再查活稿和版本表。
-    pub(crate) fn citation_source_rows(
+    /// 引用来源所需的稿件信息：流式逐行回调，避免一次性把全部活稿与版本正文收进内存。
+    pub(crate) fn for_each_citation_source_row(
         &self,
         excluding_id: Option<i64>,
-    ) -> Result<Vec<CitationSourceRow>> {
-        self.query_citation_source_rows("WHERE (?1 IS NULL OR m.id != ?1)", excluding_id)
+        visit: impl FnMut(CitationSourceRow) -> Result<bool>,
+    ) -> Result<()> {
+        self.visit_citation_source_rows("WHERE (?1 IS NULL OR m.id != ?1)", excluding_id, visit)
     }
 
     /// 单篇稿件的引用来源信息（测试逐个核对来源用）。
     #[cfg(test)]
     pub(crate) fn citation_source_row(&self, id: i64) -> Result<Option<CitationSourceRow>> {
-        Ok(self
-            .query_citation_source_rows("WHERE m.id = ?1", Some(id))?
-            .into_iter()
-            .next())
+        let mut found = None;
+        self.visit_citation_source_rows("WHERE m.id = ?1", Some(id), |row| {
+            found = Some(row);
+            Ok(false)
+        })?;
+        Ok(found)
     }
 
-    fn query_citation_source_rows(
+    fn visit_citation_source_rows(
         &self,
         clause: &str,
         param: Option<i64>,
-    ) -> Result<Vec<CitationSourceRow>> {
+        mut visit: impl FnMut(CitationSourceRow) -> Result<bool>,
+    ) -> Result<()> {
         let sql = format!(
             "WITH latest AS (
                  SELECT manuscript_id, MAX(visible_number) AS visible_number
@@ -1562,8 +1577,9 @@ impl ManuscriptStore {
              ORDER BY m.updated_at DESC, m.id DESC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![param], |row| {
-            Ok(CitationSourceRow {
+        let mut rows = stmt.query(params![param])?;
+        while let Some(row) = rows.next()? {
+            let item = CitationSourceRow {
                 id: row.get(0)?,
                 status: str_to_status(&row.get::<_, String>(1)?).unwrap_or(ManuscriptStatus::Draft),
                 snapshot_json: row.get(2)?,
@@ -1572,13 +1588,12 @@ impl ManuscriptStore {
                 version_number: row.get(5)?,
                 version_snapshot_json: row.get(6)?,
                 version_content_markdown: row.get(7)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+            };
+            if !visit(item)? {
+                break;
+            }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// 读取稿件备注（轻量），供起草页提交版本预览使用。

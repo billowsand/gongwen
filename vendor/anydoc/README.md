@@ -97,10 +97,17 @@ alt，否则 anydoc 会把整张图丢掉、连「未导入」注释都没处放
 改法：宽度固定取 `table.grid` 各行最大长度（`Origin`/`Covered` 已各占一格），
 仍弹出尾部空行；若整表没有任何可见文字则不输出表格。
 
+补充（2026-12-25，与 `src/doc_import/embedded.rs` 的图片提升配合）：导入器在渲染前
+把表格单元格内的图片提升到表格块之后，原单元格因此变空；若整表原本只有图片没有
+文字，上面「全空表返回 `None`」会把表格网格一并删掉。现在图片提升后的空单元格
+会带临时内部标记 `gongwenhoistedimagecellmarker`（两侧常量必须一致），
+`render_table` 先识别并清空该标记、跳过尾部空行弹除与全空表抑制，保证纯图片表
+仍按原行列网格输出且标记不出现在最终 Markdown 中；真正无图又无字的全空表照旧不输出。
+
 改动处：
 
 ```text
-src/render/markdown/table.rs   render_table（宽度不截尾，全空表返回 None）
+src/render/markdown/table.rs   render_table（宽度不截尾；全空表返回 None 但跳过提升图片标记表）
 src/render/markdown/tests.rs   trailing_empty_rows_trimmed_empty_columns_kept 等 3 个用例
 ```
 

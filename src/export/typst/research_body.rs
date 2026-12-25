@@ -9,6 +9,7 @@ use std::ops::Range;
 use crate::export::{MarkdownBlock, parse_markdown_located_with_numbering, render_list_number};
 use crate::mdx::common::ast::{Block, Inline};
 use crate::mdx::common::{inline, quotes};
+use crate::mdx::parser::{ParseState, is_code_fence_close, parse_with_state};
 use crate::models::NumberingConfig;
 
 /// 把研究报告正文解析成 mdx 块序列。
@@ -17,29 +18,36 @@ pub(crate) fn blocks(markdown: &str, numbering: &NumberingConfig) -> Vec<Block> 
     let mut structural = String::new();
     let mut structural_start: Option<usize> = None;
     let mut ordinary = String::new();
+    let mut parse_state = ParseState::default();
     let mut code = false;
     let mut math = false;
     let mut aligned = false;
 
-    let flush_structural =
-        |structural: &mut String, structural_start: &mut Option<usize>, output: &mut Vec<Block>| {
-            if !structural.is_empty() {
-                let offset = structural_start.take().unwrap_or(1).saturating_sub(1);
-                for mut block in crate::mdx::parser::parse(structural) {
-                    if let Block::Heading { line, .. } = &mut block {
-                        *line += offset;
-                    }
-                    output.push(block);
+    let flush_structural = |structural: &mut String,
+                            structural_start: &mut Option<usize>,
+                            output: &mut Vec<Block>,
+                            parse_state: &mut ParseState| {
+        if !structural.is_empty() {
+            let offset = structural_start.take().unwrap_or(1).saturating_sub(1);
+            for mut block in parse_with_state(structural, parse_state) {
+                if let Block::Heading { line, .. } = &mut block {
+                    *line += offset;
                 }
-                structural.clear();
+                output.push(block);
             }
-        };
-    let flush_ordinary = |ordinary: &mut String, output: &mut Vec<Block>| {
-        if !ordinary.is_empty() {
-            output.extend(ordinary_blocks(ordinary, numbering));
-            ordinary.clear();
+            structural.clear();
         }
     };
+    let flush_ordinary =
+        |ordinary: &mut String, output: &mut Vec<Block>, parse_state: &mut ParseState| {
+            if !ordinary.is_empty() {
+                if !ordinary.trim().is_empty() {
+                    parse_state.note_plain_block();
+                }
+                output.extend(ordinary_blocks(ordinary, numbering));
+                ordinary.clear();
+            }
+        };
 
     for (line_index, raw) in markdown.lines().enumerate() {
         let line_no = line_index + 1;
@@ -50,7 +58,7 @@ pub(crate) fn blocks(markdown: &str, numbering: &NumberingConfig) -> Vec<Block> 
             }
             structural.push_str(raw);
             structural.push('\n');
-            if code && line.starts_with("```") {
+            if code && is_code_fence_close(line) {
                 code = false;
             } else if math && line.ends_with("$$") {
                 math = false;
@@ -76,8 +84,13 @@ pub(crate) fn blocks(markdown: &str, numbering: &NumberingConfig) -> Vec<Block> 
                     }
                     structural.push_str(&ordinary);
                 } else {
-                    flush_structural(&mut structural, &mut structural_start, &mut output);
-                    flush_ordinary(&mut ordinary, &mut output);
+                    flush_structural(
+                        &mut structural,
+                        &mut structural_start,
+                        &mut output,
+                        &mut parse_state,
+                    );
+                    flush_ordinary(&mut ordinary, &mut output, &mut parse_state);
                 }
                 ordinary.clear();
             }
@@ -91,14 +104,24 @@ pub(crate) fn blocks(markdown: &str, numbering: &NumberingConfig) -> Vec<Block> 
             aligned = crate::export::parse::parse_align_marker(line).is_some();
         } else {
             if !structural.is_empty() && !line.is_empty() {
-                flush_structural(&mut structural, &mut structural_start, &mut output);
+                flush_structural(
+                    &mut structural,
+                    &mut structural_start,
+                    &mut output,
+                    &mut parse_state,
+                );
             }
             ordinary.push_str(raw);
             ordinary.push('\n');
         }
     }
-    flush_ordinary(&mut ordinary, &mut output);
-    flush_structural(&mut structural, &mut structural_start, &mut output);
+    flush_ordinary(&mut ordinary, &mut output, &mut parse_state);
+    flush_structural(
+        &mut structural,
+        &mut structural_start,
+        &mut output,
+        &mut parse_state,
+    );
     output
 }
 
@@ -145,8 +168,14 @@ fn ordinary_blocks(source: &str, numbering: &NumberingConfig) -> Vec<Block> {
     blocks
 }
 
-/// 把可见字符范围（`generated_prefixes`）还原成原文里的字节范围，并从行内文本中
-/// 切出列表编号，直接生成 `Inline::ListLabel`，不再埋私用字符哨兵。
+/// 标签占位符定界：第 15 平面私用区字符，不会与花脸稿哨兵或正文常见字符冲突，
+/// 也不含行内 Markdown 定界符，不会打断跨标签的粗体、引号、链接等配对。
+const LABEL_TOKEN_OPEN: char = '\u{F0000}';
+const LABEL_TOKEN_CLOSE: char = '\u{F0001}';
+
+/// 把可见字符范围（`generated_prefixes`）还原成原文里的字节范围，先从完整文本里
+/// 切出列表编号换成占位符，再对完整文本统一做一次引号正规化与行内解析，最后把
+/// 占位符替换回 `Inline::ListLabel`。这样跨标签的 `**`、引号、链接定界符不会被拆断。
 fn inlines_with_labels(text: &str, labels: &[Range<usize>]) -> Vec<Inline> {
     if labels.is_empty() {
         return inline::parse(&quotes::convert_quotes(text));
@@ -164,24 +193,76 @@ fn inlines_with_labels(text: &str, labels: &[Range<usize>]) -> Vec<Inline> {
         }
     }
     byte_ranges.sort_by_key(|range| range.start);
-    let mut inlines = Vec::new();
+
+    let mut marked_text = String::with_capacity(text.len() + byte_ranges.len() * 8);
+    let mut label_texts: Vec<String> = Vec::with_capacity(byte_ranges.len());
     let mut cursor = 0;
     for range in byte_ranges {
         if range.start < cursor || range.end > text.len() {
             continue;
         }
-        if cursor < range.start {
-            inlines.extend(inline::parse(&quotes::convert_quotes(
-                &text[cursor..range.start],
-            )));
-        }
-        inlines.push(Inline::ListLabel(text[range.clone()].to_string()));
+        marked_text.push_str(&text[cursor..range.start]);
+        let index = label_texts.len();
+        marked_text.push(LABEL_TOKEN_OPEN);
+        marked_text.push_str(&index.to_string());
+        marked_text.push(LABEL_TOKEN_CLOSE);
+        label_texts.push(text[range.clone()].to_string());
         cursor = range.end;
     }
-    if cursor < text.len() {
-        inlines.extend(inline::parse(&quotes::convert_quotes(&text[cursor..])));
+    marked_text.push_str(&text[cursor..]);
+
+    let parsed = inline::parse(&quotes::convert_quotes(&marked_text));
+    replace_label_tokens(parsed, &label_texts)
+}
+
+fn replace_label_tokens(inlines: Vec<Inline>, labels: &[String]) -> Vec<Inline> {
+    let mut out = Vec::new();
+    for item in inlines {
+        match item {
+            Inline::Text(text) => {
+                let mut rest = text.as_str();
+                while let Some(open) = rest.find(LABEL_TOKEN_OPEN) {
+                    let after_open = &rest[open + LABEL_TOKEN_OPEN.len_utf8()..];
+                    let Some(close) = after_open.find(LABEL_TOKEN_CLOSE) else {
+                        break;
+                    };
+                    let token_end =
+                        open + LABEL_TOKEN_OPEN.len_utf8() + close + LABEL_TOKEN_CLOSE.len_utf8();
+                    match after_open[..close].parse::<usize>() {
+                        Ok(index) if index < labels.len() => {
+                            if open > 0 {
+                                out.push(Inline::Text(rest[..open].to_string()));
+                            }
+                            out.push(Inline::ListLabel(labels[index].clone()));
+                        }
+                        _ => {
+                            // 不是本函数生成的占位符：整段按普通文本保留。
+                            let text_run_end = if open > 0 { open } else { token_end };
+                            out.push(Inline::Text(rest[..text_run_end].to_string()));
+                            if open > 0 {
+                                rest = &rest[open..];
+                                continue;
+                            }
+                            rest = &rest[token_end..];
+                            continue;
+                        }
+                    }
+                    rest = &rest[token_end..];
+                }
+                if !rest.is_empty() {
+                    out.push(Inline::Text(rest.to_string()));
+                }
+            }
+            Inline::Bold(children) => {
+                out.push(Inline::Bold(replace_label_tokens(children, labels)));
+            }
+            Inline::Italic(children) => {
+                out.push(Inline::Italic(replace_label_tokens(children, labels)));
+            }
+            other => out.push(other),
+        }
     }
-    inlines
+    out
 }
 
 #[cfg(test)]
@@ -336,7 +417,7 @@ mod tests {
         let path = dir.path().join("report.md");
         std::fs::write(&path, source).unwrap();
         let data = serde_json::to_value(
-            crate::mdx::typst_research::build_with_block_builder(&path, |body| {
+            crate::mdx::typst_research::build_with_block_builder(&path, None, |body| {
                 blocks(body, &NumberingConfig::default())
             })
             .unwrap(),
@@ -370,5 +451,141 @@ mod tests {
         }
         assert_eq!(paragraphs[5]["c"][0]["v"], "末段。");
         assert!(blocks.iter().all(|b| b["k"] != "list"));
+    }
+
+    #[test]
+    fn unnumbered_subtree_survives_plain_paragraphs_and_tables() {
+        let source = concat!(
+            "<!-- [正文] -->\n\n",
+            "<!-- [不编号] -->\n\n",
+            "## 不编号章\n\n",
+            "说明段落。\n\n",
+            "### 子标题\n\n",
+            "表：甲\n\n| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |\n\n",
+            "#### 小节标题\n\n",
+            "## 恢复编号章\n\n",
+            "### 正常节\n",
+        );
+        let blocks = blocks(source, &NumberingConfig::default());
+        let mut unnumbered_flags = Vec::new();
+        for (index, block) in blocks.iter().enumerate() {
+            if let Block::Heading { text, .. } = block {
+                let prev_unnumbered = matches!(
+                    blocks[..index]
+                        .iter()
+                        .rev()
+                        .find(|b| !matches!(b, Block::Label(_) | Block::Empty)),
+                    Some(Block::Unnumbered)
+                );
+                unnumbered_flags.push((text.as_str(), prev_unnumbered));
+            }
+        }
+        assert_eq!(
+            unnumbered_flags,
+            [
+                ("不编号章", true),
+                ("子标题", true),
+                ("小节标题", true),
+                ("恢复编号章", false),
+                ("正常节", false),
+            ]
+        );
+
+        // 不编号标记与标题之间隔了普通段落：标记作废，不开始不编号子树。
+        let invalid = super::blocks(
+            "<!-- [不编号] -->\n\n普通说明段。\n\n## 章甲\n\n### 节乙\n",
+            &NumberingConfig::default(),
+        );
+        assert!(!invalid.iter().any(|b| matches!(b, Block::Unnumbered)));
+    }
+
+    #[test]
+    fn unnumbered_subtree_pdf_numbers_match_preview_semantics() {
+        let source = concat!(
+            "<!-- [不编号] -->\n\n## 不编号章\n\n说明段落。\n\n",
+            "### 子标题\n\n#### 小小节\n\n## 恢复编号章\n\n### 正常节\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r.md");
+        std::fs::write(&path, source).unwrap();
+        let doc = crate::mdx::typst_research::build_with_block_builder(&path, None, |body| {
+            blocks(body, &NumberingConfig::default())
+        })
+        .unwrap();
+        let sections: Vec<(String, Option<String>)> = doc
+            .blocks
+            .iter()
+            .filter_map(|item| match item {
+                crate::mdx::typst_research::Item::Section { number, text, .. } => Some((
+                    text.iter()
+                        .map(|run| match run {
+                            crate::mdx::typst_research::Run::S { v } => v.as_str(),
+                            _ => "",
+                        })
+                        .collect(),
+                    number.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sections,
+            [
+                ("子标题".into(), None),
+                ("小小节".into(), None),
+                ("正常节".into(), Some("1.1".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_labels_do_not_split_bold_or_quote_pairing() {
+        let blocks = blocks(
+            "说明：**要点\n- 之一\n- 之二**\n\n引号：“甲\n- 丙\n- 丁”尾。\n",
+            &NumberingConfig::default(),
+        );
+        // 第一段跨列表标签包粗体：粗体节点内嵌 ListLabel，正文不留字面 `**`。
+        let first = blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Paragraph(inlines) => Some(inlines.clone()),
+                _ => None,
+            })
+            .expect("第一段存在");
+        assert!(first.iter().any(|item| matches!(
+            item,
+            Inline::Bold(children) if children.iter().any(|c| matches!(c, Inline::ListLabel(_)))
+        )));
+        for text in paragraphs(&blocks) {
+            assert!(!text.contains("**"), "不应残留粗体星号：{text}");
+            assert!(!text.contains('\u{F0000}'), "不应残留占位符：{text}");
+        }
+
+        // 引号跨标签：闭合引号仍是右引号，不被切片重置成开引号。
+        let joined = paragraphs(&blocks).join("\n");
+        assert!(joined.contains("”尾"), "闭合引号应配成右引号：{joined}");
+    }
+
+    #[test]
+    fn code_fence_with_info_suffix_inside_code_does_not_leak_body() {
+        let source = concat!(
+            "```text\n",
+            "```not-a-close\n",
+            "### 代码里的标题\n",
+            "普通代码行 `code`\n",
+            "```\n",
+        );
+        let blocks = blocks(source, &NumberingConfig::default());
+        assert_eq!(blocks.len(), 1, "应只有一个完整代码块：{blocks:?}");
+        match &blocks[0] {
+            Block::CodeBlock { lang, content } => {
+                assert_eq!(lang.as_deref(), Some("text"));
+                assert_eq!(
+                    content,
+                    "```not-a-close\n### 代码里的标题\n普通代码行 `code`"
+                );
+            }
+            other => panic!("应为代码块：{other:?}"),
+        }
     }
 }

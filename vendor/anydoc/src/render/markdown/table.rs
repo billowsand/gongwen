@@ -43,13 +43,27 @@ pub(crate) fn render_table(table: &Table, rc: &Ctx) -> Option<String> {
             cells
         })
         .collect();
-    while rendered.len() > 1
+    // gongwen patch: gongwen 导入会把表内图片提升到表后，并在纯图片表放入临时标记；
+    // 这里先清掉标记并保留网格，避免纯图片表被当成全空表删除、图片失去行列对应关系。
+    // 常量值必须与 src/doc_import/embedded.rs 的 HOISTED_IMAGE_CELL_MARKER 一致。
+    const HOISTED_IMAGE_CELL_MARKER: &str = "gongwenhoistedimagecellmarker";
+    let mut had_hoisted_marker = false;
+    for row in &mut rendered {
+        for cell in row {
+            if cell.text == HOISTED_IMAGE_CELL_MARKER {
+                cell.text.clear();
+                had_hoisted_marker = true;
+            }
+        }
+    }
+    while !had_hoisted_marker
+        && rendered.len() > 1
         && rendered.last().is_some_and(|r| r.iter().all(|c| c.text.is_empty() && !c.covered_span))
     {
         rendered.pop();
     }
     // 整表没有任何可见文字时不输出空表格（被覆盖的合并格本身也是空文字）。
-    if rendered.iter().flatten().all(|cell| cell.text.is_empty()) {
+    if !had_hoisted_marker && rendered.iter().flatten().all(|cell| cell.text.is_empty()) {
         return None;
     }
 

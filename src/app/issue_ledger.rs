@@ -556,7 +556,7 @@ impl GongwenApp {
         };
         self.issue_ledger.syncing = true;
         self.status = "正在从稿件库同步发文登记簿…".into();
-        self.spawn_guarded_task(
+        self.spawn_guarded_task_with_abort(
             ctx,
             move || -> anyhow::Result<usize> {
                 let mut store = ManuscriptStore::open(&path)?;
@@ -578,7 +578,15 @@ impl GongwenApp {
             },
             |app, _| {
                 app.issue_ledger.syncing = false;
-                app.issue_ledger.notice = Some("工作区已切换或锁定，已放弃同步结果。".into());
+                app.issue_ledger.needs_load = true;
+                app.issue_ledger.notice =
+                    Some("工作区已切换或锁定，后台同步可能已落库，切回后将重新读取台账。".into());
+            },
+            |app| {
+                app.issue_ledger.syncing = false;
+                app.issue_ledger.needs_load = true;
+                app.issue_ledger.notice = Some("台账同步任务异常中断，请重试。".into());
+                app.status = "发文登记簿同步失败：后台任务异常中断。".into();
             },
         );
     }

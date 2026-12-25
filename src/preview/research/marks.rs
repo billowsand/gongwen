@@ -238,102 +238,107 @@ fn apply_text(text: &mut String, marks: &ResearchMarks) {
     }
 }
 
-fn char_byte_offsets(text: &str) -> Vec<usize> {
-    let mut offsets: Vec<usize> = text.char_indices().map(|(byte, _)| byte).collect();
-    offsets.push(text.len());
-    offsets
-}
-
-/// 段落/列表项有按物理行记录的来源范围：逐段换标记并重建可见文本，同步改写
-/// `source_segments` 与 `generated_prefixes` 的字符下标。
+/// 段落/列表项的 `source_segments.chars` 与 `generated_prefixes` 都是可见字符下标
+/// （对应 `inline_char_spans` 的 atom 序号：成对 `**`、反引号、转义反斜杠不占位）。
+/// 先按 atom 字节边界还原各来源段的原文切片再换标记，最后在新文本上按同一可见
+/// 字符口径重算下标；不能拿可见下标当原始字符下标去切含 `**` 的原文。
 fn apply_with_mapping(
     text: &mut String,
-    source_segments: &mut Vec<crate::export::RenderedSourceSegment>,
+    source_segments: &mut [crate::export::RenderedSourceSegment],
     generated_prefixes: &mut [Range<usize>],
     marks: &ResearchMarks,
 ) {
-    if source_segments.is_empty() {
-        apply_text(text, marks);
-        return;
-    }
-    let offsets = char_byte_offsets(text);
-    let char_count = offsets.len().saturating_sub(1);
-    let old: Vec<String> = source_segments
-        .iter()
-        .map(|segment| {
-            let start = offsets[segment.chars.start.min(char_count)];
-            let end = offsets[segment.chars.end.min(char_count)];
-            text[start..end].to_string()
-        })
-        .collect();
-    let marked: Vec<String> = old
-        .iter()
-        .map(|line| marks.apply(line).into_owned())
-        .collect();
-
-    // 逐段拼接新文本，记录每段在新文本里的字符起止。
-    let mut rebuilt = String::new();
-    let mut cursor_char = 0usize;
-    let mut new_rel: Vec<(usize, usize)> = Vec::with_capacity(old.len());
-    let mut new_segments: Vec<crate::export::RenderedSourceSegment> = Vec::with_capacity(old.len());
-    let mut old_seg_ranges: Vec<Range<usize>> = Vec::with_capacity(old.len());
-    for (index, segment) in source_segments.iter().enumerate() {
-        let seg_start = segment.chars.start.min(char_count);
-        let seg_end = segment.chars.end.min(char_count);
-        if cursor_char < seg_start {
-            let byte_start = offsets[cursor_char];
-            let byte_end = offsets[seg_start];
-            rebuilt.push_str(&text[byte_start..byte_end]);
+    let spans = crate::export::inline_char_spans(text);
+    let char_count = spans.len();
+    let boundary_byte = |visible_char: usize| -> usize {
+        let b = visible_char.min(char_count);
+        if b == 0 {
+            0
+        } else if b >= char_count {
+            text.len()
+        } else {
+            spans[b].0.start
         }
-        let new_start = rebuilt.chars().count();
-        rebuilt.push_str(&marked[index]);
-        let new_end = rebuilt.chars().count();
-        let mut updated = segment.clone();
-        updated.chars = new_start..new_end;
-        new_segments.push(updated);
-        new_rel.push((new_start, seg_start));
-        old_seg_ranges.push(seg_start..seg_end);
-        cursor_char = seg_end;
-    }
-    if cursor_char < char_count {
-        let byte_start = offsets[cursor_char];
-        rebuilt.push_str(&text[byte_start..]);
-    }
-
-    let map_char = |old_char: usize| -> usize {
-        for (index, range) in old_seg_ranges.iter().enumerate() {
-            if range.contains(&old_char) && old_char != range.end {
-                let prefix_chars = old_char - range.start;
-                let prefix = if prefix_chars == 0 {
-                    Cow::Borrowed("")
-                } else {
-                    marks.apply(&old[index][..char_prefix_bytes(&old[index], prefix_chars)])
-                };
-                return new_rel[index].0 + prefix.chars().count();
-            }
-        }
-        // 落在段间缝隙或文本末尾：按前一段结尾定位。
-        for (index, range) in old_seg_ranges.iter().enumerate() {
-            if old_char < range.start {
-                return new_rel[index].0;
-            }
-        }
-        rebuilt.chars().count()
     };
 
-    for prefix in generated_prefixes.iter_mut() {
-        let start = map_char(prefix.start);
-        let end = map_char(prefix.end);
-        *prefix = start..end;
-    }
-    *source_segments = new_segments;
-    *text = rebuilt;
-}
+    // 没有逐行来源段（如带缩进子项的独立列表项）时，按整段一个虚拟段处理以更新
+    // 生成编号下标，但不往 source_segments 里补写段记录。
+    let had_segments = !source_segments.is_empty();
+    let seg_bounds: Vec<(usize, usize)> = if had_segments {
+        source_segments
+            .iter()
+            .map(|segment| {
+                (
+                    segment.chars.start.min(char_count),
+                    segment.chars.end.min(char_count),
+                )
+            })
+            .collect()
+    } else {
+        vec![(0, char_count)]
+    };
 
-fn char_prefix_bytes(text: &str, chars: usize) -> usize {
-    text.char_indices()
-        .nth(chars)
-        .map_or(text.len(), |(byte, _)| byte)
+    let mut old_cursor_byte = 0usize;
+    let mut rebuilt = String::new();
+    let mut old_byte_ranges: Vec<Range<usize>> = Vec::with_capacity(seg_bounds.len());
+    let mut new_byte_ranges: Vec<Range<usize>> = Vec::with_capacity(seg_bounds.len());
+    let mut old_slices: Vec<String> = Vec::with_capacity(seg_bounds.len());
+
+    for (b_start, b_end) in &seg_bounds {
+        let start_byte = boundary_byte(*b_start).max(old_cursor_byte);
+        let end_byte = boundary_byte(*b_end).max(start_byte);
+        if old_cursor_byte < start_byte {
+            rebuilt.push_str(&text[old_cursor_byte..start_byte]);
+        }
+        let old_slice = &text[start_byte..end_byte];
+        let new_start_byte = rebuilt.len();
+        rebuilt.push_str(&marks.apply(old_slice));
+        let new_end_byte = rebuilt.len();
+        old_byte_ranges.push(start_byte..end_byte);
+        new_byte_ranges.push(new_start_byte..new_end_byte);
+        old_slices.push(old_slice.to_string());
+        old_cursor_byte = end_byte;
+    }
+    if old_cursor_byte < text.len() {
+        rebuilt.push_str(&text[old_cursor_byte..]);
+    }
+
+    let seg_new_boundaries: Vec<usize> = new_byte_ranges
+        .iter()
+        .flat_map(|range| [range.start, range.end])
+        .collect();
+    let seg_new_visible = export::inline_visible_char_indices(&rebuilt, &seg_new_boundaries);
+
+    // 生成编号边界先定位到新文本的字节位置，再统一折算成可见字符下标。
+    let prefix_new_bytes: Vec<usize> = generated_prefixes
+        .iter()
+        .flat_map(|range| [boundary_byte(range.start), boundary_byte(range.end)])
+        .map(|byte| {
+            let byte = byte.min(text.len());
+            for (index, range) in old_byte_ranges.iter().enumerate() {
+                if byte >= range.start && byte <= range.end {
+                    let slice = &old_slices[index];
+                    let mut rel = (byte - range.start).min(slice.len());
+                    while rel > 0 && !slice.is_char_boundary(rel) {
+                        rel -= 1;
+                    }
+                    return new_byte_ranges[index].start + marks.apply(&slice[..rel]).len();
+                }
+            }
+            rebuilt.len()
+        })
+        .collect();
+    let prefix_new_visible = export::inline_visible_char_indices(&rebuilt, &prefix_new_bytes);
+
+    if had_segments {
+        for (index, segment) in source_segments.iter_mut().enumerate() {
+            segment.chars = seg_new_visible[2 * index]..seg_new_visible[2 * index + 1];
+        }
+    }
+    for (index, prefix) in generated_prefixes.iter_mut().enumerate() {
+        *prefix = prefix_new_visible[2 * index]..prefix_new_visible[2 * index + 1];
+    }
+    *text = rebuilt;
 }
 
 /// 交叉引用目标的分类，由锚点挂在哪一块上判定，不看 id 怎么起名。
@@ -548,4 +553,129 @@ pub(crate) fn report_title(markdown: &str) -> Option<String> {
         .map(|line| crossref::split_label(line).0.trim())
         .filter(|title| !title.is_empty())
         .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marks_replace_after_inline_delimiters_and_keep_visible_ranges() {
+        let bib = "@book{wang2020, title={测试书}, author={王五}, year={2020}}\n";
+        let markdown = concat!(
+            "## 方法 {#sec:a}\n\n",
+            "**重点**与`代码`和\\*转义见 {@sec:a} 与[@wang2020]，注[^n1]:(脚注内容)。\n",
+            "第二行再引 {@sec:a} 与[@wang2020]。\n",
+        );
+        let mut located =
+            export::parse_markdown_located_report(markdown, &NumberingConfig::default());
+        let marks = collect_marks_for(&located, markdown, bib, false, &NumberingConfig::default());
+        apply_to_blocks(&mut located, &marks);
+
+        let para = located
+            .iter()
+            .find(|l| matches!(l.block, MarkdownBlock::Paragraph(_)))
+            .expect("段落存在");
+        let MarkdownBlock::Paragraph(text) = &para.block else {
+            unreachable!()
+        };
+        assert!(!text.contains("{@"), "交叉引用应全部替换：{text}");
+        assert!(!text.contains("[@wang2020]"), "文献引用应全部替换：{text}");
+        assert!(
+            text.contains("\u{E004}[1]\u{E005}"),
+            "方括号引用应换上标：{text}"
+        );
+        assert!(text.contains("〔注：脚注内容〕"), "脚注应展开：{text}");
+        assert!(text.contains("**重点**"), "粗体标记留给行内排版：{text}");
+
+        // source_segments 覆盖新文本完整可见字符且不重叠，坐标口径与预览一致。
+        assert_eq!(para.source_segments.len(), 2);
+        assert_eq!(para.source_segments[0].chars.start, 0);
+        assert_eq!(
+            para.source_segments.last().unwrap().chars.end,
+            export::inline_visible_char_index(text, text.len())
+        );
+        assert!(
+            para.source_segments
+                .windows(2)
+                .all(|w| w[0].chars.end <= w[1].chars.start)
+        );
+        let spans = export::inline_char_spans(text);
+        let second = &para.source_segments[1].chars;
+        let second_visible: String = spans[second.start..second.end]
+            .iter()
+            .map(|s| s.1)
+            .collect();
+        assert!(
+            second_visible.trim_start().starts_with("第二行"),
+            "第二段可见映射应从第二行开始：{second_visible}"
+        );
+    }
+
+    #[test]
+    fn generated_prefixes_still_point_at_label_characters_after_marks() {
+        let bib = "@book{wang2020, title={测试书}, author={王五}, year={2020}}\n";
+        let markdown = "要求[@wang2020]：\n- **甲**\n- 乙\n";
+        let mut located =
+            export::parse_markdown_located_report(markdown, &NumberingConfig::default());
+        let labels_of = |located: &[crate::export::LocatedBlock]| -> Vec<Vec<String>> {
+            located
+                .iter()
+                .filter_map(|l| {
+                    let MarkdownBlock::Paragraph(text) = &l.block else {
+                        return None;
+                    };
+                    if l.generated_prefixes.is_empty() {
+                        return None;
+                    }
+                    let spans = export::inline_char_spans(text);
+                    Some(
+                        l.generated_prefixes
+                            .iter()
+                            .map(|r| spans[r.start..r.end].iter().map(|s| s.1).collect())
+                            .collect(),
+                    )
+                })
+                .collect()
+        };
+        let before = labels_of(&located);
+        assert!(!before.is_empty() && before.iter().all(|v| !v.is_empty()));
+        let marks = collect_marks_for(&located, markdown, bib, false, &NumberingConfig::default());
+        apply_to_blocks(&mut located, &marks);
+        assert_eq!(labels_of(&located), before);
+    }
+
+    #[test]
+    fn preview_unnumbered_subtree_walk_matches_shared_rules() {
+        let markdown = concat!(
+            "<!-- [不编号] -->\n\n## 不编号章\n\n说明段落。\n\n",
+            "### 子标题\n\n## 正常章\n\n### 正常节\n"
+        );
+        let located = export::parse_markdown_located_report(markdown, &NumberingConfig::default());
+        let mut kinds = Vec::new();
+        walk_for(
+            &located,
+            markdown,
+            false,
+            &NumberingConfig::default(),
+            |_, kind, _| match kind {
+                Kind::ChapterStar(text) => kinds.push(format!("chapter-star:{text}")),
+                Kind::Chapter { text, number, .. } => {
+                    kinds.push(format!("chapter:{number}:{text}"))
+                }
+                Kind::SectionStar(text, _) => kinds.push(format!("star:{text}")),
+                Kind::Section { number, text, .. } => kinds.push(format!("{number}:{text}")),
+                _ => {}
+            },
+        );
+        assert_eq!(
+            kinds,
+            [
+                "chapter-star:不编号章",
+                "star:子标题",
+                "chapter:1:正常章",
+                "1.1:正常节"
+            ]
+        );
+    }
 }

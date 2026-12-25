@@ -1722,7 +1722,7 @@ mod tests {
 
     #[test]
     fn markdown_check_python_rule_ids_count_via_static_block() {
-        // 默认测试里静态校验 RULE_IDS 在生成块中有 48 项，不启动 Python。
+        // 默认测试里静态校验生成块中的 RULE_IDS 数量与目录一致，不启动 Python。
         let block = python_rules_block();
         let start = block.find("RULE_IDS = frozenset({").unwrap();
         let rest = &block[start..];
@@ -1732,7 +1732,54 @@ mod tests {
             .lines()
             .filter(|line| line.trim().starts_with('"'))
             .count();
-        assert_eq!(count, 49);
+        assert_eq!(count, RULE_CATALOG.len());
         let _ = CheckLevel::Warn.as_str();
+    }
+
+    #[test]
+    fn skill_eval_rule_id_map_covers_all_catalog_rules() {
+        // 评测脚本按 rule_id 归类失败模式；新增规则漏登记会退回中文子串兜底。
+        let script = include_str!("../scripts/gongwen-skill-eval.py");
+        let start = script.find("RULE_ID_TO_MODE = {").unwrap();
+        let rest = &script[start..];
+        let end = rest.find("\n}\n").unwrap();
+        let block = &rest[..end];
+        let eval_ids: std::collections::BTreeSet<&str> = block
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                let key = line.strip_prefix('"')?.split('"').next()?;
+                line.contains("\": \"").then_some(key)
+            })
+            .collect();
+        let catalog_ids: std::collections::BTreeSet<&str> =
+            RULE_CATALOG.iter().map(|rule| rule.rule_id).collect();
+        assert_eq!(
+            eval_ids.len(),
+            block.matches("\": \"").count(),
+            "映射有重复键"
+        );
+        assert!(
+            eval_ids == catalog_ids,
+            "评测 RULE_ID_TO_MODE 与 RULE_CATALOG 不一致：缺少 {:?}，多出 {:?}",
+            catalog_ids.difference(&eval_ids).collect::<Vec<_>>(),
+            eval_ids.difference(&catalog_ids).collect::<Vec<_>>()
+        );
+        // 映射值必须是 MODE_LABELS 里的合法模式，避免汇总表索引 KeyError。
+        let labels_start = script.find("MODE_LABELS = {").unwrap();
+        let labels_rest = &script[labels_start..];
+        let labels_block = &labels_rest[..labels_rest.find("\n}\n").unwrap()];
+        for line in block.lines().filter(|line| line.contains("\": \"")) {
+            let value = line
+                .split("\": \"")
+                .nth(1)
+                .unwrap()
+                .trim_end_matches(',')
+                .trim_end_matches('"');
+            assert!(
+                labels_block.contains(&format!("\"{value}\":")),
+                "未知评测模式：{value}"
+            );
+        }
     }
 }

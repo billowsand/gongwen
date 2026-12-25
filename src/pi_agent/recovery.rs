@@ -1504,6 +1504,82 @@ impl PiRunLog {
         }
         Ok(hash)
     }
+
+    /// 非写作交付的适配器语义复核未过：把已写的 `Delivered` 退回 `Failed`（可恢复），
+    /// 并清掉记录里的回执摘要（盘上 `receipt.json` 由 `mark_semantic_delivery_failed` 一并隔离）。
+    pub(crate) fn semantic_failed(&self, reason: &str) -> Result<(), String> {
+        let message: String = format!("交付未通过语义复核：{reason}")
+            .chars()
+            .take(2_000)
+            .collect();
+        let next = {
+            let mut record = self
+                .record
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let mut next = record.clone();
+            next.status = PiRunStatus::Failed;
+            next.message = message;
+            next.receipt = None;
+            next.updated_at = crate::time_util::Local::now().to_rfc3339();
+            *record = next.clone();
+            next
+        };
+        next.write(&self.workspace)
+    }
+}
+
+/// 非写作作业在 `super::run` 写 `Delivered` 后、适配器语义复核（证据、日期、候选类型与 ID、
+/// 范例编号等）才失败时的统一收口：记录标回 `Failed` 进入 `find_recoverable_job_run` 恢复范围，
+/// 并把 `receipt.json` 移入 `rejected-receipts/` 隔离目录，防止随后 resume 时 host 或 Rust
+/// `preexisting_receipt` 找到它而原样重放同一份坏回执（恢复后走会话续跑重新交付）。
+///
+/// 语义校验已通过的有效交付不要调用本函数：保留 `Delivered` 供幂等回执重放，不重复调模型。
+pub(crate) fn mark_semantic_delivery_failed(log: &PiRunLog, reason: &str) -> Result<(), String> {
+    let receipt_path = log.workspace.run.join("receipt.json");
+    let quarantine_result = match std::fs::symlink_metadata(&receipt_path) {
+        Ok(_) => {
+            let quarantine_dir = log.workspace.run.join("rejected-receipts");
+            (|| -> std::io::Result<()> {
+                std::fs::create_dir_all(&quarantine_dir)?;
+                for index in 0..10_000u32 {
+                    let target = quarantine_dir.join(format!("receipt-{index}.json"));
+                    if !target.exists() {
+                        if let Err(error) = std::fs::rename(&receipt_path, &target) {
+                            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                                continue;
+                            }
+                            return Err(error);
+                        }
+                        return Ok(());
+                    }
+                }
+                // 兜底：隔离目录满或目标异常时直接删掉坏回执，绝不留在原路径被重放。
+                std::fs::remove_file(&receipt_path)
+            })()
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    };
+    // 两个动作互不依赖：即使隔离写盘异常也尽量把状态改成 Failed，两边错误都不吞。
+    let record_result = log.semantic_failed(reason);
+    match (quarantine_result, record_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(q), Ok(())) => Err(format!("隔离坏回执失败：{q}")),
+        (Ok(()), Err(r)) => Err(format!("写回失败状态失败：{r}")),
+        (Err(q), Err(r)) => Err(format!("隔离坏回执与写回失败状态均失败：{q}；{r}")),
+    }
+}
+
+/// 供适配器 `map_err` 直接使用的语义失败包装：先执行 `mark_semantic_delivery_failed`，
+/// 再返回给界面的完整中文错误；标记本身失败时把原因附在后面，不掩盖原始语义错误。
+pub(crate) fn semantic_delivery_error(log: &PiRunLog, reason: String) -> String {
+    match mark_semantic_delivery_failed(log, &reason) {
+        Ok(()) => reason,
+        Err(mark_error) => {
+            format!("{reason}（把本轮标记为可恢复失败状态时出错：{mark_error}）")
+        }
+    }
 }
 
 /// 从轮次里的薄引用读回盘上的运行状态；读不到返回 None（界面保持原值，不猜）。

@@ -467,11 +467,15 @@ impl super::GongwenApp {
                 let items = if known.is_some() {
                     Vec::new()
                 } else {
-                    let done = crate::pi_agent::task_jobs::extract(
+                    let done = crate::pi_agent::task_jobs::extract_with_origin(
                         Arc::clone(&config),
                         path.clone(),
-                        title.clone(),
-                        source.clone(),
+                        crate::pi_agent::task_jobs::ExtractOrigin {
+                            title: title.clone(),
+                            source: source.clone(),
+                            source_ref: source_ref.clone(),
+                            rerun: rerun.clone(),
+                        },
                         cancel,
                         progress_sink(&progress),
                     )
@@ -495,7 +499,8 @@ impl super::GongwenApp {
 }
 
 impl super::GongwenApp {
-    /// 继续上次未完成的材料整理：fresh 与 resume 最终都走 `Extraction` → `commit_extraction` 同一条链。
+    /// 继续上次未完成的材料整理：fresh 与 resume 最终都按 `rerun` 分流到 `rerun_extraction` 或
+    /// `commit_extraction`（并保留 `source_ref`），不再一律退化成 `commit_extraction`。
     pub(crate) fn resume_task_extraction(&mut self) {
         use crate::pi_agent::job_spec::PiJobKind;
         if self.lock_requested {
@@ -527,6 +532,20 @@ impl super::GongwenApp {
                 return;
             }
         };
+        let workspace_label = record.workspace;
+        // 启动模型前先在本地读回完整上下文并核对 `rerun` 目标仍在本库且与本轮材料一致，
+        // 避免材料已删或跨槽位串号时白跑一轮、或把结果写进别份材料。
+        let origin = match crate::pi_agent::task_jobs::resume_extract_context(&workspace_label) {
+            Ok(origin) => origin,
+            Err(error) => {
+                self.task_ui.extraction_error = Some(format!("无法恢复上次整理：{error}"));
+                return;
+            }
+        };
+        if let Err(error) = validate_extract_resume_origin(&path, &origin) {
+            self.task_ui.extraction_error = Some(format!("无法继续识别：{error:#}"));
+            return;
+        }
         let (ui, progress, cancel) = TaskJobUi::start();
         let (tx, rx) = std::sync::mpsc::channel();
         self.task_extraction_rx = Some(rx);
@@ -535,12 +554,8 @@ impl super::GongwenApp {
         self.task_ui.discard_extraction = false;
         self.task_ui.extraction_error = None;
         self.task_ui.extraction_progress = None;
-        let workspace_label = record.workspace;
         std::thread::spawn(move || {
             let result = (|| -> Result<Extraction> {
-                let (title, source) =
-                    crate::pi_agent::task_jobs::resume_job_source(&workspace_label)
-                        .map_err(|error| anyhow::anyhow!(error))?;
                 let done = crate::pi_agent::task_jobs::resume_extract(
                     config,
                     path,
@@ -549,19 +564,49 @@ impl super::GongwenApp {
                     progress_sink(&progress),
                 )
                 .map_err(|error| anyhow::anyhow!(error))?;
-                Ok(Extraction {
-                    source_fingerprint: source_fingerprint(&title, &source),
-                    source_title: title,
-                    source_text: source,
-                    items: done.proposals,
-                    source_ref: String::new(),
-                    known: None,
-                    rerun: None,
-                })
+                Ok(extraction_from_resume_origin(origin, done.proposals))
             })()
             .map_err(|error| anyhow::anyhow!("{error:#}"));
             let _ = tx.send(result);
         });
+    }
+}
+
+/// 校验材料整理恢复上下文与当前任务库的绑定：`rerun` 指向的材料必须仍存在，且标题与正文
+/// 与本轮材料哈希快照对应的原文一致（防跨库/跨槽位把 A 的重识别结果写进 B）。`source_ref` 原样保留。
+fn validate_extract_resume_origin(
+    store_path: &std::path::Path,
+    origin: &crate::pi_agent::task_jobs::ExtractOrigin,
+) -> Result<()> {
+    if let Some(source_id) = origin.rerun.as_deref() {
+        let (row_title, row_text) = crate::task_assistant::Store::open(store_path)?
+            .source(source_id)
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "原「重新识别」的材料已不存在，不能继续本次重新识别；请重新发起整理"
+                )
+            })?;
+        if row_title != origin.title || row_text != origin.source {
+            bail!("「重新识别」的目标材料与本轮材料不一致，不能串到别的材料上；请重新发起识别");
+        }
+    }
+    Ok(())
+}
+
+/// 由恢复上下文组装 `Extraction`：字段与 fresh `start_task_material` 的产物逐项对应，
+/// 供 `poll_task_extraction` 按同一个 `rerun` 分支调用 `rerun_extraction` / `commit_extraction`。
+fn extraction_from_resume_origin(
+    origin: crate::pi_agent::task_jobs::ExtractOrigin,
+    items: Vec<Proposal>,
+) -> Extraction {
+    Extraction {
+        source_fingerprint: source_fingerprint(&origin.title, &origin.source),
+        source_title: origin.title,
+        source_text: origin.source,
+        items,
+        source_ref: origin.source_ref,
+        known: None,
+        rerun: origin.rerun,
     }
 }
 
@@ -604,5 +649,137 @@ mod tests {
         let full = vec![(String::new(), "x".repeat(MAX_SOURCE_BYTES), String::new()); 2];
         assert!(!can_add_material(&full, "正文"));
         assert!(can_add_material(&[], "正文"));
+    }
+
+    fn resume_proposals(name: &str, evidence: &str) -> Vec<Proposal> {
+        serde_json::from_value(serde_json::json!([
+            { "kind": "new_task", "name": name, "evidence": evidence }
+        ]))
+        .unwrap()
+    }
+
+    #[test]
+    fn resume_extraction_keeps_rerun_branch_and_source_ref_with_binding_checks() {
+        use crate::pi_agent::task_jobs::ExtractOrigin;
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("tasks.sqlite");
+        let mut store = crate::task_assistant::Store::open(&db).unwrap();
+        let title = "季度台账核对";
+        let source = "办公室负责台账核对工作，12月31日前完成。";
+        let fingerprint = source_fingerprint(title, source);
+        let tasks = store.list(true).unwrap();
+        store
+            .commit_extraction(
+                title,
+                source,
+                &fingerprint,
+                "knowledge:5",
+                &resume_proposals("初次识别事项", "办公室负责台账核对工作"),
+                &tasks,
+            )
+            .unwrap();
+        let row = store.source_by_fingerprint(&fingerprint).unwrap().unwrap();
+
+        // 1) 「重新识别」恢复：rerun 回填 -> 走 rerun_extraction 替换未处理建议；
+        //    对照证明同一份结果若误入 commit_extraction 会因指纹已存在返回 0 而静默丢弃。
+        let rerun_origin = ExtractOrigin {
+            title: title.to_string(),
+            source: source.to_string(),
+            source_ref: String::new(),
+            rerun: Some(row.id.clone()),
+        };
+        validate_extract_resume_origin(&db, &rerun_origin).unwrap();
+        let rerun_items = resume_proposals("重新识别事项", "12月31日前完成");
+        let rerun_data = extraction_from_resume_origin(rerun_origin, rerun_items.clone());
+        assert_eq!(rerun_data.rerun.as_deref(), Some(row.id.as_str()));
+        assert_eq!(
+            store
+                .commit_extraction(
+                    &rerun_data.source_title,
+                    &rerun_data.source_text,
+                    &rerun_data.source_fingerprint,
+                    &rerun_data.source_ref,
+                    &rerun_data.items,
+                    &tasks,
+                )
+                .unwrap(),
+            0,
+            "旧行为（commit_extraction）确实会丢掉重识别结果"
+        );
+        let rerun_result = store
+            .rerun_extraction(
+                rerun_data.rerun.as_deref().unwrap(),
+                &rerun_data.items,
+                &tasks,
+            )
+            .unwrap();
+        assert_eq!(rerun_result.replaced, 1);
+        assert_eq!(rerun_result.added, 1);
+        assert_eq!(
+            store.sources().unwrap().len(),
+            1,
+            "rerun 替换原条目而不另存材料"
+        );
+
+        // 2) 知识库来源 fresh 整理恢复：rerun=None -> commit_extraction 分支且 source_ref 保留。
+        let kb_origin = ExtractOrigin {
+            title: "制度材料".to_string(),
+            source: "知识库里的另一份制度材料，需要建立目录。".to_string(),
+            source_ref: "knowledge:42".to_string(),
+            rerun: None,
+        };
+        validate_extract_resume_origin(&db, &kb_origin).unwrap();
+        let kb_data = extraction_from_resume_origin(
+            kb_origin,
+            resume_proposals("建立制度目录", "需要建立目录"),
+        );
+        assert!(kb_data.rerun.is_none());
+        assert_eq!(kb_data.source_ref, "knowledge:42");
+        let added = store
+            .commit_extraction(
+                &kb_data.source_title,
+                &kb_data.source_text,
+                &kb_data.source_fingerprint,
+                &kb_data.source_ref,
+                &kb_data.items,
+                &tasks,
+            )
+            .unwrap();
+        assert_eq!(added, 1);
+        let kb_row = store
+            .source_by_fingerprint(&kb_data.source_fingerprint)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            kb_row.source_ref, "knowledge:42",
+            "恢复后 source_ref 不能丢成空串"
+        );
+
+        // 3) rerun 指向不存在的材料（已删除或跨槽库无此行）：前置拒绝。
+        assert!(
+            validate_extract_resume_origin(
+                &db,
+                &ExtractOrigin {
+                    title: title.to_string(),
+                    source: source.to_string(),
+                    source_ref: String::new(),
+                    rerun: Some("missing-source-id".to_string()),
+                },
+            )
+            .is_err()
+        );
+        // rerun 指向存在的材料，但上下文原文与该材料不一致（防串材料/跨库 id 巧合）：拒绝。
+        assert!(
+            validate_extract_resume_origin(
+                &db,
+                &ExtractOrigin {
+                    title: "别的标题".to_string(),
+                    source: "另一份完全不相干的材料正文。".to_string(),
+                    source_ref: String::new(),
+                    rerun: Some(row.id.clone()),
+                },
+            )
+            .is_err()
+        );
     }
 }

@@ -865,6 +865,86 @@ pub(crate) fn import_referenced_from_tracked(
     Ok((rewritten, skipped, created))
 }
 
+/// 后台预读好的本地 Markdown 图片：字节已在 worker 里读出，主线程只需写资源库。
+pub(crate) struct PreparedLocalImage {
+    pub(crate) src: String,
+    pub(crate) name: String,
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// 单次本地 Markdown 导入预读图片的总字节上限（单张仍受 `MAX_IMAGE_BYTES` 限制），
+/// 防止超大图集把后台内存撑爆。
+const MAX_LOCAL_MARKDOWN_IMAGE_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
+/// 后台线程预读本地 Markdown 引用的图片：路径解析、存在性/格式/体积检查与读盘都在这里做，
+/// 单张失败只记入 `skipped`，不影响整篇导入；主线程 commit 不再读原图磁盘。
+pub(crate) fn prepare_referenced_images(
+    markdown: &str,
+    base: &Path,
+) -> (Vec<PreparedLocalImage>, Vec<String>) {
+    let mut prepared = Vec::new();
+    let mut skipped = Vec::new();
+    let mut total_bytes = 0u64;
+    for src in image_refs(markdown) {
+        if src.starts_with("http://") || src.starts_with("https://") {
+            continue;
+        }
+        let Ok(source) = resolve_from_base(base, &src) else {
+            skipped.push(format!("{src}（路径越出所选文件夹）"));
+            continue;
+        };
+        if !source.is_file() {
+            skipped.push(format!("{src}（文件不存在）"));
+            continue;
+        }
+        if !is_supported(&source) {
+            skipped.push(format!("{src}（格式不支持）"));
+            continue;
+        }
+        match crate::file_limits::read_bytes(
+            &source,
+            crate::file_limits::MAX_IMAGE_BYTES,
+            "图片文件",
+        ) {
+            Ok(bytes) => {
+                let len = bytes.len() as u64;
+                if total_bytes.saturating_add(len) > MAX_LOCAL_MARKDOWN_IMAGE_TOTAL_BYTES {
+                    skipped.push(format!("{src}（超过本次预读图片总量上限）"));
+                    continue;
+                }
+                total_bytes += len;
+                let name = source
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("image.png")
+                    .to_string();
+                prepared.push(PreparedLocalImage { src, name, bytes });
+            }
+            Err(error) => skipped.push(format!("{src}（读取失败：{error}）")),
+        }
+    }
+    (prepared, skipped)
+}
+
+/// 把预读图片对应的 `src` 换成入库后的逻辑引用（与 `import_referenced_from_tracked` 同一替换口径）。
+pub(crate) fn rewrite_referenced_image_refs(
+    markdown: &str,
+    replacements: &std::collections::HashMap<String, String>,
+) -> String {
+    IMAGE_REF_RE
+        .replace_all(markdown, |captures: &regex::Captures<'_>| {
+            let original = captures.get(0).map(|m| m.as_str()).unwrap_or_default();
+            let Some(source) = captures.get(1).map(|m| m.as_str()) else {
+                return original.to_string();
+            };
+            replacements
+                .get(source)
+                .map(|replacement| original.replacen(source, replacement, 1))
+                .unwrap_or_else(|| original.to_string())
+        })
+        .into_owned()
+}
+
 /// 净化原文件名（只作展示用，不再落盘）：剔路径分隔符、控制字符与 markdown 特殊字符。
 fn sanitize_original_name(name: &str) -> String {
     let out: String = name
@@ -1014,6 +1094,55 @@ mod tests {
             resources::close();
             storage::set_test_config_dir(None);
         }
+    }
+
+    #[test]
+    fn prepare_referenced_images_reads_valid_and_reports_bad_skips() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = b"\x89PNG\r\n\x1a\nfake-local";
+        std::fs::write(dir.path().join("a.png"), png).unwrap();
+        std::fs::write(dir.path().join("note.txt"), b"not an image").unwrap();
+        let md = concat!(
+            "![一](a.png)\n",
+            "![](note.txt)\n",
+            "![](missing.png)\n",
+            "![](../escape.png)\n",
+            "![](https://example.com/remote.png)\n",
+            "![](a.png)\n",
+        );
+        let (prepared, skipped) = prepare_referenced_images(md, dir.path());
+        assert_eq!(prepared.len(), 1, "同一 src 去重预读一次：{skipped:?}");
+        assert_eq!(prepared[0].src, "a.png");
+        assert_eq!(prepared[0].name, "a.png");
+        assert_eq!(prepared[0].bytes, png);
+        assert_eq!(skipped.len(), 3, "{skipped:?}");
+        assert!(
+            skipped
+                .iter()
+                .any(|s| s.contains("note.txt") && s.contains("格式不支持"))
+        );
+        assert!(
+            skipped
+                .iter()
+                .any(|s| s.contains("missing.png") && s.contains("文件不存在"))
+        );
+        assert!(
+            skipped
+                .iter()
+                .any(|s| s.contains("escape.png") && s.contains("越出"))
+        );
+
+        let map =
+            std::collections::HashMap::from([("a.png".to_string(), "images/uuid-1".to_string())]);
+        let rewritten = rewrite_referenced_image_refs(md, &map);
+        assert!(rewritten.contains("![一](images/uuid-1)"), "{rewritten}");
+        assert!(rewritten.contains("![](images/uuid-1)"), "{rewritten}");
+        assert!(!rewritten.contains("](a.png)"), "{rewritten}");
+        assert!(
+            rewritten.contains("![](missing.png)"),
+            "未导入引用保留原样：{rewritten}"
+        );
+        assert!(rewritten.contains("https://example.com/remote.png"));
     }
 
     #[test]

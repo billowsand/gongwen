@@ -1228,8 +1228,8 @@ fn load_sources(store: &mut ManuscriptStore, own: Option<i64>) -> anyhow::Result
         })
         .collect::<Vec<_>>();
     let mut manuscripts = Vec::new();
-    // 活稿、最新提交版与版本内容一次联表取齐，避免逐篇再查三张表。
-    for row in store.citation_source_rows(own)? {
+    // 活稿、最新提交版与版本内容一次联表取齐，逐行转换后立即释放正文。
+    store.for_each_citation_source_row(own, |row| {
         let formal = matches!(
             row.status,
             ManuscriptStatus::Published | ManuscriptStatus::Archived
@@ -1237,7 +1237,8 @@ fn load_sources(store: &mut ManuscriptStore, own: Option<i64>) -> anyhow::Result
         if let Some(source) = source_from_row(row)? {
             manuscripts.push((!formal, source));
         }
-    }
+        Ok(true)
+    })?;
     manuscripts.sort_by_key(|(draft, _)| *draft);
     sources.extend(manuscripts.into_iter().map(|(_, source)| source));
     Ok(sources)

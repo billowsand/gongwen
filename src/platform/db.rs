@@ -170,7 +170,9 @@ pub(crate) fn mark_schema_versions(conn: &Connection, versions: &[(&str, i64)]) 
 }
 
 /// 按模块版本执行一次迁移的快捷入口：已达标时只做只读版本判断，不建表、
-/// 不补列、不开写事务；落后时在事务里再确认一次后执行 `apply` 并记录版本。
+/// 不补列、不开写事务；落后时开 IMMEDIATE 写事务（先拿写锁再读版本快照，
+/// 避免 Deferred 事务持旧读快照二次确认无效并触发不可重试的 BUSY_SNAPSHOT），
+/// 在事务里再确认一次后执行 `apply` 并记录版本。
 pub(crate) fn ensure_module_schema(
     conn: &Connection,
     module: &str,
@@ -180,7 +182,7 @@ pub(crate) fn ensure_module_schema(
     if schema_versions_current(conn, &[(module, target)])? {
         return Ok(());
     }
-    with_transaction(conn, |conn| -> Result<()> {
+    with_immediate_transaction(conn, |conn| -> Result<()> {
         if schema_versions_current(conn, &[(module, target)])? {
             return Ok(());
         }
@@ -231,6 +233,26 @@ where
 {
     if conn.is_autocommit() {
         let tx = conn.unchecked_transaction()?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    } else {
+        f(conn)
+    }
+}
+
+/// 可重入 IMMEDIATE 写事务：不在事务里时开 `BEGIN IMMEDIATE`（进事务即拿写锁，
+/// `busy_timeout` 正常重试，事务内读的是最新已提交快照）；已在外层事务里直接执行。
+pub(crate) fn with_immediate_transaction<T, E>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> Result<T, E>,
+) -> Result<T, E>
+where
+    E: From<rusqlite::Error>,
+{
+    if conn.is_autocommit() {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         let out = f(&tx)?;
         tx.commit()?;
         Ok(out)
@@ -446,5 +468,46 @@ mod tests {
             .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn ensure_module_schema_immediate_second_connection_sees_fresh_commit_and_skips_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("concurrent-schema.db");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let applied = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let run = |path: std::path::PathBuf,
+                   barrier: std::sync::Arc<std::sync::Barrier>,
+                   applied: std::sync::Arc<std::sync::atomic::AtomicUsize>| {
+            let conn = Connection::open(path).unwrap();
+            conn.busy_timeout(Duration::from_secs(5)).unwrap();
+            conn.execute_batch("PRAGMA journal_mode = WAL").unwrap();
+            barrier.wait();
+            ensure_module_schema(&conn, "demo-module", 3, |c| {
+                applied.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                c.execute_batch("CREATE TABLE IF NOT EXISTS demo_t(x INTEGER)")?;
+                Ok(())
+            })
+        };
+        let h1 = std::thread::spawn({
+            let (path, barrier, applied) = (path.clone(), barrier.clone(), applied.clone());
+            move || run(path, barrier, applied)
+        });
+        let h2 = std::thread::spawn({
+            let (path, barrier, applied) = (path.clone(), barrier.clone(), applied.clone());
+            move || run(path, barrier, applied)
+        });
+        h1.join().unwrap().unwrap();
+        h2.join().unwrap().unwrap();
+
+        assert_eq!(
+            applied.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "IMMEDIATE 事务内二次确认必须看到另一连接已提交的版本并跳过迁移"
+        );
+        let check = Connection::open(dir.path().join("concurrent-schema.db")).unwrap();
+        assert!(schema_versions_current(&check, &[("demo-module", 3)]).unwrap());
+        assert!(!schema_versions_current(&check, &[("demo-module", 4)]).unwrap());
     }
 }

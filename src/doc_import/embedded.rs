@@ -16,7 +16,9 @@
 //! - alt 一律留空：研究报告把非空 alt 当图题编号，Word 自动生成的「图片 3」之类替代
 //!   文字印出来就是错的图题；原文的题注是图下单独一段，照常保留。
 
-use anydoc::model::{Asset, Block, CellSlot, Document, ImageSource, Inline, inlines_are_empty};
+use anydoc::model::{
+    Asset, Block, CellSlot, Document, ImageSource, Inline, LinkTarget, Table, inlines_are_empty,
+};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::collections::btree_map::{BTreeMap, Entry};
@@ -24,6 +26,10 @@ use std::collections::btree_map::{BTreeMap, Entry};
 /// 未入库图片的占位：渲染时先用这个前缀的伪链接占住一行，渲染完再换成注释。
 /// 直接放注释文字会被渲染器转义。
 const SKIPPED_SENTINEL: &str = "gongwen-skipped-image:";
+
+/// 纯图片表格被提升图片后留在网格里的内部标记：渲染时由 anydoc `table.rs` 清掉并保住表格网格。
+/// 两处常量值必须保持一致（vendor crate 不能反向依赖根 crate）。
+const HOISTED_IMAGE_CELL_MARKER: &str = "gongwenhoistedimagecellmarker";
 
 /// 文件名里取原文件名的前多少个字，免得路径过长。
 const STEM_CHARS: usize = 30;
@@ -476,10 +482,14 @@ impl Rewriter<'_> {
                 }
             }
             Block::Table(table) => {
+                let images_before = images.len();
                 for slot in table.grid.iter_mut().flatten() {
                     if let CellSlot::Origin(cell) = slot {
                         self.hoist(&mut cell.blocks, images, in_note);
                     }
+                }
+                if images.len() > images_before && !table_has_visible_text(table) {
+                    mark_table_with_hoisted_images(table);
                 }
             }
             Block::BlockQuote(inner) => self.hoist(inner, images, in_note),
@@ -572,7 +582,10 @@ pub(crate) fn clean_model(doc: &mut Document, images_to_alt: bool) {
     }
 }
 
-fn clean_blocks(blocks: &mut [Block], images_to_alt: bool) {
+fn clean_blocks(blocks: &mut Vec<Block>, images_to_alt: bool) {
+    // 压平 Link 之前先在模型层去掉 Word 自动目录段落：压平后 `[…](#_Toc…)` 结构消失，
+    // 文本清洗阶段的 `is_toc_line` 就认不出无点线的「第一章总则 1」目录行了。
+    blocks.retain(|block| !is_toc_paragraph(block));
     for block in blocks {
         match block {
             Block::Paragraph(inlines)
@@ -595,6 +608,110 @@ fn clean_blocks(blocks: &mut [Block], images_to_alt: bool) {
             }
             Block::BlockQuote(inner) => clean_blocks(inner, images_to_alt),
             Block::CodeBlock { .. } | Block::Rule | Block::Math(_) => {}
+        }
+    }
+}
+
+/// 判断段落是否是「Word `_Toc` 书签链接 + 纯页码收尾」的目录条目。
+/// 正文里以内部链接开头的普通句子（如 `[第三章](#_Toc3)规定了……`）尾部含正文文字，不匹配；
+/// 不以 `_Toc` 链接开头的句子（如 `详见[第三章](#_Toc3)……`）同样不匹配。
+fn is_toc_paragraph(block: &Block) -> bool {
+    let Block::Paragraph(inlines) = block else {
+        return false;
+    };
+    let mut iter = inlines.iter();
+    let first = loop {
+        match iter.next() {
+            Some(Inline::Anchor(_)) => continue,
+            Some(Inline::Text { text, .. }) if text.trim().is_empty() => continue,
+            other => break other,
+        }
+    };
+    let Some(Inline::Link { content, target }) = first else {
+        return false;
+    };
+    if !is_toc_anchor_target(target) || inlines_plain_text(content).trim().is_empty() {
+        return false;
+    }
+    for inline in iter {
+        match inline {
+            Inline::Anchor(_) => {}
+            Inline::Text { text, .. } => {
+                if !text.chars().all(is_toc_page_char) {
+                    return false;
+                }
+            }
+            Inline::Link { content, target } if is_toc_anchor_target(target) => {
+                let label = inlines_plain_text(content);
+                if label.trim().is_empty() || !label.chars().all(is_toc_page_char) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn is_toc_anchor_target(target: &LinkTarget) -> bool {
+    match target {
+        LinkTarget::Anchor(id) => id.to_ascii_lowercase().starts_with("_toc"),
+        _ => false,
+    }
+}
+
+fn is_toc_page_char(c: char) -> bool {
+    c.is_ascii_digit() || c.is_whitespace() || matches!(c, '.' | '．' | '…')
+}
+
+fn inlines_plain_text(inlines: &[Inline]) -> String {
+    let mut out = String::new();
+    for inline in inlines {
+        match inline {
+            Inline::Text { text, .. } => out.push_str(text),
+            Inline::Link { content, .. } => out.push_str(&inlines_plain_text(content)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 表内是否还有可见文字（图片已被提升走，只剩空块或空段落时返回 false）。
+fn table_has_visible_text(table: &Table) -> bool {
+    table.grid.iter().flatten().any(|slot| match slot {
+        CellSlot::Origin(cell) => blocks_have_visible_text(&cell.blocks),
+        CellSlot::Covered { .. } => false,
+    })
+}
+
+fn blocks_have_visible_text(blocks: &[Block]) -> bool {
+    blocks.iter().any(|block| match block {
+        Block::Paragraph(inlines)
+        | Block::Heading {
+            content: inlines, ..
+        } => !inlines_plain_text(inlines).trim().is_empty(),
+        Block::BlockQuote(inner) => blocks_have_visible_text(inner),
+        Block::List(list) => list
+            .items
+            .iter()
+            .any(|item| blocks_have_visible_text(&item.blocks)),
+        Block::Table(table) => table_has_visible_text(table),
+        Block::CodeBlock { text, .. } => !text.trim().is_empty(),
+        Block::Math(content) => !content.trim().is_empty(),
+        Block::Rule => false,
+    })
+}
+
+/// 在纯图片表首行的首个原始单元格放上临时标记，让渲染器保留表格行列结构；图片本身只输出一次。
+fn mark_table_with_hoisted_images(table: &mut Table) {
+    for row in &mut table.grid {
+        for slot in row {
+            if let CellSlot::Origin(cell) = slot {
+                cell.blocks.push(Block::Paragraph(vec![Inline::plain(
+                    HOISTED_IMAGE_CELL_MARKER,
+                )]));
+                return;
+            }
         }
     }
 }
@@ -930,5 +1047,155 @@ mod tests {
             unsupported_reason(&asset(0, "image/tiff", b"II*\0rest")),
             "TIFF 图片，暂不支持"
         );
+    }
+
+    fn toc_link(id: &str, label: &str) -> Inline {
+        Inline::Link {
+            content: vec![Inline::plain(label)],
+            target: LinkTarget::Anchor(id.to_string()),
+        }
+    }
+
+    #[test]
+    fn clean_model_removes_word_toc_paragraphs_but_keeps_body_links_text() {
+        let mut doc = Document {
+            blocks: vec![
+                Block::Paragraph(vec![
+                    Inline::Anchor("_Toc100".into()),
+                    toc_link("_Toc100", "第一章 总则"),
+                    Inline::plain(" "),
+                    Inline::plain("1"),
+                ]),
+                Block::Paragraph(vec![Inline::Link {
+                    content: vec![Inline::plain("第二章 细则"), Inline::plain(" 2")],
+                    target: LinkTarget::Anchor("_Toc101".into()),
+                }]),
+                // 正文句中引用内部书签、或以正文词起头：不能当目录删掉。
+                Block::Paragraph(vec![
+                    toc_link("_Toc100", "第一章"),
+                    Inline::plain("规定了总则的适用范围。"),
+                ]),
+                Block::Paragraph(vec![
+                    Inline::plain("详见"),
+                    toc_link("_Toc101", "第二章"),
+                    Inline::plain("的具体规定。"),
+                ]),
+                Block::Paragraph(vec![Inline::plain("普通正文段落。")]),
+            ],
+            ..Document::default()
+        };
+        for images_to_alt in [false, true] {
+            let mut cleaned = doc.clone();
+            clean_model(&mut cleaned, images_to_alt);
+            let rendered = anydoc::document_to_markdown(&cleaned);
+            assert!(!rendered.contains("总则 1"), "{rendered}");
+            assert!(!rendered.contains("细则 2"), "{rendered}");
+            assert!(rendered.contains("第一章"), "{rendered}");
+            assert!(rendered.contains("规定了总则的适用范围。"), "{rendered}");
+            assert!(rendered.contains("详见第二章的具体规定。"), "{rendered}");
+            assert!(rendered.contains("普通正文段落。"), "{rendered}");
+        }
+        // 确保原 doc 的目录确实包含会被压平的链接（防测试夹具写错空转）。
+        doc.blocks.clear();
+    }
+
+    #[test]
+    fn draft_prepare_model_drops_toc_before_link_flattening() {
+        let doc = Document {
+            blocks: vec![
+                Block::Paragraph(vec![
+                    toc_link("_Toc100", "一、工作要求"),
+                    Inline::plain(" 1"),
+                ]),
+                Block::Paragraph(vec![Inline::plain("一、正文第一条要求如下。")]),
+            ],
+            ..Document::default()
+        };
+        let (markdown, _prepared) = prepare_model(doc, "稿");
+        assert!(!markdown.contains("工作要求"), "{markdown}");
+        assert!(markdown.contains("正文第一条要求如下。"), "{markdown}");
+    }
+
+    #[test]
+    fn image_only_table_keeps_rows_and_columns_without_duplicating_images() {
+        let table = Table::from_rows(
+            vec![
+                vec![
+                    Cell::from_inlines(vec![image(0)]),
+                    Cell::from_inlines(vec![image(1)]),
+                ],
+                vec![
+                    Cell::from_inlines(vec![image(0)]),
+                    Cell::from_inlines(vec![image(1)]),
+                ],
+            ],
+            1,
+            TableKind::Data,
+        );
+        let doc = Document {
+            blocks: vec![Block::Table(table)],
+            assets: vec![asset(0, "image/png", PNG), asset(1, "image/jpeg", JPEG)],
+            ..Document::default()
+        };
+        let mut seen = Vec::new();
+        let rendered = render(doc, "图表", fake_store(&mut seen));
+        assert!(
+            !rendered.markdown.contains(HOISTED_IMAGE_CELL_MARKER),
+            "{}",
+            rendered.markdown
+        );
+        let lines: Vec<&str> = rendered
+            .markdown
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        // 表格 1 行表头 + 分隔行 + 1 行数据（两行），表后 4 张图各输出一次。
+        let image_lines = lines.iter().filter(|l| l.starts_with("![](")).count();
+        assert_eq!(image_lines, 4, "{}", rendered.markdown);
+        let delimiter_rows = lines.iter().filter(|l| l.contains("---")).count();
+        assert_eq!(delimiter_rows, 1, "{}", rendered.markdown);
+        let table_rows = lines.iter().filter(|l| l.starts_with('|')).count();
+        assert_eq!(
+            table_rows, 3,
+            "纯图片 2x2 表格应保留表头与数据两行：{}",
+            rendered.markdown
+        );
+        assert!(
+            rendered.images.skipped.is_empty(),
+            "{:?}",
+            rendered.images.skipped
+        );
+    }
+
+    #[test]
+    fn truly_empty_table_is_still_omitted() {
+        let table = Table::from_rows(
+            vec![
+                vec![
+                    Cell::from_inlines(Vec::new()),
+                    Cell::from_inlines(Vec::new()),
+                ],
+                vec![
+                    Cell::from_inlines(Vec::new()),
+                    Cell::from_inlines(Vec::new()),
+                ],
+            ],
+            1,
+            TableKind::Data,
+        );
+        let doc = Document {
+            blocks: vec![
+                Block::Table(table),
+                Block::Paragraph(vec![Inline::plain("表后说明。")]),
+            ],
+            ..Document::default()
+        };
+        let rendered = render(doc, "空表", fake_store(&mut Vec::new()));
+        assert!(
+            !rendered.markdown.contains("---"),
+            "全空表不应输出：{}",
+            rendered.markdown
+        );
+        assert!(rendered.markdown.contains("表后说明。"));
     }
 }

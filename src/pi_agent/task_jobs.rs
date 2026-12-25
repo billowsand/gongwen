@@ -140,6 +140,12 @@ struct TaskExtractContext {
     title: String,
     /// 原始未切分材料全文，供恢复后证据与期限复核。
     source: String,
+    /// 材料来源关联（如 `knowledge:{id}`），恢复后 `commit_extraction` 仍写回同一来源；旧上下文缺省为空串。
+    #[serde(default)]
+    source_ref: String,
+    /// 「重新识别」目标材料 ID（`task_sources.id`），恢复后走 `rerun_extraction` 而非 `commit_extraction`；旧上下文缺省为 None。
+    #[serde(default)]
+    rerun: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -280,7 +286,8 @@ fn run_job(
     .map_err(|error| format!("{error}；工作文件保留在 {label}"))
 }
 
-/// 整理一批材料：候选交给任务页，由用户逐条采纳；这里不写数据库。
+/// 整理一批材料（无额外来源关联的简化入口）：供离线评测（`task_ui::eval`）调用。
+#[cfg(test)]
 pub(crate) fn extract(
     config: Arc<AppConfig>,
     store_path: PathBuf,
@@ -289,6 +296,41 @@ pub(crate) fn extract(
     cancel: Arc<AtomicBool>,
     on_progress: impl FnMut(String),
 ) -> Result<TaskExtraction, String> {
+    extract_with_origin(
+        config,
+        store_path,
+        ExtractOrigin {
+            title,
+            source,
+            source_ref: String::new(),
+            rerun: None,
+        },
+        cancel,
+        on_progress,
+    )
+}
+
+/// 材料整理的材料与来源定位（fresh 启动与 resume 读回共用）：`title`/`source` 供证据与期限复核，
+/// `source_ref`/`rerun` 决定恢复后走 `commit_extraction` 还是 `rerun_extraction`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExtractOrigin {
+    pub(crate) title: String,
+    pub(crate) source: String,
+    pub(crate) source_ref: String,
+    pub(crate) rerun: Option<String>,
+}
+
+/// 带材料来源关联（`source_ref`）与「重新识别」目标（`rerun`）的材料整理入口；
+/// 两者随恢复上下文落盘，中断/失败恢复后仍走与 fresh 相同的提交分支。
+pub(crate) fn extract_with_origin(
+    config: Arc<AppConfig>,
+    store_path: PathBuf,
+    origin: ExtractOrigin,
+    cancel: Arc<AtomicBool>,
+    on_progress: impl FnMut(String),
+) -> Result<TaskExtraction, String> {
+    let title = origin.title;
+    let source = origin.source;
     if title.trim().is_empty() || title.chars().count() > 200 {
         return Err("材料标题不能为空且最多 200 字".into());
     }
@@ -313,6 +355,8 @@ pub(crate) fn extract(
         kind: EXTRACT_CONTEXT_KIND.to_string(),
         title: title.clone(),
         source: source.clone(),
+        source_ref: origin.source_ref,
+        rerun: origin.rerun,
     };
     let prepared = prepare(
         &config,
@@ -330,17 +374,20 @@ pub(crate) fn extract(
         &catalog,
         &today,
     )?;
+    let record_log = Arc::clone(&prepared.record);
     let outcome = run_job(prepared, runtime, &config, &cancel, on_progress)?;
-    finish_extract(outcome, &source, &today, &store_path, &cancel)
+    finish_extract(outcome, &source, &today, &store_path, &cancel, &record_log)
 }
 
 /// fresh 与 resume 共用的整理收尾：同一份取消检查、实时任务列表与确定性复核。
+/// 语义复核失败时把记录标回 `Failed` 并隔离坏回执，使「恢复作业」能真正重跑而不是反复重放坏回执。
 fn finish_extract(
     outcome: PiOutcome,
     source: &str,
     today: &str,
     store_path: &std::path::Path,
     cancel: &Arc<AtomicBool>,
+    record_log: &PiRunLog,
 ) -> Result<TaskExtraction, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("已停止整理材料，未采纳本轮结果。".into());
@@ -353,12 +400,16 @@ fn finish_extract(
         .and_then(|store| store.list(true))
         .map_err(|error| format!("读取现有任务失败：{error:#}"))?;
     match extract::parse_task_delivery(&delivery.content, source, today, &known)
-        .map_err(|error| format!("{error:#}"))?
+        .map_err(|error| format!("{error:#}"))
     {
-        TaskDelivery::Extract(items) => Ok(TaskExtraction {
+        Ok(TaskDelivery::Extract(items)) => Ok(TaskExtraction {
             proposals: extract::check_proposal_dates(items, source, today),
         }),
-        TaskDelivery::Fill(_) => Err("Pi 交回的是表单填写结果，不是材料整理结果".into()),
+        Ok(TaskDelivery::Fill(_)) => Err(super::recovery::semantic_delivery_error(
+            record_log,
+            "Pi 交回的是表单填写结果，不是材料整理结果".into(),
+        )),
+        Err(error) => Err(super::recovery::semantic_delivery_error(record_log, error)),
     }
 }
 
@@ -411,8 +462,9 @@ fn resume_extract_with_runtime(
         None => PiRuntime::locate()?,
     };
     let today = prepared.task.system_date.clone();
+    let record_log = Arc::clone(&prepared.record);
     let outcome = run_job(prepared, runtime, &config, &cancel, on_progress)?;
-    finish_extract(outcome, &source, &today, &store_path, &cancel)
+    finish_extract(outcome, &source, &today, &store_path, &cancel, &record_log)
 }
 
 /// 从文字填写一张任务表单：只填六栏，值带原文摘录，由界面合并进草稿。
@@ -469,16 +521,18 @@ pub(crate) fn fill(
         &catalog,
         &today,
     )?;
+    let record_log = Arc::clone(&prepared.record);
     let outcome = run_job(prepared, runtime, &config, &cancel, on_progress)?;
-    finish_fill(outcome, &source, &today, &cancel)
+    finish_fill(outcome, &source, &today, &cancel, &record_log)
 }
 
-/// fresh 与 resume 共用的填表收尾：同一份取消检查与填回复核。
+/// fresh 与 resume 共用的填表收尾：同一份取消检查与填回复核；语义失败同样标回 `Failed` 并隔离坏回执。
 fn finish_fill(
     outcome: PiOutcome,
     source: &str,
     today: &str,
     cancel: &Arc<AtomicBool>,
+    record_log: &PiRunLog,
 ) -> Result<TaskFill, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("已停止填写，未采纳本轮结果。".into());
@@ -487,10 +541,14 @@ fn finish_fill(
         return Err("Pi 没有交回表单填写结果，未采纳。".into());
     };
     match extract::parse_task_delivery(&delivery.content, source, today, &[])
-        .map_err(|error| format!("{error:#}"))?
+        .map_err(|error| format!("{error:#}"))
     {
-        TaskDelivery::Fill(fill) => Ok(TaskFill { fill: *fill }),
-        TaskDelivery::Extract(_) => Err("Pi 交回的是材料整理结果，不是表单填写结果".into()),
+        Ok(TaskDelivery::Fill(fill)) => Ok(TaskFill { fill: *fill }),
+        Ok(TaskDelivery::Extract(_)) => Err(super::recovery::semantic_delivery_error(
+            record_log,
+            "Pi 交回的是材料整理结果，不是表单填写结果".into(),
+        )),
+        Err(error) => Err(super::recovery::semantic_delivery_error(record_log, error)),
     }
 }
 
@@ -541,8 +599,50 @@ fn resume_fill_with_runtime(
         None => PiRuntime::locate()?,
     };
     let today = prepared.task.system_date.clone();
+    let record_log = Arc::clone(&prepared.record);
     let outcome = run_job(prepared, runtime, &config, &cancel, on_progress)?;
-    finish_fill(outcome, &source, &today, &cancel)
+    finish_fill(outcome, &source, &today, &cancel, &record_log)
+}
+
+fn read_extract_context(
+    workspace: &PiWorkspace,
+    record: &PiRunRecord,
+) -> Result<TaskExtractContext, String> {
+    let context: TaskExtractContext = super::recovery::read_job_context(workspace)?;
+    let rerun_valid = context
+        .rerun
+        .as_deref()
+        .is_none_or(|id| !id.trim().is_empty() && id.len() <= 128);
+    let ok = context.kind == EXTRACT_CONTEXT_KIND
+        && !context.title.trim().is_empty()
+        && context.source_ref.len() <= 512
+        && rerun_valid
+        && verify_source_materials(record, &context.title, &context.source);
+    if !ok {
+        return Err("恢复上下文与本轮材料快照对不上，不能恢复；请重新发起作业。".into());
+    }
+    Ok(context)
+}
+
+/// 读取材料整理恢复上下文（含 `source_ref` 与 `rerun`），核对记录归属与材料哈希快照；不启动模型。
+pub(crate) fn resume_extract_context(workspace_label: &str) -> Result<ExtractOrigin, String> {
+    let root = super::recovery::resolve_workspace(workspace_label)?;
+    let workspace = PiWorkspace::reopen(root, workspace_label.to_string())?;
+    let record = PiRunRecord::read_from(&workspace.run)?;
+    if record.workspace != workspace_label
+        || record.delivery_rejected
+        || record.kind != "任务整理"
+        || record.skill.as_deref() != Some(pi_skills::TASK_EXTRACT_SKILL)
+    {
+        return Err("运行记录不是可读取上下文的材料整理作业。".into());
+    }
+    let context = read_extract_context(&workspace, &record)?;
+    Ok(ExtractOrigin {
+        title: context.title,
+        source: context.source,
+        source_ref: context.source_ref,
+        rerun: context.rerun,
+    })
 }
 
 /// 读取任务作业恢复上下文持久化的定位值与原文：整理返回 `(title, source)`，填写返回 `(draft_id, source)`；不启动模型。
@@ -553,27 +653,27 @@ pub(crate) fn resume_job_source(workspace_label: &str) -> Result<(String, String
     if record.workspace != workspace_label || record.delivery_rejected {
         return Err("运行记录与指定工作区不一致，不能读取任务恢复上下文。".into());
     }
-    let (title, source, valid) = match record.kind.as_str() {
+    let (title, source) = match record.kind.as_str() {
         "任务整理" if record.skill.as_deref() == Some(pi_skills::TASK_EXTRACT_SKILL) => {
-            let context: TaskExtractContext = super::recovery::read_job_context(&workspace)?;
-            let ok = context.kind == EXTRACT_CONTEXT_KIND
-                && verify_source_materials(&record, &context.title, &context.source);
-            (context.title, context.source, ok)
+            let context = read_extract_context(&workspace, &record).map_err(|_| {
+                "恢复上下文与本轮材料快照对不上，不能读取任务恢复上下文。".to_string()
+            })?;
+            (context.title, context.source)
         }
         "任务填写" if record.skill.as_deref() == Some(pi_skills::TASK_FILL_SKILL) => {
             let context: TaskFillContext = super::recovery::read_job_context(&workspace)?;
             let ok = !context.draft_id.is_empty()
                 && context.kind == FILL_CONTEXT_KIND
                 && verify_source_materials(&record, "填写材料", &context.source);
-            (context.draft_id, context.source, ok)
+            if !ok {
+                return Err("恢复上下文与本轮材料快照对不上，不能读取任务恢复上下文。".into());
+            }
+            (context.draft_id, context.source)
         }
         _ => {
             return Err("该运行不是任务整理或任务填写作业，不能读取任务恢复上下文。".into());
         }
     };
-    if !valid {
-        return Err("恢复上下文与本轮材料快照对不上，不能读取任务恢复上下文。".into());
-    }
     Ok((title, source))
 }
 
@@ -604,10 +704,10 @@ fn prepare_resume_checked(
     let workspace = resumed.workspace;
     let record = resumed.record;
     let (source, valid) = if context_kind == EXTRACT_CONTEXT_KIND {
-        let context: TaskExtractContext = super::recovery::read_job_context(&workspace)?;
-        let ok = context.kind == EXTRACT_CONTEXT_KIND
-            && verify_source_materials(&record, &context.title, &context.source);
-        (context.source, ok)
+        match read_extract_context(&workspace, &record) {
+            Ok(context) => (context.source, true),
+            Err(_) => (String::new(), false),
+        }
     } else {
         let context: TaskFillContext = super::recovery::read_job_context(&workspace)?;
         let ok = context.kind == FILL_CONTEXT_KIND
@@ -727,7 +827,63 @@ mod tests {
             kind: EXTRACT_CONTEXT_KIND.to_string(),
             title: title.to_string(),
             source: source.to_string(),
+            source_ref: String::new(),
+            rerun: None,
         }
+    }
+
+    #[test]
+    fn task_extract_context_legacy_json_defaults_and_origin_roundtrip() {
+        // 旧版 job-context.json 没有 source_ref / rerun：兼容为默认空来源与非重新识别。
+        let legacy =
+            r#"{"kind":"task_extract","title":"本周台账","source":"办公室负责台账整理。"}"#;
+        let parsed: TaskExtractContext = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.source_ref, "");
+        assert_eq!(parsed.rerun, None);
+
+        let (_temp, _guard) = config_dir_guard();
+        let config = fake_config("model-a");
+        let source = "办公室负责台账整理，11月20日完成。";
+        let ws = nonwriting_workspace(
+            EXTRACT_DOC_KEY,
+            "任务整理",
+            pi_skills::TASK_EXTRACT_SKILL,
+            &config,
+            "model-a",
+            "整理这批材料",
+            &material_files("本周台账", source).unwrap(),
+        );
+        // 先写旧格式（不含新字段）也能通过 resume_extract_context 读出默认值。
+        std::fs::write(
+            ws.run.join(super::super::recovery::JOB_CONTEXT_FILE),
+            legacy.replace("办公室负责台账整理。", source),
+        )
+        .unwrap();
+        let restored = resume_extract_context(&ws.label).unwrap();
+        assert_eq!(restored.title, "本周台账");
+        assert_eq!(restored.source, source);
+        assert_eq!(restored.source_ref, "");
+        assert_eq!(restored.rerun, None);
+
+        // 新字段随上下文落盘并完整读回。
+        super::super::recovery::write_job_context(
+            &ws,
+            &TaskExtractContext {
+                kind: EXTRACT_CONTEXT_KIND.to_string(),
+                title: "本周台账".to_string(),
+                source: source.to_string(),
+                source_ref: "knowledge:42".to_string(),
+                rerun: Some("src-123".to_string()),
+            },
+        )
+        .unwrap();
+        let restored = resume_extract_context(&ws.label).unwrap();
+        assert_eq!(restored.source_ref, "knowledge:42");
+        assert_eq!(restored.rerun.as_deref(), Some("src-123"));
+        assert_eq!(
+            resume_job_source(&ws.label).unwrap(),
+            ("本周台账".to_string(), source.to_string())
+        );
     }
 
     #[test]
@@ -981,5 +1137,130 @@ mod tests {
         .expect("启动前已有回执应由 host 重放并通过填回复核");
         let deadline = filled.fill.deadline.expect("按记录日期复核期限应保留");
         assert_eq!(deadline.value, "2025-11-15");
+        // 有效交付的回执重放：仍是原回执（未调模型重新交付），运行记录保持 Delivered。
+        let replayed_receipt = super::super::recovery::read_receipt(
+            &fill_ws.run,
+            &PiRunRecord::read_from(&fill_ws.run).unwrap().run_id,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(replayed_receipt.call_id, "pre-c1");
+        assert_eq!(
+            PiRunRecord::read_from(&fill_ws.run).unwrap().status,
+            PiRunStatus::Delivered
+        );
+    }
+
+    #[test]
+    fn semantic_bad_delivery_becomes_recoverable_failed_and_resume_does_not_replay_bad_receipt() {
+        let (temp, _guard) = config_dir_guard();
+        let bad_json = r#"{"mode":"extract","items":"不是数组"}"#;
+        let Some(runtime_bad) = job_resume_fake_runtime(
+            temp.path(),
+            "2025-11-10",
+            "task",
+            "work/task.json",
+            bad_json,
+        ) else {
+            eprintln!("跳过：本机没有 Node");
+            return;
+        };
+        let config = fake_config("model-a");
+        let store_path = task_store_path(temp.path());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let source = "办公室负责本周完成台账整理。";
+        let ws = nonwriting_workspace(
+            EXTRACT_DOC_KEY,
+            "任务整理",
+            pi_skills::TASK_EXTRACT_SKILL,
+            &config,
+            "model-a",
+            "整理这批材料（今天日期：2025-11-10）",
+            &material_files("本周台账", source).unwrap(),
+        );
+        super::super::recovery::write_job_context(&ws, &extract_context_json("本周台账", source))
+            .unwrap();
+
+        // 第一次恢复：假 host 交回 JSON 合法但语义复核不过的交付；`process::run` 先写 Delivered，
+        // `finish_extract` 复核失败必须把记录退回 Failed 并隔离坏回执。
+        let Err(error) = resume_extract_with_runtime(
+            config.clone(),
+            store_path.clone(),
+            &ws.label,
+            cancel.clone(),
+            |_| {},
+            Some(runtime_bad),
+        ) else {
+            panic!("语义坏交付必须报错，不能被采纳");
+        };
+        let record = PiRunRecord::read_from(&ws.run).unwrap();
+        assert_eq!(
+            record.status,
+            PiRunStatus::Failed,
+            "语义失败应标回 Failed：{error}"
+        );
+        assert!(
+            record.message.contains("语义复核"),
+            "失败原因应写明语义复核：{}",
+            record.message
+        );
+        assert!(record.receipt.is_none(), "坏交付的回执摘要应从记录里清掉");
+        assert!(
+            !record.delivery_rejected,
+            "语义失败不等于拒收，必须允许恢复"
+        );
+        assert!(
+            !ws.run.join("receipt.json").exists(),
+            "已知坏回执 receipt.json 不能留在原位，否则 host resume 会原样重放"
+        );
+        let quarantined: Vec<_> = std::fs::read_dir(ws.run.join("rejected-receipts"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .collect();
+        assert_eq!(quarantined.len(), 1, "坏回执应被隔离保留一份备查");
+
+        // 恢复入口能捞出这条失败作业，且前置校验（含 replayable_delivered 分支）通过。
+        let found = super::super::recovery::find_recoverable_job_run(EXTRACT_DOC_KEY, "任务整理")
+            .expect("语义失败后的作业应出现在可恢复列表里");
+        assert_eq!(found.workspace, ws.label);
+        assert!(
+            super::super::recovery::prepare_job_resume(
+                &ws.label,
+                EXTRACT_DOC_KEY,
+                "任务整理",
+                pi_skills::TASK_EXTRACT_SKILL,
+                &config.pi_model.provider_id,
+                "model-a",
+            )
+            .is_ok(),
+            "标回 Failed 且回执已隔离后应通过恢复前置校验"
+        );
+
+        // 第二次恢复：假 host 在无 receipt.json 时走模型续跑分支交回好交付；若仍重放旧坏回执会再次 Err。
+        let good_json = r#"{"mode":"extract","items":[{"kind":"new_task","task_id":null,"name":"台账整理","owner":"李四","progress":null,"next_step":null,"risks":null,"deadline":null,"speaker":null,"about":null,"note":null,"evidence":"办公室负责本周完成台账整理"}],"notes":[]}"#;
+        let Some(runtime_good) = job_resume_fake_runtime(
+            temp.path(),
+            "2025-11-10",
+            "task",
+            "work/task.json",
+            good_json,
+        ) else {
+            return;
+        };
+        let done = resume_extract_with_runtime(
+            config,
+            store_path,
+            &ws.label,
+            cancel,
+            |_| {},
+            Some(runtime_good),
+        )
+        .expect("隔离坏回执后恢复应走重新生成并成功交付好结果");
+        assert_eq!(done.proposals.len(), 1);
+        assert_eq!(done.proposals[0].name.as_deref(), Some("台账整理"));
+        assert_eq!(
+            PiRunRecord::read_from(&ws.run).unwrap().status,
+            PiRunStatus::Delivered
+        );
     }
 }

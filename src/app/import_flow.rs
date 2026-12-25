@@ -257,6 +257,8 @@ pub(crate) struct ImportSession {
     notice_for_prompt: Option<String>,
     cancelled: bool,
     finished: bool,
+    /// 超出 `MAX_BATCH_FILES` 未排入队列的文件数，结束时显式报告，绝不静默吞掉。
+    overflow_files: usize,
 }
 
 static NEXT_IMPORT_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -328,6 +330,7 @@ impl ImportSession {
             Ok(value) => typed_ready(app, *value, guard),
             Err(_) => Err("内部导入结果类型不匹配".into()),
         });
+        let overflow_files = sources.len().saturating_sub(MAX_BATCH_FILES);
         let queue: VecDeque<QueueItem> = sources
             .into_iter()
             .take(MAX_BATCH_FILES)
@@ -359,6 +362,7 @@ impl ImportSession {
             notice_for_prompt: None,
             cancelled: false,
             finished: false,
+            overflow_files,
         }
     }
 
@@ -645,6 +649,14 @@ impl ImportSession {
         if self.finished {
             return;
         }
+        if !self.cancelled && self.overflow_files > 0 {
+            self.summary.failed += self.overflow_files;
+            self.summary.errors.push(format!(
+                "另有 {} 个文件超出单次 {} 个上限未导入，请分批选择",
+                self.overflow_files, MAX_BATCH_FILES
+            ));
+        }
+        self.overflow_files = 0;
         if self.cancelled {
             self.summary.cancelled = true;
         } else {
@@ -760,17 +772,24 @@ impl GongwenApp {
 
     pub(crate) fn poll_import_sessions(&mut self, ctx: &egui::Context) {
         self.poll_background_tasks(ctx);
-        if self.import_sessions.is_empty() {
-            return;
+        if !self.import_sessions.is_empty() {
+            let mut running = std::mem::take(&mut self.import_sessions);
+            for session in &mut running {
+                session.pump(self);
+            }
+            // 会话回调期间新投递的会话追加在尾部，不能丢。
+            running.extend(std::mem::take(&mut self.import_sessions));
+            self.import_sessions = running;
         }
-        let mut running = std::mem::take(&mut self.import_sessions);
-        for session in &mut running {
-            session.pump(self);
+        if !self.deferred_import_password_cancels.is_empty() {
+            // 泵期间因队列满等同步触发的取消回调当时找不到会话，归位后统一执行。
+            let ids = std::mem::take(&mut self.deferred_import_password_cancels);
+            for id in ids {
+                self.cancel_import_session_now(id);
+            }
         }
-        running.retain(|session| !session.is_finished());
-        // 会话回调期间新投递的会话追加在尾部，不能丢。
-        running.extend(std::mem::take(&mut self.import_sessions));
-        self.import_sessions = running;
+        self.import_sessions
+            .retain(|session| !session.is_finished());
         if !self.import_sessions.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -788,14 +807,25 @@ impl GongwenApp {
     }
 
     pub(crate) fn import_password_cancelled(&mut self, session_id: u64) {
+        if !self.cancel_import_session_now(session_id)
+            && !self.deferred_import_password_cancels.contains(&session_id)
+            && self.deferred_import_password_cancels.len()
+                < crate::app::export_flow::MAX_QUEUED_PROMPTS
+        {
+            self.deferred_import_password_cancels.push(session_id);
+        }
+    }
+
+    fn cancel_import_session_now(&mut self, session_id: u64) -> bool {
         let Some(pos) = self.import_sessions.iter().position(|s| s.id == session_id) else {
-            return;
+            return false;
         };
         let mut session = self.import_sessions.remove(pos);
         session.cancel_by_user(self);
         if !session.is_finished() {
             self.import_sessions.push(session);
         }
+        true
     }
 
     /// 供界面忙碌判断与导出互斥检查使用。
@@ -825,7 +855,8 @@ pub(crate) fn commit_staged_config<R>(
 
 /// 通用文档字节预处理批：按魔数识别 Office Agile 加密文档并走统一密码流程解成内存明文
 /// （明文文档则读原始字节），收集 `(原路径, 字节)` 后在会话结束（含部分失败或用户取消）统一交给
-/// `on_batch` 做后台转换。密码弹框、重试、取消保留已解出项、工作区守卫全部由 `ImportSession` 负责。
+/// `on_batch` 做后台转换。密码弹框、重试、取消保留已解出项、工作区守卫全部由 `ImportSession` 负责；
+/// 若结束时工作区已切换、锁定或停写，旧工作区的明文字节不再外发，改为回调空列表。
 pub(crate) fn collect_document_bytes_batch(
     app: &mut GongwenApp,
     ctx: egui::Context,
@@ -837,6 +868,7 @@ pub(crate) fn collect_document_bytes_batch(
         on_batch(app, Vec::new());
         return;
     }
+    let guard = WorkspaceGuard::capture();
     let collected = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(PathBuf, Vec<u8>)>::new()));
     let sink = std::sync::Arc::clone(&collected);
     let mut on_batch_opt = Some(on_batch);
@@ -875,10 +907,13 @@ pub(crate) fn collect_document_bytes_batch(
         },
     )
     .with_on_finish(move |app, _summary| {
-        let items = collected
+        let mut items = collected
             .lock()
             .map(|mut list| std::mem::take(&mut *list))
             .unwrap_or_default();
+        if guard.verify().is_err() {
+            items.clear();
+        }
         if let Some(cb) = on_batch_opt.take() {
             cb(app, items);
         }
@@ -911,24 +946,49 @@ impl GongwenApp {
         self.task_center.spawn_guarded(ctx, work, on_done, on_stale);
     }
 
+    /// 同 [`Self::spawn_guarded_task`]，额外指定 worker panic 断流时的主线程 `abort` 复位回调。
+    pub(crate) fn spawn_guarded_task_with_abort<R: Send + 'static>(
+        &mut self,
+        ctx: &egui::Context,
+        work: impl FnOnce() -> R + Send + 'static,
+        on_done: impl FnOnce(&mut GongwenApp, R) + Send + 'static,
+        on_stale: impl FnOnce(&mut GongwenApp, R) + Send + 'static,
+        abort: impl FnOnce(&mut GongwenApp) + Send + 'static,
+    ) {
+        self.task_center
+            .spawn_guarded_with_abort(ctx, work, on_done, on_stale, abort);
+    }
+
     pub(crate) fn poll_background_tasks(&mut self, ctx: &egui::Context) {
         if self.task_center.is_empty() {
             return;
         }
         let mut pending = self.task_center.take_pending();
         let mut keep = Vec::new();
-        for rx in pending.drain(..) {
-            match rx.try_recv() {
-                Ok(task) => {
-                    task(self);
+        let mut executed = false;
+        for task in pending.drain(..) {
+            match task.rx.try_recv() {
+                Ok(callback) => {
+                    executed = true;
+                    callback(self);
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => keep.push(rx),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => keep.push(task),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // worker panic（TaskCenter 已 catch_unwind 不投递结果）直接断流：
+                    // 执行注册的复位回调清掉 syncing 等忙碌标志，不让界面永久转圈。
+                    executed = true;
+                    (task.abort)(self);
+                }
             }
         }
         // 回调里新投递的任务落在空的 `task_center` 上，一并接回避免丢失。
         keep.extend(self.task_center.take_pending());
         self.task_center.set_pending(keep);
+        if executed {
+            // 本泵点在主界面/底栏绘制之后：回调改了 app.status 等状态时立即再排一帧，
+            // 否则最后一个任务完成时队列已空、不再重绘，状态栏一直停在「进行中」。
+            ctx.request_repaint();
+        }
         if !self.task_center.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -1331,5 +1391,143 @@ mod tests {
         storage::set_current_slot(DataSlot::Real);
         assert!(stale_flag.load(std::sync::atomic::Ordering::SeqCst));
         assert!(!done_flag.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn guarded_task_worker_panic_runs_abort_and_removes_pending() {
+        storage::set_current_slot(DataSlot::Real);
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let aborted_in_closure = Arc::clone(&aborted);
+
+        app.spawn_guarded_task_with_abort(
+            &ctx,
+            || -> usize { panic!("模拟后台任务崩溃") },
+            |_app, _value| panic!("panic 任务不应走 on_done"),
+            |_app, _value| panic!("panic 任务无结果，不应走 on_stale"),
+            move |app| {
+                aborted_in_closure.store(true, std::sync::atomic::Ordering::SeqCst);
+                app.status = "任务异常中断（已复位）".into();
+            },
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !aborted.load(std::sync::atomic::Ordering::SeqCst)
+            && std::time::Instant::now() < deadline
+        {
+            app.poll_background_tasks(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        app.poll_background_tasks(&ctx);
+        assert!(aborted.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(app.status, "任务异常中断（已复位）");
+        assert!(
+            app.task_center.is_empty(),
+            "断流任务不应留在 pending 队列里"
+        );
+    }
+
+    #[test]
+    fn cancel_during_pump_is_applied_to_sibling_session_stashed_in_local_vec() {
+        storage::set_current_slot(DataSlot::Real);
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancelled_flag = Arc::clone(&cancelled);
+        let id_cell = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let id_in_cb = Arc::clone(&id_cell);
+        let mut called_once = false;
+        let session = ImportSession::new(
+            ctx.clone(),
+            "自取消会话",
+            vec![
+                ImportSource::Bytes {
+                    label: "a".into(),
+                    bytes: Arc::from(&b"a"[..]),
+                },
+                ImportSource::Bytes {
+                    label: "b".into(),
+                    bytes: Arc::from(&b"b"[..]),
+                },
+            ],
+            InboundBudget::text_table(),
+            CredentialPolicy {
+                try_saved_password: false,
+                empty_password_probe: true,
+                ..Default::default()
+            },
+            |payload| Ok(payload.body.into_raw().unwrap_or_default()),
+            move |app, _bytes: Vec<u8>, _guard| {
+                if !called_once {
+                    called_once = true;
+                    let id = id_in_cb.load(std::sync::atomic::Ordering::SeqCst);
+                    app.import_password_cancelled(id);
+                }
+                Ok("ok".into())
+            },
+        )
+        .with_on_finish(move |_app, summary| {
+            cancelled_flag.store(summary.cancelled, std::sync::atomic::Ordering::SeqCst);
+        });
+        id_cell.store(session.id, std::sync::atomic::Ordering::SeqCst);
+        app.start_import_session(session);
+        run_until_idle(&mut app, &ctx, 5000);
+
+        assert!(
+            cancelled.load(std::sync::atomic::Ordering::SeqCst),
+            "泵内同步取消应在会话归位后生效"
+        );
+        assert!(app.import_sessions.is_empty());
+        assert!(app.deferred_import_password_cancels.is_empty());
+    }
+
+    #[test]
+    fn sources_beyond_max_batch_files_are_counted_and_reported() {
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        let total = MAX_BATCH_FILES + 5;
+        let sources: Vec<ImportSource> = (0..total)
+            .map(|i| ImportSource::Bytes {
+                label: format!("f{i}"),
+                bytes: Arc::from(&b"x"[..]),
+            })
+            .collect();
+        let finished_summary = Arc::new(std::sync::Mutex::new(None));
+        let sink = Arc::clone(&finished_summary);
+        let mut session = ImportSession::new(
+            ctx,
+            "超限导入",
+            sources,
+            InboundBudget::text_table(),
+            CredentialPolicy {
+                try_saved_password: false,
+                empty_password_probe: true,
+                ..Default::default()
+            },
+            |payload| Ok(payload.body.into_raw().unwrap_or_default()),
+            |_app, _bytes: Vec<u8>, _guard| Ok("ok".into()),
+        )
+        .with_on_finish(move |_app, summary| {
+            *sink.lock().unwrap() =
+                Some((summary.failed, summary.errors.clone(), summary.cancelled));
+        });
+        assert_eq!(session.queue.len(), MAX_BATCH_FILES);
+        assert_eq!(session.overflow_files, 5);
+        // 尚未启动 worker，直接结束会话验证汇总口径（不跑 256 个文件）。
+        session.finish_session(&mut app);
+        let (failed, errors, cancelled) = finished_summary
+            .lock()
+            .unwrap()
+            .take()
+            .expect("on_finish 应执行");
+        assert!(!cancelled);
+        assert_eq!(failed, 5);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("超出单次") && e.contains("未导入")),
+            "应给出超出上限未导入提示：{errors:?}"
+        );
     }
 }

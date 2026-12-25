@@ -15,13 +15,20 @@ use super::import_flow::{WorkerContextSnapshot, WorkspaceGuard};
 
 /// 后台任务完成后投递回主线程执行的消息。
 pub(crate) type BackgroundTaskMessage = Box<dyn FnOnce(&mut GongwenApp) + Send>;
+/// worker 异常中断（panic 断流）时在主线程执行的忙碌状态复位回调。
+pub(crate) type BackgroundTaskAbort = Box<dyn FnOnce(&mut GongwenApp) + Send>;
+
+pub(crate) struct PendingBackgroundTask {
+    pub rx: Receiver<BackgroundTaskMessage>,
+    pub abort: BackgroundTaskAbort,
+}
 
 /// 任务通道集合。调用方只通过 [`Self::spawn`] / [`Self::spawn_guarded`] 投递；
 /// 轮询时用 `take_pending` / `set_pending` 与 `GongwenApp` 交换，保证回调里新
 /// 投递的任务不会丢失。
 #[derive(Default)]
 pub(crate) struct TaskCenter {
-    pending: Vec<Receiver<BackgroundTaskMessage>>,
+    pending: Vec<PendingBackgroundTask>,
 }
 
 impl TaskCenter {
@@ -33,19 +40,38 @@ impl TaskCenter {
         work: impl FnOnce() -> R + Send + 'static,
         on_done: impl FnOnce(&mut GongwenApp, R) + Send + 'static,
     ) {
+        self.spawn_with_abort(ctx, work, on_done, |app: &mut GongwenApp| {
+            app.status = "后台任务异常中断，请重试。".into();
+        });
+    }
+
+    pub(crate) fn spawn_with_abort<R: Send + 'static>(
+        &mut self,
+        ctx: &egui::Context,
+        work: impl FnOnce() -> R + Send + 'static,
+        on_done: impl FnOnce(&mut GongwenApp, R) + Send + 'static,
+        abort: impl FnOnce(&mut GongwenApp) + Send + 'static,
+    ) {
         let worker_ctx = WorkerContextSnapshot::capture();
         let (tx, rx) = mpsc::channel::<BackgroundTaskMessage>();
-        self.pending.push(rx);
+        self.pending.push(PendingBackgroundTask {
+            rx,
+            abort: Box::new(abort),
+        });
         let wake = ctx.clone();
         std::thread::spawn(move || {
-            let value = {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _worker_scope = worker_ctx.enter();
                 work()
-            };
-            let message: BackgroundTaskMessage = Box::new(move |app| on_done(app, value));
-            if tx.send(message).is_ok() {
-                wake.request_repaint();
+            }));
+            if let Ok(value) = outcome {
+                let message: BackgroundTaskMessage = Box::new(move |app| on_done(app, value));
+                if tx.send(message).is_ok() {
+                    wake.request_repaint();
+                }
             }
+            // panic 时直接释放 tx，主线程收到 Disconnected 后执行 abort 复位忙碌标志，
+            // 不让调用方的 syncing / 进度状态永久卡住。
         });
     }
 
@@ -58,21 +84,39 @@ impl TaskCenter {
         on_done: impl FnOnce(&mut GongwenApp, R) + Send + 'static,
         on_stale: impl FnOnce(&mut GongwenApp, R) + Send + 'static,
     ) {
-        let guard = WorkspaceGuard::capture();
-        self.spawn(ctx, work, move |app, value| {
-            if guard.verify().is_ok() {
-                on_done(app, value);
-            } else {
-                on_stale(app, value);
-            }
+        self.spawn_guarded_with_abort(ctx, work, on_done, on_stale, |app: &mut GongwenApp| {
+            app.status = "后台任务异常中断，请重试。".into();
         });
     }
 
-    pub(crate) fn take_pending(&mut self) -> Vec<Receiver<BackgroundTaskMessage>> {
+    pub(crate) fn spawn_guarded_with_abort<R: Send + 'static>(
+        &mut self,
+        ctx: &egui::Context,
+        work: impl FnOnce() -> R + Send + 'static,
+        on_done: impl FnOnce(&mut GongwenApp, R) + Send + 'static,
+        on_stale: impl FnOnce(&mut GongwenApp, R) + Send + 'static,
+        abort: impl FnOnce(&mut GongwenApp) + Send + 'static,
+    ) {
+        let guard = WorkspaceGuard::capture();
+        self.spawn_with_abort(
+            ctx,
+            work,
+            move |app, value| {
+                if guard.verify().is_ok() {
+                    on_done(app, value);
+                } else {
+                    on_stale(app, value);
+                }
+            },
+            abort,
+        );
+    }
+
+    pub(crate) fn take_pending(&mut self) -> Vec<PendingBackgroundTask> {
         std::mem::take(&mut self.pending)
     }
 
-    pub(crate) fn set_pending(&mut self, pending: Vec<Receiver<BackgroundTaskMessage>>) {
+    pub(crate) fn set_pending(&mut self, pending: Vec<PendingBackgroundTask>) {
         self.pending = pending;
     }
 

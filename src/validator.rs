@@ -1291,12 +1291,10 @@ fn subtitle_marker_warnings(input: &DraftInput, text: &str, warnings: &mut Issue
             }
             continue;
         }
-        let next_text = lines
+        let has_content_line = lines
             .get(index + 1)
-            .map(|(_, line)| line.trim())
-            .unwrap_or("");
-        let has_content_line =
-            !next_text.is_empty() && !next_text.starts_with('#') && !next_text.starts_with("<!--");
+            .map(|(_, line)| export::is_subtitle_text_line(line))
+            .unwrap_or(false);
         if !has_content_line && !dangling_reported {
             warnings.advise(
                 "副标题标记“<!-- [副标题] -->”后应紧接一行副标题文字（写在下一行、不空行），当前标记未生效",
@@ -2862,6 +2860,15 @@ mod subtitle_warning_tests {
                 .iter()
                 .any(|w| w.contains("后应紧接一行副标题文字")),
             "悬空标记要提示：{dangling:?}"
+        );
+
+        let followed_by_list =
+            validate(&plain, "# 标题\n\n<!-- [副标题] -->\n- 条目", &[], &rules());
+        assert!(
+            followed_by_list
+                .iter()
+                .any(|w| w.contains("后应紧接一行副标题文字")),
+            "标记后紧跟列表也应按未接文字提示：{followed_by_list:?}"
         );
 
         let misplaced = validate(

@@ -300,7 +300,7 @@ pub struct Figure {
 /// 文件所在目录解析，校验（文献键、交叉引用）与 TeX 路径相同，不过就报错。
 #[cfg(test)]
 pub fn build(input: &Path) -> Result<Doc> {
-    build_with_block_builder(input, crate::mdx::parser::parse)
+    build_with_block_builder(input, None, crate::mdx::parser::parse)
 }
 
 /// 宿主定位排版标题时使用与转换器相同的清理、锚点及公式解析规则。
@@ -318,9 +318,12 @@ pub fn source_heading_runs(source: &str) -> Option<Vec<Run>> {
 }
 
 /// 宿主可统一普通段落与列表的源码规则；封面先剥离，研究区段、引用与校验仍由 mdx 处理。
-/// 宿主直接把正文解析成块序列（不再经字符串重写与二次解析）。
+/// 宿主直接把正文解析成块序列（不再经字符串重写与二次解析）。`original_markdown` 是
+/// 用户的原始正文（未拼生成 front matter 的导出正文）：给出时把标题行号换算回用户
+/// 原始行号，供 PDF 孤行探针用原始 `markdown` 回查标题行与源码选区。
 pub fn build_with_block_builder(
     input: &Path,
+    original_markdown: Option<&str>,
     build_blocks: impl FnOnce(&str) -> Vec<Block>,
 ) -> Result<Doc> {
     let content = crate::memory_io::read_to_string(input)
@@ -336,7 +339,10 @@ pub fn build_with_block_builder(
     );
     let title = cover.title.clone().or(report_title);
 
-    let blocks = build_blocks(&markdown);
+    let mut blocks = build_blocks(&markdown);
+    if let Some(original) = original_markdown {
+        map_heading_lines_to_original(content, original, &mut blocks);
+    }
     let citations =
         crate::mdx::common::citation::validate(&blocks, cover.bibliography.as_deref(), base_dir)?;
     crate::mdx::common::crossref::check_or_bail(
@@ -413,6 +419,80 @@ fn remove_report_title(content: &str) -> String {
         .map(|(index, line)| if Some(index) == skip { "" } else { line })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// 把块标题相对「剥掉 front matter 的正文」的行号，逐个换算回用户原始 `markdown` 行号。
+/// 生成 bundle 时会在正文前插入 front matter、按目录开关插删目录标记行、提取公文副标题、
+/// 物化 mermaid 围栏、回写序号表等，各标题前的位移量不同，不能加一个固定偏移：先按
+/// front matter 起始位置还原出块行在完整 bundle 源码里的原行，再按标题行序列与用户
+/// 原始源码中代码块外的标题行逐个对齐配对。
+fn map_heading_lines_to_original(content: &str, original: &str, blocks: &mut [Block]) {
+    let content_lines: Vec<&str> = content.lines().collect();
+    // front_matter::parse 只在首行 `---` 且闭合时剥离到闭合行（含）为止。
+    let skipped = if content_lines.first().map(|l| l.trim()) == Some("---") {
+        content_lines
+            .iter()
+            .skip(1)
+            .position(|l| l.trim() == "---")
+            .map_or(0, |rel| rel + 2)
+    } else {
+        0
+    };
+
+    // 用户原始源码代码块外的 ATX 标题：(1-based 行号, trim 后原行)。
+    let mut user_headings: Vec<(usize, String)> = Vec::new();
+    let mut in_code = false;
+    for (index, raw) in original.lines().enumerate() {
+        let line = raw.trim();
+        if in_code {
+            if crate::mdx::parser::is_code_fence_close(line) {
+                in_code = false;
+            }
+            continue;
+        }
+        if line.starts_with("```") {
+            in_code = true;
+            continue;
+        }
+        if crate::mdx::parser::heading_level(line).is_some() {
+            user_headings.push((index + 1, line.to_string()));
+        }
+    }
+
+    // 报告题名行在 mdx 里归封面、不排进正文；先从用户标题序列里去掉它，避免正文里
+    // 同名的 `#` 标题错配到已被置空的题名行。
+    if let Some((title_index, _)) = report_title_line(content)
+        && let Some(title_raw) = content_lines.get(title_index).map(|line| line.trim())
+        && let Some(pos) = user_headings.iter().position(|(_, text)| text == title_raw)
+    {
+        user_headings.remove(pos);
+    }
+
+    let mut cursor = 0usize;
+    for block in blocks {
+        let Block::Heading { line, .. } = block else {
+            continue;
+        };
+        // 块 `line` 是相对 `markdown`（去掉前 `skipped` 行后的正文）的 1-based 行号，
+        // 对应 bundle `content` 的 0-based 下标 `skipped + line - 1`。
+        let Some(raw_line) = line
+            .checked_sub(1)
+            .and_then(|zero_based| skipped.checked_add(zero_based))
+            .and_then(|idx| content_lines.get(idx))
+            .map(|s| s.trim().to_string())
+        else {
+            continue;
+        };
+        if let Some(found) = user_headings
+            .iter()
+            .enumerate()
+            .skip(cursor)
+            .find(|(_, (_, text))| *text == raw_line)
+        {
+            *line = found.1.0;
+            cursor = found.0 + 1;
+        }
+    }
 }
 
 fn cover_of(meta: &front_matter::Metadata, title: Option<&str>) -> Cover {

@@ -19,7 +19,7 @@ use crate::mdx::common::{heading, inline, markers, quotes};
 
 /// 与公文助手 export::parse::parse_heading 一致的 ATX 标题起始判定：
 /// 1..=6 个 #，第 hashes 个字节存在且为 ASCII 空白（半角空格、制表符等）。
-fn heading_level(line: &str) -> Option<u8> {
+pub(crate) fn heading_level(line: &str) -> Option<u8> {
     let hashes = line.chars().take_while(|ch| *ch == '#').count();
     if !(1..=6).contains(&hashes)
         || !line
@@ -32,19 +32,52 @@ fn heading_level(line: &str) -> Option<u8> {
     Some(hashes as u8)
 }
 
+/// 代码围栏结束判据：与 [`parse_code_block`] 完全一致（整行 trim 后恰为 ```）。
+/// 带语言后缀或别的内容的 ``` 行不结束代码块，调用方不得另用 `starts_with`。
+pub(crate) fn is_code_fence_close(line: &str) -> bool {
+    line.trim() == "```"
+}
+
+/// 跨多次 [`parse_with_state`] 调用保留的解析状态：宿主把正文按结构区与普通区
+/// 切开后分段调用，不编号子树、待绑定的标记不能随分段重开而丢失。
+#[derive(Default)]
+pub(crate) struct ParseState {
+    list_indents: Vec<(usize, u8)>,
+    // 刚读到序号表标记、还在等它的表格。标记只管紧邻的下一张表，中间只许隔空行。
+    numbered_pending: bool,
+    // 刚读到不编号标记、还在等它的标题。标记只管紧邻的下一个标题，中间只许隔空行。
+    unnumbered_pending: bool,
+    // 不编号子树的根标题层级：层级更深的标题都在子树里，遇到同级或更高一级的
+    // 标题（或区段标记）子树结束。
+    unnumbered_root: Option<u8>,
+}
+
+impl ParseState {
+    /// 普通段落/列表块经过宿主解析后调用：与 mdx 单次整篇解析遇到普通非空内容时
+    /// 一致，清掉只许隔空行的待绑定标记；不编号子树跨普通段落继续保留。
+    pub(crate) fn note_plain_block(&mut self) {
+        self.list_indents.clear();
+        self.numbered_pending = false;
+        self.unnumbered_pending = false;
+    }
+}
+
 /// 把整段 markdown 解析成 IR。
 pub fn parse(content: &str) -> Vec<Block> {
+    parse_with_state(content, &mut ParseState::default())
+}
+
+/// 同 [`parse`]，跨分段复用 `state`。
+pub(crate) fn parse_with_state(content: &str, state: &mut ParseState) -> Vec<Block> {
     let lines: Vec<String> = normalize_lines_except_code(content);
 
     let mut blocks: Vec<Block> = Vec::new();
-    let mut list_indents: Vec<(usize, u8)> = Vec::new();
-    // 刚读到序号表标记、还在等它的表格。标记只管紧邻的下一张表，中间只许隔空行。
-    let mut numbered_pending = false;
-    // 刚读到不编号标记、还在等它的标题。标记只管紧邻的下一个标题，中间只许隔空行。
-    let mut unnumbered_pending = false;
-    // 不编号子树的根标题层级：层级更深的标题都在子树里，遇到同级或更高一级的
-    // 标题（或区段标记）子树结束。
-    let mut unnumbered_root: Option<u8> = None;
+    let ParseState {
+        list_indents,
+        numbered_pending,
+        unnumbered_pending,
+        unnumbered_root,
+    } = state;
     let mut i = 0;
     while i < lines.len() {
         let raw = &lines[i];
@@ -52,22 +85,22 @@ pub fn parse(content: &str) -> Vec<Block> {
 
         // 0) 序号表标记 `<!-- [序号表] -->`：本身不落版面，记下来交给紧随的表格。
         if markers::is_numbered_table(line) {
-            numbered_pending = true;
+            *numbered_pending = true;
             i += 1;
             continue;
         }
         if !line.is_empty() && !table::is_table_line(line) {
-            numbered_pending = false;
+            *numbered_pending = false;
         }
 
         // 0.1) 不编号标记 `<!-- [不编号] -->`：本身不落版面，记下来交给紧随的标题。
         if markers::is_unnumbered(line) {
-            unnumbered_pending = true;
+            *unnumbered_pending = true;
             i += 1;
             continue;
         }
         if !line.is_empty() && heading_level(line).is_none() {
-            unnumbered_pending = false;
+            *unnumbered_pending = false;
         }
 
         // 0.25) 居中 / 居右标记：标记行不落版面，其下每条非空行各成一个对齐行，
@@ -103,7 +136,7 @@ pub fn parse(content: &str) -> Vec<Block> {
         // 1) 区段标记 `<!-- [...] -->`
         if let Some(kind) = markers::detect(line) {
             list_indents.clear();
-            unnumbered_root = None;
+            *unnumbered_root = None;
             blocks.push(Block::Marker(kind));
             i += 1;
             continue;
@@ -133,14 +166,14 @@ pub fn parse(content: &str) -> Vec<Block> {
             let rest = &line[level as usize..];
             let body = heading::clean(rest.trim());
             let (body, label) = strip_label_attr(&body);
-            if std::mem::take(&mut unnumbered_pending) {
-                unnumbered_root = Some(level);
+            if std::mem::take(unnumbered_pending) {
+                *unnumbered_root = Some(level);
                 blocks.push(Block::Unnumbered);
-            } else if let Some(root) = unnumbered_root {
+            } else if let Some(root) = *unnumbered_root {
                 if level > root {
                     blocks.push(Block::Unnumbered);
                 } else {
-                    unnumbered_root = None;
+                    *unnumbered_root = None;
                 }
             }
             if let Some(id) = label {
@@ -216,7 +249,7 @@ pub fn parse(content: &str) -> Vec<Block> {
                     header_rows,
                     caption,
                     spans,
-                    numbered: std::mem::take(&mut numbered_pending),
+                    numbered: std::mem::take(numbered_pending),
                 });
                 i = final_i;
                 continue;
@@ -235,7 +268,7 @@ pub fn parse(content: &str) -> Vec<Block> {
 
         // 4) 列表项
         if let Some((ordered, indent, content)) = detect_list(raw) {
-            let level = resolve_list_level(&mut list_indents, indent);
+            let level = resolve_list_level(list_indents, indent);
             blocks.push(Block::List {
                 ordered,
                 level,
@@ -563,7 +596,7 @@ fn parse_code_block(lines: &[String], start: usize) -> (Option<(Option<String>, 
     let mut i = start + 1;
     while i < lines.len() {
         let line = &lines[i];
-        if line.trim() == "```" {
+        if is_code_fence_close(line) {
             // 找到结束标记
             return (Some((lang, content.trim_matches('\n').to_string())), i + 1);
         }

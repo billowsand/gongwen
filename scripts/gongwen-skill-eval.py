@@ -399,6 +399,7 @@ RULE_ID_TO_MODE = {
     "MD-REF-MISSING": "research-marker-anchor",
     "MD-RELATIVE-DATE": "relative-date",
     "MD-REQUEST-CLOSING": "other",
+    "MD-SUBTITLE": "other",
     "MD-TABLE-COLUMNS": "table-columns",
     "MD-TABLE-HEADER-WIDTH": "table-columns",
     "MD-TABLE-NO-SEPARATOR": "table-separator",

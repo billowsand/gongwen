@@ -1122,6 +1122,20 @@ impl GongwenApp {
                 thread::spawn(move || {
                     // 把父线程的完整句柄（保留 unlock_id）与测试目录带进 worker。
                     let _worker_scope = worker_ctx.enter();
+                    // 知识库 open 会跑迁移/WAL，必须先确认工作区未锁定或切换。
+                    if !crate::vault::workspace_matches(workspace_unlock.as_ref(), workspace_slot) {
+                        let _ = tx.send(WorkerResult::Knowledge(KnowledgeJob::ImportFinished {
+                            ok: 0,
+                            failed: vec![(
+                                "知识库".into(),
+                                "工作区已锁定或切换，已取消导入".into(),
+                            )],
+                            auto_enabled,
+                            auto_materials: Vec::new(),
+                            guard: import_guard.clone(),
+                        }));
+                        return;
+                    }
                     let mut ok = 0usize;
                     let mut failed: Vec<(String, String)> = Vec::new();
                     let mut auto_materials = Vec::new();
@@ -1178,6 +1192,14 @@ impl GongwenApp {
                             title: knowledge::import_title(&content, &stem),
                             content_markdown: content,
                         };
+                        // 解析耗时可能较长，写库前再确认一次工作区仍有效。
+                        if !crate::vault::workspace_matches(
+                            workspace_unlock.as_ref(),
+                            workspace_slot,
+                        ) {
+                            failed.push((name.clone(), "工作区已锁定或切换，已取消导入".into()));
+                            break;
+                        }
                         match store.import_document(&item) {
                             Ok(id) => {
                                 match store.index_local_document(id) {

@@ -98,7 +98,7 @@ pub(crate) type OnFlowCancelFn = Box<dyn FnOnce(&mut GongwenApp) + Send>;
 type QuickRiskActionFn = Box<dyn FnOnce(&mut GongwenApp) + 'static>;
 
 /// 模态确认队列共用上限：防止后台/重复事件无限堆积弹窗。
-const MAX_QUEUED_PROMPTS: usize = 16;
+pub(crate) const MAX_QUEUED_PROMPTS: usize = 16;
 
 pub(crate) struct ExportRequest {
     pub title: String,
@@ -499,9 +499,10 @@ impl GongwenApp {
             scope: WorkspaceScope::capture(),
             action: Box::new(action),
         };
-        if self.export_quick_risk.is_none() {
+        if self.export_quick_risk.is_none() && self.inbound_password.is_none() {
             self.export_quick_risk = Some(prompt);
         } else if self.export_quick_risk_queue.len() < MAX_QUEUED_PROMPTS {
+            // 导入密码框正开着时也进队列，避免 active 同时 Some 后两个窗口互相让步死锁。
             self.export_quick_risk_queue.push_back(prompt);
         } else {
             self.status = "风险确认请求过多，请先处理当前确认窗口后再试。".into();
@@ -574,26 +575,22 @@ impl GongwenApp {
             on_submit,
             on_cancel,
         };
-        if self.inbound_password.is_some() {
-            if self.inbound_password_queue.len() >= MAX_QUEUED_PROMPTS {
-                self.status = "导入密码请求过多，已忽略多余的重复请求。".into();
-                // 队列满被丢弃时必须通知调用方取消回调，避免会话永久卡在「等待密码」状态。
-                let mut prompt = prompt;
-                if let Some(cancel) = prompt.on_cancel.take() {
-                    cancel(self);
-                }
-                return;
-            }
-            self.inbound_password_queue.push_back(prompt);
-        } else if self.other_modal_password_open() {
-            // 已有其它压缩包密码模态打开时排入 FIFO，避免同帧叠画多个密码模态。
-            if self.inbound_password_queue.len() < MAX_QUEUED_PROMPTS {
-                self.inbound_password_queue.push_back(prompt);
-            } else if let Some(mut pending) = self.inbound_password.take() {
-                self.inbound_password = Some(std::mem::replace(&mut pending, prompt));
-            }
-        } else {
+        let can_show_now = self.inbound_password.is_none()
+            && self.export_quick_risk.is_none()
+            && self.export_session.is_none()
+            && !self.other_modal_password_open();
+        if can_show_now {
             self.inbound_password = Some(prompt);
+        } else if self.inbound_password_queue.len() < MAX_QUEUED_PROMPTS {
+            // 其它导入密码或快速风险确认开着时都排入 FIFO，任一时刻只激活一个模态。
+            self.inbound_password_queue.push_back(prompt);
+        } else {
+            self.status = "导入密码请求过多，已忽略多余的重复请求。".into();
+            // 队列满被丢弃时必须通知调用方取消回调，避免会话永久卡在「等待密码」状态。
+            let mut prompt = prompt;
+            if let Some(cancel) = prompt.on_cancel.take() {
+                cancel(self);
+            }
         }
     }
 
@@ -657,7 +654,10 @@ impl GongwenApp {
             {
                 on_cancel(self);
             }
-            if self.inbound_password.is_none() {
+            if self.inbound_password.is_none()
+                && self.export_quick_risk.is_none()
+                && !self.other_modal_password_open()
+            {
                 self.inbound_password = self.inbound_password_queue.pop_front();
             }
             // 不覆盖全局 status：回调（如 ImportSession 取消汇总）或后台任务可自行写状态提示。
@@ -670,7 +670,11 @@ impl GongwenApp {
             }
             let password = pending.password.to_string();
             (pending.on_submit)(self, password);
-            if self.inbound_password.is_none() {
+            // 回调里可能刚打开了快速风险确认：对方 active 时绝不补位密码框。
+            if self.inbound_password.is_none()
+                && self.export_quick_risk.is_none()
+                && !self.other_modal_password_open()
+            {
                 self.inbound_password = self.inbound_password_queue.pop_front();
             }
         }
@@ -729,7 +733,10 @@ impl GongwenApp {
             } else {
                 (pending.action)(self);
             }
-            if self.export_quick_risk.is_none() {
+            if self.export_quick_risk.is_none()
+                && self.inbound_password.is_none()
+                && !self.other_modal_password_open()
+            {
                 self.export_quick_risk = self.export_quick_risk_queue.pop_front();
             }
         }
@@ -2525,6 +2532,143 @@ mod tests {
         app.cancel_export_session_on_lock();
         assert!(app.export_quick_risk.is_none());
         assert!(app.export_quick_risk_queue.is_empty());
+    }
+
+    #[test]
+    fn quick_risk_and_inbound_password_never_both_active_and_drain_in_order() {
+        let (_dir, _reset) = plain_workspace();
+        let mut app = crate::app::management_samples::fixture();
+        app.open_export_risk_confirm("风险甲", RiskFlags::CLIPBOARD, |app| {
+            app.status = "risk-done".into();
+        });
+        app.request_inbound_password("密码甲", "请输入密码", "pw-a", |app, pw| {
+            app.status = format!("pw:{pw}");
+        });
+        assert!(
+            app.inbound_password.is_none(),
+            "QuickRisk 开着时密码请求只能进队列，不得同时 active"
+        );
+        assert_eq!(app.inbound_password_queue.len(), 1);
+
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_windows_ui(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(3);
+            assert!(harness.query_by_label("风险甲").is_some());
+            assert!(harness.query_by_label("请输入密码").is_none());
+            harness.get_by_label("确认并继续").click();
+            harness.run_steps(2);
+        }
+        assert!(app.export_quick_risk.is_none());
+        assert_eq!(app.status, "risk-done");
+
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_windows_ui(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(2);
+            assert!(harness.query_by_label("请输入密码").is_some());
+            harness.get_by_label("确认").click();
+            harness.run_steps(2);
+        }
+        assert_eq!(app.status, "pw:pw-a");
+        assert!(app.inbound_password.is_none());
+        assert!(app.inbound_password_queue.is_empty());
+    }
+
+    #[test]
+    fn inbound_submit_callback_opening_quick_risk_does_not_collide_with_queued_password() {
+        let (_dir, _reset) = plain_workspace();
+        let mut app = crate::app::management_samples::fixture();
+        app.request_inbound_password("密码一", "第一把密码", "one", |app, pw| {
+            assert_eq!(pw, "one");
+            app.open_export_risk_confirm("回调内风险", RiskFlags::CLIPBOARD, |app| {
+                app.status = "inner-risk-done".into();
+            });
+        });
+        app.request_inbound_password("密码二", "第二把密码", "two", |app, pw| {
+            app.status = format!("second:{pw}");
+        });
+
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_windows_ui(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(2);
+            harness.get_by_label("确认").click();
+            harness.run_steps(3);
+            drop(harness);
+            assert!(
+                !(app.export_quick_risk.is_some() && app.inbound_password.is_some()),
+                "提交回调打开 QuickRisk 时不得再把队列里的密码框补位成 active"
+            );
+            assert!(app.export_quick_risk.is_some());
+            assert!(app.inbound_password.is_none());
+            assert_eq!(app.inbound_password_queue.len(), 1);
+        }
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_windows_ui(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(2);
+            assert!(harness.query_by_label("回调内风险").is_some());
+            harness.get_by_label("确认并继续").click();
+            harness.run_steps(2);
+        }
+        assert_eq!(app.status, "inner-risk-done");
+
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_windows_ui(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(2);
+            assert!(harness.query_by_label("第二把密码").is_some());
+            harness.get_by_label("确认").click();
+            harness.run_steps(2);
+        }
+        assert_eq!(app.status, "second:two");
+        assert!(app.inbound_password.is_none());
+        assert!(app.export_quick_risk.is_none());
+    }
+
+    #[test]
+    fn inbound_password_queue_full_drop_calls_on_cancel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_dir, _reset) = plain_workspace();
+        let mut app = crate::app::management_samples::fixture();
+        app.request_inbound_password("当前密码", "", "x", |_app, _| {});
+        for i in 0..MAX_QUEUED_PROMPTS {
+            app.request_inbound_password(format!("排队 {i}"), "", "", |_app, _| {});
+        }
+        let cancelled = std::sync::Arc::new(AtomicUsize::new(0));
+        let flag = std::sync::Arc::clone(&cancelled);
+        app.request_inbound_password_full(
+            "溢出请求",
+            "",
+            None,
+            "",
+            |_app, _| {},
+            move |_app| {
+                flag.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(
+            cancelled.load(Ordering::SeqCst),
+            1,
+            "溢出丢弃必须调 on_cancel"
+        );
+        assert_eq!(
+            app.inbound_password.as_ref().map(|p| p.title.as_str()),
+            Some("当前密码"),
+            "溢出请求绝不能顶掉当前正在显示的密码框"
+        );
+        assert_eq!(app.inbound_password_queue.len(), MAX_QUEUED_PROMPTS);
     }
 
     #[test]

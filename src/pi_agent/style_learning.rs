@@ -259,7 +259,7 @@ pub(crate) fn learn(
             materials: metas,
         },
         tools,
-        record,
+        Arc::clone(&record),
         false,
         request_id,
         run_id,
@@ -267,7 +267,7 @@ pub(crate) fn learn(
         &cancel,
         on_phase,
     )?;
-    finish_learn(outcome, &samples, &cancel)
+    finish_learn(outcome, &samples, &cancel, &record)
 }
 
 /// 风格样稿快照：只额外存来源元数据，`title`/`text` 恢复时与哈希材料逐项核对。
@@ -353,10 +353,12 @@ fn run_style_host(
 }
 
 /// fresh 与 resume 共用的收尾：`profile_from_draft` 复核范例编号与来源统计。
+/// 范例编号越界等语义失败同样标回 `Failed` 并隔离回执，避免恢复时无限重放坏风格回执。
 fn finish_learn(
     outcome: PiOutcome,
     samples: &[Sample],
     cancel: &Arc<AtomicBool>,
+    record_log: &PiRunLog,
 ) -> Result<Learned, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("风格学习已停止，未采纳本轮结果。".into());
@@ -364,6 +366,7 @@ fn finish_learn(
     match outcome {
         PiOutcome::Style(delivery) => {
             profile_from_draft(&delivery.content, samples, &delivery.workspace_label)
+                .map_err(|error| super::recovery::semantic_delivery_error(record_log, error))
         }
         _ => Err("Pi 没有明确提交风格文件，未创建档案。".into()),
     }
@@ -440,6 +443,7 @@ fn resume_learn_with_runtime(
         Vec::new(),
     ));
     on_phase("Pi 正在接着学习风格…".into());
+    let record_log = Arc::new(log);
     let outcome = run_style_host(
         runtime,
         workspace,
@@ -455,7 +459,7 @@ fn resume_learn_with_runtime(
             materials: record.materials.clone(),
         },
         tools,
-        Arc::new(log),
+        Arc::clone(&record_log),
         true,
         record.request_id.clone(),
         record.run_id.clone(),
@@ -463,7 +467,7 @@ fn resume_learn_with_runtime(
         &cancel,
         on_phase,
     )?;
-    finish_learn(outcome, &samples, &cancel)
+    finish_learn(outcome, &samples, &cancel, &record_log)
 }
 
 #[cfg(test)]

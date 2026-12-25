@@ -516,6 +516,9 @@ fn minimap_blocks(
             (pitch * 0.68).max(1.5)
         };
         let y = rect.top() + mini.top * layout.scale - map.mini_scroll + (pitch - bar_height) * 0.5;
+        if y >= rect.bottom() || y + bar_height <= rect.top() {
+            continue;
+        }
         let mut push = |x0: f32, x1: f32, color: egui::Color32| {
             let x0 = left + x0 * layout.scale;
             let x1 = (left + x1 * layout.scale).max(x0 + 1.0).min(right);

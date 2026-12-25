@@ -1649,7 +1649,7 @@ pub(crate) fn parse_subtitle_marker(line: &str) -> bool {
 
 /// 能不能当副标题的内容行：非空、剥掉前导破折号后仍有可见文字，且不是标题、
 /// 注释、表格、围栏、列表或引用块，避免标记写歪时把后面的结构吞进副标题。
-fn is_subtitle_text_line(line: &str) -> bool {
+pub(crate) fn is_subtitle_text_line(line: &str) -> bool {
     let line = line.trim();
     if line.is_empty()
         || parse_heading(line).is_some()

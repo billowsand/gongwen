@@ -5,6 +5,7 @@
 
 use crate::app::export_flow::{DestinationOffer, ExportRequest, PasswordOffer, SealOffer};
 use crate::app::file_dialog::FileDialogSpec;
+use crate::app::import_flow::WorkspaceGuard;
 use crate::app::manuscript_ui::{
     ImportAutoProbe, ImportPreparation, ImportPreview, ImportProbeEvent, ManuscriptImportJob,
     PendingMergeDialog, ZipPasswordDialog, ZipPasswordPurpose,
@@ -22,9 +23,28 @@ use crate::storage;
 use crate::theme;
 use crate::vocabulary_xlsx;
 use anyhow::Context;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
+
+/// 文档导入任务的代次与发起时工作区快照（`src/app.rs` 不加字段，侧车按 app 地址存放并每次对齐队列）。
+struct DocumentImportActiveTask {
+    id: u64,
+    guard: WorkspaceGuard,
+}
+
+#[derive(Default)]
+struct DocumentImportBook {
+    entries: VecDeque<(PathBuf, WorkspaceGuard)>,
+    active: Option<DocumentImportActiveTask>,
+    next_task_id: u64,
+}
+
+thread_local! {
+    static DOCUMENT_IMPORT_BOOKS: std::cell::RefCell<HashMap<usize, DocumentImportBook>> =
+        std::cell::RefCell::new(HashMap::new());
+}
 
 /// 导出源在打开统一导出会话时冻结：后续改筛选/勾选不影响这一次导出。
 #[derive(Clone)]
@@ -534,7 +554,7 @@ impl GongwenApp {
         }
         if !documents.is_empty() {
             for path in documents {
-                self.pending_document_imports.push_back(path);
+                self.enqueue_document_import(path, WorkspaceGuard::capture());
             }
             self.pump_document_imports(ctx);
         }
@@ -550,20 +570,175 @@ impl GongwenApp {
             );
             return;
         }
-        self.pending_document_imports.push_back(path);
+        self.enqueue_document_import(path, WorkspaceGuard::capture());
         self.pump_document_imports(ctx);
+    }
+
+    /// 只借用侧车表，不做对齐（供已经同步过、且一次闭包内同时改两边队列的操作用）。
+    fn with_document_import_book_raw<R>(
+        &mut self,
+        f: impl FnOnce(&mut DocumentImportBook) -> R,
+    ) -> R {
+        let key = std::ptr::from_mut(self) as usize;
+        DOCUMENT_IMPORT_BOOKS.with(|books| {
+            let mut books = books.borrow_mut();
+            f(books.entry(key).or_default())
+        })
+    }
+
+    /// 按当前 `pending_document_imports` 对齐侧车前缀：切槽/外部直接清空队列后旧项不留 guard，
+    /// 缺失尾部补当前 guard；同测试线程复用内存地址时也不会把上个 app 的旧 active 带过来。
+    fn sync_document_import_book(&mut self) {
+        let busy = self.document_import_busy;
+        let key = std::ptr::from_mut(self) as usize;
+        DOCUMENT_IMPORT_BOOKS.with(|books| {
+            let mut books = books.borrow_mut();
+            let book = books.entry(key).or_default();
+            let common = book
+                .entries
+                .iter()
+                .zip(self.pending_document_imports.iter())
+                .take_while(|((queued, _), path)| queued.as_path() == path.as_path())
+                .count();
+            book.entries.truncate(common);
+            while book.entries.len() < self.pending_document_imports.len() {
+                let index = book.entries.len();
+                book.entries.push_back((
+                    self.pending_document_imports[index].clone(),
+                    WorkspaceGuard::capture(),
+                ));
+            }
+            if !busy {
+                book.active = None;
+            }
+        });
+    }
+
+    /// 队列项与入队时的工作区 guard 一起入队，保证切槽后旧工作区项能被精确识别并丢弃。
+    fn enqueue_document_import(&mut self, path: PathBuf, guard: WorkspaceGuard) {
+        self.pending_document_imports.push_back(path.clone());
+        self.with_document_import_book_raw(|book| book.entries.push_back((path, guard)));
+    }
+
+    /// 只丢弃 guard 已失效（切槽/锁定/换解锁）的排队项，绝不动仍属于当前工作区的项，也不写状态栏。
+    fn prune_stale_document_imports(&mut self) {
+        self.sync_document_import_book();
+        let kept_paths: Vec<PathBuf> = self.with_document_import_book_raw(|book| {
+            book.entries.retain(|(_, guard)| guard.verify().is_ok());
+            book.entries.iter().map(|(path, _)| path.clone()).collect()
+        });
+        self.pending_document_imports = kept_paths.into();
+    }
+
+    /// 若 `document_import_busy` 属于一个已失效的旧代次任务（例如锁定期间会话被取消、回调没来得及跑），
+    /// 清掉其占用标记；手动置 busy 但无 active 任务的情况保持不动。
+    fn reclaim_stale_document_import_busy(&mut self) -> bool {
+        if !self.document_import_busy {
+            return false;
+        }
+        self.sync_document_import_book();
+        let stale = self.with_document_import_book_raw(|book| {
+            if book
+                .active
+                .as_ref()
+                .is_some_and(|active| active.guard.verify().is_err())
+            {
+                book.active = None;
+                true
+            } else {
+                false
+            }
+        });
+        if stale {
+            self.document_import_busy = false;
+        }
+        stale
+    }
+
+    /// 开启一代文档导入任务：分配单调任务号、记录工作区 guard 并置 busy。
+    fn begin_document_import_task(&mut self, guard: WorkspaceGuard) -> u64 {
+        self.sync_document_import_book();
+        let id = self.with_document_import_book_raw(|book| {
+            book.next_task_id = book.next_task_id.wrapping_add(1).max(1);
+            let id = book.next_task_id;
+            book.active = Some(DocumentImportActiveTask { id, guard });
+            id
+        });
+        self.document_import_busy = true;
+        id
+    }
+
+    /// 只有仍为当前占用者的任务才能复位 `document_import_busy` 并清 active。
+    fn end_document_import_task_if_owner(&mut self, task_id: u64) -> bool {
+        if !self.document_import_busy {
+            self.sync_document_import_book();
+            return false;
+        }
+        let matched = self.with_document_import_book_raw(|book| {
+            if book
+                .active
+                .as_ref()
+                .is_some_and(|active| active.id == task_id)
+            {
+                book.active = None;
+                true
+            } else {
+                false
+            }
+        });
+        if matched {
+            self.document_import_busy = false;
+        }
+        matched
+    }
+
+    /// 密码框取消 / 读取出错 / 空批返回：只释放本代次占用、丢弃失效队列项并续跑当前有效队列。
+    /// 工作区已切换（`ImportSession::finish_workspace_changed` 也会走到这里）时绝不继续用旧项建稿。
+    fn on_document_import_no_items(&mut self, task_id: u64, ctx: &egui::Context) {
+        self.end_document_import_task_if_owner(task_id);
+        self.prune_stale_document_imports();
+        self.reclaim_stale_document_import_busy();
+        if !self.document_import_busy {
+            self.pump_document_imports(ctx);
+        }
+    }
+
+    /// 迟到的工作区失效回调：只清理本代次占用与失效队列项，绝不清空新工作区刚排入的项、
+    /// 也绝不覆盖当前状态栏；如果释放了自己的占用且当前还有有效排队项则继续处理。
+    fn on_document_import_task_stale(&mut self, task_id: u64, ctx: &egui::Context) {
+        self.end_document_import_task_if_owner(task_id);
+        self.prune_stale_document_imports();
+        self.reclaim_stale_document_import_busy();
+        if !self.document_import_busy {
+            self.pump_document_imports(ctx);
+        }
+        ctx.request_repaint();
     }
 
     /// 每帧与任务结束时调用：串行地把排队文档放到后台转换成 Markdown。
     /// 文档转换（尤其带图片的 Word / 大 PDF）可能几百毫秒以上，不能占住主线程。
     pub(crate) fn pump_document_imports(&mut self, ctx: &egui::Context) {
+        self.prune_stale_document_imports();
+        self.reclaim_stale_document_import_busy();
         if self.document_import_busy {
             return;
         }
         let Some(path) = self.pending_document_imports.pop_front() else {
             return;
         };
-        self.document_import_busy = true;
+        self.with_document_import_book_raw(|book| {
+            book.entries.pop_front();
+        });
+        let item_guard = WorkspaceGuard::capture();
+        if item_guard.verify().is_err() {
+            // 锁屏等不可写状态下不启动新转换，把项放回队首等解锁后再处理。
+            self.pending_document_imports.push_front(path.clone());
+            self.with_document_import_book_raw(|book| {
+                book.entries.push_front((path, item_guard));
+            });
+            return;
+        }
+        let task_id = self.begin_document_import_task(item_guard.clone());
         self.status = format!("正在从 {} 新建文档…", doc_import::file_label(&path));
         let ctx_for_task = ctx.clone();
         let ctx_for_retry = ctx.clone();
@@ -573,17 +748,22 @@ impl GongwenApp {
             format!("导入文档：{}", doc_import::file_label(&path)),
             vec![path],
             move |app, items| {
+                if item_guard.verify().is_err() {
+                    app.on_document_import_no_items(task_id, &ctx_for_retry);
+                    return;
+                }
                 let Some((worker_path, bytes)) = items.into_iter().next() else {
-                    // 密码框取消或读取失败：复位占用标记并继续处理队列里的后续文档。
-                    app.document_import_busy = false;
-                    app.pump_document_imports(&ctx_for_retry);
+                    // 密码框取消或读取失败：复位本代次占用标记并继续处理当前工作区队列里的后续文档。
+                    app.on_document_import_no_items(task_id, &ctx_for_retry);
                     return;
                 };
                 let worker_path_for_done = worker_path.clone();
                 let ctx_for_done = ctx_for_task.clone();
                 let ctx_for_stale = ctx_for_task.clone();
+                let ctx_for_abort = ctx_for_task.clone();
+                let guard_for_done = item_guard.clone();
                 // 后台只产两阶段纯内存计划，主线程过 WorkspaceGuard 后才入库图片并开新稿。
-                app.spawn_guarded_task(
+                app.spawn_guarded_task_with_abort(
                     &ctx_for_task,
                     move || {
                         doc_import::to_draft_plan_with_bytes(&worker_path, &bytes, true)
@@ -591,24 +771,44 @@ impl GongwenApp {
                     },
                     move |app, result| match result {
                         Ok(plan) => {
-                            let imported = plan.commit();
-                            app.finish_document_import(
-                                &ctx_for_done,
-                                &worker_path_for_done,
-                                Ok(imported),
-                            );
+                            if guard_for_done.verify().is_err() {
+                                app.on_document_import_task_stale(task_id, &ctx_for_done);
+                                return;
+                            }
+                            if app.end_document_import_task_if_owner(task_id) {
+                                app.prune_stale_document_imports();
+                                let imported = plan.commit();
+                                app.finish_document_import(
+                                    &ctx_for_done,
+                                    &worker_path_for_done,
+                                    Ok(imported),
+                                );
+                            } else {
+                                // 非当前占用者的迟到结果：直接丢弃纯内存计划，不 commit 图片、不改正文。
+                                app.prune_stale_document_imports();
+                            }
                         }
                         Err(error) => {
-                            app.document_import_busy = false;
-                            app.status = format!("从文件新建文档失败：{error}");
-                            app.pump_document_imports(&ctx_for_done);
+                            if app.end_document_import_task_if_owner(task_id) {
+                                app.status = format!("从文件新建文档失败：{error}");
+                            }
+                            app.prune_stale_document_imports();
+                            if !app.document_import_busy {
+                                app.pump_document_imports(&ctx_for_done);
+                            }
                         }
                     },
                     move |app, _unadopted| {
-                        app.document_import_busy = false;
-                        app.pending_document_imports.clear();
-                        app.status = "工作区已锁定或切换，未完成的文档导入已取消。".into();
-                        ctx_for_stale.request_repaint();
+                        app.on_document_import_task_stale(task_id, &ctx_for_stale);
+                    },
+                    move |app| {
+                        if app.end_document_import_task_if_owner(task_id) {
+                            app.status = "文档转换后台任务异常中断，请重试。".into();
+                        }
+                        app.prune_stale_document_imports();
+                        if !app.document_import_busy {
+                            app.pump_document_imports(&ctx_for_abort);
+                        }
                     },
                 );
             },
@@ -658,6 +858,8 @@ impl GongwenApp {
     /// 每帧调用：上一个包处理完（确认、取消或出错关框）就删掉它的副本，
     /// 再把队列里的下一个切到稿件管理页、弹出口令框。
     pub(crate) fn pump_pending_imports(&mut self) {
+        self.prune_stale_document_imports();
+        self.reclaim_stale_document_import_busy();
         if self.import_dialog_open() {
             return;
         }
@@ -2102,6 +2304,149 @@ mod document_drop_tests {
         assert_eq!(app.docs.len(), before);
         assert!(!app.document_import_busy);
         assert!(app.status.contains("从文件新建文档失败（坏文件.docx）"));
+    }
+
+    fn wrong_slot_guard(current: &WorkspaceGuard) -> WorkspaceGuard {
+        let mut wrong = current.clone();
+        wrong.slot = if current.slot == storage::DataSlot::Real {
+            storage::DataSlot::Decoy
+        } else {
+            storage::DataSlot::Real
+        };
+        wrong
+    }
+
+    #[test]
+    fn late_stale_callback_does_not_clear_new_queue_busy_or_status() {
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        let current_guard = WorkspaceGuard::capture();
+        let wrong_guard = wrong_slot_guard(&current_guard);
+
+        app.enqueue_document_import(PathBuf::from("旧槽.md"), wrong_guard);
+        app.enqueue_document_import(PathBuf::from("新槽.md"), current_guard.clone());
+        // 切槽后新工作区已经开始了新任务并设置了新状态栏；旧任务的迟到 on_stale 随后才到。
+        let new_task_id = app.begin_document_import_task(current_guard);
+        app.status = "新工作区状态".into();
+
+        app.on_document_import_task_stale(new_task_id - 1, &ctx);
+
+        assert!(app.document_import_busy, "旧回调不能释放新任务的占用标记");
+        assert_eq!(app.status, "新工作区状态", "旧回调不能覆盖新工作区状态栏");
+        assert_eq!(
+            app.pending_document_imports.iter().collect::<Vec<_>>(),
+            vec![&PathBuf::from("新槽.md")],
+            "旧槽排队项被剔除，新工作区排入的项必须保留"
+        );
+        // 新任务正常结束且无后续排队项时仍能复位 busy。
+        app.pending_document_imports.clear();
+        app.on_document_import_no_items(new_task_id, &ctx);
+        assert!(!app.document_import_busy);
+    }
+
+    #[test]
+    fn per_frame_pump_reclaims_stale_busy_and_prunes_stale_queue_without_touching_status() {
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        let current_guard = WorkspaceGuard::capture();
+        let wrong_guard = wrong_slot_guard(&current_guard);
+
+        let old_task = app.begin_document_import_task(wrong_guard.clone());
+        assert!(app.document_import_busy, "前置条件：旧任务占用中");
+        app.enqueue_document_import(PathBuf::from("旧槽排队.docx"), wrong_guard);
+        app.status = "切槽后的提示".into();
+
+        // 模拟主循环每帧调用（没有新回调到达时也能自愈）。
+        app.pump_pending_imports();
+
+        assert!(!app.document_import_busy, "失效旧任务不能永久卡住 busy");
+        assert!(
+            app.pending_document_imports.is_empty(),
+            "旧槽排队项应被排空"
+        );
+        assert_eq!(app.status, "切槽后的提示");
+        // 旧任务随后的回调到达也不能影响新状态。
+        app.on_document_import_no_items(old_task, &ctx);
+        assert_eq!(app.status, "切槽后的提示");
+    }
+
+    #[test]
+    fn document_import_sidecar_does_not_leak_when_app_address_is_reused() {
+        let mut fresh = fixture();
+        let wrong_guard = wrong_slot_guard(&WorkspaceGuard::capture());
+        // 直接把同一个地址槽塞满上一个 app 的残留 entries 与 active，再让 fresh 做对齐。
+        let key = std::ptr::from_mut(&mut fresh) as usize;
+        DOCUMENT_IMPORT_BOOKS.with(|books| {
+            books.borrow_mut().insert(
+                key,
+                DocumentImportBook {
+                    entries: VecDeque::from([(
+                        PathBuf::from("上个实例残留.md"),
+                        wrong_guard.clone(),
+                    )]),
+                    active: Some(DocumentImportActiveTask {
+                        id: 77,
+                        guard: wrong_guard,
+                    }),
+                    next_task_id: 77,
+                },
+            );
+        });
+        fresh.sync_document_import_book();
+        fresh.prune_stale_document_imports();
+        let (entries, active_present) =
+            fresh.with_document_import_book_raw(|book| (book.entries.len(), book.active.is_some()));
+        assert_eq!(entries, 0);
+        assert!(!active_present);
+        assert!(!fresh.document_import_busy);
+        assert!(fresh.pending_document_imports.is_empty());
+    }
+
+    #[test]
+    fn workspace_switch_drains_old_queue_and_imports_new_item_into_current_slot() {
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        let dir = tempfile::tempdir().expect("临时目录");
+        let old_file = dir.path().join("旧槽文件.md");
+        let new_file = dir.path().join("新槽文件.md");
+        std::fs::write(&old_file, "旧槽正文绝不能进新稿").unwrap();
+        std::fs::write(&new_file, "新工作区正文内容").unwrap();
+
+        let current_guard = WorkspaceGuard::capture();
+        let wrong_guard = wrong_slot_guard(&current_guard);
+        app.enqueue_document_import(old_file.clone(), wrong_guard.clone());
+        app.enqueue_document_import(new_file.clone(), current_guard);
+        // 旧任务在切槽前占着 busy；切槽后新文件入队。
+        app.begin_document_import_task(wrong_guard);
+
+        app.pump_document_imports(&ctx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            app.poll_import_sessions(&ctx);
+            if !app.document_import_busy
+                && app.pending_document_imports.is_empty()
+                && !app.import_sessions_active()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        app.poll_import_sessions(&ctx);
+
+        assert!(!app.document_import_busy, "导入完成后 busy 应复位");
+        assert!(app.pending_document_imports.is_empty());
+        assert!(
+            app.docs
+                .iter()
+                .any(|doc| doc.generated_markdown.contains("新工作区正文内容")),
+            "新工作区文件应正常导入"
+        );
+        assert!(
+            app.docs
+                .iter()
+                .all(|doc| !doc.generated_markdown.contains("旧槽正文绝不能进新稿")),
+            "旧工作区排队文档绝不能在切槽后导入"
+        );
     }
 }
 
