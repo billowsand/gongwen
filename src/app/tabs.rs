@@ -1338,41 +1338,59 @@ impl GongwenApp {
         );
         ctx.request_repaint();
 
-        let workspace_slot = crate::storage::current_slot();
-        let workspace_unlock = crate::vault::key_handle();
-        let worker_ctx = crate::app::import_flow::WorkerContextSnapshot::capture();
-        let tx = self.sender.clone();
-        let wake = ctx.clone();
+        let task_ctx = ctx.clone();
         crate::app::import_flow::collect_document_bytes_batch(
             self,
             ctx.clone(),
             format!("导入文档：{}", crate::doc_import::file_label(&path)),
             vec![path],
-            move |_app, items| {
+            move |app, items| {
                 let Some((path, bytes)) = items.into_iter().next() else {
                     return; // 取消或失败提示已由导入会话写入状态栏。
                 };
-                let tx = tx.clone();
-                let wake = wake.clone();
-                std::thread::spawn(move || {
-                    let _worker_scope = worker_ctx.enter();
-                    let result = if crate::vault::workspace_matches(
-                        workspace_unlock.as_ref(),
-                        workspace_slot,
-                    ) {
-                        crate::doc_import::to_draft_markdown_with_bytes(&path, &bytes, detect_title)
-                            .map_err(|error| format!("{error:#}"))
-                    } else {
-                        Err("工作区已锁定或切换，已取消导入".into())
-                    };
-                    let _ = tx.send(crate::app::WorkerResult::DraftDocumentInsertFinished {
-                        key,
-                        path,
-                        anchor,
-                        result,
-                    });
-                    wake.request_repaint();
-                });
+                let path_for_work = path.clone();
+                let ctx_for_done = task_ctx.clone();
+                let ctx_for_stale = task_ctx.clone();
+                // 后台 worker 只做纯内存准备，不写图片库；主线程守卫通过且目标稿仍在才 commit。
+                app.spawn_guarded_task(
+                    &task_ctx,
+                    move || {
+                        crate::doc_import::to_draft_plan_with_bytes(
+                            &path_for_work,
+                            &bytes,
+                            detect_title,
+                        )
+                        .map_err(|error| format!("{error:#}"))
+                    },
+                    move |app, plan| match (app.doc_index_of_key(key), plan) {
+                        (Some(index), Ok(plan)) => {
+                            let imported = plan.commit();
+                            let active_now =
+                                app.tabs.get(app.active_tab) == Some(&TabRef::Doc(key));
+                            app.draft_page_at(index).finish_background_doc_insert(
+                                &ctx_for_done,
+                                active_now,
+                                &anchor,
+                                &path,
+                                imported,
+                            );
+                        }
+                        (Some(_), Err(error)) => {
+                            app.status = format!("导入文档失败：{error}");
+                        }
+                        (None, _) => {
+                            app.status = format!(
+                                "已从 {} 导入的文档未插入（目标稿件标签已关闭），图片未入库。",
+                                crate::doc_import::file_label(&path)
+                            );
+                        }
+                    },
+                    move |app, _unadopted| {
+                        // 工作区已锁定或切换：计划未 commit，图片从未入库，直接丢弃。
+                        app.status = "工作区已锁定或切换，已取消文档插入。".into();
+                        ctx_for_stale.request_repaint();
+                    },
+                );
             },
         );
     }

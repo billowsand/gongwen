@@ -30,7 +30,10 @@
   OLE 优先取内嵌预览图而不存 OLE 二进制、HTML 图片按 `src` 去重、ZIP 条目名 `\`/`./` 归一），
   逐份清单与升级重打步骤见 `vendor/anydoc/README.md`；起草导入在模型阶段剥除删除线文字与
   等宽反引号样式（`embedded::prune_document_styles`），CSV 先用 `text_file::decode` 识别 GBK
-  再交 anydoc。EMF / WMF 矢量图经 `emf-core` 转 SVG 再由 resvg 出 PNG，见 `src/metafile.rs`）。
+  再交 anydoc。起草页文件导入走两阶段图片入库：后台 `to_draft_plan_with_bytes` 纯内存准备
+  （不写图片库），主线程 `spawn_guarded_task` 校验 `WorkspaceGuard` 与目标标签后才 `commit`
+  写库换引用（`src/doc_import/embedded.rs`、`src/doc_import.rs` 的 `DraftImportPlan`）。
+  EMF / WMF 矢量图经 `emf-core` 转 SVG 再由 resvg 出 PNG，见 `src/metafile.rs`）。
 - 输入法：应用内词表输入法，按完整编码查询基础表与公文四码表，不使用拼音、
   整句模型、自动调频或独立进程。代码在 `src/ime/`，设计与交接见 `docs/table-ime.md`。
   - 初始基础表：`assets/fuma/quan.txt`，由本项目自行维护并纳入版本管理；所有平台

@@ -55,19 +55,6 @@ pub(crate) enum WorkerResult {
     },
     /// 稿件包已复制到私有暂存目录；导入只在主线程继续排队。
     ImportPackageStaged(Result<PathBuf, String>),
-    /// 拖入或选中的文档在后台转换成了新稿件的 Markdown。
-    DocumentImported {
-        path: PathBuf,
-        result: Result<crate::doc_import::DraftImport, String>,
-    },
-    /// 起草页「插入文档」后台转换完成：插入到指定起草页当前光标处（不新开标签）。
-    DraftDocumentInsertFinished {
-        key: crate::draft_page::DocKey,
-        path: PathBuf,
-        /// 发起转换时记录的目标稿光标字节锚点（不用完成时的前台光标）。
-        anchor: crate::draft_page::InsertionAnchor,
-        result: Result<crate::doc_import::DraftImport, String>,
-    },
     /// 起草页「插入图片」后台按图注/页码入库完成：返回待插入的图片 Markdown 行。
     DraftImagesInsertFinished {
         key: crate::draft_page::DocKey,
@@ -662,38 +649,6 @@ impl GongwenApp {
                         Err(error) => self.status = format!("无法导入稿件包：{error}"),
                     }
                     self.pump_package_staging();
-                }
-                WorkerResult::DocumentImported { path, result } => {
-                    ctx.request_repaint();
-                    self.finish_document_import(ctx, &path, result);
-                }
-                WorkerResult::DraftDocumentInsertFinished {
-                    key,
-                    path,
-                    anchor,
-                    result,
-                } => {
-                    if let Some(index) = self.doc_index_of_key(key) {
-                        match result {
-                            Ok(imported) => {
-                                let active_now =
-                                    self.tabs.get(self.active_tab) == Some(&TabRef::Doc(key));
-                                self.draft_page_at(index).finish_background_doc_insert(
-                                    ctx, active_now, &anchor, &path, imported,
-                                );
-                            }
-                            Err(error) => {
-                                self.status = format!("导入文档失败：{error}");
-                            }
-                        }
-                    } else if let Ok(imported) = result {
-                        // 目标标签已关闭：后台已入库的内嵌图片没有正文引用，回滚。
-                        crate::images::discard_refs(&imported.created_images);
-                        self.status = format!(
-                            "已从 {} 导入的文档未插入（目标稿件标签已关闭），本次导入的图片已清理。",
-                            crate::doc_import::file_label(&path)
-                        );
-                    }
                 }
                 WorkerResult::DraftImagesInsertFinished {
                     key,

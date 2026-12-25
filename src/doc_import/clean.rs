@@ -241,19 +241,12 @@ pub(crate) fn normalize_punctuation(text: &str) -> String {
     // 行内代码、注释与 URL 的保护规则不变。
     let math = math_ranges(&text);
     let mut lines: Vec<String> = Vec::new();
-    let mut in_fence = false;
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     let mut in_comment = false;
     let mut line_start = 0usize;
     for line in text.split('\n') {
         let line_end = line_start + line.len();
-        let trimmed = line.trim_start();
-        if !in_comment && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
-            in_fence = !in_fence;
-            lines.push(line.to_string());
-            line_start = line_end + 1;
-            continue;
-        }
-        if in_fence {
+        if !in_comment && fence.feed(line) {
             lines.push(line.to_string());
             line_start = line_end + 1;
             continue;
@@ -262,17 +255,35 @@ pub(crate) fn normalize_punctuation(text: &str) -> String {
             .char_indices()
             .map(|(offset, _)| {
                 let at = line_start + offset;
-                math.iter().any(|range| range.start <= at && at < range.end)
+                let idx = math.partition_point(|range| range.end <= at);
+                math.get(idx)
+                    .is_some_and(|range| range.start <= at && at < range.end)
             })
             .collect();
         let chars: Vec<char> = line.chars().collect();
-        lines.push(convert_punctuation(&chars, &mut in_comment, &protected));
+        let paren_dist = paren_distances(&chars);
+        lines.push(convert_punctuation(
+            &chars,
+            &mut in_comment,
+            &protected,
+            &paren_dist,
+            0,
+        ));
         line_start = line_end + 1;
     }
     lines.join("\n")
 }
 
-fn convert_punctuation(chars: &[char], in_comment: &mut bool, protected: &[bool]) -> String {
+/// 嵌套中文括号最大递归层数，防深括号输入在后台 worker（默认 2 MiB 栈）溢出。
+const MAX_PAREN_DEPTH: usize = 64;
+
+fn convert_punctuation(
+    chars: &[char],
+    in_comment: &mut bool,
+    protected: &[bool],
+    paren_dist: &[Option<usize>],
+    depth: usize,
+) -> String {
     let mut out = String::with_capacity(chars.len());
     let mut index = 0;
     while index < chars.len() {
@@ -372,10 +383,12 @@ fn convert_punctuation(chars: &[char], in_comment: &mut bool, protected: &[bool]
             index = end;
             continue;
         }
-        // 成对括号整体判断语境，避免只转一侧。
+        // 成对括号整体判断语境，避免只转一侧（配对位置已预计算，单次 O(n)）。
         if ch == '('
-            && let Some(close) = matching_paren(chars, index)
+            && depth < MAX_PAREN_DEPTH
+            && let Some(Some(dist)) = paren_dist.get(index)
         {
+            let close = index + *dist;
             let left = last_visible(&out);
             let right = next_visible(chars, close + 1);
             if in_cjk_context(left, right) {
@@ -385,6 +398,8 @@ fn convert_punctuation(chars: &[char], in_comment: &mut bool, protected: &[bool]
                     &chars[index + 1..close],
                     &mut inner_comment,
                     &protected[index + 1..close],
+                    &paren_dist[index + 1..close],
+                    depth + 1,
                 ));
                 out.push('）');
                 index = close + 1;
@@ -746,24 +761,77 @@ fn link_end(chars: &[char], start: usize) -> Option<usize> {
     if chars.get(close_bracket + 1) != Some(&'(') {
         return None;
     }
-    let close_paren = find_char(chars, close_bracket + 2, ')')?;
-    Some(close_paren + 1)
+    link_close_paren(chars, close_bracket + 2).map(|p| p + 1)
 }
 
-/// 与 `start` 处的左括号配对的右括号位置。
-fn matching_paren(chars: &[char], start: usize) -> Option<usize> {
+/// 给定 `(` 后一个位置，返回链接收尾的 `)` 位置（支持 `<...>` 包裹与平衡圆括号）。
+fn link_close_paren(chars: &[char], mut i: usize) -> Option<usize> {
+    while matches!(chars.get(i), Some(' ' | '\t')) {
+        i += 1;
+    }
+    if chars.get(i) == Some(&'<') {
+        let gt = find_unescaped_char(chars, i + 1, '>')?;
+        let mut j = gt + 1;
+        while matches!(chars.get(j), Some(' ' | '\t')) {
+            j += 1;
+        }
+        return if chars.get(j) == Some(&')') {
+            Some(j)
+        } else {
+            None
+        };
+    }
     let mut depth = 0usize;
-    for (offset, ch) in chars[start..].iter().enumerate() {
-        match ch {
-            '(' => depth += 1,
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 2,
+            '(' => {
+                depth += 1;
+                i += 1;
+            }
             ')' => {
-                depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    return Some(start + offset);
+                    return Some(i);
+                }
+                depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// 预计算每个 `(` 到配对 `)` 的距离（栈一次扫描，替代逐个 `(` 向后扫的 O(n²) 做法）；
+/// 距离按相对下标存，递归传子切片 `&paren_dist[a..b]` 时无需换算下标。
+fn paren_distances(chars: &[char]) -> Vec<Option<usize>> {
+    let mut out = vec![None; chars.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for (index, ch) in chars.iter().enumerate() {
+        match ch {
+            '(' => stack.push(index),
+            ')' => {
+                if let Some(open) = stack.pop() {
+                    out[open] = Some(index - open);
                 }
             }
             _ => {}
         }
+    }
+    out
+}
+
+fn find_unescaped_char(chars: &[char], from: usize, target: char) -> Option<usize> {
+    let mut i = from;
+    while i < chars.len() {
+        if chars[i] == '\\' {
+            i += 2;
+            continue;
+        }
+        if chars[i] == target {
+            return Some(i);
+        }
+        i += 1;
     }
     None
 }
@@ -906,14 +974,6 @@ fn footnote_ref_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\[\^([^\]\s]+)\]").expect("脚注引用正则必须合法"))
 }
 
-fn link_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?P<image>!)?\[(?P<text>[^\]]*)\]\((?P<url>[^)]*)\)")
-            .expect("Markdown 链接正则必须合法")
-    })
-}
-
 fn dotted_leader_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -937,25 +997,247 @@ fn replace_footnote_refs(text: &str, definitions: &HashMap<String, String>) -> S
         .into_owned()
 }
 
-/// `[文字](url)` → 文字；`[](url)` → url；图片引用原样保留。
+/// `[文字](url)` → 文字；`[](url)` → url；图片引用 `![...](...)` 原样保留。
+///
+/// 用字符扫描代替正则：跳过 `\x` 转义对、行内代码、公式区间，支持 `<...>` 包裹的括号 URL
+/// 与裸 URL 内的平衡圆括号；匹配不到完整链接时原样输出，绝不把 `\[a](b)` 剥成 `\a` 或把
+/// `[词条](<.../A_(B)>)` 留下 `>)` 残尾。
 fn strip_link_markup(text: &str) -> String {
-    let stripped = link_re()
-        .replace_all(text, |captures: &regex::Captures<'_>| {
-            if captures.name("image").is_some() {
-                return captures[0].to_string();
-            }
-            let label = captures.name("text").map(|m| m.as_str()).unwrap_or("");
-            if label.trim().is_empty() {
-                captures
-                    .name("url")
-                    .map(|m| m.as_str().trim().to_string())
-                    .unwrap_or_default()
-            } else {
-                label.to_string()
-            }
-        })
-        .into_owned();
+    let stripped = strip_links_inner(text, 0);
     merge_adjacent_emphasis(&stripped)
+}
+
+struct ParsedLink<'a> {
+    label: &'a str,
+    destination: &'a str,
+    end: usize,
+}
+
+fn utf8_char_len(first: Option<u8>) -> usize {
+    match first {
+        Some(byte) if byte < 0x80 => 1,
+        Some(byte) if byte & 0xE0 == 0xC0 => 2,
+        Some(byte) if byte & 0xF0 == 0xE0 => 3,
+        Some(byte) if byte & 0xF8 == 0xF0 => 4,
+        _ => 1,
+    }
+}
+
+fn span_containing(
+    ranges: &[std::ops::Range<usize>],
+    pos: usize,
+) -> Option<&std::ops::Range<usize>> {
+    let idx = ranges.partition_point(|range| range.end <= pos);
+    ranges
+        .get(idx)
+        .filter(|range| range.start <= pos && pos < range.end)
+}
+
+/// 行内代码段（`` `…` `` 或 `` ``…`` ``）的字节区间，避免链接清洗改到代码里的字面 `[a](b)`。
+fn code_span_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut ranges = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 1 + utf8_char_len(bytes.get(i + 1).copied());
+            continue;
+        }
+        if bytes[i] != b'`' {
+            i += utf8_char_len(bytes.get(i).copied());
+            continue;
+        }
+        let open_start = i;
+        while i < bytes.len() && bytes[i] == b'`' {
+            i += 1;
+        }
+        let ticks = i - open_start;
+        // 找同样长度的一段反引号收尾。
+        let mut j = i;
+        while j < bytes.len() {
+            if bytes[j] == b'`' {
+                let run_start = j;
+                while j < bytes.len() && bytes[j] == b'`' {
+                    j += 1;
+                }
+                if j - run_start == ticks {
+                    ranges.push(open_start..j);
+                    i = j;
+                    break;
+                }
+            } else {
+                j += utf8_char_len(bytes.get(j).copied());
+            }
+        }
+    }
+    ranges
+}
+
+fn parse_inline_link(text: &str, open: usize) -> Option<ParsedLink<'_>> {
+    let bytes = text.as_bytes();
+    if bytes.get(open) != Some(&b'[') {
+        return None;
+    }
+    let mut i = open + 1;
+    let mut bracket_depth = 1usize;
+    let close_bracket = loop {
+        match bytes.get(i).copied() {
+            None => return None,
+            Some(b'\\') => {
+                i += 1 + utf8_char_len(bytes.get(i + 1).copied());
+            }
+            Some(b'`') => {
+                let run_start = i;
+                while bytes.get(i) == Some(&b'`') {
+                    i += 1;
+                }
+                let ticks = i - run_start;
+                let rest = &text[i..];
+                // 在剩余文本里找等长反引号串；找不到就按普通字符往前走。
+                let mut scan = 0usize;
+                let mut found = None;
+                while scan < rest.len() {
+                    let rb = rest.as_bytes();
+                    if rb[scan] == b'`' {
+                        let s = scan;
+                        while scan < rb.len() && rb[scan] == b'`' {
+                            scan += 1;
+                        }
+                        if scan - s == ticks {
+                            found = Some(i + scan);
+                            break;
+                        }
+                    } else {
+                        scan += utf8_char_len(rb.get(scan).copied());
+                    }
+                }
+                if let Some(next) = found {
+                    i = next;
+                }
+            }
+            Some(b'[') => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            Some(b']') => {
+                bracket_depth -= 1;
+                if bracket_depth == 0 {
+                    break i;
+                }
+                i += 1;
+            }
+            Some(_) => {
+                i += utf8_char_len(bytes.get(i).copied());
+            }
+        }
+    };
+    if bytes.get(close_bracket + 1) != Some(&b'(') {
+        return None;
+    }
+    let mut ds = close_bracket + 2;
+    while matches!(bytes.get(ds), Some(b' ' | b'\t')) {
+        ds += 1;
+    }
+    if bytes.get(ds) == Some(&b'<') {
+        let mut j = ds + 1;
+        let gt = loop {
+            match bytes.get(j).copied() {
+                None => return None,
+                Some(b'\\') => j += 1 + utf8_char_len(bytes.get(j + 1).copied()),
+                Some(b'>') => break j,
+                Some(_) => j += utf8_char_len(bytes.get(j).copied()),
+            }
+        };
+        let mut after = gt + 1;
+        while matches!(bytes.get(after), Some(b' ' | b'\t')) {
+            after += 1;
+        }
+        if bytes.get(after) != Some(&b')') {
+            return None;
+        }
+        return Some(ParsedLink {
+            label: &text[open + 1..close_bracket],
+            destination: &text[ds + 1..gt],
+            end: after + 1,
+        });
+    }
+
+    let mut paren_depth = 0usize;
+    let mut j = ds;
+    let close_paren = loop {
+        match bytes.get(j).copied() {
+            None => return None,
+            Some(b'\\') => {
+                j += 1 + utf8_char_len(bytes.get(j + 1).copied());
+            }
+            Some(b'(') => {
+                paren_depth += 1;
+                j += 1;
+            }
+            Some(b')') => {
+                if paren_depth == 0 {
+                    break j;
+                }
+                paren_depth -= 1;
+                j += 1;
+            }
+            Some(_) => j += utf8_char_len(bytes.get(j).copied()),
+        }
+    };
+    Some(ParsedLink {
+        label: &text[open + 1..close_bracket],
+        destination: &text[ds..close_paren],
+        end: close_paren + 1,
+    })
+}
+
+fn strip_links_inner(text: &str, depth: usize) -> String {
+    if !text.contains('[') || depth >= 8 {
+        return text.to_string();
+    }
+    let math = math_ranges(text);
+    let code = code_span_ranges(text);
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(range) = span_containing(&math, i).or_else(|| span_containing(&code, i)) {
+            out.push_str(&text[i..range.end]);
+            i = range.end;
+            continue;
+        }
+        if bytes[i] == b'\\' {
+            let end = (i + 1 + utf8_char_len(bytes.get(i + 1).copied())).min(bytes.len());
+            out.push_str(&text[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'!'
+            && bytes.get(i + 1) == Some(&b'[')
+            && span_containing(&code, i + 1).is_none()
+            && span_containing(&math, i + 1).is_none()
+            && let Some(link) = parse_inline_link(text, i + 1)
+        {
+            out.push_str(&text[i..link.end]);
+            i = link.end;
+            continue;
+        }
+        if bytes[i] == b'['
+            && let Some(link) = parse_inline_link(text, i)
+        {
+            if link.label.trim().is_empty() {
+                out.push_str(link.destination.trim());
+            } else {
+                out.push_str(&strip_links_inner(link.label, depth + 1));
+            }
+            i = link.end;
+            continue;
+        }
+        let end = (i + utf8_char_len(bytes.get(i).copied())).min(bytes.len());
+        out.push_str(&text[i..end]);
+        i = end;
+    }
+    out
 }
 
 /// 相邻的同种强调接缝在链接文字被剥掉后会变成 `*甲**乙*` / `**甲****乙**`。
@@ -963,6 +1245,9 @@ fn strip_link_markup(text: &str) -> String {
 /// 合并，且替换前后纯文本必须逐字相同——普通乘号星号（`10*20**30*`）、行内代码、
 /// 公式、转义字面都不在强调区间里，绝不能被正则误删。
 pub(crate) fn merge_adjacent_emphasis(text: &str) -> String {
+    if !text.contains('*') {
+        return text.to_string();
+    }
     let mut current = text.to_string();
     for _ in 0..16 {
         let spans = crate::export::emphasis_spans(&current);
@@ -1071,9 +1356,8 @@ fn is_toc_line(trimmed: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    if trimmed.contains("](#_Toc") || trimmed.contains("](#_toc") {
-        return true;
-    }
+    // 不再因为正文中途出现 `](#_Toc` 就整行删掉；指向锚点的目录行由下面的
+    // 「整行以链接（或列表项里的链接）开头」规则识别。
     let starts_with_link = trimmed.starts_with('[')
         || trimmed.starts_with("* [")
         || trimmed.starts_with("- [")
@@ -1565,5 +1849,61 @@ mod tests {
             normalize_punctuation("中文(公式 $\\text{\"速度\"}$ 结束)"),
             "中文（公式 $\\text{\"速度\"}$ 结束）"
         );
+    }
+
+    #[test]
+    fn strip_links_never_leaves_backslash_or_paren_tail() {
+        assert_eq!(strip_link_markup(r"\[a](b)"), r"\[a](b)");
+        assert_eq!(
+            strip_link_markup("[词条](<https://example.com/A_(B)>)"),
+            "词条"
+        );
+        assert_eq!(
+            strip_link_markup("见 [资料](https://example.com/a_(b)) 结束"),
+            "见 资料 结束"
+        );
+        assert_eq!(
+            strip_link_markup("字面 `[a](b)` 与 [真链接](https://a.example/x)"),
+            "字面 `[a](b)` 与 真链接"
+        );
+        assert_eq!(
+            strip_link_markup("![](images/abc) 和 [链接](https://x.example)"),
+            "![](images/abc) 和 链接"
+        );
+        assert_eq!(
+            strip_link_markup("未闭合 [链接](https://x.example"),
+            "未闭合 [链接](https://x.example"
+        );
+        assert_eq!(
+            strip_link_markup("[](<https://a.example/b_(c)>)"),
+            "https://a.example/b_(c)"
+        );
+    }
+
+    #[test]
+    fn toc_strip_keeps_inline_reference_in_sentence() {
+        let text = "[第一章](#_Toc1)\n详见[第三章](#_Toc123)的具体规定。\n";
+        let cleaned = strip_converter_noise(text);
+        assert!(cleaned.contains("详见第三章的具体规定。"), "{cleaned}");
+        assert!(!cleaned.contains("第一章"), "纯目录行仍应删除：{cleaned}");
+    }
+
+    #[test]
+    fn deep_and_unclosed_parens_terminate_on_small_worker_stack() {
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let deep_open = "中(".repeat(5000);
+                let deep_close = ")。".repeat(5000);
+                let deep = format!("{deep_open}重点{deep_close}");
+                let converted = normalize_punctuation(&deep);
+                assert!(converted.contains("（") && converted.contains("）"));
+
+                let unmatched = "中文(无右括号".repeat(8000);
+                let out = normalize_punctuation(&unmatched);
+                assert_eq!(out.matches('(').count(), 8000);
+            })
+            .expect("启动 2 MiB 栈测试线程");
+        handle.join().expect("深括号处理不溢出、不死循环");
     }
 }

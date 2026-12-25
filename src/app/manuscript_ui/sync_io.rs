@@ -565,10 +565,7 @@ impl GongwenApp {
         };
         self.document_import_busy = true;
         self.status = format!("正在从 {} 新建文档…", doc_import::file_label(&path));
-        let workspace_slot = storage::current_slot();
-        let workspace_unlock = crate::vault::key_handle();
-        let worker_ctx = crate::app::import_flow::WorkerContextSnapshot::capture();
-        let tx = self.sender.clone();
+        let ctx_for_task = ctx.clone();
         let ctx_for_retry = ctx.clone();
         crate::app::import_flow::collect_document_bytes_batch(
             self,
@@ -582,22 +579,38 @@ impl GongwenApp {
                     app.pump_document_imports(&ctx_for_retry);
                     return;
                 };
-                thread::spawn(move || {
-                    let _worker_scope = worker_ctx.enter();
-                    let result = if crate::vault::workspace_matches(
-                        workspace_unlock.as_ref(),
-                        workspace_slot,
-                    ) {
-                        doc_import::to_draft_markdown_with_bytes(&worker_path, &bytes, true)
+                let worker_path_for_done = worker_path.clone();
+                let ctx_for_done = ctx_for_task.clone();
+                let ctx_for_stale = ctx_for_task.clone();
+                // 后台只产两阶段纯内存计划，主线程过 WorkspaceGuard 后才入库图片并开新稿。
+                app.spawn_guarded_task(
+                    &ctx_for_task,
+                    move || {
+                        doc_import::to_draft_plan_with_bytes(&worker_path, &bytes, true)
                             .map_err(|error| format!("{error:#}"))
-                    } else {
-                        Err("工作区已锁定或切换，已取消导入".into())
-                    };
-                    let _ = tx.send(WorkerResult::DocumentImported {
-                        path: worker_path,
-                        result,
-                    });
-                });
+                    },
+                    move |app, result| match result {
+                        Ok(plan) => {
+                            let imported = plan.commit();
+                            app.finish_document_import(
+                                &ctx_for_done,
+                                &worker_path_for_done,
+                                Ok(imported),
+                            );
+                        }
+                        Err(error) => {
+                            app.document_import_busy = false;
+                            app.status = format!("从文件新建文档失败：{error}");
+                            app.pump_document_imports(&ctx_for_done);
+                        }
+                    },
+                    move |app, _unadopted| {
+                        app.document_import_busy = false;
+                        app.pending_document_imports.clear();
+                        app.status = "工作区已锁定或切换，未完成的文档导入已取消。".into();
+                        ctx_for_stale.request_repaint();
+                    },
+                );
             },
         );
     }

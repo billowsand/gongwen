@@ -78,20 +78,16 @@ impl ImageReport {
 pub(crate) struct Rendered {
     pub(crate) markdown: String,
     pub(crate) images: ImageReport,
-    /// 本次渲染实际新入库的图片逻辑引用（导入最终被取消时要回滚）。
-    pub(crate) stored_images: Vec<String>,
 }
 
 /// 把解析好的文档渲染成 Markdown，内嵌图片按模块说明入库。
-///
-/// `stem` 是源文件名（不含扩展名），用来给入库图片起名；`store` 把
-/// `(建议文件名, 字节)` 写进资源库并按顺序返回相对路径。写入失败不中断导入：
-/// 这些图片按「未导入」处理，正文照常返回。
-pub(crate) fn render(
-    mut doc: Document,
-    stem: &str,
-    store: impl FnOnce(&[(String, Vec<u8>)]) -> Result<Vec<String>>,
-) -> Rendered {
+const STAGED_SENTINEL: &str = "gongwen-staged-image:";
+
+/// `stem` 是源文件名（不含扩展名），用来给入库图片起建议名。
+/// 第一阶段（纯内存、可在后台 worker 执行）：改写模型、去重并转换图片格式。
+/// 产出的 Markdown 中待入库图片写 `![](gongwen-staged-image:N)` 占位行；此函数不写资源库，
+/// 后台结果未被采用（取消、切工作区、标签关闭）时直接丢弃返回值，绝不会留下孤儿图片引用。
+pub(crate) fn prepare_model(mut doc: Document, stem: &str) -> (String, PreparedImages) {
     prune_document_styles(&mut doc);
     let stem: String = stem.chars().take(STEM_CHARS).collect();
     let mut sources = Vec::new();
@@ -115,25 +111,17 @@ pub(crate) fn render(
             .clone();
         slot.insert(prepared);
     }
-    let stored = if items.is_empty() {
-        Ok(Vec::new())
-    } else {
-        store(&items).and_then(|paths| {
-            anyhow::ensure!(paths.len() == items.len(), "图片入库数量不符");
-            Ok(paths)
-        })
-    };
-    let (paths, store_error) = match stored {
-        Ok(paths) => (paths, None),
-        Err(error) => (Vec::new(), Some(format!("写入图片目录失败（{error}）"))),
-    };
+    // paths 给 Rewriter 的是占位 token：每个 item 下标都有对应 token，必然命中。
+    let tokens: Vec<String> = (0..items.len())
+        .map(|index| format!("{STAGED_SENTINEL}{index}"))
+        .collect();
 
     let blocks = std::mem::take(&mut doc.blocks);
     let mut notes = std::mem::take(&mut doc.notes);
     let mut rewriter = Rewriter {
         item_of_asset: &item_of_asset,
-        paths: &paths,
-        store_error: store_error.as_deref(),
+        paths: &tokens,
+        store_error: None,
         report: ImageReport::default(),
         placeholders: Vec::new(),
     };
@@ -165,11 +153,112 @@ pub(crate) fn render(
             .collect::<Vec<_>>()
             .join("\n");
     }
-    Rendered {
+    (
         markdown,
-        images: report,
-        stored_images: paths,
+        PreparedImages {
+            items,
+            tokens,
+            report,
+        },
+    )
+}
+
+/// 图片待入库计划（第二阶段）：只在主线程确认结果被采用时执行 [`Self::apply`]。
+pub(crate) struct PreparedImages {
+    items: Vec<(String, Vec<u8>)>,
+    tokens: Vec<String>,
+    report: ImageReport,
+}
+
+impl PreparedImages {
+    /// 把图片写进资源库，并将 `markdown`（可已经过清洗与结构还原）里的占位行换成真实引用。
+    /// 入库失败时把占位行换成「图片未导入」注释并清掉 imported 计数，不中止整份文档导入。
+    pub(crate) fn apply(
+        self,
+        markdown: String,
+        store: impl FnOnce(&[(String, Vec<u8>)]) -> Result<Vec<String>>,
+    ) -> (String, ImageReport, Vec<String>) {
+        let PreparedImages {
+            items,
+            tokens,
+            mut report,
+        } = self;
+        if tokens.is_empty() {
+            return (markdown, report, Vec::new());
+        }
+        let stored = if items.is_empty() {
+            Ok(Vec::new())
+        } else {
+            store(&items).and_then(|paths| {
+                anyhow::ensure!(paths.len() == items.len(), "图片入库数量不符");
+                Ok(paths)
+            })
+        };
+        match stored {
+            Ok(paths) => {
+                let replacements: HashMap<String, String> = tokens
+                    .iter()
+                    .zip(paths.iter())
+                    .map(|(token, path)| (format!("![]({token})"), format!("![]({path})")))
+                    .collect();
+                let out = markdown
+                    .split('\n')
+                    .map(|line| {
+                        replacements
+                            .get(line.trim())
+                            .map(String::as_str)
+                            .unwrap_or(line)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (out, report, paths)
+            }
+            Err(error) => {
+                let reason = format!("写入图片目录失败（{error}）");
+                let comment = format!("<!-- [图片未导入：{}] -->", marker_text(&reason));
+                let mut failed = 0usize;
+                let out = markdown
+                    .split('\n')
+                    .map(|line| {
+                        if staged_token_index(line).is_some() {
+                            failed += 1;
+                            comment.as_str()
+                        } else {
+                            line
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                for _ in 0..failed {
+                    report.skipped.push(reason.clone());
+                }
+                report.imported = 0;
+                (out, report, Vec::new())
+            }
+        }
     }
+}
+
+/// 同步一步完成两阶段的包装（粘贴入口与测试用）。
+/// `store` 把 `(建议文件名, 字节)` 写进资源库并返回路径；入库失败不中断导入，
+/// 这些图片按「未导入」处理，正文照常返回。
+pub(crate) fn render(
+    doc: Document,
+    stem: &str,
+    store: impl FnOnce(&[(String, Vec<u8>)]) -> Result<Vec<String>>,
+) -> Rendered {
+    let (markdown, prepared) = prepare_model(doc, stem);
+    let (markdown, images, _created_images) = prepared.apply(markdown, store);
+    Rendered { markdown, images }
+}
+
+fn staged_token_index(line: &str) -> Option<usize> {
+    line.trim()
+        .strip_prefix("![](")?
+        .strip_suffix(')')?
+        .strip_prefix(STAGED_SENTINEL)?
+        .parse()
+        .ok()
 }
 
 /// 原因文字（可能带着错误信息）放进单行注释标记前的净化：换行、方括号与 `-->`

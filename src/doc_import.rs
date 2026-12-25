@@ -295,11 +295,107 @@ pub(crate) fn to_draft_markdown(path: &Path, detect_title: bool) -> Result<Draft
 
 /// 与 [`to_draft_markdown`] 相同，但直接使用内存字节（支持 Office Agile 解密后的字节回导，
 /// 不再次从磁盘读取加密原文件；Markdown 相对图片仍以原文件所在目录为基准）。
+#[cfg(test)]
 pub(crate) fn to_draft_markdown_with_bytes(
     path: &Path,
     bytes: &[u8],
     detect_title: bool,
 ) -> Result<DraftImport> {
+    Ok(to_draft_plan_with_bytes(path, bytes, detect_title)?.commit())
+}
+
+/// 后台 worker 产出的两阶段导入计划：第一阶段只做模型解析、图片格式转换与文本清洗结构还原，
+/// **不碰图片资源库**；主线程确认工作区未切换、目标标签仍在且可写后调 [`Self::commit`]，
+/// 才在界面线程把图片写库并换成真实引用。
+pub(crate) struct DraftImportPlan {
+    kind: DraftImportPlanKind,
+    is_pdf: bool,
+}
+
+enum DraftImportPlanKind {
+    Staged {
+        markdown_with_tokens: String,
+        prepared: embedded::PreparedImages,
+    },
+    Ready {
+        markdown: String,
+        images: embedded::ImageReport,
+    },
+    LocalMarkdown {
+        markdown: String,
+        base: PathBuf,
+    },
+}
+
+impl DraftImportPlan {
+    pub(crate) fn commit(self) -> DraftImport {
+        self.commit_with(crate::images::import_bytes)
+    }
+
+    pub(crate) fn commit_with(
+        self,
+        store: impl FnOnce(&[(String, Vec<u8>)]) -> Result<Vec<String>>,
+    ) -> DraftImport {
+        let is_pdf = self.is_pdf;
+        match self.kind {
+            DraftImportPlanKind::Staged {
+                markdown_with_tokens,
+                prepared,
+            } => {
+                let (markdown, images, created_images) =
+                    prepared.apply(markdown_with_tokens, store);
+                DraftImport {
+                    markdown,
+                    images,
+                    created_images,
+                    is_pdf,
+                }
+            }
+            DraftImportPlanKind::Ready { markdown, images } => DraftImport {
+                markdown,
+                images,
+                created_images: Vec::new(),
+                is_pdf,
+            },
+            DraftImportPlanKind::LocalMarkdown { markdown, base } => {
+                // Markdown 原文引用的本地图片也在主线程采用时才入库。
+                let images = embedded::ImageReport::default();
+                match crate::images::import_referenced_from_tracked(&markdown, &base) {
+                    Ok((rewritten, _skipped, created)) if !rewritten.trim().is_empty() => {
+                        DraftImport {
+                            markdown: rewritten,
+                            images,
+                            created_images: created,
+                            is_pdf,
+                        }
+                    }
+                    Ok((rewritten, _skipped, created)) => {
+                        crate::images::discard_refs(&created);
+                        DraftImport {
+                            markdown: rewritten,
+                            images,
+                            created_images: Vec::new(),
+                            is_pdf,
+                        }
+                    }
+                    Err(_) => DraftImport {
+                        markdown,
+                        images,
+                        created_images: Vec::new(),
+                        is_pdf,
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// 与 `to_draft_markdown_with_bytes` 相同转换流程的第一阶段（后台纯内存执行，不写资源库）。
+pub(crate) fn to_draft_plan_with_bytes(
+    path: &Path,
+    bytes: &[u8],
+    detect_title: bool,
+) -> Result<DraftImportPlan> {
     if crate::import::is_office_agile_encrypted(bytes) {
         bail!(
             "{} 是加密的 Office 文档，请先输入密码解密后再导入",
@@ -309,84 +405,76 @@ pub(crate) fn to_draft_markdown_with_bytes(
     let extension = extension_of(path);
     let is_pdf = resolve_format(path, bytes) == Some(anydoc::Format::Pdf)
         || crate::import::probe_kind(bytes) == crate::import::ContainerKind::Pdf;
-    let (markdown, images, mut created_images) = if is_pdf {
-        (
-            convert_pdf_bytes(path, bytes)?,
-            embedded::ImageReport::default(),
-            Vec::new(),
-        )
-    } else if CONVERTED.contains(&extension.as_str()) {
-        let rendered = convert_with_images_bytes(path, bytes)?;
-        (rendered.markdown, rendered.images, rendered.stored_images)
-    } else {
-        (
-            to_markdown_with_bytes(path, bytes)?,
-            embedded::ImageReport::default(),
-            Vec::new(),
-        )
-    };
-    let structure_ext = if is_pdf { "pdf" } else { &extension };
-    let (markdown, rewritten_images) = draft_structure(path, structure_ext, markdown, detect_title);
-    created_images.extend(rewritten_images);
-    Ok(DraftImport {
-        markdown,
-        images,
-        created_images,
-        is_pdf,
-    })
-}
-
-/// [`to_draft_markdown`] 拿到转换结果后的结构还原。
-fn draft_structure(
-    path: &Path,
-    extension: &str,
-    markdown: String,
-    detect_title: bool,
-) -> (String, Vec<String>) {
-    if matches!(extension, "md" | "markdown") {
-        // 正文引用的本地图片复制进应用资源库并改写引用。缺图、格式不支持、路径
-        // 越界都只跳过，不能因为一张图让整份稿子导不进来。
+    if !is_pdf && matches!(extension.as_str(), "md" | "markdown") {
+        let markdown = to_markdown_with_bytes(path, bytes)?;
         let base = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        return match crate::images::import_referenced_from_tracked(&markdown, base) {
-            Ok((rewritten, _skipped, created)) if !rewritten.trim().is_empty() => {
-                (rewritten, created)
-            }
-            Ok((rewritten, _skipped, created)) => {
-                crate::images::discard_refs(&created);
-                (rewritten, Vec::new())
-            }
-            _ => (markdown, Vec::new()),
-        };
+        return Ok(DraftImportPlan {
+            kind: DraftImportPlanKind::LocalMarkdown {
+                markdown,
+                base: base.to_path_buf(),
+            },
+            is_pdf: false,
+        });
     }
+
+    if is_pdf {
+        let raw = convert_pdf_bytes(path, bytes)?;
+        let markdown = draft_structure("pdf", raw, detect_title);
+        return Ok(DraftImportPlan {
+            kind: DraftImportPlanKind::Ready {
+                markdown,
+                images: embedded::ImageReport::default(),
+            },
+            is_pdf: true,
+        });
+    }
+
+    if CONVERTED.contains(&extension.as_str()) {
+        let (staged_markdown, prepared) = prepare_with_images_bytes(path, bytes)?;
+        // finish 是纯文本 normalize；若正文为空直接 Err，此时图片还没入库，无需回滚。
+        let staged_markdown = finish(path, &staged_markdown)?;
+        let markdown_with_tokens = draft_structure(&extension, staged_markdown, detect_title);
+        return Ok(DraftImportPlan {
+            kind: DraftImportPlanKind::Staged {
+                markdown_with_tokens,
+                prepared,
+            },
+            is_pdf: false,
+        });
+    }
+
+    let raw = to_markdown_with_bytes(path, bytes)?;
+    let markdown = draft_structure(&extension, raw, detect_title);
+    Ok(DraftImportPlan {
+        kind: DraftImportPlanKind::Ready {
+            markdown,
+            images: embedded::ImageReport::default(),
+        },
+        is_pdf: false,
+    })
+}
+
+/// [`to_draft_markdown`] 拿到非 Markdown 转换结果后的结构还原（纯文本处理）。
+fn draft_structure(extension: &str, markdown: String, detect_title: bool) -> String {
     let cleaned = clean::clean_before_structure(&markdown);
     // Word 另存的纯文本是一行一段（没有空行）；别的系统导出的折行文本段与段之间
     // 通常留空行，这时按 Markdown 读，折行由结构清洗接回自然段。
     let lines_are_paragraphs = extension == "txt" && !cleaned.contains("\n\n");
     let mut options = structure::Options::import(detect_title, lines_are_paragraphs);
     options.repair_merged_paragraphs = extension == "pdf";
-    (
-        normalize(&structure::restructure(&cleaned, &options)),
-        Vec::new(),
-    )
+    normalize(&structure::restructure(&cleaned, &options))
 }
 
-/// 走 anydoc 的格式先解析成文档模型，内嵌图片入库后再渲染（见 [`embedded`]）。
-/// 格式判定与 `anydoc::to_markdown` 相同：先认文件内容，认不出再看扩展名；
-/// 内容其实是 PDF 的交给 PDF 那条路。
-fn convert_with_images_bytes(path: &Path, bytes: &[u8]) -> Result<embedded::Rendered> {
+/// 走 anydoc 的格式先解析成文档模型并在内存中完成图片准备（不写资源库）。
+/// 返回第一阶段 Markdown（内含 `gongwen-staged-image:N` 占位行）与待入库计划。
+fn prepare_with_images_bytes(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(String, embedded::PreparedImages)> {
     let format = resolve_format(path, bytes);
-    if format == Some(anydoc::Format::Pdf)
-        || crate::import::probe_kind(bytes) == crate::import::ContainerKind::Pdf
-    {
-        return Ok(embedded::Rendered {
-            markdown: convert_pdf_bytes(path, bytes)?,
-            images: embedded::ImageReport::default(),
-            stored_images: Vec::new(),
-        });
-    }
     // CSV 同 convert_bytes：先按中文编码识别解成 UTF-8，再交给 anydoc。
     let decoded_csv =
         (format == Some(anydoc::Format::Csv)).then(|| crate::text_file::decode(bytes).0);
@@ -399,17 +487,7 @@ fn convert_with_images_bytes(path: &Path, bytes: &[u8]) -> Result<embedded::Rend
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut rendered = embedded::render(document, &stem, crate::images::import_bytes);
-    match finish(path, &rendered.markdown) {
-        Ok(markdown) => {
-            rendered.markdown = markdown;
-            Ok(rendered)
-        }
-        Err(error) => {
-            crate::images::discard_refs(&rendered.stored_images);
-            Err(error)
-        }
-    }
+    Ok(embedded::prepare_model(document, &stem))
 }
 
 /// PDF 提取结果需要人工核对；其它格式沿用现有导入提示。
@@ -1140,6 +1218,84 @@ mod tests {
             let message = describe_convert_error(err).to_string();
             assert!(message.contains(needle), "{needle} 未出现在：{message}");
         }
+    }
+
+    #[test]
+    fn draft_import_plan_stages_images_without_touching_store_until_commit() {
+        use std::cell::Cell;
+
+        let png_path = "word/media/image1.png";
+        let mut png = Vec::new();
+        image::RgbImage::from_pixel(3, 3, image::Rgb([20, 60, 90]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("编码 PNG");
+        let drawing = r#"<w:r><w:drawing xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><wp:inline><wp:docPr id="1" name="图1"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rIdImg"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#;
+        let body = format!(
+            "<w:p><w:r><w:t>现场情况如下图：</w:t></w:r></w:p><w:p>{drawing}</w:p><w:p>{drawing}</w:p>"
+        );
+        let rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/></Relationships>"#
+            .to_string();
+        let extra: Vec<(&str, &[u8])> = vec![(png_path, &png)];
+        let bytes = minimal_docx_bytes(&docx_document(&body), &rels, &extra);
+
+        // 1) 未 commit 的 plan：store 一次都不会调，丢弃也不入库。
+        let calls = Cell::new(0usize);
+        let store_probe = |items: &[(String, Vec<u8>)]| {
+            calls.set(calls.get() + 1);
+            assert_eq!(items.len(), 1, "同一张图两次出现只准备一个入库项");
+            Ok(vec![format!("images/fake-{}", items.len())])
+        };
+        let plan =
+            to_draft_plan_with_bytes(Path::new("照片.docx"), &bytes, false).expect("第一阶段");
+        assert_eq!(calls.get(), 0, "第一阶段绝不能调用图片入库 store");
+
+        // 丢弃未提交的 plan（模拟取消/切工作区）：不入库。
+        drop(plan);
+        assert_eq!(calls.get(), 0);
+
+        // 2) commit 时才调 store，同一 token 的所有出现位置全部替换、不留占位。
+        let plan =
+            to_draft_plan_with_bytes(Path::new("照片.docx"), &bytes, false).expect("第一阶段");
+        let imported = plan.commit_with(store_probe);
+        assert_eq!(calls.get(), 1, "commit 时恰好调用一次 store");
+        assert_eq!(
+            imported
+                .markdown
+                .lines()
+                .filter(|line| line.trim() == "![](images/fake-1)")
+                .count(),
+            2,
+            "两处图片占位都应换成真实路径：{}",
+            imported.markdown
+        );
+        assert!(
+            !imported.markdown.contains("gongwen-staged-image"),
+            "{}",
+            imported.markdown
+        );
+        assert_eq!(imported.images.imported, 2, "两处引用计入 imported");
+        assert_eq!(imported.created_images.len(), 1, "物理只入库一张图");
+
+        // 3) commit 时 store 失败：退成未导入注释，不残留内部占位 token。
+        let plan =
+            to_draft_plan_with_bytes(Path::new("照片.docx"), &bytes, false).expect("第一阶段");
+        let failed = plan.commit_with(|_| Err(anyhow!("模拟写库失败")));
+        assert_eq!(failed.images.imported, 0);
+        assert!(failed.created_images.is_empty());
+        assert!(
+            !failed.markdown.contains("gongwen-staged-image"),
+            "{}",
+            failed.markdown
+        );
+        assert_eq!(
+            failed
+                .markdown
+                .matches("图片未导入：写入图片目录失败")
+                .count(),
+            2,
+            "两处失败图片各有一条注释：{}",
+            failed.markdown
+        );
     }
 
     #[test]
