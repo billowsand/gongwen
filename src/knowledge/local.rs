@@ -112,8 +112,9 @@ impl KnowledgeStore {
             return Ok(Vec::new());
         }
         let expression = expressions.join(" AND ");
+        // 正文直接随候选一次取出，避免每个候选再单独查一次 knowledge_docs（N+1）。
         let mut stmt = self.conn.prepare(
-            "SELECT d.id, d.title, d.kind
+            "SELECT d.id, d.title, d.kind, d.content_markdown
              FROM knowledge_local_fts f JOIN knowledge_docs d ON d.id = f.rowid
              WHERE knowledge_local_fts MATCH ?1 AND (?2 IS NULL OR d.kind = ?2)
                AND (?3 IS NULL OR instr(lower(d.content_markdown), lower(?3)) > 0 OR instr(lower(d.title), lower(?3)) > 0)
@@ -132,23 +133,13 @@ impl KnowledgeStore {
                         row.get::<_, i64>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
                     ))
                 },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut hits = Vec::new();
-        for (doc_id, title, kind) in candidates {
-            let content = self
-                .conn
-                .query_row(
-                    "SELECT content_markdown FROM knowledge_docs WHERE id = ?1",
-                    params![doc_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
-            let Some(content) = content else {
-                continue;
-            };
+        for (doc_id, title, kind, content) in candidates {
             let terms = if let Some(phrase) = phrase {
                 vec![phrase.to_string()]
             } else {
@@ -225,12 +216,30 @@ fn query_terms(text: &str) -> Vec<String> {
 }
 
 /// 范围从原文计算并合并重叠，绝不使用 FTS 分词字符串的偏移。
+///
+/// 含大写 ASCII 的正文才按需生成一份小写副本；纯中文或已小写的正文直接
+/// 在原文上匹配，避免每次检索都为每篇候选整篇拷贝一遍。
 fn excerpt(content: &str, terms: &[String]) -> (String, Vec<Range<usize>>, usize) {
-    let folded = content.to_ascii_lowercase();
+    let has_upper = content.bytes().any(|byte| byte.is_ascii_uppercase());
+    let mut folded: Option<String> = None;
     let mut ranges: Vec<Range<usize>> = Vec::new();
     for term in terms {
-        for (start, matched) in folded.match_indices(&term.to_ascii_lowercase()).take(256) {
-            ranges.push(start..start + matched.len());
+        let needle = term.to_ascii_lowercase();
+        if needle.is_empty() {
+            continue;
+        }
+        let needs_fold = has_upper && needle.bytes().any(|byte| byte.is_ascii_alphabetic());
+        if needs_fold {
+            let haystack = folded.get_or_insert_with(|| content.to_ascii_lowercase());
+            for (start, matched) in haystack.match_indices(&needle).take(256) {
+                ranges.push(start..start + matched.len());
+            }
+        } else {
+            // 非 ASCII 字节不受 `to_ascii_lowercase` 影响，命中位置与原文字节
+            // 偏移一致；无大写 ASCII 时同样可以在原文上直接匹配。
+            for (start, matched) in content.match_indices(&needle).take(256) {
+                ranges.push(start..start + matched.len());
+            }
         }
     }
     ranges.sort_by_key(|range| (range.start, range.end));

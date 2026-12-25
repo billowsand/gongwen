@@ -15,6 +15,12 @@ use commands::CommandId;
 use eframe::egui;
 use index::Entry;
 use nucleo_matcher::{Config, Matcher};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// 正文检索后台任务代次：每次需求变化都换新号，晚到的旧结果直接丢弃。
+static BODY_SEARCH_TOKEN: AtomicU64 = AtomicU64::new(1);
+/// 输入停顿多久后才真正发起正文检索，避免逐键全库 FTS。
+const BODY_SEARCH_DEBOUNCE_SECS: f64 = 0.12;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Target {
@@ -39,6 +45,11 @@ pub(super) struct QuickFind {
     base_count: usize,
     /// 当前正文命中对应的查询；空串表示还没查过。
     content_query: String,
+    /// 正文检索防抖/在途状态；token 不等于当前值时旧回调忽略。
+    body_token: u64,
+    body_scheduled: Option<String>,
+    body_due_at: Option<f64>,
+    body_in_flight: Option<String>,
     query: String,
     ranked_query: String,
     results: Vec<usize>,
@@ -60,6 +71,10 @@ impl QuickFind {
             entries,
             base_count,
             content_query: String::new(),
+            body_token: 0,
+            body_scheduled: None,
+            body_due_at: None,
+            body_in_flight: None,
             query: String::new(),
             ranked_query: String::new(),
             results: Vec::new(),
@@ -131,6 +146,69 @@ impl QuickFind {
         self.content_query.clear();
         self.ranked_query.clear();
         self.refresh_results();
+    }
+
+    /// 作废待发/在途的正文检索；之后到达的旧任务结果不再写回列表。
+    fn cancel_body_search(&mut self) {
+        self.body_token = 0;
+        self.body_scheduled = None;
+        self.body_due_at = None;
+        self.body_in_flight = None;
+    }
+
+    /// 为 `query` 登记一次防抖正文检索；已在等待或同词在途时不重复登记。
+    fn schedule_body_search(&mut self, query: &str, now: f64) {
+        if self.body_scheduled.as_deref() == Some(query)
+            || self.body_in_flight.as_deref() == Some(query)
+        {
+            return;
+        }
+        self.body_token = BODY_SEARCH_TOKEN.fetch_add(1, Ordering::Relaxed);
+        self.body_scheduled = Some(query.to_string());
+        self.body_due_at = Some(now + BODY_SEARCH_DEBOUNCE_SECS);
+        self.body_in_flight = None;
+    }
+
+    /// 防抖到点后取出本次要查的查询与代次。
+    fn take_due_body_search(&mut self, now: f64) -> Option<(String, u64)> {
+        let due = self.body_due_at?;
+        if now < due {
+            return None;
+        }
+        let query = self.body_scheduled.take()?;
+        self.body_due_at = None;
+        self.body_in_flight = Some(query.clone());
+        Some((query, self.body_token))
+    }
+
+    /// 后台正文检索回包：只有代次仍匹配当前查询时采纳。
+    fn apply_body_search_result(
+        &mut self,
+        query: &str,
+        token: u64,
+        result: anyhow::Result<Vec<crate::platform::search::SearchHit>>,
+    ) -> bool {
+        if self.body_token != token || self.body_in_flight.as_deref() != Some(query) {
+            return false;
+        }
+        self.body_in_flight = None;
+        match result {
+            Ok(hits) => {
+                if self
+                    .warning
+                    .as_deref()
+                    .is_some_and(|warning| warning.starts_with("正文检索失败："))
+                {
+                    self.warning = None;
+                }
+                self.set_content_hits(query, hits);
+            }
+            Err(error) => {
+                self.set_content_hits(query, Vec::new());
+                self.warning = Some(format!("正文检索失败：{error:#}"));
+            }
+        }
+        true
     }
 
     fn selected_target(&self) -> Option<Target> {
@@ -340,8 +418,6 @@ impl GongwenApp {
             response.inner.1 || response.should_close(),
         );
         let previous_focus = state.previous_focus;
-        let needs_body = query.chars().count() >= 2 && state.content_query != query;
-        let clear_body = query.chars().count() < 2 && !state.content_query.is_empty();
 
         if let Some(Target::Command(id)) = target
             && let Err(reason) = commands::availability(id, self)
@@ -370,28 +446,83 @@ impl GongwenApp {
             return;
         }
 
-        if needs_body {
-            let result = self
-                .manuscript_store
-                .as_ref()
-                .map(|store| store.search_content(&query, 20));
-            if let Some(state) = self.quick_find.as_mut() {
-                match result {
-                    Some(Ok(hits)) => state.set_content_hits(&query, hits),
-                    Some(Err(error)) => {
-                        state.set_content_hits(&query, Vec::new());
-                        state.warning = Some(format!("正文检索失败：{error:#}"));
-                    }
-                    None => {}
-                }
-            }
-            ctx.request_repaint();
-        } else if clear_body {
-            if let Some(state) = self.quick_find.as_mut() {
+        let Some(state) = self.quick_find.as_mut() else {
+            return;
+        };
+        let now = ctx.input(|input| input.time);
+        let mut launch: Option<(String, u64)> = None;
+        let mut wait = None;
+        if query.chars().count() < 2 {
+            if !state.content_query.is_empty() || state.body_token != 0 {
+                // 短查询清掉旧正文命中，并让在途旧结果作废。
                 state.clear_content_hits();
+                state.cancel_body_search();
+                ctx.request_repaint();
+            }
+        } else if state.content_query != query && self.manuscript_store.is_some() {
+            if state.body_scheduled.as_deref() == Some(query.as_str()) {
+                if let Some((due_query, token)) = state.take_due_body_search(now) {
+                    launch = Some((due_query, token));
+                } else if let Some(due) = state.body_due_at {
+                    wait = Some((due - now).max(0.001));
+                }
+            } else if state.body_in_flight.as_deref() != Some(query.as_str()) {
+                state.schedule_body_search(&query, now);
+                wait = Some(BODY_SEARCH_DEBOUNCE_SECS);
+            }
+        } else if state.body_token != 0 {
+            // 结果已采纳；清掉可能残留的旧调度。
+            state.cancel_body_search();
+        }
+        if let Some(seconds) = wait {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(seconds));
+        }
+        if let Some((body_query, token)) = launch {
+            self.start_quick_find_body_search(ctx, body_query, token);
+        }
+    }
+
+    /// 正文检索放后台：磁盘库另开连接避免占用 UI 线程；内存库（测试/极小库）留在本线程。
+    fn start_quick_find_body_search(&mut self, ctx: &egui::Context, query: String, token: u64) {
+        let Some(store) = self.manuscript_store.as_ref() else {
+            if let Some(state) = self.quick_find.as_mut()
+                && state.body_token == token
+            {
+                state.body_in_flight = None;
             }
             ctx.request_repaint();
+            return;
+        };
+        if let Some(path) = store.source_path().map(std::path::Path::to_path_buf) {
+            let work_query = query.clone();
+            let done_query = query.clone();
+            self.spawn_guarded_task(
+                ctx,
+                move || {
+                    let store = crate::manuscript::ManuscriptStore::open(&path)?;
+                    store.search_content(&work_query, 20)
+                },
+                move |app, result| {
+                    if let Some(state) = app.quick_find.as_mut() {
+                        state.apply_body_search_result(&done_query, token, result);
+                    }
+                },
+                move |app, _result| {
+                    // 工作区已切换或锁定：结果丢弃，只清掉在途标记。
+                    if let Some(state) = app.quick_find.as_mut()
+                        && state.body_token == token
+                    {
+                        state.body_in_flight = None;
+                    }
+                },
+            );
+            return;
         }
+        let result = store.search_content(&query, 20);
+        if let Some(state) = self.quick_find.as_mut() {
+            state.apply_body_search_result(&query, token, result);
+        }
+        ctx.request_repaint();
     }
 
     fn open_quick_find_target(&mut self, target: Target, ctx: &egui::Context) {
@@ -468,6 +599,42 @@ mod tests {
                 span: 0..snippet.len(),
             }],
         }
+    }
+
+    #[test]
+    fn body_search_debounces_then_ignores_stale_results() {
+        let mut state = QuickFind::new(Vec::new(), None);
+        state.query = "防汛".into();
+        state.schedule_body_search("防汛", 1.0);
+        assert_eq!(state.take_due_body_search(1.05), None, "防抖未到不发查询");
+        let (query, token) = state.take_due_body_search(1.2).expect("到点应发出查询");
+        assert_eq!(query, "防汛");
+
+        // 模拟查询已改：代次不同，晚到的旧结果不得覆盖当前列表。
+        state.schedule_body_search("防汛预案", 1.3);
+        assert!(
+            !state.apply_body_search_result(
+                &query,
+                token,
+                Ok(vec![body_hit(9, "正文：旧的防汛结果")]),
+            ),
+            "旧代次结果必须忽略"
+        );
+        let (next_query, next_token) = state.take_due_body_search(1.5).expect("新查询到点");
+        assert_eq!(next_query, "防汛预案");
+        assert!(state.apply_body_search_result(
+            &next_query,
+            next_token,
+            Ok(vec![body_hit(3, "正文：防汛预案")]),
+        ));
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(
+            state.selected_target(),
+            Some(Target::ManuscriptBody {
+                id: 3,
+                query: "防汛预案".into(),
+            })
+        );
     }
 
     #[test]

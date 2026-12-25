@@ -46,7 +46,7 @@ fn ensure_attachment_size(bytes: &[u8]) -> Result<()> {
 
 /// 稿件库整包 schema 版本（含稿件核心、同步、候选、台账、资源等同一连接内
 /// 统一维护的模块）。任何随包建表/补列变化都要同时递增这里的版本号。
-pub(crate) const MANUSCRIPT_SCHEMA_VERSION: i64 = 1;
+pub(crate) const MANUSCRIPT_SCHEMA_VERSION: i64 = 2;
 /// 知识库 schema 版本；`ensure_knowledge_schema` 结构变化时递增。
 #[cfg(feature = "ai-workbench")]
 pub(crate) const KNOWLEDGE_SCHEMA_VERSION: i64 = 1;
@@ -394,8 +394,22 @@ pub struct ManuscriptFilter {
     pub date_to: String,
 }
 
+/// 引用面板加载来源用的轻量投影（一次联表取活稿与最新提交版）。
+pub(crate) struct CitationSourceRow {
+    pub id: i64,
+    pub status: ManuscriptStatus,
+    pub snapshot_json: String,
+    pub content_markdown: String,
+    pub latest_revision: Option<i64>,
+    pub version_number: Option<i64>,
+    pub version_snapshot_json: Option<String>,
+    pub version_content_markdown: Option<String>,
+}
+
 pub struct ManuscriptStore {
     conn: Connection,
+    /// 磁盘库路径；内存库为 `None`，需要另开连接的后台检索据此决定能否并行。
+    source_path: Option<std::path::PathBuf>,
 }
 
 impl ManuscriptStore {
@@ -403,9 +417,15 @@ impl ManuscriptStore {
         let db = crate::platform::db::Db::open(path)?;
         let mut store = Self {
             conn: db.into_connection(),
+            source_path: (path != Path::new(":memory:")).then(|| path.to_path_buf()),
         };
         store.migrate()?;
         Ok(store)
+    }
+
+    /// 磁盘库路径；内存库返回 `None`。后台只读查询可据此另开连接。
+    pub(crate) fn source_path(&self) -> Option<&Path> {
+        self.source_path.as_deref()
     }
 
     /// 资源对象：把一份内容写到逻辑引用下。调用方若已开 SAVEPOINT/事务，
@@ -525,6 +545,9 @@ impl ManuscriptStore {
             crate::wiki::ensure_schema(conn)?;
             Ok(())
         })?;
+        // 旧库升级时补全发文字号自动台账，供按机关代字/年度取最高流水号走索引。
+        // 用户改过的占号/废号状态与备注由 sync_issue_register 原样保留。
+        self.sync_issue_register()?;
         // sync::migrate 内部自己开 conn.transaction()，必须留在上述事务之外调用。
         sync::migrate(&mut self.conn)?;
         // 全部子模块都成功后才写版本标记；中途失败下次仍会重跑幂等迁移。
@@ -1152,27 +1175,25 @@ impl ManuscriptStore {
         department_code: &str,
         excluding_id: Option<i64>,
     ) -> Result<Option<u64>> {
+        let year = year.trim();
+        let department_code = department_code.trim();
+        if year.is_empty() || department_code.is_empty() {
+            return Ok(None);
+        }
         let mut stmt = self.conn.prepare(
-            "SELECT id, snapshot_json FROM manuscripts WHERE kind IN ('OfficialLetter', 'RedHeadApproval')",
+            "SELECT serial FROM issue_register
+             WHERE manuscript_id IS NOT NULL
+               AND scheme IN ('letter', 'approval')
+               AND year = ?1
+               AND code = ?2
+               AND manuscript_id != COALESCE(?3, -1)",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        let rows = stmt.query_map(params![year, department_code, excluding_id], |row| {
+            row.get::<_, String>(0)
         })?;
         let mut highest = None;
         for row in rows {
-            let (id, json) = row?;
-            if excluding_id == Some(id) {
-                continue;
-            }
-            let Ok(snapshot) = serde_json::from_str::<DraftInput>(&json) else {
-                continue;
-            };
-            if snapshot.document_year() != year
-                || snapshot.profile.department_code.trim() != department_code.trim()
-            {
-                continue;
-            }
-            let Ok(serial) = snapshot.profile.document_number.trim().parse::<u64>() else {
+            let Ok(serial) = row?.trim().parse::<u64>() else {
                 continue;
             };
             highest = Some(highest.map_or(serial, |current: u64| current.max(serial)));
@@ -1498,6 +1519,66 @@ impl ManuscriptStore {
         };
         let snapshot = serde_json::from_str(&snapshot_json).context("稿件快照数据损坏")?;
         Ok(Some((snapshot, content)))
+    }
+
+    /// 引用来源所需的稿件信息：活稿快照/正文、最新提交版序号与对应版本内容。
+    /// 一次查询取齐，避免引用索引加载时逐篇再查活稿和版本表。
+    pub(crate) fn citation_source_rows(
+        &self,
+        excluding_id: Option<i64>,
+    ) -> Result<Vec<CitationSourceRow>> {
+        self.query_citation_source_rows("WHERE (?1 IS NULL OR m.id != ?1)", excluding_id)
+    }
+
+    /// 单篇稿件的引用来源信息（测试逐个核对来源用）。
+    #[cfg(test)]
+    pub(crate) fn citation_source_row(&self, id: i64) -> Result<Option<CitationSourceRow>> {
+        Ok(self
+            .query_citation_source_rows("WHERE m.id = ?1", Some(id))?
+            .into_iter()
+            .next())
+    }
+
+    fn query_citation_source_rows(
+        &self,
+        clause: &str,
+        param: Option<i64>,
+    ) -> Result<Vec<CitationSourceRow>> {
+        let sql = format!(
+            "WITH latest AS (
+                 SELECT manuscript_id, MAX(visible_number) AS visible_number
+                 FROM sync_revisions
+                 WHERE visible_number IS NOT NULL
+                 GROUP BY manuscript_id
+             )
+             SELECT m.id, m.status, m.snapshot_json, m.content_markdown,
+                    latest.visible_number, v.version_number,
+                    v.snapshot_json, v.content_markdown
+             FROM manuscripts m
+             LEFT JOIN latest ON latest.manuscript_id = m.id
+             LEFT JOIN manuscript_versions v
+                    ON v.manuscript_id = m.id AND v.version_number = latest.visible_number
+             {clause}
+             ORDER BY m.updated_at DESC, m.id DESC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![param], |row| {
+            Ok(CitationSourceRow {
+                id: row.get(0)?,
+                status: str_to_status(&row.get::<_, String>(1)?).unwrap_or(ManuscriptStatus::Draft),
+                snapshot_json: row.get(2)?,
+                content_markdown: row.get(3)?,
+                latest_revision: row.get(4)?,
+                version_number: row.get(5)?,
+                version_snapshot_json: row.get(6)?,
+                version_content_markdown: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// 读取稿件备注（轻量），供起草页提交版本预览使用。

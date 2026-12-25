@@ -33,6 +33,9 @@ CREATE INDEX IF NOT EXISTS idx_issue_register_pool
     ON issue_register(unit, scheme, year, serial);
 CREATE INDEX IF NOT EXISTS idx_issue_register_manuscript
     ON issue_register(manuscript_id);
+-- 按机关代字 + 年度取最高流水号，避免全表解码稿件快照。
+CREATE INDEX IF NOT EXISTS idx_issue_register_code_pool
+    ON issue_register(scheme, year, code, serial);
 "#;
 
 pub(crate) fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {

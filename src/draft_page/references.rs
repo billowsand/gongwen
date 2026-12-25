@@ -7,10 +7,10 @@
 
 use crate::document_reference::{self, Citation};
 use crate::draft_page::{DraftPage, diff_editor, editor_selection};
-use crate::manuscript::{ManuscriptFilter, ManuscriptStore};
-use crate::models::ManuscriptStatus;
+use crate::manuscript::ManuscriptStore;
+use crate::models::{DraftInput, ManuscriptStatus};
 use crate::{export, theme};
-use anyhow::{anyhow, ensure};
+use anyhow::{Context, anyhow, ensure};
 use eframe::egui;
 use std::ops::Range;
 
@@ -1228,15 +1228,13 @@ fn load_sources(store: &mut ManuscriptStore, own: Option<i64>) -> anyhow::Result
         })
         .collect::<Vec<_>>();
     let mut manuscripts = Vec::new();
-    for row in store.list(&ManuscriptFilter::default())? {
-        if Some(row.id) == own {
-            continue;
-        }
+    // 活稿、最新提交版与版本内容一次联表取齐，避免逐篇再查三张表。
+    for row in store.citation_source_rows(own)? {
         let formal = matches!(
             row.status,
             ManuscriptStatus::Published | ManuscriptStatus::Archived
         );
-        if let Some(source) = manuscript_source(store, row.id)? {
+        if let Some(source) = source_from_row(row)? {
             manuscripts.push((!formal, source));
         }
     }
@@ -1246,20 +1244,29 @@ fn load_sources(store: &mut ManuscriptStore, own: Option<i64>) -> anyhow::Result
 }
 
 /// 稿件作为来源：默认取最新提交版，没有提交版时取工作稿并说明。
+#[cfg(test)]
 fn manuscript_source(store: &mut ManuscriptStore, id: i64) -> anyhow::Result<Option<Source>> {
-    let Some(live) = store.snapshot_of(id)? else {
-        return Ok(None);
-    };
-    let latest = store.latest_committed_revision(id)?;
-    let (input, markdown, origin, note) = if let Some(latest) = latest {
-        let version = store
-            .get_manuscript_version(id, latest.visible_number)?
+    match store.citation_source_row(id)? {
+        Some(row) => source_from_row(row),
+        None => Ok(None),
+    }
+}
+
+fn source_from_row(row: crate::manuscript::CitationSourceRow) -> anyhow::Result<Option<Source>> {
+    let live: DraftInput = serde_json::from_str(&row.snapshot_json).context("稿件快照数据损坏")?;
+    let (input, markdown, origin, note) = if let Some(number) = row.latest_revision {
+        let version_json = row
+            .version_snapshot_json
+            .as_deref()
+            .filter(|_| row.version_number == Some(number))
             .ok_or_else(|| anyhow!("来源版本已不存在"))?;
-        let changed = version.snapshot != live.0 || version.content_markdown != live.1;
-        let number = latest.visible_number;
+        let version_snapshot: DraftInput =
+            serde_json::from_str(version_json).context("版本快照数据损坏")?;
+        let version_markdown = row.version_content_markdown.unwrap_or_default();
+        let changed = version_snapshot != live || version_markdown != row.content_markdown;
         (
-            version.snapshot,
-            version.content_markdown,
+            version_snapshot,
+            version_markdown,
             format!("稿件 v{number}"),
             format!(
                 "取自最新提交版 v{number}{}",
@@ -1272,8 +1279,8 @@ fn manuscript_source(store: &mut ManuscriptStore, id: i64) -> anyhow::Result<Opt
         )
     } else {
         (
-            live.0,
-            live.1,
+            live,
+            row.content_markdown,
             "稿件 工作稿".into(),
             "尚无提交版本：取当前工作稿的名称与文号".into(),
         )
@@ -1285,7 +1292,7 @@ fn manuscript_source(store: &mut ManuscriptStore, id: i64) -> anyhow::Result<Opt
         return Ok(None);
     }
     Ok(Some(Source {
-        key: SourceKey::Manuscript(id),
+        key: SourceKey::Manuscript(row.id),
         title,
         number: reference_number(&input),
         origin,
@@ -1457,6 +1464,46 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(no_number.text(), "《关于报请审定的请示》");
+    }
+
+    #[test]
+    fn load_sources_batches_manuscripts_and_excludes_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ManuscriptStore::open(&dir.path().join("bulk.db")).unwrap();
+        let input = DraftInput {
+            kind: TemplateKind::OfficialLetter,
+            profile: TemplateProfile::for_kind(TemplateKind::OfficialLetter),
+            ..Default::default()
+        };
+        let markdown = "# 关于测试批量来源的函\n\n正文。";
+        let own = store
+            .create(
+                &NewManuscript {
+                    snapshot: input.clone(),
+                    content_markdown: "# 自己\n\n不进入来源。".into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let other = store
+            .create(
+                &NewManuscript {
+                    snapshot: input.clone(),
+                    content_markdown: markdown.into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        store
+            .commit_manuscript_version(other, "提交", "", &input, markdown, "")
+            .unwrap();
+        let sources = load_sources(&mut store, Some(own)).unwrap();
+        assert_eq!(sources.len(), 1, "只加载非自身稿件");
+        assert_eq!(sources[0].key, SourceKey::Manuscript(other));
+        assert_eq!(sources[0].origin, "稿件 v1");
+        assert_eq!(sources[0].text(), "《关于测试批量来源的函》");
     }
 
     struct PickerHarness {
