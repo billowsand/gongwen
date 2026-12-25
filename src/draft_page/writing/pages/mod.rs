@@ -150,8 +150,8 @@ impl DraftPage<'_> {
             &self.doc.writing.task.final_markdown,
             false,
         );
-        let mut notes =
-            crate::proofread::Lexicon::resolved(&self.config.proofread).check(&result.markdown);
+        let mut notes = crate::proofread::Lexicon::resolved_shared(&self.config.proofread)
+            .check(&result.markdown);
         notes.extend(crate::proofread_rules::check_with_config(
             &self.doc.draft,
             &result.markdown,

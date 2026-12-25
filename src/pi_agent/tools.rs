@@ -1687,7 +1687,7 @@ impl PiToolContext {
         if let Err(error) = crate::document_reference::ensure_preserved(&self.current, &text) {
             hard.push(format!("公文引用检查未通过：{error}"));
         }
-        let lexicon = crate::proofread::Lexicon::resolved(&self.config.proofread);
+        let lexicon = crate::proofread::Lexicon::resolved_shared(&self.config.proofread);
         for note in lexicon.check(&text) {
             soft.push(format!("［{}］{}", note.level.label(), note.message));
         }

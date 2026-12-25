@@ -9,7 +9,7 @@
 
 use crate::storage;
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -121,6 +121,72 @@ pub(crate) fn open_connection(path: &Path, options: &DbOpenOptions) -> Result<Co
         conn.execute_batch("PRAGMA journal_mode = WAL")?;
     }
     Ok(conn)
+}
+
+/// 模块 schema 版本标记表。多个 Store 共用同一个库文件时（稿件库、知识库、
+/// 维基、词表、任务助手），各自只记录自己这一块的版本，避免把局部版本误当成
+/// 整库版本；正常打开时只读版本号，达到目标就不再执行 DDL。
+const SCHEMA_META_DDL: &str = "CREATE TABLE IF NOT EXISTS schema_meta (
+    module  TEXT PRIMARY KEY,
+    version INTEGER NOT NULL
+)";
+
+/// 这些模块是否都已达到目标版本。表不存在或版本落后返回 `false`。
+///
+/// 只读查询，不开事务；供各 Store 的 `open` 走快速路径。
+pub(crate) fn schema_versions_current(conn: &Connection, expected: &[(&str, i64)]) -> Result<bool> {
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta')",
+        [],
+        |row| row.get::<_, i64>(0).map(|value| value != 0),
+    )?;
+    if !has_table {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare("SELECT version FROM schema_meta WHERE module=?1")?;
+    for &(module, target) in expected {
+        let version: Option<i64> = stmt.query_row([module], |row| row.get(0)).optional()?;
+        if version.unwrap_or(0) < target {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// 记录若干模块已应用到指定版本。标记表按需创建，只在迁移成功后调用。
+pub(crate) fn mark_schema_versions(conn: &Connection, versions: &[(&str, i64)]) -> Result<()> {
+    with_transaction(conn, |conn| -> Result<()> {
+        conn.execute_batch(SCHEMA_META_DDL)?;
+        for &(module, version) in versions {
+            conn.execute(
+                "INSERT INTO schema_meta(module, version) VALUES (?1, ?2)
+                 ON CONFLICT(module) DO UPDATE SET version = excluded.version
+                 WHERE excluded.version > schema_meta.version",
+                params![module, version],
+            )?;
+        }
+        Ok(())
+    })
+}
+
+/// 按模块版本执行一次迁移的快捷入口：已达标时只做只读版本判断，不建表、
+/// 不补列、不开写事务；落后时在事务里再确认一次后执行 `apply` 并记录版本。
+pub(crate) fn ensure_module_schema(
+    conn: &Connection,
+    module: &str,
+    target: i64,
+    apply: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<()> {
+    if schema_versions_current(conn, &[(module, target)])? {
+        return Ok(());
+    }
+    with_transaction(conn, |conn| -> Result<()> {
+        if schema_versions_current(conn, &[(module, target)])? {
+            return Ok(());
+        }
+        apply(conn)?;
+        mark_schema_versions(conn, &[(module, target)])
+    })
 }
 
 /// 参数绑定查询列是否存在（不拼表名进 SQL，也不限表名白名单）。
@@ -267,6 +333,29 @@ mod tests {
             })
             .unwrap();
         assert_eq!(columns, 2);
+    }
+
+    #[test]
+    fn module_schema_fast_path_skips_apply_when_current() {
+        let conn = Connection::open_in_memory().unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        assert!(!schema_versions_current(&conn, &[("demo", 1)]).unwrap());
+        ensure_module_schema(&conn, "demo", 1, |conn| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            conn.execute_batch("CREATE TABLE demo_item(id INTEGER)")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(schema_versions_current(&conn, &[("demo", 1)]).unwrap());
+
+        // 已达标时不再执行建表闭包，也不再开写事务。
+        ensure_module_schema(&conn, "demo", 1, |_| {
+            anyhow::bail!("已达标时不应再执行迁移");
+        })
+        .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!schema_versions_current(&conn, &[("demo", 2)]).unwrap());
     }
 
     #[test]

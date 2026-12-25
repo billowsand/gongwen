@@ -299,7 +299,7 @@ impl Tool for Lexicon {
         args: &Map<String, Value>,
     ) -> Result<ToolOutput, String> {
         let term = arg_str(args, "term").unwrap_or_default();
-        let lexicon = crate::proofread::Lexicon::resolved(&ctx.env.config.proofread);
+        let lexicon = crate::proofread::Lexicon::resolved_shared(&ctx.env.config.proofread);
         let hits: Vec<Value> = lexicon
             .check(&term)
             .into_iter()

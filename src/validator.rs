@@ -3,6 +3,7 @@ use crate::models::{
     DraftInput, JointIssuanceMode, ListPolicy, ReviewNote, SecurityLevel, SecurityRules,
     TemplateKind, VocabularyCategory, VocabularyEntry, split_units,
 };
+use crate::platform::check::{Check, CheckLevel as PlatformCheckLevel};
 use crate::time_util::{Datelike, NaiveDate, Weekday};
 use regex::Regex;
 
@@ -282,6 +283,23 @@ pub(crate) enum IssueLevel {
 pub(crate) struct ValidationIssue {
     pub(crate) level: IssueLevel,
     pub(crate) message: String,
+}
+
+impl From<ValidationIssue> for Check {
+    fn from(issue: ValidationIssue) -> Self {
+        Self {
+            rule: "validator",
+            level: match issue.level {
+                IssueLevel::MustFix => PlatformCheckLevel::MustFix,
+                IssueLevel::Advisory => PlatformCheckLevel::Hint,
+            },
+            message: issue.message,
+            code: None,
+            span: None,
+            line: None,
+            fix: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1297,6 +1315,21 @@ fn subtitle_marker_warnings(input: &DraftInput, text: &str, warnings: &mut Issue
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validation_issue_converts_to_platform_check_levels() {
+        let must = Check::from(ValidationIssue {
+            level: IssueLevel::MustFix,
+            message: "缺少标题".into(),
+        });
+        assert_eq!(must.rule, "validator");
+        assert_eq!(must.level, PlatformCheckLevel::MustFix);
+        let advise = Check::from(ValidationIssue {
+            level: IssueLevel::Advisory,
+            message: "建议核对日期".into(),
+        });
+        assert_eq!(advise.level, PlatformCheckLevel::Hint);
+    }
 
     /// 孤行提示必须带着段落范围回来，审校面板才点得动。
     #[test]

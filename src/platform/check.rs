@@ -21,10 +21,29 @@ pub(crate) struct Fix {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Check {
+    /// 稳定规则族（如内置规则 id）；具体条目/行号放 `code` / `line`。
     pub rule: &'static str,
     pub level: CheckLevel,
     pub message: String,
+    /// 动态条目编号（如词表条目 id）；没有时为 `None`。
+    pub code: Option<String>,
     /// 正文位置；没有对应位置（如文号重号）时为 `None`。
     pub span: Option<Range<usize>>,
+    /// 行号（Markdown 行级检查使用）；无行号时为 `None`。
+    pub line: Option<usize>,
     pub fix: Option<Fix>,
+}
+
+impl Check {
+    pub(crate) fn new(rule: &'static str, level: CheckLevel, message: impl Into<String>) -> Self {
+        Self {
+            rule,
+            level,
+            message: message.into(),
+            code: None,
+            span: None,
+            line: None,
+            fix: None,
+        }
+    }
 }

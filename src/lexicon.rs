@@ -295,6 +295,9 @@ CREATE TABLE IF NOT EXISTS lexicon_source_terms (
 CREATE INDEX IF NOT EXISTS idx_lexicon_source_terms_term ON lexicon_source_terms(term);
 "#;
 
+/// 词表 schema 版本；`ensure_lexicon_schema` 结构变化时递增。
+pub(crate) const LEXICON_SCHEMA_VERSION: i64 = 1;
+
 /// 幂等地建齐词表相关的表。`ManuscriptStore` 与 `LexiconStore` 谁先打开谁建。
 pub(crate) fn ensure_lexicon_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(DDL_LEXICON)
@@ -310,7 +313,12 @@ impl LexiconStore {
             path,
             &crate::platform::db::DbOpenOptions::read_write(),
         )?;
-        ensure_lexicon_schema(&conn)?;
+        crate::platform::db::ensure_module_schema(
+            &conn,
+            "lexicon",
+            LEXICON_SCHEMA_VERSION,
+            |conn| ensure_lexicon_schema(conn).map_err(Into::into),
+        )?;
         Ok(Self { conn })
     }
 

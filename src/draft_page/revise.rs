@@ -92,7 +92,7 @@ impl DraftPage<'_> {
             *self.status = "只读稿件不能采纳修订建议；如需修改请先退回草稿。".into();
             return;
         }
-        let lexicon = proofread::Lexicon::resolved(&self.config.proofread);
+        let lexicon = proofread::Lexicon::resolved_shared(&self.config.proofread);
         let draft = self.doc.draft.clone();
         // 在局部副本上试改：闸门通过才写回正文，不通过时正文一个字不动。
         let mut revisions = std::mem::take(&mut self.doc.revisions);
@@ -130,7 +130,7 @@ impl DraftPage<'_> {
             *self.status = "只读稿件不能采纳修订建议；如需修改请先退回草稿。".into();
             return;
         }
-        let lexicon = proofread::Lexicon::resolved(&self.config.proofread);
+        let lexicon = proofread::Lexicon::resolved_shared(&self.config.proofread);
         let draft = self.doc.draft.clone();
         let ids = self.doc.revisions.actionable_ids(level);
         let total = ids.len();
@@ -446,7 +446,7 @@ mod tests {
 
     #[test]
     fn clean_replacement_passes_the_gate() {
-        let lexicon = proofread::Lexicon::resolved(&Default::default());
+        let lexicon = proofread::Lexicon::resolved_shared(&Default::default());
         let result =
             verify_no_new_mustfix(&lexicon, &draft(), "按上级布署办理。", "按上级部署办理。");
         assert!(result.is_ok(), "把错别字改对不该被闸门拦下：{result:?}");
@@ -455,7 +455,7 @@ mod tests {
     #[test]
     fn a_replacement_that_introduces_a_typo_is_rejected() {
         // 模拟模型改写把一处错别字换成了另一处：必须整条回滚。
-        let lexicon = proofread::Lexicon::resolved(&Default::default());
+        let lexicon = proofread::Lexicon::resolved_shared(&Default::default());
         let result = verify_no_new_mustfix(
             &lexicon,
             &draft(),
@@ -468,7 +468,7 @@ mod tests {
     #[test]
     fn removing_one_of_two_hits_still_passes() {
         // 命中数只减不增，闸门不该误伤。
-        let lexicon = proofread::Lexicon::resolved(&Default::default());
+        let lexicon = proofread::Lexicon::resolved_shared(&Default::default());
         let result = verify_no_new_mustfix(&lexicon, &draft(), "先布署再布署。", "先部署再布署。");
         assert!(result.is_ok(), "减少命中不该被拦下：{result:?}");
     }

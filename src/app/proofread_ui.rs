@@ -120,7 +120,7 @@ impl GongwenApp {
         });
 
         // 按钮可能刚新建或导入词条，必须在操作后重建本帧的生效词表。
-        let lexicon = proofread::Lexicon::resolved(&self.config.proofread);
+        let lexicon = proofread::Lexicon::resolved_shared(&self.config.proofread);
         ui.add_space(4.0);
         self.proofread_overview_ui(ui, &lexicon);
         self.document_rule_catalog_ui(ui);
@@ -883,13 +883,13 @@ impl GongwenApp {
                 return;
             }
             // 只用当前这一条规则去扫，结果才对得上号。
-            let single = proofread::Lexicon {
-                entries: vec![Entry {
+            let single = proofread::Lexicon::from_entries(
+                vec![Entry {
                     enabled: true,
                     ..entry.clone()
                 }],
-                load_warnings: Vec::new(),
-            };
+                Vec::new(),
+            );
             let notes = single.check(&sample);
             if notes.is_empty() {
                 ui.colored_label(theme::text_muted(), "这段文字没有命中本条规则。");
@@ -1046,7 +1046,7 @@ mod tests {
                 ..Default::default()
             });
         }
-        let lexicon = proofread::Lexicon::resolved(&config);
+        let lexicon = proofread::Lexicon::resolved_shared(&config);
         let page = ProofreadPageState::default();
         let visible = proofread_visible_entries(&lexicon, &page);
         assert_eq!(visible[0].id, "USR-002");

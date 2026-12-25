@@ -44,6 +44,34 @@ fn ensure_attachment_size(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// 稿件库整包 schema 版本（含稿件核心、同步、候选、台账、资源等同一连接内
+/// 统一维护的模块）。任何随包建表/补列变化都要同时递增这里的版本号。
+pub(crate) const MANUSCRIPT_SCHEMA_VERSION: i64 = 1;
+/// 知识库 schema 版本；`ensure_knowledge_schema` 结构变化时递增。
+#[cfg(feature = "ai-workbench")]
+pub(crate) const KNOWLEDGE_SCHEMA_VERSION: i64 = 1;
+
+fn manuscript_schema_expectations() -> Vec<(&'static str, i64)> {
+    let base = [
+        ("manuscript", MANUSCRIPT_SCHEMA_VERSION),
+        ("lexicon", crate::lexicon::LEXICON_SCHEMA_VERSION),
+        ("resources", crate::resources::RESOURCES_SCHEMA_VERSION),
+    ];
+    #[cfg(feature = "ai-workbench")]
+    {
+        base.into_iter()
+            .chain([
+                ("knowledge", KNOWLEDGE_SCHEMA_VERSION),
+                ("wiki", crate::wiki::WIKI_SCHEMA_VERSION),
+            ])
+            .collect()
+    }
+    #[cfg(not(feature = "ai-workbench"))]
+    {
+        base.to_vec()
+    }
+}
+
 /// schema 版本 1：稿件表 + PDF 附件表。
 const DDL_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS manuscripts (
@@ -238,6 +266,14 @@ pub(crate) fn ensure_knowledge_schema(conn: &Connection) -> rusqlite::Result<()>
     })
 }
 
+/// 知识库建表的快速入口：版本已达标时只读 `schema_meta`，不再执行 DDL。
+#[cfg(feature = "ai-workbench")]
+pub(crate) fn ensure_knowledge_schema_fast(conn: &Connection) -> Result<()> {
+    crate::platform::db::ensure_module_schema(conn, "knowledge", KNOWLEDGE_SCHEMA_VERSION, |conn| {
+        ensure_knowledge_schema(conn).map_err(Into::into)
+    })
+}
+
 /// 上次退出时的一格标签。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenTab {
@@ -405,6 +441,12 @@ impl ManuscriptStore {
     }
 
     fn migrate(&mut self) -> Result<()> {
+        // 正常打开只做只读版本判断：标记已达标就直接返回，不重放 DDL/补列、
+        // 不开写事务，减少后台高频开库时的 CPU 与锁争用。
+        let expected = manuscript_schema_expectations();
+        if crate::platform::db::schema_versions_current(&self.conn, &expected)? {
+            return Ok(());
+        }
         let version: i64 = self
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -485,6 +527,8 @@ impl ManuscriptStore {
         })?;
         // sync::migrate 内部自己开 conn.transaction()，必须留在上述事务之外调用。
         sync::migrate(&mut self.conn)?;
+        // 全部子模块都成功后才写版本标记；中途失败下次仍会重跑幂等迁移。
+        crate::platform::db::mark_schema_versions(&self.conn, &expected)?;
         Ok(())
     }
 

@@ -82,7 +82,7 @@ pub(crate) fn to_xlsx_bytes(config: &ProofreadConfig) -> Result<Vec<u8>> {
 }
 
 fn build_xlsx(config: &ProofreadConfig) -> Result<Workbook> {
-    let lexicon = proofread::Lexicon::resolved(config);
+    let lexicon = proofread::Lexicon::resolved_shared(config);
     let mut workbook = Workbook::new();
     let sheet = workbook.add_worksheet();
     sheet.set_name(SHEET)?;

@@ -654,7 +654,7 @@ pub(crate) fn build_merge_review(
     );
     let mut notes =
         crate::proofread_rules::check_with_config(snapshot, markdown, &config.proofread);
-    notes.extend(crate::proofread::Lexicon::resolved(&config.proofread).check(markdown));
+    notes.extend(crate::proofread::Lexicon::resolved_shared(&config.proofread).check(markdown));
     Ok(MergeReview {
         hash,
         parsed_blocks,

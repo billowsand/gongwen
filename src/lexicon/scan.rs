@@ -103,7 +103,7 @@ pub fn run_scan_with<F: Fn(usize, usize, String)>(
     store
         .sync_vocabulary(&vocabulary)
         .context("并入标准词库失败")?;
-    let lexicon = proofread::Lexicon::resolved(&proofread_config);
+    let lexicon = proofread::Lexicon::resolved_shared(&proofread_config);
     let (_, blacklist) = store.sync_proofread(&lexicon).context("并入校对词表失败")?;
     let blacklist: HashSet<String> = blacklist.into_iter().collect();
     let rejected = store.rejected_terms()?;

@@ -108,6 +108,9 @@ pub(crate) struct ResourceMeta {
     pub(crate) plain_size: u64,
 }
 
+/// 资源对象表 schema 版本；`ensure_schema` 结构变化时递增。
+pub(crate) const RESOURCES_SCHEMA_VERSION: i64 = 1;
+
 /// 建表（幂等）。稿件库每次打开、资源库连接初始化时都调一次。
 pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(RESOURCE_DDL)
@@ -289,7 +292,12 @@ pub(crate) fn init_at(path: &Path) -> Result<()> {
         path,
         &crate::platform::db::DbOpenOptions::read_write(),
     )?;
-    crate::platform::db::with_transaction(&conn, ensure_schema)?;
+    crate::platform::db::ensure_module_schema(
+        &conn,
+        "resources",
+        RESOURCES_SCHEMA_VERSION,
+        ensure_schema,
+    )?;
     with_global(|slot| {
         #[cfg(test)]
         {

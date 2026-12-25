@@ -6,7 +6,7 @@
 //! 分词 tokens）→ knowledge_chunks_fts（FTS5 external-content，由触发器同步）。
 
 use crate::content_hash::content_hash;
-use crate::manuscript::{ensure_knowledge_schema, kind_to_str, str_to_kind};
+use crate::manuscript::{ensure_knowledge_schema_fast, kind_to_str, str_to_kind};
 use crate::models::{RagConfig, TemplateKind};
 use crate::rag::{self, vector};
 use crate::time_util::Local;
@@ -315,7 +315,8 @@ impl KnowledgeStore {
             &crate::platform::db::DbOpenOptions::read_write(),
         )?;
         // 知识库表幂等建立/补列；不依赖 ManuscriptStore 是否已迁移到 v5。
-        ensure_knowledge_schema(&conn)?;
+        // 已迁移过的库走 `schema_meta` 快速路径，不再每次检索都重放 DDL。
+        ensure_knowledge_schema_fast(&conn)?;
         Ok(Self { conn })
     }
 
@@ -827,10 +828,10 @@ mod tests {
     use super::*;
 
     fn store() -> KnowledgeStore {
-        // 用内存库跑，避免落盘；建表与补列在 ensure_knowledge_schema 里幂等完成。
+        // 用内存库跑，避免落盘；建表与补列走模块 schema 快速入口。
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
-        ensure_knowledge_schema(&conn).unwrap();
+        ensure_knowledge_schema_fast(&conn).unwrap();
         KnowledgeStore { conn }
     }
 

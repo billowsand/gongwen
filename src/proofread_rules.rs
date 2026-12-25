@@ -31,12 +31,23 @@ pub(crate) fn check_with_config(
     markdown: &str,
     config: &crate::models::ProofreadConfig,
 ) -> Vec<ProofNote> {
+    let masked = crate::document_reference::masked(markdown);
+    check_with_config_masked(input, markdown, masked.as_ref(), config)
+}
+
+/// 与 [`check_with_config`] 相同，但由调用方传入已经屏蔽公文引用的文本，
+/// 供同一次校验里的词表检查与文档级规则共用一次引用扫描。
+pub(crate) fn check_with_config_masked(
+    input: &DraftInput,
+    markdown: &str,
+    masked: &str,
+    config: &crate::models::ProofreadConfig,
+) -> Vec<ProofNote> {
     let mut notes = Vec::new();
     // 先在原文上查引用与发文字号写法，再把引用屏蔽掉：引用的名称与文号是事实，
     // 其他规则不该去改。
     check_citations(markdown, &mut notes);
-    let masked = crate::document_reference::masked(markdown);
-    let original = masked.as_ref();
+    let original = masked;
     let body_text = body_text(original);
     let markdown = body_text.as_str();
     // 主文掩码保护附件、引文与非正文块，并在 [正文] 标记后恢复检查。

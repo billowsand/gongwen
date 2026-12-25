@@ -14,6 +14,7 @@ use crate::markdown_syntax::{
     table_cells,
 };
 use crate::models::TemplateKind;
+use crate::platform::check::{Check, CheckLevel as PlatformCheckLevel};
 use regex::{Regex, RegexBuilder};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{LazyLock, OnceLock};
@@ -351,7 +352,16 @@ pub(crate) const RULE_CATALOG: &[RuleSpec] = &[
 ];
 
 /// 未闭合围栏与表格列数超限都不被 `validator` 覆盖，且导出会静默丢列或吞掉正文。
+/// 统一走 [`Check`] 契约，旧 `Vec<String>` 入口只做消息投影。
 pub(crate) fn export_risk_warnings(text: &str, kind: TemplateKind) -> Vec<String> {
+    export_risk_checks(text, kind)
+        .into_iter()
+        .map(|check| check.message)
+        .collect()
+}
+
+/// 导出风险项的平台检查视图；保留 `rule_id` 与行号，供后续统一审校/自查直接消费。
+pub(crate) fn export_risk_checks(text: &str, kind: TemplateKind) -> Vec<Check> {
     let mut issues: Vec<MarkdownIssue> = check_markdown(text, kind)
         .into_iter()
         .filter(|issue| {
@@ -362,7 +372,24 @@ pub(crate) fn export_risk_warnings(text: &str, kind: TemplateKind) -> Vec<String
         })
         .collect();
     issues.sort_by_key(|issue| issue.line);
-    issues.into_iter().map(|issue| issue.message).collect()
+    issues.into_iter().map(Check::from).collect()
+}
+
+impl From<MarkdownIssue> for Check {
+    fn from(issue: MarkdownIssue) -> Self {
+        Self {
+            rule: issue.rule_id,
+            level: match issue.level {
+                CheckLevel::Error => PlatformCheckLevel::MustFix,
+                CheckLevel::Warn => PlatformCheckLevel::Suspected,
+            },
+            message: issue.message,
+            code: None,
+            span: None,
+            line: issue.line,
+            fix: None,
+        }
+    }
 }
 
 /// 检查与 Python `FenceTracker`（亦即 `markdown_syntax::FenceTracker`）完全一致的围栏状态。
@@ -1486,6 +1513,11 @@ mod tests {
         let warns = export_risk_warnings(wide, TemplateKind::OfficialLetter);
         assert_eq!(warns.len(), 1);
         assert!(warns[0].contains("多于表头"));
+        let checks = export_risk_checks(wide, TemplateKind::OfficialLetter);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].level, PlatformCheckLevel::MustFix);
+        assert!(checks[0].rule.starts_with("MD-"), "保留稳定规则 id");
+        assert!(checks[0].line.is_some(), "保留行号供统一审校定位");
         let unclosed = "# 函\n\n```mermaid\nflowchart LR\n";
         let fence_warns = export_risk_warnings(unclosed, TemplateKind::OfficialLetter);
         assert_eq!(fence_warns.len(), 1);

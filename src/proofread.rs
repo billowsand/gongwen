@@ -14,9 +14,11 @@
 //! 目录的覆盖层里，按 `id` 挂靠。这里只负责"给我一张词表，我来扫"。
 
 use crate::models::{ProofreadConfig, ProofreadOverride, ProofreadRule, ReviewNote};
+use crate::platform::check::{Check, CheckLevel as PlatformCheckLevel, Fix};
 use aho_corasick::AhoCorasick;
 use regex::Regex;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// 内置种子词表。只在首次初始化和「恢复默认」时读，运行时生效的是它与用户
 /// 覆盖层合并后的结果。
@@ -191,6 +193,28 @@ pub struct ProofNote {
     pub replacement: Option<String>,
 }
 
+impl From<ProofNote> for Check {
+    fn from(note: ProofNote) -> Self {
+        let level = match note.level {
+            Level::MustFix => PlatformCheckLevel::MustFix,
+            Level::Suspect => PlatformCheckLevel::Suspected,
+            Level::Hint => PlatformCheckLevel::Hint,
+        };
+        Self {
+            rule: "proofread",
+            level,
+            message: note.message,
+            code: Some(note.entry_id),
+            span: Some(note.span),
+            line: None,
+            fix: note.replacement.map(|replacement| Fix {
+                label: "替换",
+                replacement,
+            }),
+        }
+    }
+}
+
 impl From<ProofNote> for ReviewNote {
     /// 降级成通用审校提示。分档界面做出来之前，校对提示要和要素提示挤在同一个
     /// 抽屉里，所以把级别写进正文，人才分得清哪条必须改、哪条只是提请注意。
@@ -224,6 +248,56 @@ pub fn builtin_condition_text(id: &str) -> Option<String> {
     builtin_entry(id).map(|entry| entry.condition_text.clone())
 }
 
+/// 字面条目的预编译匹配器。词表在 `resolved` / `parse` 构造时编一次，
+/// 之后每次扫正文直接复用，不再 `AhoCorasick::new`。
+#[derive(Debug, Clone, Default)]
+enum LiteralMatcher {
+    #[default]
+    Empty,
+    Ready {
+        automaton: AhoCorasick,
+        /// 第 i 种写法命中时应收到的条目下标。
+        owners: Vec<Vec<usize>>,
+    },
+    /// 只有模式总量超出自动机内部上限时才会走到这里，退回逐条扫描。
+    Fallback { patterns: Vec<(String, Vec<usize>)> },
+}
+
+impl LiteralMatcher {
+    fn build(entries: &[Entry]) -> Self {
+        let mut patterns: Vec<&str> = Vec::new();
+        let mut owners: Vec<Vec<usize>> = Vec::new();
+        let mut slots: HashMap<&str, usize> = HashMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            if !entry.enabled || entry.wrong.is_empty() {
+                continue;
+            }
+            if matches!(entry.condition, Condition::Pattern(_)) {
+                continue;
+            }
+            let slot = *slots.entry(entry.wrong.as_str()).or_insert_with(|| {
+                patterns.push(entry.wrong.as_str());
+                owners.push(Vec::new());
+                patterns.len() - 1
+            });
+            owners[slot].push(index);
+        }
+        if patterns.is_empty() {
+            return Self::Empty;
+        }
+        match AhoCorasick::new(&patterns) {
+            Ok(automaton) => Self::Ready { automaton, owners },
+            Err(_) => Self::Fallback {
+                patterns: patterns
+                    .into_iter()
+                    .zip(owners)
+                    .map(|(pattern, owners)| (pattern.to_string(), owners))
+                    .collect(),
+            },
+        }
+    }
+}
+
 /// 一张可用的词表。
 #[derive(Debug, Clone, Default)]
 pub struct Lexicon {
@@ -231,12 +305,52 @@ pub struct Lexicon {
     /// 解析期问题（列数不对、级别不认识、正则编译失败）。内置表出问题属于
     /// 打包事故，用户导入出问题则要原样显示给用户看。
     pub load_warnings: Vec<String>,
+    /// 由 `entries` 构造时一次性编译的字面匹配器；`check` 直接复用。
+    literal: LiteralMatcher,
 }
 
 impl Lexicon {
     /// 加载内置种子表。
     pub fn builtin() -> Self {
         Self::parse(BUILTIN_LEXICON)
+    }
+
+    /// 由条目构造词表并编好字面匹配器。`entries` 是公开字段，但运行期不再修改，
+    /// 因此匹配器与条目始终一致。
+    pub(crate) fn from_entries(entries: Vec<Entry>, load_warnings: Vec<String>) -> Self {
+        let literal = LiteralMatcher::build(&entries);
+        Self {
+            entries,
+            load_warnings,
+            literal,
+        }
+    }
+
+    /// 合成并按用户覆盖层配置缓存（`overrides` / `custom` 相同即复用）。
+    /// 返回 `Arc`，供界面帧循环、后台复核与逐句闸门共享同一份已编译词表。
+    pub fn resolved_shared(config: &ProofreadConfig) -> Arc<Self> {
+        use std::sync::{Mutex, OnceLock};
+        struct CacheEntry {
+            overrides: Vec<ProofreadOverride>,
+            custom: Vec<ProofreadRule>,
+            lexicon: Arc<Lexicon>,
+        }
+        static CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
+        let mutex = CACHE.get_or_init(|| Mutex::new(None));
+        let mut guard = mutex.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(entry) = guard.as_ref()
+            && entry.overrides == config.overrides
+            && entry.custom == config.custom
+        {
+            return Arc::clone(&entry.lexicon);
+        }
+        let lexicon = Arc::new(Self::resolved(config));
+        *guard = Some(CacheEntry {
+            overrides: config.overrides.clone(),
+            custom: config.custom.clone(),
+            lexicon: Arc::clone(&lexicon),
+        });
+        lexicon
     }
 
     /// 合成实际生效的词表：内置种子 → 套用用户覆盖 → 追加自建条目。
@@ -282,10 +396,7 @@ impl Lexicon {
             }
         }
 
-        Self {
-            entries,
-            load_warnings,
-        }
+        Self::from_entries(entries, load_warnings)
     }
 
     /// 解析 TSV。`#` 开头的行与空行跳过，首个非注释行是表头。
@@ -339,10 +450,7 @@ impl Lexicon {
                 enabled: cols[7].trim() == "是",
             });
         }
-        Self {
-            entries,
-            load_warnings,
-        }
+        Self::from_entries(entries, load_warnings)
     }
 
     /// 扫一遍正文。只跑启用的条目，结果按出现位置排序。
@@ -352,80 +460,72 @@ impl Lexicon {
     /// `match_indices` 的语义取"从左到右、互不重叠"，所以结果与逐条扫描一致。
     pub fn check(&self, text: &str) -> Vec<ProofNote> {
         let masked = crate::document_reference::masked(text);
-        let text = masked.as_ref();
+        self.check_masked(masked.as_ref())
+    }
+
+    /// 在已经屏蔽公文引用的文本上扫一遍，供同一次校验与文档级规则共享
+    /// `document_reference::masked` 的结果，避免重复扫描引用。
+    pub(crate) fn check_masked(&self, text: &str) -> Vec<ProofNote> {
         // 带上条目下标：位置、级别、编号都相同时按词表顺序排，与逐条扫描时一致。
         let mut notes: Vec<(usize, ProofNote)> = Vec::new();
-        let mut patterns: Vec<&str> = Vec::new();
-        // 第 i 种写法挂着哪些条目（同一写法可以配不同的前后文条件）。
-        let mut owners: Vec<Vec<usize>> = Vec::new();
-        let mut slots: HashMap<&str, usize> = HashMap::new();
         for (index, entry) in self.entries.iter().enumerate() {
             if !entry.enabled {
                 continue;
             }
-            match &entry.condition {
-                Condition::Pattern(pattern) => {
-                    for found in pattern.find_iter(text) {
-                        notes.push((
-                            index,
-                            ProofNote {
-                                entry_id: entry.id.clone(),
-                                group: entry.group.clone(),
-                                level: entry.level,
-                                message: format!(
-                                    "「{}」{}",
-                                    found.as_str(),
-                                    describe(&entry.suggestion, &entry.note)
-                                ),
-                                span: found.range(),
-                                replacement: None,
-                            },
-                        ));
-                    }
-                }
-                _ => {
-                    if entry.wrong.is_empty() {
-                        continue;
-                    }
-                    let slot = *slots.entry(entry.wrong.as_str()).or_insert_with(|| {
-                        patterns.push(entry.wrong.as_str());
-                        owners.push(Vec::new());
-                        patterns.len() - 1
-                    });
-                    owners[slot].push(index);
+            if let Condition::Pattern(pattern) = &entry.condition {
+                for found in pattern.find_iter(text) {
+                    notes.push((
+                        index,
+                        ProofNote {
+                            entry_id: entry.id.clone(),
+                            group: entry.group.clone(),
+                            level: entry.level,
+                            message: format!(
+                                "「{}」{}",
+                                found.as_str(),
+                                describe(&entry.suggestion, &entry.note)
+                            ),
+                            span: found.range(),
+                            replacement: None,
+                        },
+                    ));
                 }
             }
         }
 
-        let mut literal_hit = |slot: usize, start: usize, end: usize| {
-            for &index in &owners[slot] {
-                let entry = &self.entries[index];
-                if let Some(note) = literal_note(entry, text, start, end) {
-                    notes.push((index, note));
+        match &self.literal {
+            LiteralMatcher::Empty => {}
+            LiteralMatcher::Ready { automaton, owners } => {
+                // 重叠模式下同一写法的命中按结束位置递增给出；跳过与上一次
+                // 命中重叠的，还原 `match_indices` 的互不重叠语义。
+                let mut next_start = vec![0usize; owners.len()];
+                for found in automaton.find_overlapping_iter(text) {
+                    let slot = found.pattern().as_usize();
+                    if found.start() < next_start[slot] {
+                        continue;
+                    }
+                    next_start[slot] = found.end();
+                    push_literal_hits(
+                        &self.entries,
+                        &owners[slot],
+                        text,
+                        found.start(),
+                        found.end(),
+                        &mut notes,
+                    );
                 }
             }
-        };
-        if !patterns.is_empty() {
-            match AhoCorasick::new(&patterns) {
-                Ok(automaton) => {
-                    // 重叠模式下同一写法的命中按结束位置递增给出；跳过与上一次
-                    // 命中重叠的，还原 `match_indices` 的互不重叠语义。
-                    let mut next_start = vec![0usize; patterns.len()];
-                    for found in automaton.find_overlapping_iter(text) {
-                        let slot = found.pattern().as_usize();
-                        if found.start() < next_start[slot] {
-                            continue;
-                        }
-                        next_start[slot] = found.end();
-                        literal_hit(slot, found.start(), found.end());
-                    }
-                }
-                // 只有模式总量超出自动机的内部上限才会走到这里，退回逐条扫描。
-                Err(_) => {
-                    for (slot, pattern) in patterns.iter().enumerate() {
-                        for (start, matched) in text.match_indices(pattern) {
-                            literal_hit(slot, start, start + matched.len());
-                        }
+            LiteralMatcher::Fallback { patterns } => {
+                for (pattern, owners) in patterns {
+                    for (start, matched) in text.match_indices(pattern) {
+                        push_literal_hits(
+                            &self.entries,
+                            owners,
+                            text,
+                            start,
+                            start + matched.len(),
+                            &mut notes,
+                        );
                     }
                 }
             }
@@ -441,6 +541,21 @@ impl Lexicon {
                 .then(a_index.cmp(b_index))
         });
         notes.into_iter().map(|(_, note)| note).collect()
+    }
+}
+
+fn push_literal_hits(
+    entries: &[Entry],
+    owners: &[usize],
+    text: &str,
+    start: usize,
+    end: usize,
+    notes: &mut Vec<(usize, ProofNote)>,
+) {
+    for &index in owners {
+        if let Some(note) = literal_note(&entries[index], text, start, end) {
+            notes.push((index, note));
+        }
     }
 }
 
@@ -755,6 +870,64 @@ mod overlay_tests {
         let resolved = Lexicon::resolved(&ProofreadConfig::default());
         assert_eq!(resolved.entries.len(), builtin_lexicon().entries.len());
         assert!(resolved.load_warnings.is_empty());
+    }
+
+    #[test]
+    fn resolved_shared_matches_resolved_for_same_config() {
+        let mut config = ProofreadConfig::default();
+        config.custom.push(ProofreadRule {
+            id: "USR-SHARED".into(),
+            wrong: "缓存专用错词".into(),
+            suggestion: "正确词".into(),
+            level: "必错".into(),
+            condition: "总是".into(),
+            group: "自定义".into(),
+            note: String::new(),
+            enabled: true,
+        });
+        let shared = Lexicon::resolved_shared(&config);
+        let direct = Lexicon::resolved(&config);
+        assert_eq!(shared.entries.len(), direct.entries.len());
+        assert_eq!(
+            shared
+                .entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            direct
+                .entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(shared.load_warnings, direct.load_warnings);
+        assert_eq!(shared.check("这是缓存专用错词。").len(), 1);
+        // 配置改了必须换新词表，不能继续用旧缓存。
+        config.custom[0].wrong = "另一个错词".into();
+        let changed = Lexicon::resolved_shared(&config);
+        assert!(changed.check("这是缓存专用错词。").is_empty());
+        assert_eq!(changed.check("这是另一个错词。").len(), 1);
+    }
+
+    #[test]
+    fn proof_note_converts_to_platform_check_without_losing_identity() {
+        let note = ProofNote {
+            entry_id: "TYP-001".into(),
+            group: "错别字".into(),
+            level: Level::MustFix,
+            message: "「截止」应为「截至」".into(),
+            span: 2..4,
+            replacement: Some("截至".into()),
+        };
+        let check = Check::from(note);
+        assert_eq!(check.rule, "proofread");
+        assert_eq!(check.level, PlatformCheckLevel::MustFix);
+        assert_eq!(check.code.as_deref(), Some("TYP-001"));
+        assert_eq!(check.span, Some(2..4));
+        assert_eq!(
+            check.fix.as_ref().map(|fix| fix.replacement.as_str()),
+            Some("截至")
+        );
     }
 
     #[test]

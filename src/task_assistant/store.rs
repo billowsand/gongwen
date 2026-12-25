@@ -3,6 +3,9 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
+/// 任务助手库 schema 版本；DDL 或补列变化时递增。
+const TASK_ASSISTANT_SCHEMA_VERSION: i64 = 1;
+
 /// 单任务历史一次最多取出的条数（按时间倒序取最近的几条）。
 pub const HISTORY_LIMIT: usize = 100;
 const DDL: &str = "CREATE TABLE IF NOT EXISTS task_categories(name TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,name TEXT NOT NULL,category TEXT NOT NULL,role TEXT NOT NULL DEFAULT '',collaborators TEXT NOT NULL DEFAULT '',goal TEXT NOT NULL DEFAULT '',next_step TEXT NOT NULL,next_deadline TEXT,deadline TEXT,status TEXT NOT NULL,parent_id TEXT,needs_review INTEGER NOT NULL DEFAULT 0,archived INTEGER NOT NULL DEFAULT 0,deleted INTEGER NOT NULL DEFAULT 0,revision INTEGER NOT NULL DEFAULT 1,updated_at TEXT NOT NULL,owner_id INTEGER,owner_name TEXT NOT NULL DEFAULT '',progress TEXT NOT NULL DEFAULT '',risks TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS task_prerequisites(task_id TEXT NOT NULL, prerequisite_id TEXT NOT NULL, PRIMARY KEY(task_id,prerequisite_id)); CREATE TABLE IF NOT EXISTS task_history(id INTEGER PRIMARY KEY, task_id TEXT NOT NULL, happened_at TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL, source_id TEXT); CREATE TABLE IF NOT EXISTS task_sources(id TEXT PRIMARY KEY,title TEXT NOT NULL,content TEXT NOT NULL,fingerprint TEXT NOT NULL UNIQUE,source_ref TEXT NOT NULL,created_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS task_candidates(id TEXT PRIMARY KEY,source_id TEXT NOT NULL,task_id TEXT,task_revision INTEGER,kind TEXT NOT NULL,payload TEXT NOT NULL,evidence TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',created_at TEXT NOT NULL,FOREIGN KEY(source_id) REFERENCES task_sources(id)); CREATE TABLE IF NOT EXISTS task_preferences(key TEXT PRIMARY KEY,value TEXT NOT NULL); INSERT OR IGNORE INTO task_categories(name) VALUES('未分类');";
@@ -64,12 +67,17 @@ impl Store {
             path.as_ref(),
             &crate::platform::db::DbOpenOptions::read_write(),
         )?;
-        crate::platform::db::with_transaction(&conn, |conn| -> Result<()> {
-            conn.execute_batch(DDL).context("初始化任务助手表失败")?;
-            migrate_task_columns(conn)?;
-            migrate_source_columns(conn)?;
-            Ok(())
-        })?;
+        crate::platform::db::ensure_module_schema(
+            &conn,
+            "task_assistant",
+            TASK_ASSISTANT_SCHEMA_VERSION,
+            |conn| {
+                conn.execute_batch(DDL).context("初始化任务助手表失败")?;
+                migrate_task_columns(conn)?;
+                migrate_source_columns(conn)?;
+                Ok(())
+            },
+        )?;
         Ok(Self::wrap(conn))
     }
     /// 只读打开（Pi 任务检索用）：不建表、不补列，避免把只读查询变成写事务。

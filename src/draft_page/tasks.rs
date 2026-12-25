@@ -332,7 +332,7 @@ impl DraftPage<'_> {
                 return;
             }
         };
-        let lexicon = crate::proofread::Lexicon::resolved(&self.config.proofread);
+        let lexicon = crate::proofread::Lexicon::resolved_shared(&self.config.proofread);
         let vocabulary = self.config.vocabulary.clone();
         let cache = self.doc.revise_cache.clone();
         let tx = self.sender.clone();

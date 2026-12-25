@@ -230,7 +230,9 @@ impl WikiStore {
             path,
             &crate::platform::db::DbOpenOptions::read_write(),
         )?;
-        ensure_schema(&conn)?;
+        crate::platform::db::ensure_module_schema(&conn, "wiki", WIKI_SCHEMA_VERSION, |conn| {
+            ensure_schema(conn).map_err(Into::into)
+        })?;
         Ok(Self { conn })
     }
 
@@ -1072,6 +1074,9 @@ impl WikiStore {
             .optional()?)
     }
 }
+
+/// 维基 schema 版本；`ensure_schema` 结构变化时递增。
+pub(crate) const WIKI_SCHEMA_VERSION: i64 = 1;
 
 /// 幂等建表。`ManuscriptStore::migrate` 调用，任何开库方先到先建。
 pub(crate) fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {

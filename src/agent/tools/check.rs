@@ -77,7 +77,7 @@ impl Tool for Proofread {
         args: &Map<String, Value>,
     ) -> Result<ToolOutput, String> {
         let text = ctx.text_arg(args);
-        let lexicon = crate::proofread::Lexicon::resolved(&ctx.env.config.proofread);
+        let lexicon = crate::proofread::Lexicon::resolved_shared(&ctx.env.config.proofread);
         let mut notes = lexicon.check(&text);
         notes.extend(crate::proofread_rules::check_with_config(
             &ctx.board.draft,
