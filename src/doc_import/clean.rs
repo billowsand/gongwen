@@ -95,8 +95,12 @@ fn normalize_digit(ch: char) -> char {
 }
 
 /// 统一换行符。
-fn unify_newlines(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
+fn unify_newlines(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\r') {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    }
 }
 
 // ---------------------------------------------------------------- 空格

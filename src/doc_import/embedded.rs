@@ -88,7 +88,7 @@ const STAGED_SENTINEL: &str = "gongwen-staged-image:";
 /// 产出的 Markdown 中待入库图片写 `![](gongwen-staged-image:N)` 占位行；此函数不写资源库，
 /// 后台结果未被采用（取消、切工作区、标签关闭）时直接丢弃返回值，绝不会留下孤儿图片引用。
 pub(crate) fn prepare_model(mut doc: Document, stem: &str) -> (String, PreparedImages) {
-    prune_document_styles(&mut doc);
+    clean_model(&mut doc, false);
     let stem: String = stem.chars().take(STEM_CHARS).collect();
     let mut sources = Vec::new();
     collect_assets(&doc.blocks, &mut sources);
@@ -558,57 +558,71 @@ impl Rewriter<'_> {
     }
 }
 
-/// 起草页导入的模型级样式清理：
-/// - 删除线（`w:strike`）文字整段丢弃，与富文本粘贴 `rich_paste::syntax` 的口径一致，
-///   避免废字带着公文导出器不识别的 `~~` 印到纸面上；
-/// - 等宽 `code` 样式降级为普通文字，避免公文正文里冒出 Markdown 反引号。
-fn prune_document_styles(doc: &mut Document) {
-    prune_blocks(&mut doc.blocks);
+/// 非 PDF 文档导入（起草页与知识库共用）的模型级清理，替代渲染成 GFM 后再用正则回改：
+/// - 删除线（`w:strike`）文字整段丢弃，与富文本粘贴口径一致；
+/// - 等宽 `code` 样式降级为普通文字，避免公文正文冒出 Markdown 反引号；
+/// - `Link` 原位压平成链接内部行内块（保留文字、加粗、公式等），不再输出 `[…](url)`；
+/// - `Anchor` 书签直接丢弃，渲染器不再产生 `<a id="…">`；
+/// - `images_to_alt` 为真（知识库不存图片）时把图片折成 alt 纯文字（空 alt 丢弃），
+///   否则保留图片块交给后续图片入库流程。
+pub(crate) fn clean_model(doc: &mut Document, images_to_alt: bool) {
+    clean_blocks(&mut doc.blocks, images_to_alt);
     for note in &mut doc.notes {
-        prune_blocks(&mut note.blocks);
+        clean_blocks(&mut note.blocks, images_to_alt);
     }
 }
 
-fn prune_blocks(blocks: &mut [Block]) {
+fn clean_blocks(blocks: &mut [Block], images_to_alt: bool) {
     for block in blocks {
         match block {
             Block::Paragraph(inlines)
             | Block::Heading {
                 content: inlines, ..
-            } => prune_inlines(inlines),
+            } => {
+                *inlines = clean_inlines(std::mem::take(inlines), images_to_alt);
+            }
             Block::List(list) => {
                 for item in &mut list.items {
-                    prune_blocks(&mut item.blocks);
+                    clean_blocks(&mut item.blocks, images_to_alt);
                 }
             }
             Block::Table(table) => {
                 for slot in table.grid.iter_mut().flatten() {
                     if let CellSlot::Origin(cell) = slot {
-                        prune_blocks(&mut cell.blocks);
+                        clean_blocks(&mut cell.blocks, images_to_alt);
                     }
                 }
             }
-            Block::BlockQuote(inner) => prune_blocks(inner),
+            Block::BlockQuote(inner) => clean_blocks(inner, images_to_alt),
             Block::CodeBlock { .. } | Block::Rule | Block::Math(_) => {}
         }
     }
 }
 
-fn prune_inlines(inlines: &mut Vec<Inline>) {
-    inlines.retain_mut(|inline| match inline {
-        Inline::Text { style, .. } => {
-            if style.strike {
-                return false;
+fn clean_inlines(inlines: Vec<Inline>, images_to_alt: bool) -> Vec<Inline> {
+    let mut out = Vec::with_capacity(inlines.len());
+    for inline in inlines {
+        match inline {
+            Inline::Text { text, mut style } => {
+                if style.strike {
+                    continue;
+                }
+                style.code = false;
+                out.push(Inline::Text { text, style });
             }
-            style.code = false;
-            true
+            Inline::Link { content, .. } => {
+                out.extend(clean_inlines(content, images_to_alt));
+            }
+            Inline::Anchor(_) => {}
+            Inline::Image { alt, source: _ } if images_to_alt => {
+                if !alt.trim().is_empty() {
+                    out.push(Inline::plain(alt));
+                }
+            }
+            other => out.push(other),
         }
-        Inline::Link { content, .. } => {
-            prune_inlines(content);
-            true
-        }
-        _ => true,
-    });
+    }
+    out
 }
 
 fn image_paragraph(target: String) -> Block {

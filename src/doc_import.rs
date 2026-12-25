@@ -259,11 +259,38 @@ pub(crate) fn to_knowledge_markdown(path: &Path) -> Result<String> {
 #[cfg(any(test, feature = "ai-workbench"))]
 pub(crate) fn to_knowledge_markdown_with_bytes(path: &Path, bytes: &[u8]) -> Result<String> {
     let extension = extension_of(path);
-    let markdown = to_markdown_with_bytes(path, bytes)?;
     if matches!(extension.as_str(), "md" | "markdown") {
-        Ok(markdown)
+        // Markdown 原文作者自己排过结构，不动。
+        return to_markdown_with_bytes(path, bytes);
+    }
+    let is_pdf = resolve_format(path, bytes) == Some(anydoc::Format::Pdf)
+        || crate::import::probe_kind(bytes) == crate::import::ContainerKind::Pdf;
+    if is_pdf || !CONVERTED.contains(&extension.as_str()) {
+        // PDF（无模型）与纯文本沿用原字符串路径，保留扫描页/乱码拦截。
+        let markdown = to_markdown_with_bytes(path, bytes)?;
+        return Ok(promote_headings(&markdown));
+    }
+    // 二进制 Office / RTF / EPUB / CSV：走模型级清理再渲染，与起草页共享锚点/链接/删除线
+    // 清理口径，脚注经共享清洗转成内联「（注：…）」，检索文本不再混入 <a id>、~~ 或脚注锚。
+    let format = resolve_format(path, bytes);
+    let input = utf8_input(format, bytes);
+    let mut document = format
+        .ok_or_else(|| anyhow!("无法识别文件内容"))
+        .and_then(|format| anydoc::to_document(&input, format).map_err(describe_convert_error))
+        .with_context(|| format!("解析 {} 失败", file_label(path)))?;
+    embedded::clean_model(&mut document, true);
+    let rendered = anydoc::document_to_markdown(&document);
+    let cleaned = clean::normalize_spaces(&clean::strip_converter_noise(&rendered));
+    let markdown = finish(path, &cleaned)?;
+    Ok(promote_headings(&markdown))
+}
+
+/// CSV 无文件头签名，先用本机编码识别把非 UTF-8（常见 GBK/GB18030）转成 UTF-8 字节。
+fn utf8_input<'a>(format: Option<anydoc::Format>, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+    if format == Some(anydoc::Format::Csv) {
+        std::borrow::Cow::Owned(crate::text_file::decode(bytes).0.into_bytes())
     } else {
-        Ok(promote_headings(&markdown))
+        std::borrow::Cow::Borrowed(bytes)
     }
 }
 
@@ -475,13 +502,10 @@ fn prepare_with_images_bytes(
     bytes: &[u8],
 ) -> Result<(String, embedded::PreparedImages)> {
     let format = resolve_format(path, bytes);
-    // CSV 同 convert_bytes：先按中文编码识别解成 UTF-8，再交给 anydoc。
-    let decoded_csv =
-        (format == Some(anydoc::Format::Csv)).then(|| crate::text_file::decode(bytes).0);
-    let input = decoded_csv.as_deref().map_or(bytes, |text| text.as_bytes());
+    let input = utf8_input(format, bytes);
     let document = format
         .ok_or_else(|| anyhow!("无法识别文件内容"))
-        .and_then(|format| anydoc::to_document(input, format).map_err(describe_convert_error))
+        .and_then(|format| anydoc::to_document(&input, format).map_err(describe_convert_error))
         .with_context(|| format!("解析 {} 失败", file_label(path)))?;
     let stem = path
         .file_stem()
@@ -552,16 +576,9 @@ fn convert_bytes(path: &Path, bytes: &[u8]) -> Result<String> {
         }
         crate::text_file::decode(bytes).0
     } else if CONVERTED.contains(&extension.as_str()) {
-        if format == Some(anydoc::Format::Csv) {
-            // 上游 CSV 解析器把非 UTF-8 一律按 Windows-1252 解，GBK/GB18030 的中文
-            // 会全变成西欧重音字符；这里先用本机中文编码识别转成 UTF-8。
-            let text = crate::text_file::decode(bytes).0;
-            anydoc::to_markdown_bytes(text.as_bytes(), Some(anydoc::Format::Csv))
-        } else {
-            anydoc::to_markdown_bytes(bytes, format)
-        }
-        .map_err(describe_convert_error)
-        .with_context(|| format!("解析 {} 失败", file_label(path)))?
+        anydoc::to_markdown_bytes(&utf8_input(format, bytes), format)
+            .map_err(describe_convert_error)
+            .with_context(|| format!("解析 {} 失败", file_label(path)))?
     } else {
         bail!(
             "不支持的文件格式 .{extension}：可导入 {}。",
@@ -696,15 +713,13 @@ fn promote_headings(markdown: &str) -> String {
     {
         return markdown.to_string();
     }
-    let mut in_code = false;
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     markdown
         .lines()
         .map(|line| {
-            if line.trim_start().starts_with("```") {
-                in_code = !in_code;
-            }
+            let in_fence = fence.feed(line);
             match heading_candidate(line) {
-                Some(title) if !in_code => format!("## {title}"),
+                Some(title) if !in_fence => format!("## {title}"),
                 _ => line.to_string(),
             }
         })
@@ -1296,6 +1311,91 @@ mod tests {
             "两处失败图片各有一条注释：{}",
             failed.markdown
         );
+    }
+
+    #[test]
+    fn draft_model_clean_keeps_link_style_and_drops_targets() {
+        const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let body = r#"<w:p><w:bookmarkStart w:id="1" w:name="_Toc123"/><w:hyperlink r:id="rIdLink"><w:r><w:rPr><w:b/></w:rPr><w:t>政策依据</w:t></w:r></w:hyperlink><w:r><w:t>正文说明</w:t></w:r></w:p>"#;
+        let rels = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdLink" Type="{R}/hyperlink" Target="https://example.com/policy" TargetMode="External"/></Relationships>"#
+        );
+        let bytes = minimal_docx_bytes(&docx_document(body), &rels, &[]);
+        let imported =
+            to_draft_markdown_with_bytes(Path::new("链接.docx"), &bytes, false).expect("导入");
+        assert!(
+            imported.markdown.contains("**政策依据**"),
+            "{}",
+            imported.markdown
+        );
+        assert!(
+            imported.markdown.contains("正文说明"),
+            "{}",
+            imported.markdown
+        );
+        assert!(
+            !imported.markdown.contains("example.com"),
+            "{}",
+            imported.markdown
+        );
+        assert!(
+            !imported.markdown.contains("<a id"),
+            "{}",
+            imported.markdown
+        );
+        assert!(
+            !imported.markdown.contains("_Toc123"),
+            "{}",
+            imported.markdown
+        );
+    }
+
+    #[test]
+    fn knowledge_clean_removes_markup_and_keeps_alt_and_footnote_text() {
+        const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let body = r#"<w:p><w:r><w:t>一、总体要求</w:t></w:r></w:p><w:p><w:bookmarkStart w:id="1" w:name="bm1"/><w:hyperlink r:id="rIdLink"><w:r><w:t>详见制度文件</w:t></w:r></w:hyperlink><w:r><w:rPr><w:strike/></w:rPr><w:t>已废止旧规定</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p><w:p><w:r><w:drawing xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><wp:inline><wp:docPr id="2" name="图1" descr="现场照片说明"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rIdImg"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#;
+        let content_types = r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/></Types>"#;
+        let rels = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdLink" Type="{R}/hyperlink" Target="https://example.com/hidden-url" TargetMode="External"/><Relationship Id="rIdImg" Type="{R}/image" Target="media/image1.png"/><Relationship Id="rIdNotes" Type="{R}/footnotes" Target="footnotes.xml"/></Relationships>"#
+        );
+        let footnotes = r#"<?xml version="1.0"?><w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:footnote><w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> 补充说明口径</w:t></w:r></w:p></w:footnote></w:footnotes>"#;
+        let mut png = Vec::new();
+        image::RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let doc_xml = docx_document(body);
+        let parts: Vec<(&str, &[u8])> = vec![
+            ("[Content_Types].xml", content_types.as_bytes()),
+            ("_rels/.rels", minimal_root_rels().as_bytes()),
+            ("word/_rels/document.xml.rels", rels.as_bytes()),
+            ("word/document.xml", doc_xml.as_bytes()),
+            ("word/footnotes.xml", footnotes.as_bytes()),
+            ("word/media/image1.png", &png),
+        ];
+        let bytes = zip_in_memory(&parts);
+        let knowledge =
+            to_knowledge_markdown_with_bytes(Path::new("资料.docx"), &bytes).expect("知识库转换");
+
+        assert!(
+            knowledge.contains("## 一、总体要求"),
+            "标题补升仍生效：{knowledge}"
+        );
+        assert!(knowledge.contains("详见制度文件"), "{knowledge}");
+        assert!(
+            knowledge.contains("现场照片说明"),
+            "图片 alt 文字进入检索文本：{knowledge}"
+        );
+        assert!(
+            knowledge.contains("补充说明口径"),
+            "脚注文字保留：{knowledge}"
+        );
+        assert!(
+            !knowledge.contains("已废止旧规定"),
+            "知识库也不应有删除线废字：{knowledge}"
+        );
+        for bad in ["example.com", "<a id", "_Toc", "~~", "![", "[^1]", "\\~~"] {
+            assert!(!knowledge.contains(bad), "知识库残留 {bad}：{knowledge}");
+        }
     }
 
     #[test]

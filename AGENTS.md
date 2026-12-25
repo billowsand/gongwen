@@ -28,9 +28,12 @@
   补丁公开了文档模型的渲染函数与 HTML 入口，起草页导入据此把内嵌图片入库，见
   `src/doc_import/embedded.rs`；另有公文导入行为补丁（表格保留尾部空列、拼音指南取底字、
   OLE 优先取内嵌预览图而不存 OLE 二进制、HTML 图片按 `src` 去重、ZIP 条目名 `\`/`./` 归一），
-  逐份清单与升级重打步骤见 `vendor/anydoc/README.md`；起草导入在模型阶段剥除删除线文字与
-  等宽反引号样式（`embedded::prune_document_styles`），CSV 先用 `text_file::decode` 识别 GBK
-  再交 anydoc。起草页文件导入走两阶段图片入库：后台 `to_draft_plan_with_bytes` 纯内存准备
+  逐份清单与升级重打步骤见 `vendor/anydoc/README.md`；CSV 先用 `text_file::decode` 识别 GBK
+  再交 anydoc。模型级共用清理 `embedded::clean_model`（剥删除线文字与 code 样式、原位压平
+  `Link` 保留内部样式、丢弃 `Anchor`）供起草与知识库共用；知识库对非 PDF 二进制文档改走
+  `to_document` + `clean_model` + 共享清洗（`to_knowledge_markdown_with_bytes`），不再把
+  `<a id>`、`~~`、脚注锚点原样写进索引（`.md` 原文与 PDF 分支保持原口径）。
+  起草页文件导入走两阶段图片入库：后台 `to_draft_plan_with_bytes` 纯内存准备
   （不写图片库），主线程 `spawn_guarded_task` 校验 `WorkspaceGuard` 与目标标签后才 `commit`
   写库换引用（`src/doc_import/embedded.rs`、`src/doc_import.rs` 的 `DraftImportPlan`）。
   EMF / WMF 矢量图经 `emf-core` 转 SVG 再由 resvg 出 PNG，见 `src/metafile.rs`）。
