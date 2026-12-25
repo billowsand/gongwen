@@ -162,6 +162,15 @@ pub mod html {
     use crate::model::{AnchorId, Asset, AssetId, Document, ImageSource, LinkTarget};
     use crate::shared::html::{HtmlCtx, Stylesheet};
     use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    /// gongwen patch (图片 src 去重): 记录已入库的 src -> AssetId。一段 HTML 里多次
+    /// 引用同一个大图时只保留一份 Asset，不重复消耗 Document::assets 字节。
+    #[derive(Default)]
+    struct PasteAssets {
+        list: Vec<Asset>,
+        by_src: HashMap<String, AssetId>,
+    }
 
     /// gongwen patch: image bytes a clipboard fragment brought along, together
     /// with the media type declared for them (a data URL carries one; a local
@@ -204,17 +213,17 @@ pub mod html {
     ) -> Result<Document, crate::ConvertError> {
         let mut sheet = Stylesheet::default();
         sheet.add(css);
-        let assets = RefCell::new(Vec::new());
+        let assets = RefCell::new(PasteAssets::default());
         let ctx = PasteCtx { resolve, assets: &assets };
         let blocks = crate::shared::html::to_blocks(body, &sheet, &ctx)?;
-        Ok(Document { blocks, assets: assets.into_inner(), ..Document::default() })
+        Ok(Document { blocks, assets: assets.into_inner().list, ..Document::default() })
     }
 
     /// Clipboard fragments have no document to resolve hrefs, image parts, or
     /// anchor ids against.
     struct PasteCtx<'a> {
         resolve: &'a dyn Fn(&str) -> Option<PastedImage>,
-        assets: &'a RefCell<Vec<Asset>>,
+        assets: &'a RefCell<PasteAssets>,
     }
 
     impl HtmlCtx for PasteCtx<'_> {
@@ -223,12 +232,19 @@ pub mod html {
         }
 
         fn image_source(&self, src: &str) -> Result<Option<ImageSource>, crate::ConvertError> {
+            // gongwen patch: 同一 src 已成功入库的直接复用 AssetId，不再调回调、不再
+            // 追加 Asset。失败的 src 不缓存，每个失败位置仍会回调一次（调用方的失败
+            // 原因列表与未导入占位顺序仍一一对应）。
+            if let Some(id) = self.assets.borrow().by_src.get(src).copied() {
+                return Ok(Some(ImageSource::Asset(id)));
+            }
             let Some(image) = (self.resolve)(src) else {
                 return Ok(None);
             };
             let mut assets = self.assets.borrow_mut();
-            let id = AssetId(assets.len());
-            assets.push(Asset {
+            let id = AssetId(assets.list.len());
+            assets.by_src.insert(src.to_string(), id);
+            assets.list.push(Asset {
                 id,
                 media_type: image.media_type,
                 origin_part: "clipboard".to_string(),

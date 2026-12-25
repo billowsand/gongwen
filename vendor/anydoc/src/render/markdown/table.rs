@@ -18,7 +18,12 @@ pub(crate) fn render_table(table: &Table, rc: &Ctx) -> Option<String> {
     if table.grid.is_empty() {
         return None;
     }
+    // gongwen patch (upstream #224 / PR #225): 网格声明的列数就是表格列数，
+    // 不再按最后一个非空列截断，避免「左标签、右空白待填」的填报表塌成单列。
     let width = table.grid.iter().map(|r| r.len()).max().unwrap_or(0);
+    if width == 0 {
+        return None;
+    }
     let mut rendered: Vec<Vec<RenderedCell>> = table
         .grid
         .iter()
@@ -43,16 +48,9 @@ pub(crate) fn render_table(table: &Table, rc: &Ctx) -> Option<String> {
     {
         rendered.pop();
     }
-    let width = rendered
-        .iter()
-        .map(|r| r.iter().rposition(|c| !c.text.is_empty() || c.covered_span).map_or(0, |i| i + 1))
-        .max()
-        .unwrap_or(0);
-    if width == 0 {
+    // 整表没有任何可见文字时不输出空表格（被覆盖的合并格本身也是空文字）。
+    if rendered.iter().flatten().all(|cell| cell.text.is_empty()) {
         return None;
-    }
-    for row in &mut rendered {
-        row.truncate(width);
     }
 
     let mut out = String::new();

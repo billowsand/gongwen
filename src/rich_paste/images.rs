@@ -23,6 +23,9 @@ pub(crate) const MAX_PASTE_IMAGES: usize = 50;
 /// 一次粘贴取的图片字节总量上限（方案外加固，见模块说明）。
 const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
+/// 单次粘贴最多记录的失败原因条数；超出后多余占位保留通用原因，防海量失效 `<img>` 撑大内存。
+const MAX_RECORDED_FAILURES: usize = 2000;
+
 /// 解析剪贴板里的图片地址，并记下每处取不到字节的原因。
 ///
 /// 同一个地址只读一次；「同一张图只入库一次」由 embedded::render 按字节去重，
@@ -81,7 +84,12 @@ impl ClipboardImages {
                 result
             }
         };
-        if let Err(reason) = &result {
+        // PasteCtx 只对失败的 src 重复回调：正常文档失败很少，但一段塞满失效
+        // `<img>` 的 HTML 仍可能刷出几十万条原因串，这里封顶保护内存；超出的
+        // 未导入占位保留通用原因（explain 迭代器耗尽后不会错位串号）。
+        if let Err(reason) = &result
+            && state.failures.len() < MAX_RECORDED_FAILURES
+        {
             state.failures.push(reason.clone());
         }
         result.ok()
@@ -412,6 +420,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn repeated_src_enters_document_assets_once() {
+        // 同一 src 重复 500 次：Asset 与字节只留一份，resolve 只回调一次；
+        // 失败的 src 每处仍回调一次，保证失败原因与未导入占位顺序不错位。
+        let imgs = (0..500)
+            .map(|_| format!(r#"<img alt="" src="{TINY_PNG}">"#))
+            .collect::<String>();
+        let fail_src = "https://example.com/missing.png";
+        let html_src = format!(
+            r#"<p>{imgs}<img alt="" src="{fail_src}"><img alt="" src="{fail_src}">文字</p>"#
+        );
+        let parsed = crate::rich_paste::html::parse(&html_src, false).expect("解析 HTML");
+        let calls = std::cell::Cell::new(0);
+        let images = ClipboardImages::default();
+        let doc = anydoc::html::to_document_with_images(&parsed.body, &parsed.css, &|src| {
+            calls.set(calls.get() + 1);
+            images.resolve(src)
+        })
+        .expect("HTML 转模型");
+
+        assert_eq!(doc.assets.len(), 1, "500 个相同 src 只能留 1 个 Asset");
+        assert_eq!(
+            calls.get(),
+            3,
+            "成功 src 只调一次回调，失败 src 每处各调一次"
+        );
+        assert_eq!(doc.assets[0].bytes, PNG_SIGNATURE);
+        assert_eq!(images.state.borrow().bytes as usize, PNG_SIGNATURE.len());
+        assert_eq!(images.failures().len(), 2, "两处失败各记一条原因");
+    }
     #[test]
     fn generic_reasons_are_replaced_in_order() {
         let images = ClipboardImages::default();

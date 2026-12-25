@@ -440,6 +440,12 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
                         self.walk(content)?;
                     }
                 }
+                // gongwen patch (upstream #235 / PR #256): 拼音指南只取底字，不取注音。
+                "ruby" => {
+                    if let Some(base) = child.find(ns::W, "rubyBase") {
+                        self.walk(base)?;
+                    }
+                }
                 // `moveTo` is moved-in text — part of the final document;
                 // `customXml` wraps ordinary run content.
                 "smartTag" | "ins" | "bdo" | "dir" | "moveTo" | "customXml" => self.walk(child)?,
@@ -538,6 +544,13 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
                         f.instr.push_str(&child.text());
                     }
                 }
+                // gongwen patch (upstream #235 / PR #256): Word 实际把 w:ruby 放在 w:r 里面，
+                // 段落级分支覆盖不到，run 级必须同样处理。
+                "ruby" => {
+                    if let Some(base) = child.find(ns::W, "rubyBase") {
+                        self.walk(base)?;
+                    }
+                }
                 _ => {}
             }
         }
@@ -578,6 +591,26 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
         {
             self.push_blocks(self.diagram_blocks(rel_id)?);
             return Ok(());
+        }
+
+        // gongwen patch (upstream #219): MathType / Equation 3.0 / Visio 等 OLE 对象的可见
+        // 内容是旁边的 VML 预览图（PNG/WMF/EMF）。上游把 OLE 二进制本体存进资产后直接
+        // return，预览图反而丢掉；这里优先取内嵌预览图，找不到再退回原逻辑。
+        let preview_rel = elem
+            .first_descendant(ns::VML, "imagedata")
+            .and_then(|i| i.attr_qualified(ns::R, "id"));
+        if let Some(rel_id) = preview_rel {
+            let source = crate::shared::assets::rel_image_source(
+                self.ctx.pkg,
+                &self.ctx.rels,
+                &self.ctx.base_part,
+                self.ctx.assets,
+                rel_id,
+            )?;
+            if let Some(source @ ImageSource::Asset(_)) = source {
+                self.push(Inline::Image { alt: descr, source });
+                return Ok(());
+            }
         }
 
         // Embedded OLE objects come before images: standard Word OLE markup

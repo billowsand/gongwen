@@ -10,6 +10,10 @@ use std::rc::Rc;
 /// A ZIP-based document package (OOXML, ODF, EPUB).
 pub struct Package<'a> {
     zip: zip::ZipArchive<Cursor<&'a [u8]>>,
+    /// gongwen patch (upstream PR #252): 归一化条目名 -> ZIP 下标。部分 Windows/WPS 生产端
+    /// 会写 `word\document.xml` 或 `./word/...`，OPC 规范名查不到；重名保留最后一个，
+    /// 与原 `by_name` 行为一致。
+    index: HashMap<String, usize>,
     total_read: u64,
     /// Decompressed parts by normalized name: repeated references are served
     /// from the cache instead of re-decompressing and re-charging the
@@ -29,7 +33,13 @@ impl<'a> Package<'a> {
                 detail: format!("archive contains {} entries", zip.len()),
             });
         }
-        Ok(Package { zip, total_read: 0, cache: HashMap::new() })
+        let mut index = HashMap::with_capacity(zip.len());
+        for (i, entry_name) in zip.file_names().enumerate() {
+            if let Ok(entry_name) = entry_name {
+                index.insert(normalize_entry_name(&entry_name), i);
+            }
+        }
+        Ok(Package { zip, index, total_read: 0, cache: HashMap::new() })
     }
 
     /// Read a part's bytes. `Ok(None)` means the part is absent (a valid
@@ -37,14 +47,18 @@ impl<'a> Package<'a> {
     /// Callers apply the unified policy: skip + log when useful output
     /// remains, propagate when the part is the primary content.
     pub fn part(&mut self, name: &str) -> Result<Option<Rc<[u8]>>, ConvertError> {
-        // OPC part URIs may carry a leading slash; entries never do.
-        let name = name.trim_start_matches('/');
-        if let Some(bytes) = self.cache.get(name) {
+        // gongwen patch: 查找键与缓存键统一走归一化条目名，避免同一部件换写法后
+        // 重复解压、重复计入总字节预算。
+        let normalized = normalize_entry_name(name);
+        if let Some(bytes) = self.cache.get(&normalized) {
             return Ok(Some(Rc::clone(bytes)));
         }
-        let mut file = match self.zip.by_name(name) {
+        let name = normalized.as_str();
+        let Some(&entry) = self.index.get(name) else {
+            return Ok(None);
+        };
+        let mut file = match self.zip.by_index(entry) {
             Ok(f) => f,
-            Err(zip::result::ZipError::FileNotFound) => return Ok(None),
             Err(e) => {
                 return Err(ConvertError::Malformed {
                     part: Some(name.to_string()),
@@ -92,7 +106,7 @@ impl<'a> Package<'a> {
     /// Read a part that must exist for any meaningful output.
     /// True when a part exists, without reading (or budget-charging) it.
     pub fn has_part(&self, name: &str) -> bool {
-        self.zip.index_for_name(name.trim_start_matches('/')).is_some()
+        self.index.contains_key(&normalize_entry_name(name))
     }
 
     pub fn required_part(&mut self, name: &str) -> Result<Rc<[u8]>, ConvertError> {
@@ -157,6 +171,18 @@ pub fn probe_ole(bytes: &[u8]) -> Option<ConvertError> {
     ))
 }
 
+/// Canonical form of an archive entry name for lookup: backslash
+/// separators become slashes, and empty or `.` segments (a leading `/`,
+/// a `./` prefix, doubled separators) drop out. `..` segments stay: they
+/// are literal entry names, not traversal to resolve.
+fn normalize_entry_name(name: &str) -> String {
+    name.replace('\\', "/")
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,5 +230,25 @@ mod tests {
         let data = one_part_zip("word/document.xml", b"<x/>");
         let mut pkg = Package::open(&data).unwrap();
         assert!(pkg.part("/word/document.xml").unwrap().is_some());
+    }
+
+    #[test]
+    fn backslash_and_dot_prefixed_entry_names_resolve() {
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, body) in [
+            (r"word\document.xml", b"<doc/>".as_slice()),
+            ("./word/styles.xml", b"<styles/>".as_slice()),
+        ] {
+            w.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            w.write_all(body).unwrap();
+        }
+        let data = w.finish().unwrap().into_inner();
+        let mut pkg = Package::open(&data).unwrap();
+        assert!(pkg.has_part("word/document.xml"));
+        assert_eq!(pkg.part("word/document.xml").unwrap().unwrap().as_ref(), b"<doc/>");
+        assert!(pkg.has_part("word/styles.xml"));
+        assert_eq!(pkg.part("./word/styles.xml").unwrap().unwrap().as_ref(), b"<styles/>");
+        assert!(!pkg.has_part("word/missing.xml"));
+        assert!(pkg.part("word/missing.xml").unwrap().is_none());
     }
 }

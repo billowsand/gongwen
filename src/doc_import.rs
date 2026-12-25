@@ -239,7 +239,9 @@ pub(crate) fn to_markdown_with_bytes(path: &Path, bytes: &[u8]) -> Result<String
             file_label(path)
         );
     }
-    if crate::import::probe_kind(bytes) == crate::import::ContainerKind::Pdf {
+    if resolve_format(path, bytes) == Some(anydoc::Format::Pdf)
+        || crate::import::probe_kind(bytes) == crate::import::ContainerKind::Pdf
+    {
         return convert_pdf_bytes(path, bytes);
     }
     convert_bytes(path, bytes)
@@ -273,6 +275,8 @@ pub(crate) struct DraftImport {
     pub(crate) images: embedded::ImageReport,
     /// 本次导入实际新入库的图片逻辑引用；正文最终没插入时需要回滚。
     pub(crate) created_images: Vec<String>,
+    /// 按文件内容（而非扩展名）确认是 PDF，供界面决定是否提示版式核对。
+    pub(crate) is_pdf: bool,
 }
 
 /// 起草页导入用的转换：在 [`to_markdown`] 之上先做文本清洗（见 [`clean`]），
@@ -303,7 +307,8 @@ pub(crate) fn to_draft_markdown_with_bytes(
         );
     }
     let extension = extension_of(path);
-    let is_pdf = crate::import::probe_kind(bytes) == crate::import::ContainerKind::Pdf;
+    let is_pdf = resolve_format(path, bytes) == Some(anydoc::Format::Pdf)
+        || crate::import::probe_kind(bytes) == crate::import::ContainerKind::Pdf;
     let (markdown, images, mut created_images) = if is_pdf {
         (
             convert_pdf_bytes(path, bytes)?,
@@ -327,6 +332,7 @@ pub(crate) fn to_draft_markdown_with_bytes(
         markdown,
         images,
         created_images,
+        is_pdf,
     })
 }
 
@@ -371,7 +377,7 @@ fn draft_structure(
 /// 格式判定与 `anydoc::to_markdown` 相同：先认文件内容，认不出再看扩展名；
 /// 内容其实是 PDF 的交给 PDF 那条路。
 fn convert_with_images_bytes(path: &Path, bytes: &[u8]) -> Result<embedded::Rendered> {
-    let format = anydoc::Format::from_bytes(bytes).or_else(|| anydoc::Format::from_path(path));
+    let format = resolve_format(path, bytes);
     if format == Some(anydoc::Format::Pdf)
         || crate::import::probe_kind(bytes) == crate::import::ContainerKind::Pdf
     {
@@ -381,9 +387,13 @@ fn convert_with_images_bytes(path: &Path, bytes: &[u8]) -> Result<embedded::Rend
             stored_images: Vec::new(),
         });
     }
+    // CSV 同 convert_bytes：先按中文编码识别解成 UTF-8，再交给 anydoc。
+    let decoded_csv =
+        (format == Some(anydoc::Format::Csv)).then(|| crate::text_file::decode(bytes).0);
+    let input = decoded_csv.as_deref().map_or(bytes, |text| text.as_bytes());
     let document = format
         .ok_or_else(|| anyhow!("无法识别文件内容"))
-        .and_then(|format| anydoc::to_document(bytes, format).map_err(describe_convert_error))
+        .and_then(|format| anydoc::to_document(input, format).map_err(describe_convert_error))
         .with_context(|| format!("解析 {} 失败", file_label(path)))?;
     let stem = path
         .file_stem()
@@ -403,12 +413,19 @@ fn convert_with_images_bytes(path: &Path, bytes: &[u8]) -> Result<embedded::Rend
 }
 
 /// PDF 提取结果需要人工核对；其它格式沿用现有导入提示。
-pub(crate) fn import_notice(path: &Path) -> &'static str {
-    if extension_of(path) == "pdf" {
+pub(crate) fn import_notice(is_pdf: bool) -> &'static str {
+    if is_pdf {
         " PDF 版式不保留，请核对段落、标题、表格及页眉页脚，图片与公式可能缺失。"
     } else {
         ""
     }
+}
+
+/// 内容嗅探优先、扩展名兜底的统一格式判定：与 anydoc 内部 `Format` 判定保持一致，
+/// 避免前 1024 字节内带垃圾前缀的 PDF 在 `probe_kind`（只查偏移 0）里漏判后绕开
+/// `looks_garbled` 乱码拦截与中文扫描页提示。
+fn resolve_format(path: &Path, bytes: &[u8]) -> Option<anydoc::Format> {
+    anydoc::Format::from_bytes(bytes).or_else(|| anydoc::Format::from_path(path))
 }
 
 /// 小写扩展名，没有扩展名时为空串。
@@ -444,7 +461,10 @@ fn read_document_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
 /// 非 PDF 格式的转换：纯文本直读，其余走 `anydoc`。
 fn convert_bytes(path: &Path, bytes: &[u8]) -> Result<String> {
     let extension = extension_of(path);
-    let markdown = if PLAIN.contains(&extension.as_str()) {
+    let format = resolve_format(path, bytes);
+    let markdown = if format == Some(anydoc::Format::Pdf) {
+        return convert_pdf_bytes(path, bytes);
+    } else if PLAIN.contains(&extension.as_str()) {
         if bytes.len() as u64 > crate::file_limits::MAX_TEXT_BYTES {
             bail!(
                 "{} 超过文本大小上限 {} MiB",
@@ -454,10 +474,16 @@ fn convert_bytes(path: &Path, bytes: &[u8]) -> Result<String> {
         }
         crate::text_file::decode(bytes).0
     } else if CONVERTED.contains(&extension.as_str()) {
-        let format = anydoc::Format::from_bytes(bytes).or_else(|| anydoc::Format::from_path(path));
-        anydoc::to_markdown_bytes(bytes, format)
-            .map_err(describe_convert_error)
-            .with_context(|| format!("解析 {} 失败", file_label(path)))?
+        if format == Some(anydoc::Format::Csv) {
+            // 上游 CSV 解析器把非 UTF-8 一律按 Windows-1252 解，GBK/GB18030 的中文
+            // 会全变成西欧重音字符；这里先用本机中文编码识别转成 UTF-8。
+            let text = crate::text_file::decode(bytes).0;
+            anydoc::to_markdown_bytes(text.as_bytes(), Some(anydoc::Format::Csv))
+        } else {
+            anydoc::to_markdown_bytes(bytes, format)
+        }
+        .map_err(describe_convert_error)
+        .with_context(|| format!("解析 {} 失败", file_label(path)))?
     } else {
         bail!(
             "不支持的文件格式 .{extension}：可导入 {}。",
@@ -511,11 +537,33 @@ fn needs_ocr_message(pages: &[u32], page_count: u32) -> String {
     )
 }
 
-/// 把 anydoc 的常见错误翻成中文；其余原样透出，便于排查。
+/// 把 anydoc 的错误翻成中文，按变体分类（不解析错误文本串）。
 fn describe_convert_error(error: anydoc::ConvertError) -> anyhow::Error {
+    use anydoc::ConvertError as E;
     match error {
-        anydoc::ConvertError::Encrypted => anyhow!("文件设了密码，请先去掉密码再导入"),
-        other => anyhow!("{other}"),
+        E::Encrypted => anyhow!("文件设了密码或已加密，请先解密后再导入"),
+        E::NeedsOcr { pages, page_count } => {
+            anyhow!(needs_ocr_message(&pages, page_count))
+        }
+        E::Unsupported(detail) => {
+            anyhow!(
+                "该文件的内容或内部结构暂不支持转换（{detail}）。若是旧版金山 .wps 私有格式，请另存为 .docx 后再导入"
+            )
+        }
+        E::Malformed { part, detail } => match part {
+            Some(part) => anyhow!("文档内部结构损坏（部件 {part}）：{detail}"),
+            None => anyhow!("文档文件损坏，无法解析：{detail}"),
+        },
+        E::ResourceLimit { limit, detail } => {
+            anyhow!(
+                "文档体积、解压量或嵌套层数超出安全解析上限（{limit}）：{detail}。建议拆分文档后分批导入"
+            )
+        }
+        E::MissingPart { part } => {
+            anyhow!("文档缺少必需部件 {part}，文件可能未完整保存或已损坏")
+        }
+        E::Io(error) => anyhow!("读取文档失败：{error}"),
+        other => anyhow!("文档转换失败：{other}"),
     }
 }
 
@@ -801,8 +849,297 @@ mod tests {
     #[test]
     fn pdf_filter_and_notice_are_available() {
         assert!(supported_summary().contains("PDF（电子版）"));
-        assert!(import_notice(Path::new("样例.PDF")).contains("请核对段落"));
-        assert!(import_notice(Path::new("样例.docx")).is_empty());
+        assert!(import_notice(true).contains("请核对段落"));
+        assert!(import_notice(false).is_empty());
+    }
+    /// 在内存里拼 zip（用于直接走 `_with_bytes` 入口，不落临时 docx 文件）。
+    fn zip_in_memory(parts: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            for (name, bytes) in parts {
+                zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                    .expect("写入 zip 部件");
+                zip.write_all(bytes).expect("写入部件字节");
+            }
+            zip.finish().expect("收尾 zip");
+        }
+        cursor.into_inner()
+    }
+
+    fn minimal_docx_bytes(document_xml: &str, rels_xml: &str, extra: &[(&str, &[u8])]) -> Vec<u8> {
+        const CONTENT_TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+        const ROOT_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        let mut parts: Vec<(&str, &[u8])> = vec![
+            ("[Content_Types].xml", CONTENT_TYPES.as_bytes()),
+            ("_rels/.rels", ROOT_RELS.as_bytes()),
+        ];
+        if !rels_xml.is_empty() {
+            parts.push(("word/_rels/document.xml.rels", rels_xml.as_bytes()));
+        }
+        parts.push(("word/document.xml", document_xml.as_bytes()));
+        parts.extend_from_slice(extra);
+        zip_in_memory(&parts)
+    }
+
+    fn docx_document(body: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office"><w:body>{body}</w:body></w:document>"#
+        )
+    }
+
+    #[test]
+    fn draft_import_keeps_trailing_empty_table_columns() {
+        let table = r#"<w:tbl><w:tblPr><w:tblW w:w="4000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>姓名</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>张三</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl>"#;
+        let body = format!("<w:p><w:r><w:t>签到表</w:t></w:r></w:p>{table}");
+        let bytes = minimal_docx_bytes(&docx_document(&body), "", &[]);
+
+        let raw = to_markdown_with_bytes(Path::new("签到.docx"), &bytes).expect("raw 转换");
+        let raw_row = raw
+            .lines()
+            .find(|l| l.contains("姓名"))
+            .expect("含姓名的表格行");
+        assert_eq!(
+            crate::markdown_syntax::parse_table_row(raw_row).len(),
+            2,
+            "raw Markdown 应保留尾部空白列：{raw}"
+        );
+
+        let imported =
+            to_draft_markdown_with_bytes(Path::new("签到.docx"), &bytes, false).expect("起草导入");
+        let draft_row = imported
+            .markdown
+            .lines()
+            .find(|l| l.contains("姓名"))
+            .expect("起草正文含表格行");
+        assert_eq!(
+            crate::markdown_syntax::parse_table_row(draft_row).len(),
+            2,
+            "起草导入表格不应塌成单列：{}",
+            imported.markdown
+        );
+    }
+
+    #[test]
+    fn draft_import_preserves_ruby_base_text() {
+        // 第二处按 Word 实际嵌套（w:r 里放 w:ruby），第一处测段落级兜底分支。
+        let body = r#"<w:p><w:r><w:t>开头</w:t></w:r><w:r><w:ruby><w:rubyPr/><w:rt><w:r><w:t>tong</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>通</w:t></w:r></w:rubyBase></w:ruby></w:r><w:r><w:t>结尾</w:t></w:r></w:p><w:p><w:ruby><w:rubyPr/><w:rt><w:r><w:t>zhi</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>知</w:t></w:r></w:rubyBase></w:ruby><w:r><w:t>事项</w:t></w:r></w:p>"#;
+        let bytes = minimal_docx_bytes(&docx_document(body), "", &[]);
+        let imported = to_draft_markdown_with_bytes(Path::new("拼音.docx"), &bytes, false)
+            .expect("导入拼音文档");
+        assert!(
+            imported.markdown.contains("通"),
+            "run 级底字丢失：{}",
+            imported.markdown
+        );
+        assert!(
+            imported.markdown.contains("知事项"),
+            "段落级底字丢失：{}",
+            imported.markdown
+        );
+        assert!(
+            !imported.markdown.contains("tong"),
+            "注音不应进入正文：{}",
+            imported.markdown
+        );
+        assert!(
+            !imported.markdown.contains("zhi"),
+            "注音不应进入正文：{}",
+            imported.markdown
+        );
+    }
+
+    #[test]
+    fn draft_import_drops_strike_and_unescapes_numbers() {
+        let body = r#"<w:p><w:r><w:t>保留</w:t></w:r><w:r><w:rPr><w:strike/></w:rPr><w:t>作废废字</w:t></w:r><w:r><w:t>继续</w:t></w:r></w:p><w:p><w:r><w:t>1) 第一项内容</w:t></w:r></w:p><w:p><w:r><w:t>2026. 年度计划说明文字</w:t></w:r></w:p>"#;
+        let bytes = minimal_docx_bytes(&docx_document(body), "", &[]);
+        let imported =
+            to_draft_markdown_with_bytes(Path::new("样式.docx"), &bytes, false).expect("导入");
+        assert!(
+            !imported.markdown.contains("作废废字"),
+            "删除线文字应丢弃：{}",
+            imported.markdown
+        );
+        assert!(
+            !imported.markdown.contains("~~"),
+            "不应残留 ~~：{}",
+            imported.markdown
+        );
+        assert!(imported.markdown.contains("保留") && imported.markdown.contains("继续"));
+        assert!(
+            !imported.markdown.contains("\\)"),
+            "1\\) 的转义反斜杠未清掉：{}",
+            imported.markdown
+        );
+        assert!(
+            imported.markdown.contains("2026. 年度计划"),
+            "2026\\. 未还原：{}",
+            imported.markdown
+        );
+    }
+
+    #[test]
+    fn draft_import_ole_uses_preview_png_not_ole_binary() {
+        const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let mut png = Vec::new();
+        image::RgbImage::from_pixel(4, 4, image::Rgb([10, 120, 30]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("编码 PNG");
+        let ole_bin = b"NOT-AN-IMAGE OLE Equation Native binary payload";
+        let rels = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdOle" Type="{R}/oleObject" Target="oleObject1.bin"/><Relationship Id="rIdPreview" Type="{R}/image" Target="media/preview.png"/></Relationships>"#
+        );
+        let body = r#"<w:p><w:r><w:t>公式见下：</w:t></w:r><w:r><w:object><v:shape id="shape1" style="width:60pt;height:20pt"><v:imagedata r:id="rIdPreview"/></v:shape><o:OLEObject ProgID="Equation.DSMT4" ShapeID="_x0000_i1025" Type="Embed" r:id="rIdOle"/></w:object></w:r></w:p>"#;
+        let document = docx_document(body);
+        let extra: Vec<(&str, &[u8])> = vec![
+            ("word/oleObject1.bin", ole_bin),
+            ("word/media/preview.png", &png),
+        ];
+        let bytes = minimal_docx_bytes(&document, &rels, &extra);
+
+        // 直接查模型：assets 里只有预览 PNG，不再混入 OLE .bin 二进制。
+        let model = anydoc::to_document(&bytes, anydoc::Format::Docx).expect("解析模型");
+        assert_eq!(
+            model.assets.len(),
+            1,
+            "OLE 二进制不应再进入 assets：{:?}",
+            model.assets.len()
+        );
+        assert_eq!(
+            model.assets[0].bytes.as_slice(),
+            png.as_slice(),
+            "资产应是预览 PNG"
+        );
+
+        let config = tempfile::tempdir().expect("临时配置目录");
+        let imported = {
+            crate::storage::set_test_config_dir(Some(config.path().to_path_buf()));
+            crate::resources::init_at(&config.path().join("manuscripts.db")).expect("打开资源库");
+            let result = to_draft_markdown_with_bytes(Path::new("公式.docx"), &bytes, false);
+            crate::resources::close();
+            crate::storage::set_test_config_dir(None);
+            result
+        }
+        .expect("导入 OLE 文档");
+
+        assert_eq!(
+            imported.images.imported, 1,
+            "预览图应入库一张：{}",
+            imported.markdown
+        );
+        assert!(
+            imported.images.skipped.is_empty(),
+            "不应有未导入图片：{:?}",
+            imported.images.skipped
+        );
+        assert!(
+            !imported.markdown.contains("图片未导入"),
+            "{}",
+            imported.markdown
+        );
+        assert_eq!(crate::images::image_refs(&imported.markdown).len(), 1);
+    }
+
+    #[test]
+    fn gbk_csv_decodes_chinese_without_mojibake() {
+        let (gbk, _, _) = encoding_rs::GBK.encode("姓名,单位\n张三,办公厅\n");
+        let draft = to_draft_markdown_with_bytes(Path::new("名单.csv"), &gbk, false)
+            .expect("起草导入 GBK CSV");
+        assert!(draft.markdown.contains("张三"), "{}", draft.markdown);
+        assert!(draft.markdown.contains("办公厅"), "{}", draft.markdown);
+        assert!(
+            !draft.markdown.contains("Ð"),
+            "不应出现西欧乱码：{}",
+            draft.markdown
+        );
+
+        let raw = to_markdown_with_bytes(Path::new("名单.csv"), &gbk).expect("通用转换 GBK CSV");
+        assert!(raw.contains("张三") && raw.contains("办公厅"), "{raw}");
+    }
+
+    #[test]
+    fn backslash_and_dot_prefixed_zip_entries_import() {
+        let doc_xml = docx_document(r#"<w:p><w:r><w:t>反斜杠路径公文正文</w:t></w:r></w:p>"#);
+        let styles_xml = r#"<?xml version="1.0"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            use std::io::Write as _;
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            for (name, content) in [
+                (r"[Content_Types].xml", minimal_content_types()),
+                ("./_rels/.rels", minimal_root_rels()),
+                (r"word\document.xml", doc_xml.as_str()),
+                ("./word/styles.xml", styles_xml),
+            ] {
+                zip.start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(content.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let bytes = cursor.into_inner();
+        let imported =
+            to_draft_markdown_with_bytes(Path::new("反斜杠.docx"), &bytes, false).expect("导入");
+        assert!(
+            imported.markdown.contains("反斜杠路径公文正文"),
+            "{}",
+            imported.markdown
+        );
+    }
+
+    fn minimal_content_types() -> &'static str {
+        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#
+    }
+
+    fn minimal_root_rels() -> &'static str {
+        r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#
+    }
+
+    #[test]
+    fn pdf_format_resolution_and_error_messages_are_consistent() {
+        let offset_pdf = b"\n\nxx%PDF-1.7\nbody";
+        assert_ne!(
+            crate::import::probe_kind(offset_pdf),
+            crate::import::ContainerKind::Pdf,
+            "probe_kind 只认偏移 0"
+        );
+        assert_eq!(
+            resolve_format(Path::new("改名.docx"), offset_pdf),
+            Some(anydoc::Format::Pdf),
+            "resolve_format 应与 anydoc 的 1024 字节窗口一致"
+        );
+
+        for (err, needle) in [
+            (anydoc::ConvertError::Encrypted, "密码"),
+            (
+                anydoc::ConvertError::MissingPart {
+                    part: "word/document.xml".into(),
+                },
+                "缺少必需部件",
+            ),
+            (
+                anydoc::ConvertError::ResourceLimit {
+                    limit: "max_total_bytes",
+                    detail: "x".into(),
+                },
+                "安全解析上限",
+            ),
+            (
+                anydoc::ConvertError::Malformed {
+                    part: None,
+                    detail: "bad".into(),
+                },
+                "文档文件损坏",
+            ),
+            (
+                anydoc::ConvertError::Io(std::io::Error::other("io")),
+                "读取文档失败",
+            ),
+        ] {
+            let message = describe_convert_error(err).to_string();
+            assert!(message.contains(needle), "{needle} 未出现在：{message}");
+        }
     }
 
     #[test]

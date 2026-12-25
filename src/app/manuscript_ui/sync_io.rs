@@ -619,7 +619,8 @@ impl GongwenApp {
                 self.status = format!(
                     "已从 {name} 新建稿件（{chars} 字）：请核对正文结构并补齐左侧文档要素。"
                 );
-                self.status.push_str(doc_import::import_notice(path));
+                self.status
+                    .push_str(doc_import::import_notice(imported.is_pdf));
                 self.status.push_str(&imported.images.notice());
             }
             Err(error) => {
@@ -2066,6 +2067,7 @@ mod document_drop_tests {
                 markdown: "# 通知\n\n正文内容".into(),
                 images: doc_import::embedded::ImageReport::default(),
                 created_images: Vec::new(),
+                is_pdf: false,
             }),
         );
         assert_eq!(app.docs.len(), before + 1);

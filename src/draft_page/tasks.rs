@@ -497,7 +497,8 @@ impl DraftPage<'_> {
             imported.markdown.chars().count()
         );
         self.status.push_str(&imported.images.notice());
-        self.status.push_str(doc_import::import_notice(path));
+        self.status
+            .push_str(doc_import::import_notice(imported.is_pdf));
         if relocated {
             self.status
                 .push_str(" 原插入点的上下文已变动，已改插到文末，请核对位置。");

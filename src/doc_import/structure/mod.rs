@@ -441,10 +441,12 @@ fn heading_block(level: usize, text: &str, source: &str, numbering: Numbering) -
     })
 }
 
-/// anydoc 会把段首的「1. 」转义成「1\. 」，免得被当成列表；这里还原。
+/// anydoc 会把段首的 `1.` / `1)`（不限位数）转义成 `1\.` / `1\)`，免得被当成列表；
+/// 这里去掉紧随数字后的单个转义反斜杠（`\\` 不匹配），不决定是否升标题。
 fn unescape_number(trimmed: &str) -> String {
     let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-    if (1..=3).contains(&digits) && trimmed[digits..].starts_with("\\.") {
+    let tail = &trimmed[digits..];
+    if digits >= 1 && (tail.starts_with("\\.") || tail.starts_with("\\)")) {
         format!("{}{}", &trimmed[..digits], &trimmed[digits + 1..])
     } else {
         trimmed.to_string()
