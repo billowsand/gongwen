@@ -76,19 +76,24 @@ pub(crate) fn content_hash(bib: &str) -> u64 {
 
 /// 取 `bib` 对应的文献库：内容没变就复用上一次的结果。
 pub(crate) fn library(bib: &str) -> Arc<Library> {
+    library_with_hash(bib).0
+}
+
+/// 同时返回正文指纹，调用方不必把整份 `.bib` 再哈希一遍去构造引用标记缓存键。
+pub(crate) fn library_with_hash(bib: &str) -> (Arc<Library>, u64) {
     static CACHE: Mutex<Option<(u64, Arc<Library>)>> = Mutex::new(None);
     let key = content_hash(bib);
     if let Ok(cache) = CACHE.lock()
         && let Some((cached, library)) = cache.as_ref()
         && *cached == key
     {
-        return Arc::clone(library);
+        return (Arc::clone(library), key);
     }
     let library = Arc::new(parse(bib));
     if let Ok(mut cache) = CACHE.lock() {
         *cache = Some((key, Arc::clone(&library)));
     }
-    library
+    (library, key)
 }
 
 /// 解析并排好全部条目。走 [`library`] 拿带缓存的版本。
@@ -437,5 +442,10 @@ mod tests {
     fn library_is_cached_by_content() {
         assert_eq!(*library(BIB), parse(BIB));
         assert!(library("").entries.is_empty());
+        let (first, hash) = library_with_hash(BIB);
+        let (second, same_hash) = library_with_hash(BIB);
+        assert!(Arc::ptr_eq(&first, &second), "同一内容应复用已解析的文献库");
+        assert_eq!(hash, same_hash);
+        assert_eq!(hash, content_hash(BIB));
     }
 }

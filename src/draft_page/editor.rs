@@ -1126,13 +1126,11 @@ impl DraftPage<'_> {
         let citation_index = self.doc.citation_index.as_ref();
         let mut citation_action = None;
         // 研究报告的 `[@key]` 画线与悬停卡要看文献库；库按 .bib 内容缓存，这里只取一下。
+        let research_uses_bib =
+            self.doc.draft.kind.is_research() && self.doc.generated_markdown.contains('@');
         let bib = &self.doc.draft.research.bibliography_content;
-        let bib_library = self.doc.draft.kind.is_research().then(|| {
-            (
-                crate::export::bibliography::library(bib),
-                crate::export::bibliography::content_hash(bib),
-            )
-        });
+        let bib_library =
+            research_uses_bib.then(|| crate::export::bibliography::library_with_hash(bib));
         let text = &mut self.doc.generated_markdown;
         let selection_memory = &mut self.doc.editor_selection;
         let highlighter = &mut self.doc.highlighter;
