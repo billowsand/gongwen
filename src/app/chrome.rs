@@ -1736,31 +1736,32 @@ impl GongwenApp {
         // 文档标签右键菜单：把标签动作收进标准右键入口（不再只有小叉或 Ctrl+W）。
         let mut choice: Option<u8> = None;
         {
-            let is_doc = matches!(self.tabs.get(tab), Some(TabRef::Doc(_)));
-            let info = match self.tabs.get(tab) {
-                Some(TabRef::Doc(key)) => self.doc_index_of_key(*key).map(|index| {
-                    let doc = &self.docs[index];
-                    (
-                        doc.read_only(),
-                        doc.manuscript_id,
-                        !doc.busy && !doc.generated_markdown.trim().is_empty(),
-                        doc.is_dirty(),
-                    )
-                }),
-                _ => None,
-            };
-            let has_other_clean_doc = (0..self.tabs.len()).any(|other| {
-                other != tab
-                    && matches!(
-                        self.tabs.get(other),
-                        Some(TabRef::Doc(k)) if self
-                            .doc_index_of_key(*k)
-                            .is_some_and(|i| !self.docs[i].is_dirty() && !self.docs[i].busy && !self.docs[i].ai_running())
-                    )
-            });
-            let can_close_others = is_doc && has_other_clean_doc;
-
             response.context_menu(|ui| {
+                // 这些都是菜单专用状态，尤其 has_other_clean_doc 会遍历所有标签做
+                // 脏判定。放进菜单回调后，普通重绘不再为未打开的菜单付每帧成本。
+                let is_doc = matches!(self.tabs.get(tab), Some(TabRef::Doc(_)));
+                let info = match self.tabs.get(tab) {
+                    Some(TabRef::Doc(key)) => self.doc_index_of_key(*key).map(|index| {
+                        let doc = &self.docs[index];
+                        (
+                            doc.read_only(),
+                            doc.manuscript_id,
+                            !doc.busy && !doc.generated_markdown.trim().is_empty(),
+                            doc.is_dirty(),
+                        )
+                    }),
+                    _ => None,
+                };
+                let has_other_clean_doc = (0..self.tabs.len()).any(|other| {
+                    other != tab
+                        && matches!(
+                            self.tabs.get(other),
+                            Some(TabRef::Doc(k)) if self
+                                .doc_index_of_key(*k)
+                                .is_some_and(|i| !self.docs[i].is_dirty() && !self.docs[i].busy && !self.docs[i].ai_running())
+                        )
+                });
+                let can_close_others = is_doc && has_other_clean_doc;
                 compact_menu(ui);
                 ui.set_min_width(210.0);
                 if ui
