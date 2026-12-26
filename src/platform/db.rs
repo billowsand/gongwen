@@ -4,8 +4,8 @@
 //! `busy_timeout`、外键只有一份。后台线程各开各的连接（`rusqlite::Connection`
 //! 不能跨线程共享），但入口相同。
 //!
-//! 现有 `ManuscriptStore::migrate` 的旧迁移先不动；新表从 F4/F5 起登记到
-//! `Migration` 列表，版本只增不减。
+//! 各 Store 的模块级 schema 版本走 `schema_meta`（`ensure_module_schema` /
+//! `schema_versions_current` / `mark_schema_versions`），不改整库 `user_version`。
 
 use crate::storage;
 use anyhow::{Context, Result, bail};
@@ -261,72 +261,9 @@ where
     }
 }
 
-/// 一条迁移：版本号、名字、执行函数。执行函数必须幂等或只在 `version` 未到
-/// 时跑一次；失败整条回滚，`user_version` 不前进。
-pub(crate) struct Migration {
-    pub version: i64,
-    pub name: &'static str,
-    pub apply: fn(&Connection) -> Result<()>,
-}
-
-/// 按顺序执行未应用的迁移。已到达的版本跳过，重复调用是空操作。
-pub(crate) fn apply_migrations(conn: &Connection, migrations: &[Migration]) -> Result<()> {
-    let mut current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    for migration in migrations {
-        if migration.version <= current {
-            continue;
-        }
-        let tx = conn.unchecked_transaction()?;
-        (migration.apply)(&tx)?;
-        tx.pragma_update(None, "user_version", migration.version)?;
-        tx.commit()?;
-        current = migration.version;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn create_table(conn: &Connection) -> Result<()> {
-        conn.execute_batch("CREATE TABLE t (x INTEGER)")?;
-        Ok(())
-    }
-
-    fn add_column(conn: &Connection) -> Result<()> {
-        conn.execute_batch("ALTER TABLE t ADD COLUMN y TEXT")?;
-        Ok(())
-    }
-
-    #[test]
-    fn migrations_apply_once_and_record_the_version() {
-        let conn = Connection::open_in_memory().unwrap();
-        let migrations = [
-            Migration {
-                version: 1,
-                name: "建表",
-                apply: create_table,
-            },
-            Migration {
-                version: 2,
-                name: "补列",
-                apply: add_column,
-            },
-        ];
-        apply_migrations(&conn, &migrations).unwrap();
-        apply_migrations(&conn, &migrations).unwrap();
-        let version: i64 = conn
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, 2);
-        let columns: i64 = conn
-            .query_row("SELECT COUNT(*) FROM pragma_table_info('t')", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(columns, 2);
-    }
 
     #[test]
     fn module_schema_fast_path_skips_apply_when_current() {

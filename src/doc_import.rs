@@ -11,7 +11,7 @@ pub(crate) mod clean;
 pub(crate) mod embedded;
 pub(crate) mod structure;
 
-use crate::app::file_dialog::FileDialogSpec;
+use crate::file_dialog_spec::FileDialogSpec;
 use crate::models::ResearchMetadata;
 use anyhow::{Context, Result, anyhow, bail};
 #[cfg(any(test, feature = "ai-workbench"))]

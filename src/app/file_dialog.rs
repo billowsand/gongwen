@@ -16,92 +16,11 @@ use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
 use super::GongwenApp;
+use crate::file_dialog_spec::FileDialogKind;
+pub(crate) use crate::file_dialog_spec::FileDialogSpec;
 
 /// 对话框的后台结果：用户挑中的路径（取消时是 `None`）。
 type FileDialogFuture = Pin<Box<dyn Future<Output = Option<Vec<PathBuf>>>>>;
-
-/// 对话框要做什么。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FileDialogKind {
-    /// 挑一个文件。
-    PickFile,
-    /// 挑多个文件。
-    PickFiles,
-    /// 挑一个目录。
-    PickFolder,
-    /// 挑一个保存位置。
-    SaveFile,
-}
-
-/// 一次文件对话框的请求参数。
-#[derive(Debug, Clone)]
-pub(crate) struct FileDialogSpec {
-    kind: FileDialogKind,
-    title: Option<String>,
-    filters: Vec<(String, Vec<String>)>,
-    file_name: Option<String>,
-    directory: Option<PathBuf>,
-}
-
-impl FileDialogSpec {
-    /// 挑一个文件。
-    pub(crate) fn pick_file() -> Self {
-        Self::of(FileDialogKind::PickFile)
-    }
-
-    /// 挑多个文件。
-    pub(crate) fn pick_files() -> Self {
-        Self::of(FileDialogKind::PickFiles)
-    }
-
-    /// 挑一个目录。
-    pub(crate) fn pick_folder() -> Self {
-        Self::of(FileDialogKind::PickFolder)
-    }
-
-    /// 挑一个保存位置。
-    pub(crate) fn save_file() -> Self {
-        Self::of(FileDialogKind::SaveFile)
-    }
-
-    fn of(kind: FileDialogKind) -> Self {
-        Self {
-            kind,
-            title: None,
-            filters: Vec::new(),
-            file_name: None,
-            directory: None,
-        }
-    }
-
-    /// 对话框标题。
-    #[cfg(feature = "ai-workbench")]
-    pub(crate) fn title(mut self, title: impl Into<String>) -> Self {
-        self.title = Some(title.into());
-        self
-    }
-
-    /// 加一个按扩展名过滤的分组。
-    pub(crate) fn filter(mut self, name: impl Into<String>, extensions: &[&str]) -> Self {
-        self.filters.push((
-            name.into(),
-            extensions.iter().map(|ext| (*ext).to_string()).collect(),
-        ));
-        self
-    }
-
-    /// 默认文件名（保存时用）。
-    pub(crate) fn file_name(mut self, name: impl Into<String>) -> Self {
-        self.file_name = Some(name.into());
-        self
-    }
-
-    /// 对话框打开时的起始目录。
-    pub(crate) fn directory(mut self, path: impl Into<PathBuf>) -> Self {
-        self.directory = Some(path.into());
-        self
-    }
-}
 
 /// 用户挑完之后的回调：拿到对话框的结果。
 type FileCallback<T> = Box<dyn FnOnce(&mut GongwenApp, T)>;

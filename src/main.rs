@@ -39,6 +39,7 @@ mod export;
 // FFI 模块：Win32 / AppKit 剪贴板调用，每个 unsafe 块都带 SAFETY 注释。
 #[allow(unsafe_code)]
 mod file_clipboard;
+mod file_dialog_spec;
 mod file_limits;
 mod font_cmap;
 // 图形环境兜底（Linux）：探测 GL 能力、必要时降级软件渲染、迟到的 GLX 错误不再崩。
@@ -87,10 +88,8 @@ mod package_file;
 mod password_policy;
 mod pdf_text;
 mod pdf_viewer;
-// 平台内核 F0 骨架：通用数据与纯算法先落地，F1 接第一个使用者后移除 allow。
 #[cfg(feature = "ai-workbench")]
 mod pi_agent;
-#[allow(dead_code)]
 mod platform;
 mod portable_runtime;
 mod preview;

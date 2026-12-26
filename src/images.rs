@@ -17,7 +17,7 @@
 //! - 删除稿件时按引用清理资源别名与无引用对象（`manuscript::purge_orphan_images`），
 //!   仍被其他稿件或历史版本引用的资源一律保留。
 
-use crate::app::file_dialog::FileDialogSpec;
+use crate::file_dialog_spec::FileDialogSpec;
 use crate::resources;
 use crate::storage;
 use anyhow::{Context, Result, bail};

@@ -33,17 +33,3 @@ pub(crate) struct Check {
     pub line: Option<usize>,
     pub fix: Option<Fix>,
 }
-
-impl Check {
-    pub(crate) fn new(rule: &'static str, level: CheckLevel, message: impl Into<String>) -> Self {
-        Self {
-            rule,
-            level,
-            message: message.into(),
-            code: None,
-            span: None,
-            line: None,
-            fix: None,
-        }
-    }
-}

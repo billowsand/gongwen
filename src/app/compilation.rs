@@ -1,14 +1,10 @@
 //! 文件汇编：把勾选的稿件按列表顺序编译、合并成一份内存 PDF，打开后可打印。
 //!
-//! 批次计划走 `platform::render::BatchPlan`，逐项渲染成 `Artifact` 后再合并；
-//! 后台任务统一交给 `TaskCenter`（带 `WorkspaceGuard`）。目前批次不启用目录与
-//! 连续页码，计划里显式请求时直接拒绝，避免静默忽略。
+//! 后台任务统一交给 `spawn_guarded_task`（带 `WorkspaceGuard`），成品字节直接进
+//! 内存预览，不写明文临时文件。
 
 use crate::app::GongwenApp;
 use crate::manuscript::ManuscriptStore;
-use crate::platform::render::{
-    Artifact, BatchPlan, OutputFormat, Protection, RenderOptions, RenderPlan, SourceRef,
-};
 use crate::units::UnitDisplay;
 use crate::visual_diff::ElementMarks;
 use anyhow::{Context, Result, bail};
@@ -39,18 +35,17 @@ impl GongwenApp {
         let vocabulary = self.config.vocabulary.clone();
         let fonts = self.config.fonts.clone();
         let numbering = self.config.numbering;
-        let plan = BatchPlan::manuscripts(ids, RenderOptions::default(), Protection::Plain);
-        let count = plan.items.len();
+        let count = ids.len();
         self.status = format!("正在编译并合并 {count} 篇稿件…");
         self.spawn_guarded_task(
             ctx,
-            move || build_compilation(&db_path, &plan, &vocabulary, &fonts, numbering),
+            move || build_compilation(&db_path, &ids, &vocabulary, &fonts, numbering),
             move |app, result| match result {
-                Ok((artifact, sensitivity)) => {
+                Ok((pdf_bytes, sensitivity)) => {
                     app.open_pdf_memory(
                         -(app.next_pdf_key as i64) - 1,
                         COMPILATION_TITLE.into(),
-                        artifact.bytes,
+                        pdf_bytes,
                         sensitivity,
                     );
                 }
@@ -63,107 +58,60 @@ impl GongwenApp {
     }
 }
 
+/// 按给定稿件顺序逐篇排版再合并成一份 PDF；返回合并字节与各篇密级集合算出的敏感性。
 fn build_compilation(
     db_path: &std::path::Path,
-    plan: &BatchPlan,
+    ids: &[i64],
     vocabulary: &[crate::models::VocabularyEntry],
     fonts: &crate::models::FontConfig,
     numbering: crate::models::NumberingConfig,
-) -> Result<(Artifact, crate::export::pipeline::policy::Sensitivity)> {
-    let ids = plan.manuscript_ids();
+) -> Result<(Vec<u8>, crate::export::pipeline::policy::Sensitivity)> {
     if ids.len() < 2 {
         bail!("至少需要两篇稿件");
-    }
-    if ids.len() != plan.items.len() {
-        bail!("文件汇编批次只接受稿件来源");
-    }
-    if plan.with_toc || plan.items.iter().any(|item| item.options.with_toc) {
-        bail!("文件汇编暂未启用目录");
-    }
-    if plan.items.iter().any(|item| item.options.page_numbers) {
-        bail!("文件汇编暂未启用连续页码");
     }
     let store = ManuscriptStore::open(db_path)?;
     let display = UnitDisplay::new(vocabulary);
     let (fonts, _warnings) = crate::system_fonts::resolve(fonts);
-    let mut artifacts = Vec::with_capacity(plan.items.len());
-    let mut markings = Vec::with_capacity(plan.items.len());
-    for item in &plan.items {
-        let (artifact, marking) = render_item(&store, item, &display, &fonts, &numbering)?;
+    let mut parts = Vec::with_capacity(ids.len());
+    let mut markings = Vec::with_capacity(ids.len());
+    for id in ids {
+        let record = store
+            .get_for_editor(*id)?
+            .with_context(|| format!("稿件 {id} 不存在"))?;
+        let marking = record.snapshot.security_marking().0.to_owned();
+        let outcome = crate::export::compile_pdf(
+            &record.snapshot,
+            &record.content_markdown,
+            &display,
+            &fonts,
+            &numbering,
+            &ElementMarks::default(),
+        )
+        .with_context(|| format!("《{}》编译失败", record.title))?;
+        parts.push(outcome.pdf);
         markings.push(marking);
-        artifacts.push(artifact);
     }
-    let parts = artifacts
-        .into_iter()
-        .map(|artifact| artifact.bytes)
-        .collect::<Vec<_>>();
     let sensitivity = crate::export::pipeline::policy::Sensitivity::from_markings(
         markings.iter().map(String::as_str),
     );
     let merged = crate::manuscript_io::send_package::merge_pdfs(&parts)?;
-    Ok((
-        Artifact {
-            bytes: merged.bytes,
-            file_name: format!("{COMPILATION_TITLE}.pdf"),
-            pages: Some(merged.total_pages as u32),
-        },
-        sensitivity,
-    ))
-}
-
-fn render_item(
-    store: &ManuscriptStore,
-    item: &RenderPlan,
-    display: &UnitDisplay,
-    fonts: &crate::models::FontConfig,
-    numbering: &crate::models::NumberingConfig,
-) -> Result<(Artifact, String)> {
-    let id = match &item.source {
-        SourceRef::Manuscript(id) => *id,
-        _ => bail!("文件汇编批次只接受稿件来源"),
-    };
-    if item.format != OutputFormat::Pdf {
-        bail!("文件汇编只支持 PDF 输出");
-    }
-    let record = store
-        .get_for_editor(id)?
-        .with_context(|| format!("稿件 {id} 不存在"))?;
-    let marking = record.snapshot.security_marking().0.to_owned();
-    let outcome = crate::export::compile_pdf(
-        &record.snapshot,
-        &record.content_markdown,
-        display,
-        fonts,
-        numbering,
-        &ElementMarks::default(),
-    )
-    .with_context(|| format!("《{}》编译失败", record.title))?;
-    Ok((
-        Artifact {
-            bytes: outcome.pdf,
-            file_name: format!("{}.pdf", record.title),
-            pages: Some(outcome.pages as u32),
-        },
-        marking,
-    ))
+    Ok((merged.bytes, sensitivity))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::render::Protection;
 
     #[test]
-    fn compilation_plan_preserves_order_and_pdf_options() {
-        let plan =
-            BatchPlan::manuscripts(vec![7, 3, 9], RenderOptions::default(), Protection::Plain);
-        assert_eq!(plan.manuscript_ids(), vec![7, 3, 9]);
-        assert!(!plan.with_toc);
-        for item in &plan.items {
-            assert_eq!(item.format, OutputFormat::Pdf);
-            assert_eq!(item.options.copies, 1);
-            assert!(!item.options.with_toc);
-            assert!(!item.options.page_numbers);
-        }
+    fn compilation_requires_two_ids_before_touching_database() {
+        let err = build_compilation(
+            std::path::Path::new("/nonexistent/gongwen-compilation-test/manuscripts.db"),
+            &[7],
+            &[],
+            &crate::models::FontConfig::default(),
+            crate::models::NumberingConfig::default(),
+        )
+        .expect_err("一篇稿件不能汇编");
+        assert!(err.to_string().contains("至少需要两篇稿件"), "{err:#}");
     }
 }
