@@ -2726,7 +2726,6 @@ dependencies = [
  "encoding_rs",
  "hayagriva",
  "hayro 0.10.0",
- "hayro-syntax 0.7.2",
  "hmac 0.13.0",
  "image",
  "insta",
@@ -4232,18 +4231,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77b1ef24c57b441d91c7f70c72848ba55b1cf17838843d0a4ea75a9115284221"
 
 [[package]]
-name = "manatee"
-version = "0.12.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d79c7b77dee85dde7f38b7d16081130e0d7914e7f2eddda2f9071a9248c52e6"
-dependencies = [
- "indexmap",
- "libm",
- "rustc-hash 2.1.3",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "markup5ever"
 version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4332,7 +4319,6 @@ dependencies = [
  "merman-ascii-sequence",
  "merman-ascii-structured",
  "merman-model",
- "ryu-js",
  "serde",
  "serde_json",
  "unicode-segmentation",
@@ -4363,8 +4349,6 @@ dependencies = [
  "merman-model",
  "pulldown-cmark",
  "rustc-hash 2.1.3",
- "ryu-js",
- "serde_json",
 ]
 
 [[package]]
@@ -4402,7 +4386,6 @@ dependencies = [
  "merman-core-structured",
  "merman-markup",
  "merman-model",
- "ryu-js",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -4429,12 +4412,7 @@ version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4c72d17400e89be727c7a57499207f1c280ad93f59e1ae0ec7b7321b77f42ab9"
 dependencies = [
- "indexmap",
- "merman-core-preprocess",
- "merman-markup",
  "merman-model",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -4464,7 +4442,6 @@ dependencies = [
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
- "unicode-general-category",
 ]
 
 [[package]]
@@ -4473,12 +4450,10 @@ version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776c6caf508b999a09c05d40f0535d3d1f2ed6a968900e926ce2e38805094a9b"
 dependencies = [
- "indexmap",
  "merman-core-preprocess",
  "merman-markup",
  "merman-model",
  "ryu-js",
- "serde_json",
 ]
 
 [[package]]
@@ -4491,25 +4466,6 @@ dependencies = [
  "merman-core",
  "merman-model",
  "serde",
-]
-
-[[package]]
-name = "merman-elk-layered"
-version = "0.12.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f047ccbdef74956f9dce66d2c68fb301ecf170c87db1d7b4d79e21bc76422af7"
-dependencies = [
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "merman-layout-elk"
-version = "0.12.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1727375a5c47c742519189e153be10955f011f0e6dd4bafdbd153a471ddbeac5"
-dependencies = [
- "merman-elk-layered",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4549,9 +4505,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92d7a55ba8d6ae9cf7b690c542836559f130a09398b96384e398aa7f47d3cda2"
 dependencies = [
  "dugong",
- "indexmap",
- "manatee",
- "merman-layout-elk",
  "merman-model",
  "merman-render-charts",
  "merman-render-core",
@@ -4573,21 +4526,12 @@ version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c430c012b34adfd80ed4861020ed41a7ccba2e72db9680d3f7f7826973ca0cc2"
 dependencies = [
- "cssparser",
- "indexmap",
- "kurbo",
- "libm",
- "merman-markup",
  "merman-model",
  "merman-render-core",
  "merman-theme-contract",
- "roughr-merman",
- "rustc-hash 2.1.3",
  "ryu-js",
  "serde",
  "serde_json",
- "svgtypes",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4603,9 +4547,7 @@ dependencies = [
  "imagesize 0.15.0",
  "indexmap",
  "kurbo",
- "manatee",
  "memchr",
- "merman-layout-elk",
  "merman-markup",
  "merman-model",
  "merman-theme-contract",
@@ -4635,7 +4577,6 @@ dependencies = [
  "indexmap",
  "kurbo",
  "memchr",
- "merman-layout-elk",
  "merman-markup",
  "merman-model",
  "merman-render-core",
@@ -4656,25 +4597,8 @@ version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a949858dbf2aac80aed08ef72a27e10dd6744c8a8231bda7da639f6f0a5f6bb"
 dependencies = [
- "base64 0.23.1",
- "cssparser",
  "dugong",
- "euclid",
- "indexmap",
- "kurbo",
- "manatee",
- "merman-layout-elk",
- "merman-markup",
- "merman-model",
  "merman-render-core",
- "merman-theme-contract",
- "pulldown-cmark",
- "roughr-merman",
- "rustc-hash 2.1.3",
- "ryu-js",
- "serde",
- "serde_json",
- "unicode-segmentation",
 ]
 
 [[package]]
@@ -4689,7 +4613,6 @@ dependencies = [
  "merman-model",
  "merman-render-core",
  "merman-theme-contract",
- "pulldown-cmark",
  "rustc-hash 2.1.3",
  "ryu-js",
  "serde",
@@ -4702,16 +4625,9 @@ version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9215e801f18bea7f7f70908276f47f7d3571b52699fd2aaaeff5c84272655692"
 dependencies = [
- "base64 0.23.1",
- "cssparser",
- "indexmap",
- "kurbo",
- "merman-markup",
  "merman-model",
  "merman-render-core",
  "merman-theme-contract",
- "roughr-merman",
- "ryu-js",
  "serde",
  "serde_json",
 ]

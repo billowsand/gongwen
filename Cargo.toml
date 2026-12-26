@@ -78,8 +78,6 @@ encoding_rs = "0.8.41"
 # 版本钉在 typst 所用的 0.10.1，不多编一份。
 hayagriva = "0.10.1"
 hayro = { version = "0.10.0", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
-# 研究报告插图的 PDF 页面尺寸（chapter/page 尺寸按宽高比定宽），原由 mdx 依赖引入。
-hayro-syntax = { version = "0.7.2", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 jieba-rs = "0.12.0"
 # 研究报告公式的预览渲染：纯 Rust 排版 + PNG 光栅化（STIX Two Math），不走 tectonic。
@@ -88,7 +86,16 @@ latex-rust = { path = "vendor/latex-rust", features = ["png"] }
 # 送批材料合并导出：把逐件编译的 PDF 合成一个、补双面打印的空白页。
 # 只用读写与对象操作，关掉默认的 rayon / chrono-clock。
 lopdf = { version = "0.48.0", default-features = false }
-merman = "0.12.4"
+# 只开放 check 放行的 5 个图种与默认 dagre 布局，关掉 elk / cytoscape 与其余图种以缩减编译与二进制体积。
+merman = { version = "0.12.4", default-features = false, features = [
+    "svg",
+    "diagram-flowchart",
+    "diagram-sequence",
+    "diagram-gantt",
+    "diagram-pie",
+    "diagram-timeline",
+    "layout-dagre",
+] }
 # 只为实现 merman 的 TextMeasurer：它的 TextStyle / TextMetrics 没有经 merman 重导出。
 merman-render = "0.12.4"
 nucleo-matcher = "0.3.1"

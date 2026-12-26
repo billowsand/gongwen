@@ -306,7 +306,29 @@ fn readable_text_color(hex: &str) -> &'static str {
     }
 }
 
-fn renderer(style: Style, theme: DiagramTheme) -> Renderer {
+/// 按（文风、主题）复用长期存活的 `Renderer`：其内部 `OnceLock` 缓存排版引擎与解析器，
+/// 每次新建会丢掉这份缓存。这里缓存 `Arc<Renderer>` 共享同一实例（不能按值 clone，否则会拷贝 OnceLock）。
+type RendererCache = HashMap<(u8, u8), Arc<Renderer>>;
+
+fn renderer(style: Style, theme: DiagramTheme) -> Arc<Renderer> {
+    static RENDERERS: OnceLock<Mutex<RendererCache>> = OnceLock::new();
+    let map = RENDERERS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (style as u8, theme as u8);
+    if let Some(found) = map
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+    {
+        return Arc::clone(found);
+    }
+    let built = Arc::new(build_renderer(style, theme));
+    map.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, Arc::clone(&built));
+    built
+}
+
+fn build_renderer(style: Style, theme: DiagramTheme) -> Renderer {
     let palette = palette(theme, style);
     // 线宽按落到纸面上的 pt 定，换算回排版时的 px。
     let scale = style.font_pt() / LAYOUT_FONT_PX;
@@ -1564,6 +1586,15 @@ fn materialize_using(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renderer_instances_are_shared_per_style_and_theme() {
+        let a = renderer(Style::Official, DiagramTheme::Auto);
+        let b = renderer(Style::Official, DiagramTheme::Auto);
+        let c = renderer(Style::Official, DiagramTheme::Ink);
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, &c));
+    }
 
     #[test]
     fn mermaid_open_matches_optional_space_and_ascii_case() {
