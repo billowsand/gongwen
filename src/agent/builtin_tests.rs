@@ -1401,7 +1401,7 @@ fn live_checkpoint_resume_after_an_interruption() {
             .map(|list| list.len())
             .unwrap_or(0),
         latest.checkpoint.at,
-        latest.label
+        latest.checkpoint.label
     );
     assert!(
         matches!(latest.checkpoint.reason, Reason::Step | Reason::Ask),

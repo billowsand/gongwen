@@ -125,7 +125,15 @@ mod tests {
             .unwrap();
         assert_eq!(latest.checkpoint.at, [2]);
         assert_eq!(latest.checkpoint.board.workspace, "工作稿");
-        assert_eq!(latest.label, "已完成 工具 note");
+        assert_eq!(
+            store
+                .list_run_checkpoint_summaries(&session_id, 7)
+                .unwrap()
+                .last()
+                .unwrap()
+                .label,
+            "已完成 工具 note"
+        );
         assert_eq!(store.list_run_checkpoints(&session_id, 7).unwrap().len(), 2);
         assert!(
             store

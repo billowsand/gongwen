@@ -55,7 +55,6 @@ pub(crate) fn generation() -> u64 {
 #[derive(Debug, Clone)]
 pub(crate) struct StoredCheckpoint {
     pub(crate) seq: i64,
-    pub(crate) label: String,
     pub(crate) skill_id: String,
     /// 技能指纹与是否用知识库：恢复时按新版技能接着跑要用（第 4 期④）。
     pub(crate) skill_hash: String,
@@ -187,11 +186,11 @@ impl ManuscriptStore {
 /// 读取侧：内核加固第 4 期④「接着跑」、⑤界面显示、⑥「从这里重跑」接入。
 impl ManuscriptStore {
     fn read_run_checkpoint(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredCheckpoint> {
-        let data: String = row.get(6)?;
+        let data: String = row.get(5)?;
         let at: Option<StepPath> = serde_json::from_str(&row.get::<_, String>(1)?).ok();
         let mut checkpoint: Checkpoint = serde_json::from_str(&data).map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
-                6,
+                5,
                 rusqlite::types::Type::Text,
                 format!("检查点 JSON 读不出来：{error}").into(),
             )
@@ -203,16 +202,14 @@ impl ManuscriptStore {
         }
         Ok(StoredCheckpoint {
             seq: row.get(0)?,
-            label: row.get(2)?,
-            skill_id: row.get(3)?,
-            skill_hash: row.get(4)?,
-            use_rag: row.get::<_, i64>(5)? != 0,
+            skill_id: row.get(2)?,
+            skill_hash: row.get(3)?,
+            use_rag: row.get::<_, i64>(4)? != 0,
             checkpoint,
         })
     }
 
-    const CHECKPOINT_COLUMNS: &'static str =
-        "seq, at_path, label, skill_id, skill_hash, use_rag, data";
+    const CHECKPOINT_COLUMNS: &'static str = "seq, at_path, skill_id, skill_hash, use_rag, data";
 
     const CHECKPOINT_SUMMARY_COLUMNS: &'static str = "seq, at_path, label, partial, created_at";
 
@@ -354,7 +351,10 @@ mod tests {
         let latest = store.latest_run_checkpoint(&session, 1).unwrap().unwrap();
         assert_eq!(latest.seq, 8);
         assert_eq!(latest.checkpoint.at, [8]);
-        assert_eq!(latest.label, "已完成 算子 gap_loop");
+        assert_eq!(
+            store.list_run_checkpoint_summaries(&session, 1).unwrap()[5].label,
+            "已完成 算子 gap_loop"
+        );
         assert_eq!(latest.skill_id, "skill");
         assert!(!latest.checkpoint.partial);
     }
