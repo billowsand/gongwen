@@ -390,9 +390,17 @@ pub fn build_with_block_builder(
 /// 区段里的 `#` 各有归属（摘要标题、附录章、部分），拿去当题名就会从正文里丢掉
 /// 一行。与公文助手的 `research_report_titles` 同一口径。
 fn report_title_line(content: &str) -> Option<(usize, String)> {
-    let heading_regex = regex::Regex::new(r"^#\s+(.+?)(?:\s*\{[^}]*\})?\s*$").ok()?;
+    static HEADING: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let heading_regex = HEADING.get_or_init(|| {
+        regex::Regex::new(r"^#\s+(.+?)(?:\s*\{[^}]*\})?\s*$").expect("研报题名正则必须合法")
+    });
     let mut in_body = true;
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     for (index, line) in content.lines().enumerate() {
+        // 围栏里的 `# 示例` 是代码，不是封面题名；跳过示例后仍要找到真正的正文题名。
+        if fence.feed(line) {
+            continue;
+        }
         if let Some(kind) = crate::mdx::common::markers::detect(line) {
             in_body = kind == MarkerKind::Body;
             continue;
@@ -441,17 +449,10 @@ fn map_heading_lines_to_original(content: &str, original: &str, blocks: &mut [Bl
 
     // 用户原始源码代码块外的 ATX 标题：(1-based 行号, trim 后原行)。
     let mut user_headings: Vec<(usize, String)> = Vec::new();
-    let mut in_code = false;
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     for (index, raw) in original.lines().enumerate() {
         let line = raw.trim();
-        if in_code {
-            if crate::mdx::parser::is_code_fence_close(line) {
-                in_code = false;
-            }
-            continue;
-        }
-        if line.starts_with("```") {
-            in_code = true;
+        if fence.feed(line) {
             continue;
         }
         if crate::mdx::parser::heading_level(line).is_some() {
@@ -492,6 +493,27 @@ fn map_heading_lines_to_original(content: &str, original: &str, blocks: &mut [Bl
             *line = found.1.0;
             cursor = found.0 + 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod title_scan_tests {
+    use super::{remove_report_title, report_title_line};
+
+    #[test]
+    fn fenced_title_examples_are_not_taken_as_the_report_title() {
+        let content = "```\n# 示例\n```\n~~~md\n# 另一个示例\n~~~\n\n# 真正的报告题名\n\n正文。";
+        assert_eq!(
+            report_title_line(content),
+            Some((7, "真正的报告题名".to_string()))
+        );
+        let body = remove_report_title(content);
+        assert!(
+            body.contains("# 示例"),
+            "代码示例不能被题名剥离删掉：{body}"
+        );
+        assert!(body.contains("# 另一个示例"), "{body}");
+        assert!(!body.contains("# 真正的报告题名"), "{body}");
     }
 }
 
