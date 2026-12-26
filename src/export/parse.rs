@@ -1739,44 +1739,19 @@ pub(crate) fn main_subtitle_text(blocks: &[MarkdownBlock]) -> Option<&str> {
 }
 
 /// 识别居中 / 居右标记：独占一行的 `<!-- [居中] -->`、`<!-- [居右] -->`
-/// （含「右对齐」与英文变体）。写法与序号表标记同一套。
+/// （含「右对齐」与英文变体）。与 mdx 研究报告共用同一套判据。
 pub(crate) fn parse_align_marker(line: &str) -> Option<LineAlign> {
-    let inner = line
-        .trim()
-        .strip_prefix("<!--")?
-        .strip_suffix("-->")?
-        .trim()
-        .trim_start_matches(['[', '【'])
-        .trim_end_matches([']', '】'])
-        .trim();
-    match inner.to_ascii_lowercase().as_str() {
-        "居中" | "center" => Some(LineAlign::Center),
-        "居右" | "右对齐" | "right" => Some(LineAlign::Right),
-        _ => None,
-    }
+    crate::mdx::common::markers::align(line).map(|align| match align {
+        crate::mdx::common::ast::LineAlign::Center => LineAlign::Center,
+        crate::mdx::common::ast::LineAlign::Right => LineAlign::Right,
+    })
 }
 
 /// 识别 `<!-- [序号表] -->` 这类独占一行的序号表标记（含「序号表格」与英文变体）。
 ///
 /// 只对紧邻其后的第一张表格生效：中间隔了别的非空行就不算数（见 `parse_located`）。
 pub(crate) fn parse_numbered_table_marker(line: &str) -> bool {
-    let Some(inner) = line
-        .trim()
-        .strip_prefix("<!--")
-        .and_then(|rest| rest.strip_suffix("-->"))
-    else {
-        return false;
-    };
-    matches!(
-        inner
-            .trim()
-            .trim_start_matches(['[', '【'])
-            .trim_end_matches([']', '】'])
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "序号表" | "序号表格" | "numbered-table" | "numbered_table" | "numberedtable"
-    )
+    crate::mdx::common::markers::is_numbered_table(line)
 }
 
 /// 研究报告的区段，与 mdx 的 `MarkerKind` 一一对应。公文只分正文与附件两段
@@ -1812,23 +1787,7 @@ impl ResearchSection {
 /// 标记管紧随其后的那个标题连同它的整棵子树：更深的标题都不编号，遇到同级或
 /// 更高一级的标题（或区段标记）恢复编号。中间只许隔空行。
 pub(crate) fn parse_unnumbered_marker(line: &str) -> bool {
-    let Some(inner) = line
-        .trim()
-        .strip_prefix("<!--")
-        .and_then(|rest| rest.strip_suffix("-->"))
-    else {
-        return false;
-    };
-    matches!(
-        inner
-            .trim()
-            .trim_start_matches(['[', '【'])
-            .trim_end_matches([']', '】'])
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "不编号" | "unnumbered" | "nonumber" | "no-number" | "no_number"
-    )
+    crate::mdx::common::markers::is_unnumbered(line)
 }
 
 /// 研究报告里不编号标记的落点，照 mdx `parser::parse` 的判定走一遍源码。
@@ -1850,12 +1809,11 @@ pub(crate) fn research_unnumbered_headings(text: &str) -> UnnumberedScan<'_> {
     let mut scan = UnnumberedScan::default();
     let mut section = ResearchSection::Body;
     let mut title_seen = false;
-    let mut pending = false;
-    let mut root: Option<usize> = None;
+    let mut unnumbered = crate::mdx::common::markers::UnnumberedState::default();
     for line in text.lines() {
         let trimmed = line.trim();
         if parse_unnumbered_marker(trimmed) {
-            pending = true;
+            unnumbered.mark();
             continue;
         }
         if trimmed.is_empty() {
@@ -1863,33 +1821,25 @@ pub(crate) fn research_unnumbered_headings(text: &str) -> UnnumberedScan<'_> {
         }
         if let Some(next) = parse_research_marker(trimmed) {
             section = next;
-            root = None;
+            unnumbered.reset_root();
         }
         let level = trimmed.len() - trimmed.trim_start_matches('#').len();
         if level == 0 {
-            scan.dangling += usize::from(std::mem::take(&mut pending));
+            scan.dangling += usize::from(unnumbered.take_pending());
             continue;
         }
         let heading = trimmed[level..].trim();
         if section == ResearchSection::Body && level == 1 && !title_seen {
             title_seen = true;
-            scan.on_title |= pending;
+            scan.on_title |= unnumbered.is_pending();
             continue;
         }
-        let covered = if std::mem::take(&mut pending) {
-            root = Some(level);
-            true
-        } else if root.is_some_and(|root| level > root) {
-            true
-        } else {
-            root = None;
-            false
-        };
-        if covered {
+        let level = level.min(usize::from(u8::MAX)) as u8;
+        if unnumbered.covers(level) {
             scan.headings.push(heading);
         }
     }
-    scan.dangling += usize::from(pending);
+    scan.dangling += usize::from(unnumbered.take_pending());
     scan
 }
 

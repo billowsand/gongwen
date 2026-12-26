@@ -1169,31 +1169,7 @@ impl Builder {
 
 /// 正文列表各级的序号（`md2tex.cls` 的 `\setdefaultenum`）。
 fn list_label(level: u8, n: usize) -> String {
-    match level {
-        1 => circled(n, "⑴⑵⑶⑷⑸⑹⑺⑻⑼⑽⑾⑿⒀⒁⒂⒃⒄⒅⒆⒇"),
-        2 => circled(n, "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳"),
-        3 => format!(
-            "({})",
-            crate::mdx::common::numbering::number_to_uppercase_letter(n)
-        ),
-        4 => format!(
-            "({})",
-            crate::mdx::common::numbering::number_to_uppercase_letter(n).to_lowercase()
-        ),
-        5 => format!("{}.", crate::mdx::common::numbering::int_to_roman(n)),
-        _ => format!(
-            "{}.",
-            crate::mdx::common::numbering::int_to_roman(n).to_lowercase()
-        ),
-    }
-}
-
-/// 前二十个用带圈 / 带括号数字，往后 TeX 印“Error”，这里退成 `(n)`。
-fn circled(n: usize, glyphs: &str) -> String {
-    glyphs
-        .chars()
-        .nth(n.wrapping_sub(1))
-        .map_or_else(|| format!("({n})"), |ch| ch.to_string())
+    crate::mdx::common::numbering::research_list_label(level, n)
 }
 
 fn quote_lines(items: &[QuoteItem], render: fn(&[Inline]) -> Vec<Run>) -> Vec<QuoteLine> {
@@ -1215,7 +1191,7 @@ fn quote_lines(items: &[QuoteItem], render: fn(&[Inline]) -> Vec<Run>) -> Vec<Qu
             QuoteItem::List { content, .. } => {
                 list_no += 1;
                 lines.push(QuoteLine::List {
-                    label: circled(list_no, "⑴⑵⑶⑷⑸⑹⑺⑻⑼⑽⑾⑿⒀⒁⒂⒃⒄⒅⒆⒇"),
+                    label: crate::mdx::common::numbering::paren_circled(list_no),
                     c: render(content),
                 });
             }

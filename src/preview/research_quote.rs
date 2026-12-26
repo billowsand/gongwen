@@ -545,14 +545,7 @@ fn flow_style(
 
 /// 块内第 `n` 个列表项的前缀，与正文一级列表相同（⑴ …… ⒇，再往后 (21)）。
 fn list_label(n: usize) -> String {
-    const PAREN_CIRCLED: &[char] = &[
-        '⑴', '⑵', '⑶', '⑷', '⑸', '⑹', '⑺', '⑻', '⑼', '⑽', '⑾', '⑿', '⒀', '⒁', '⒂', '⒃', '⒄', '⒅',
-        '⒆', '⒇',
-    ];
-    PAREN_CIRCLED
-        .get(n.wrapping_sub(1))
-        .map(|ch| format!("{ch} "))
-        .unwrap_or_else(|| format!("({n}) "))
+    crate::mdx::common::numbering::quote_list_prefix(n)
 }
 
 /// 行内文字：加粗跟随设置，其余一律用块的字面（不套公文的括号楷体规则），

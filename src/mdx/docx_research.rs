@@ -29,7 +29,9 @@ use std::path::{Path, PathBuf};
 use crate::document::table::{TableSpan, cell_lines, span_at};
 use crate::mdx::common::ast::{Block, Inline, LineAlign, MarkerKind, QuoteItem, QuoteKind};
 use crate::mdx::common::front_matter::{self, Metadata};
-use crate::mdx::common::numbering::{int_to_roman, number_to_uppercase_letter};
+use crate::mdx::common::numbering::{
+    number_to_uppercase_letter, quote_list_prefix, research_list_label,
+};
 use crate::mdx::common::table_layout::{
     ColumnAlignment, analyze_table, cell_alignment, to_docx_grid,
 };
@@ -81,16 +83,6 @@ const SIZE_FOOTER: usize = 28; // 页码四号，对齐 md2tex.cls
 const TEXT_WIDTH_EMU: u32 = (crate::document::figure_size::TEXT_WIDTH_MM * 36_000.0) as u32;
 const MAX_INLINE_IMAGE_WIDTH_EMU: u32 = 1_800_000;
 const TABLE_CONTENT_WIDTH_TWIPS: usize = 8_844; // 156 mm
-
-// ===== research 模板的六级列表前缀 =====
-const PAREN_CIRCLE_NUMBERS: &[&str] = &[
-    "⑴", "⑵", "⑶", "⑷", "⑸", "⑹", "⑺", "⑻", "⑼", "⑽", "⑾", "⑿", "⒀", "⒁", "⒂", "⒃", "⒄", "⒅", "⒆",
-    "⒇",
-];
-const CIRCLE_NUMBERS: &[&str] = &[
-    "①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩", "⑪", "⑫", "⑬", "⑭", "⑮", "⑯", "⑰", "⑱", "⑲",
-    "⑳",
-];
 
 // 公文格式（正文按普通公文排版）是整篇一次导出的线程级开关，与宿主 docx 的
 // LeaderScope 同一做法：只在 build_docx 期间挂着，结束后恢复，不影响其他转换。
@@ -1711,7 +1703,7 @@ impl ListState {
     }
 
     fn next_prefix(&mut self, level: u8) -> String {
-        let prefix = match level {
+        let count = match level {
             1 => {
                 if !self.in_list || self.level > 1 {
                     self.l2 = 0;
@@ -1724,10 +1716,7 @@ impl ListState {
                     self.l1 = 0;
                 }
                 self.l1 += 1;
-                PAREN_CIRCLE_NUMBERS
-                    .get(self.l1 - 1)
-                    .map(|prefix| format!("{} ", prefix))
-                    .unwrap_or_else(|| format!("({}) ", self.l1))
+                self.l1
             }
             2 => {
                 if !self.in_list || self.level != 2 {
@@ -1746,10 +1735,7 @@ impl ListState {
                     }
                 }
                 self.l2 += 1;
-                CIRCLE_NUMBERS
-                    .get(self.l2 - 1)
-                    .map(|prefix| format!("{} ", prefix))
-                    .unwrap_or_else(|| format!("({}) ", self.l2))
+                self.l2
             }
             3 => {
                 if !self.in_list || self.level < 3 {
@@ -1759,7 +1745,7 @@ impl ListState {
                     self.l6 = 0;
                 }
                 self.l3 += 1;
-                format!("({}) ", number_to_uppercase_letter(self.l3))
+                self.l3
             }
             4 => {
                 if !self.in_list || self.level < 4 {
@@ -1768,8 +1754,7 @@ impl ListState {
                     self.l6 = 0;
                 }
                 self.l4 += 1;
-                let ch = (b'a' + ((self.l4 - 1) % 26) as u8) as char;
-                format!("({}) ", ch)
+                self.l4
             }
             5 => {
                 if !self.in_list || self.level < 5 {
@@ -1777,20 +1762,23 @@ impl ListState {
                     self.l6 = 0;
                 }
                 self.l5 += 1;
-                format!("{}. ", int_to_roman(self.l5))
+                self.l5
             }
             6 => {
                 if !self.in_list || self.level < 6 {
                     self.l6 = 0;
                 }
                 self.l6 += 1;
-                format!("{}. ", int_to_roman(self.l6).to_lowercase())
+                self.l6
             }
-            _ => String::new(),
+            _ => 0,
         };
         self.in_list = true;
         self.level = level;
-        prefix
+        if count == 0 {
+            return String::new();
+        }
+        format!("{} ", research_list_label(level, count))
     }
 }
 
@@ -2461,14 +2449,6 @@ const LINE_BOX: i32 = 400;
 const INDENT_BOX_2EM: i32 = 480;
 /// 文框底色，与 TeX 的 `black!7` 相当。
 const BOX_FILL: &str = "EDEDED";
-
-/// 块内第 `n` 个列表项的前缀，与正文一级列表相同（⑴ ⑵ ……）。
-fn quote_list_prefix(n: usize) -> String {
-    PAREN_CIRCLE_NUMBERS
-        .get(n.wrapping_sub(1))
-        .map(|prefix| format!("{prefix} "))
-        .unwrap_or_else(|| format!("({n}) "))
-}
 
 /// 引用块逐行的行内内容，列表项前面补上前缀。
 fn quote_item_inlines(items: &[QuoteItem]) -> Vec<Vec<Inline>> {

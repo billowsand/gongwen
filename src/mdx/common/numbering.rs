@@ -1,24 +1,11 @@
 //! 编号转换：中文数字、罗马数字、字母序号。
 
-/// 1..=99 转中文数字（"一" / "十一" / "二十一"）；超出区间退化为阿拉伯数字。
+/// 中文小写数字：与公文统一的 [`crate::cn_num::to_cn`] 同源；0 保持空串。
 pub fn number_to_chinese(num: usize) -> String {
-    let chinese_nums = [
-        "", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十",
-    ];
-    if num <= 10 {
-        chinese_nums[num].to_string()
-    } else if num < 20 {
-        format!("十{}", chinese_nums[num - 10])
-    } else if num < 100 {
-        let tens = num / 10;
-        let ones = num % 10;
-        if ones == 0 {
-            format!("{}十", chinese_nums[tens])
-        } else {
-            format!("{}十{}", chinese_nums[tens], chinese_nums[ones])
-        }
+    if num == 0 {
+        String::new()
     } else {
-        num.to_string()
+        crate::cn_num::to_cn(num as u64)
     }
 }
 
@@ -51,38 +38,41 @@ pub fn number_to_uppercase_letter(num: usize) -> String {
     result
 }
 
-/// 公文 6 级列表前缀循环：①②③ → ⑴⑵⑶ → a.b.c. → I.II.III. → (A)(B) → 1)2)
-///
-/// 与 `ListState::next_prefix` 表达同一份循环表，但不依赖
-/// 状态机；emitter 拿到 1..=6 的 level 和该 level 的 1-based 计数即可。
-#[allow(dead_code)]
-pub fn list_prefix(level: u8, count: usize) -> String {
-    const CIRCLE_NUMBERS_2: &[&str] = &[
-        "①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩", "⑪", "⑫", "⑬", "⑭", "⑮", "⑯", "⑰", "⑱",
-        "⑲", "⑳",
-    ];
-    const CIRCLE_NUMBERS_1: &[&str] = &[
-        "⑴", "⑵", "⑶", "⑷", "⑸", "⑹", "⑺", "⑻", "⑼", "⑽", "⑾", "⑿", "⒀", "⒁", "⒂", "⒃", "⒄", "⒅",
-        "⒆", "⒇",
-    ];
+/// 括号带圈数字 ⑴..⒇，超出 20 退成 `(21)`；研究报告一级列表与文框列表共用。
+pub fn paren_circled(count: usize) -> String {
+    const GLYPHS: &str = "⑴⑵⑶⑷⑸⑹⑺⑻⑼⑽⑾⑿⒀⒁⒂⒃⒄⒅⒆⒇";
+    circled_glyph(count, GLYPHS)
+}
+
+/// 带圈数字 ①..⑳，超出 20 退成 `(21)`；研究报告二级列表共用。
+pub fn circled(count: usize) -> String {
+    const GLYPHS: &str = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳";
+    circled_glyph(count, GLYPHS)
+}
+
+fn circled_glyph(count: usize, glyphs: &str) -> String {
+    glyphs
+        .chars()
+        .nth(count.wrapping_sub(1))
+        .map_or_else(|| format!("({count})"), |ch| ch.to_string())
+}
+
+/// 研究报告正文列表前缀（`md2tex.cls` 的六级循环，不带尾随空格）：
+/// ⑴ → ① → (A) → (a) → I. → i.。Word、Typst 与预览共用同一份。
+pub fn research_list_label(level: u8, count: usize) -> String {
     match level {
-        1 => CIRCLE_NUMBERS_2
-            .get(count - 1)
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("({})", count)),
-        2 => CIRCLE_NUMBERS_1
-            .get(count - 1)
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("({})", count)),
-        3 => {
-            let ch = (b'a' + ((count - 1) % 26) as u8) as char;
-            format!("{}.", ch)
-        }
-        4 => format!("{}.", int_to_roman(count)),
-        5 => format!("({})", number_to_uppercase_letter(count)),
-        6 => format!("{})", count),
-        _ => String::new(),
+        1 => paren_circled(count),
+        2 => circled(count),
+        3 => format!("({})", number_to_uppercase_letter(count)),
+        4 => format!("({})", number_to_uppercase_letter(count).to_lowercase()),
+        5 => format!("{}.", int_to_roman(count)),
+        _ => format!("{}.", int_to_roman(count).to_lowercase()),
     }
+}
+
+/// 文框（引用块）内列表项前缀：与正文一级列表相同，带一个尾随空格。
+pub fn quote_list_prefix(count: usize) -> String {
+    format!("{} ", paren_circled(count))
 }
 
 #[cfg(test)]
@@ -97,7 +87,8 @@ mod tests {
         assert_eq!(number_to_chinese(20), "二十");
         assert_eq!(number_to_chinese(25), "二十五");
         assert_eq!(number_to_chinese(99), "九十九");
-        assert_eq!(number_to_chinese(100), "100");
+        assert_eq!(number_to_chinese(100), "一百");
+        assert_eq!(number_to_chinese(105), "一百零五");
     }
 
     #[test]
@@ -119,13 +110,16 @@ mod tests {
     }
 
     #[test]
-    fn list_prefix_levels() {
-        assert_eq!(list_prefix(1, 1), "①");
-        assert_eq!(list_prefix(2, 1), "⑴");
-        assert_eq!(list_prefix(3, 1), "a.");
-        assert_eq!(list_prefix(3, 27), "a.");
-        assert_eq!(list_prefix(4, 4), "IV.");
-        assert_eq!(list_prefix(5, 1), "(A)");
-        assert_eq!(list_prefix(6, 7), "7)");
+    fn research_list_levels() {
+        assert_eq!(research_list_label(1, 1), "⑴");
+        assert_eq!(research_list_label(1, 21), "(21)");
+        assert_eq!(research_list_label(2, 1), "①");
+        assert_eq!(research_list_label(3, 1), "(A)");
+        assert_eq!(research_list_label(3, 27), "(AA)");
+        assert_eq!(research_list_label(4, 1), "(a)");
+        assert_eq!(research_list_label(5, 4), "IV.");
+        assert_eq!(research_list_label(6, 4), "iv.");
+        assert_eq!(quote_list_prefix(1), "⑴ ");
+        assert_eq!(quote_list_prefix(21), "(21) ");
     }
 }

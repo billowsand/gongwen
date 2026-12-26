@@ -45,11 +45,8 @@ pub(crate) struct ParseState {
     list_indents: Vec<(usize, u8)>,
     // 刚读到序号表标记、还在等它的表格。标记只管紧邻的下一张表，中间只许隔空行。
     numbered_pending: bool,
-    // 刚读到不编号标记、还在等它的标题。标记只管紧邻的下一个标题，中间只许隔空行。
-    unnumbered_pending: bool,
-    // 不编号子树的根标题层级：层级更深的标题都在子树里，遇到同级或更高一级的
-    // 标题（或区段标记）子树结束。
-    unnumbered_root: Option<u8>,
+    // 不编号标记与子树状态：标记只管紧邻的下一个标题，子树按标题层级收束。
+    unnumbered: markers::UnnumberedState,
 }
 
 impl ParseState {
@@ -58,7 +55,7 @@ impl ParseState {
     pub(crate) fn note_plain_block(&mut self) {
         self.list_indents.clear();
         self.numbered_pending = false;
-        self.unnumbered_pending = false;
+        self.unnumbered.clear_pending();
     }
 }
 
@@ -75,8 +72,7 @@ pub(crate) fn parse_with_state(content: &str, state: &mut ParseState) -> Vec<Blo
     let ParseState {
         list_indents,
         numbered_pending,
-        unnumbered_pending,
-        unnumbered_root,
+        unnumbered,
     } = state;
     let mut i = 0;
     while i < lines.len() {
@@ -95,12 +91,12 @@ pub(crate) fn parse_with_state(content: &str, state: &mut ParseState) -> Vec<Blo
 
         // 0.1) 不编号标记 `<!-- [不编号] -->`：本身不落版面，记下来交给紧随的标题。
         if markers::is_unnumbered(line) {
-            *unnumbered_pending = true;
+            unnumbered.mark();
             i += 1;
             continue;
         }
         if !line.is_empty() && heading_level(line).is_none() {
-            *unnumbered_pending = false;
+            unnumbered.clear_pending();
         }
 
         // 0.25) 居中 / 居右标记：标记行不落版面，其下每条非空行各成一个对齐行，
@@ -136,7 +132,7 @@ pub(crate) fn parse_with_state(content: &str, state: &mut ParseState) -> Vec<Blo
         // 1) 区段标记 `<!-- [...] -->`
         if let Some(kind) = markers::detect(line) {
             list_indents.clear();
-            *unnumbered_root = None;
+            unnumbered.reset_root();
             blocks.push(Block::Marker(kind));
             i += 1;
             continue;
@@ -166,15 +162,8 @@ pub(crate) fn parse_with_state(content: &str, state: &mut ParseState) -> Vec<Blo
             let rest = &line[level as usize..];
             let body = heading::clean(rest.trim());
             let (body, label) = strip_label_attr(&body);
-            if std::mem::take(unnumbered_pending) {
-                *unnumbered_root = Some(level);
+            if unnumbered.covers(level) {
                 blocks.push(Block::Unnumbered);
-            } else if let Some(root) = *unnumbered_root {
-                if level > root {
-                    blocks.push(Block::Unnumbered);
-                } else {
-                    *unnumbered_root = None;
-                }
             }
             if let Some(id) = label {
                 blocks.push(Block::Label(id));

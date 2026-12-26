@@ -63,6 +63,49 @@ pub fn is_unnumbered(line: &str) -> bool {
     })
 }
 
+/// 不编号子树状态机：标记交给紧随其后的标题并以它为根，更深的标题都在子树里，
+/// 遇到同级或更高一级的标题（或区段标记）子树结束。
+#[derive(Default, Clone, Copy, Debug)]
+pub struct UnnumberedState {
+    pending: bool,
+    root: Option<u8>,
+}
+
+impl UnnumberedState {
+    pub fn mark(&mut self) {
+        self.pending = true;
+    }
+
+    pub fn clear_pending(&mut self) {
+        self.pending = false;
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    pub fn take_pending(&mut self) -> bool {
+        std::mem::take(&mut self.pending)
+    }
+
+    pub fn reset_root(&mut self) {
+        self.root = None;
+    }
+
+    /// 这个标题是否落在不编号子树里；读到时消费待绑定的标记。
+    pub fn covers(&mut self, level: u8) -> bool {
+        if std::mem::take(&mut self.pending) {
+            self.root = Some(level);
+            true
+        } else if self.root.is_some_and(|root| level > root) {
+            true
+        } else {
+            self.root = None;
+            false
+        }
+    }
+}
+
 /// 居中 / 居右标记 `<!-- [居中] -->`、`<!-- [居右] -->`（含「右对齐」与英文变体）：
 /// 其下方直到空行的各行整行居中或靠右。与公文助手 `parse_align_marker` 同一套写法。
 pub fn align(line: &str) -> Option<LineAlign> {

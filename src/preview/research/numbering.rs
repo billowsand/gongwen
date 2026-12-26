@@ -7,6 +7,7 @@ use crate::export;
 use crate::export::{
     LocatedBlock, MarkdownBlock, ResearchSection, parse_research_marker, parse_unnumbered_marker,
 };
+use crate::mdx::common::markers::UnnumberedState;
 use crate::models::NumberingConfig;
 use crate::preview::research::{Caption, Kind, anchor_of, caption_text, table_captions};
 use crate::research::numbering::ResearchNumbering;
@@ -23,10 +24,8 @@ pub(crate) struct Walk {
     star_heading_done: bool,
     /// 摘要环境已经开过（"摘要"那行标题已经排过）。
     abstract_opened: bool,
-    /// 刚读到不编号标记、还在等它的标题（mdx `parser::parse` 的同名状态）。
-    unnumbered_pending: bool,
-    /// 不编号子树的根标题层级（源码里的 `#` 数）。
-    unnumbered_root: Option<u8>,
+    /// 不编号标记与子树状态（与 mdx `parser::parse` 共用同一套状态机）。
+    unnumbered_state: UnnumberedState,
     /// 公文格式：章→“一、”、节→“（一）”、小节→“1.”、四级→“(1)”。
     numbering: ResearchNumbering,
 }
@@ -39,8 +38,7 @@ impl Default for Walk {
             abstract_skipped_heading: false,
             star_heading_done: false,
             abstract_opened: false,
-            unnumbered_pending: false,
-            unnumbered_root: None,
+            unnumbered_state: UnnumberedState::default(),
             numbering: ResearchNumbering::default(),
         }
     }
@@ -79,23 +77,13 @@ impl Walk {
     /// 这个标题是否落在不编号子树里，照 mdx `parser::parse` 的判定：标记交给
     /// 紧随的标题并以它为根，更深的标题都在子树里，同级或更高一级的结束子树。
     pub(crate) fn unnumbered(&mut self, level: u8) -> bool {
-        if std::mem::take(&mut self.unnumbered_pending) {
-            self.unnumbered_root = Some(level);
-            return true;
-        }
-        match self.unnumbered_root {
-            Some(root) if level > root => true,
-            _ => {
-                self.unnumbered_root = None;
-                false
-            }
-        }
+        self.unnumbered_state.covers(level)
     }
 
     pub(crate) fn enter(&mut self, next: ResearchSection) {
         self.section = next;
         // 区段标记结束不编号子树，也把图表题注切回章号
-        self.unnumbered_root = None;
+        self.unnumbered_state.reset_root();
         self.numbering.leave_free();
         match next {
             ResearchSection::Abstract => {
@@ -158,7 +146,7 @@ pub(crate) fn walk_for<'a>(
             located.block,
             MarkdownBlock::Title(_) | MarkdownBlock::Heading(..) | MarkdownBlock::Html(_)
         ) {
-            walk.unnumbered_pending = false;
+            walk.unnumbered_state.clear_pending();
         }
         let kind = match &located.block {
             // 区段标记不落在纸上，只改后面各块的身份。公文解析器把
@@ -166,11 +154,11 @@ pub(crate) fn walk_for<'a>(
             // 按原文重判一次，免得附录被当成公文附件。
             MarkdownBlock::Html(text) => {
                 if parse_unnumbered_marker(text) {
-                    walk.unnumbered_pending = true;
+                    walk.unnumbered_state.mark();
                     visit(located, Kind::Skip, None);
                     continue;
                 }
-                walk.unnumbered_pending = false;
+                walk.unnumbered_state.clear_pending();
                 if let Some(next) = parse_research_marker(text) {
                     walk.enter(next);
                 }
