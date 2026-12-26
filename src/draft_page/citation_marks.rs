@@ -38,6 +38,13 @@ pub(crate) fn show(
     index: &CitationIndex,
     editable: bool,
 ) -> Option<CardAction> {
+    // 公文引用一定从书名号开始；没有它时直接跳过整篇哈希与缓存查表。
+    // ui 状态还是要清掉，避免上一帧的悬停卡残留。
+    let state_id = egui::Id::unique("gw-citation-card");
+    if !text.contains('《') {
+        ui.data_mut(|data| data.remove::<CardState>(state_id));
+        return None;
+    }
     // 引用分组只在正文或来源清单变化时重算；滚动/悬停/光标闪烁不再扫全文。
     let groups = crate::preview::memo::memo(
         ui.ctx(),
@@ -45,7 +52,6 @@ pub(crate) fn show(
         crate::preview::memo::key((index.revision(), crate::preview::memo::key(text))),
         || index.groups(text),
     );
-    let state_id = egui::Id::unique("gw-citation-card");
     let mut state: CardState = ui.data(|data| data.get_temp(state_id)).unwrap_or_default();
     if groups.is_empty() {
         ui.data_mut(|data| data.remove::<CardState>(state_id));
