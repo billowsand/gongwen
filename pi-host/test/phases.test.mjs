@@ -665,3 +665,53 @@ test("真实知识工具资料会保存为只读快照，风格结果不能进�
   fs.writeFileSync(file, "伪造资料");
   assert.throws(() => restored.refresh({ guard, workspace: config.workspace, task: config.task }), /快照已被改动/);
 });
+
+test("refresh 对重复引用的来源只读取并哈希一次", () => {
+  const space = workspace();
+  const config = init(space, { preference: "phased" });
+  const guard = new WorkspaceGuard(space.root);
+  const identity = identityOf({ guard, workspace: config.workspace, task: config.task });
+  const registry = ProgressRegistry.load({
+    deliveryDir: space.run,
+    runId: config.runId,
+    requestId: config.requestId,
+    identity,
+  });
+  fs.mkdirSync(path.join(space.root, "work/notes"), { recursive: true });
+  for (const unit of ["u1", "u2"]) {
+    const file = `work/notes/${unit}.md`;
+    fs.writeFileSync(path.join(space.root, file), `摘记 ${unit}`);
+    const spec = {
+      phase: "distill",
+      id: unit,
+      unit,
+      kind: "distill",
+      file: "input/materials/01.md",
+      start: 0,
+      end: MATERIAL.length,
+    };
+    registry.record(
+      {
+        spec,
+        phase: "distill",
+        unit,
+        file,
+        summary: "摘记",
+        sources: [{ path: "input/materials/01.md", quote: "我局定于10月8日检查" }],
+      },
+      { guard, workspace: config.workspace, task: config.task, maxFileBytes: config.limits.maxFileBytes },
+    );
+  }
+  const original = guard.files.readText.bind(guard.files);
+  let reads = 0;
+  guard.files.readText = (...args) => {
+    reads += 1;
+    return original(...args);
+  };
+  try {
+    assert.equal(registry.refresh({ guard, workspace: config.workspace, task: config.task }).length, 0);
+  } finally {
+    guard.files.readText = original;
+  }
+  assert.equal(reads, 3, "两份成果各读一次，共用来源只读一次");
+});

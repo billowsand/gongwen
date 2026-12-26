@@ -186,6 +186,9 @@ export class ProgressRegistry {
 
   /** 把文件被改、来源被换、依赖失效的登记改成 invalid，并返回原因。 */
   refresh({ guard, workspace, task }) {
+    // 同一份材料可能被很多条记录引用；一次刷新期间只读、只算一次原文与哈希。
+    // 缓存必须在 refresh 内失效，不能跨阶段沿用（阶段之间成果文件可能被模型改）。
+    const textCache = new Map();
     for (const evidence of this.evidence) {
       const file = guard.read(evidence.path, guard.root, 1024 * 1024);
       if (!file.ok || sha256(readTextFile(file.value, 1024 * 1024, false, guard.files)) !== evidence.sha256) {
@@ -196,7 +199,7 @@ export class ProgressRegistry {
     const changed = [];
     for (const record of this.records) {
       if (record.invalid) continue;
-      const reason = this.check(record, { guard, workspace, materials });
+      const reason = this.check(record, { guard, workspace, materials, textCache });
       if (reason) {
         record.invalid = true;
         record.invalidReason = reason;
@@ -228,7 +231,15 @@ export class ProgressRegistry {
     return changed;
   }
 
-  check(record, { guard, workspace, materials }) {
+  check(record, { guard, workspace, materials, textCache = new Map() }) {
+    const read = (file) => {
+      const cached = textCache.get(file);
+      if (cached) return cached;
+      const text = guard.files.readText(file, this.maxBytes);
+      const entry = { text, sha256: sha256(text) };
+      textCache.set(file, entry);
+      return entry;
+    };
     const resolved = guard.read(record.path, guard.root, this.maxBytes);
     if (!resolved.ok) return resolved.error?.message ?? "成果文件已不在工作区";
     let stat;
@@ -240,8 +251,7 @@ export class ProgressRegistry {
     if (stat.kind !== "file") return "成果路径已不是普通文件";
     if (stat.size !== record.bytes) return "成果文件已被改动（字节数不同）";
     try {
-      const text = guard.files.readText(resolved.value, this.maxBytes);
-      if (sha256(text) !== record.sha256) return "成果文件已被改动（哈希不同）";
+      if (read(resolved.value).sha256 !== record.sha256) return "成果文件已被改动（哈希不同）";
     } catch {
       return "成果文件读不出来";
     }
@@ -250,7 +260,7 @@ export class ProgressRegistry {
       if (!sourcePath.ok) return `依据文件已不可读：${source.path}`;
       let text;
       try {
-        text = guard.files.readText(sourcePath.value, this.maxBytes);
+        text = read(sourcePath.value).text;
       } catch {
         return `依据文件读不出来：${source.path}`;
       }
