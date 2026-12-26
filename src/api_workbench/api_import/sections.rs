@@ -929,7 +929,7 @@ pub(super) fn parse(text: &str) -> (Vec<RawRequest>, Vec<(usize, DocParam)>) {
     let mut loose = Vec::new();
     let mut overview = Vec::new();
     let mut section = Section::new(None, 0);
-    let mut in_fence = false;
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     let mut table: Option<Table> = None;
     let mut offset = 0;
     // 参数标签：嵌套深度（`<Expandable>` 里的是子字段，不收）与正在读说明的那个参数。
@@ -939,11 +939,7 @@ pub(super) fn parse(text: &str) -> (Vec<RawRequest>, Vec<(usize, DocParam)>) {
         let start = offset;
         offset += raw_line.len();
         let line = raw_line.trim();
-        if line.starts_with("```") || line.starts_with("~~~") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
+        if fence.feed(raw_line) {
             continue;
         }
         if line.starts_with("<Expandable") {

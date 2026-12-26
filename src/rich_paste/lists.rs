@@ -20,17 +20,10 @@ pub(crate) fn shape(markdown: &str, kind: TemplateKind) -> String {
     let lines: Vec<&str> = markdown.lines().collect();
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     let mut index = 0;
-    let mut fenced = false;
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     while index < lines.len() {
         let line = lines[index];
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fenced = !fenced;
-            out.push(line.to_string());
-            index += 1;
-            continue;
-        }
-        if fenced {
+        if fence.feed(line) {
             out.push(line.to_string());
             index += 1;
             continue;

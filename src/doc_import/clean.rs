@@ -115,18 +115,12 @@ pub(crate) fn normalize_spaces(text: &str) -> String {
         .into_iter()
         .filter(|range| text[range.clone()].contains('\n'))
         .collect();
-    let mut in_fence = false;
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     let mut lines = Vec::new();
     let mut line_start = 0usize;
     for line in text.split('\n') {
         let line_end = line_start + line.len();
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            lines.push(line.to_string());
-            line_start = line_end + 1;
-            continue;
-        }
+        let in_fence = fence.feed(line);
         let in_math = display_math
             .iter()
             .any(|range| range.start < line_end && line_start < range.end);
@@ -1655,6 +1649,13 @@ mod tests {
             "```\nlet x = \"a  b\";\n```\n正文文字"
         );
         assert_eq!(normalize_spaces("正文 `a  b` 继续"), "正文 `a  b` 继续");
+    }
+
+    #[test]
+    fn 空格_四反引号内嵌三反引号不提前闭合() {
+        let text = "````md\n```rust\nlet a = \"x  y\";\n```\n````\n正文  文字";
+        let expected = "````md\n```rust\nlet a = \"x  y\";\n```\n````\n正文文字";
+        assert_eq!(normalize_spaces(text), expected);
     }
 
     #[test]

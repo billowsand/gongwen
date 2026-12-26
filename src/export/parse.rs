@@ -1901,8 +1901,12 @@ pub(crate) fn research_unnumbered_headings(text: &str) -> UnnumberedScan<'_> {
 /// 版本变更记录、参考文献区段里的标题另有归属，都不在内——所以这里必须跟着区段标记走一遍，不能只数行首的 `# `。
 pub(crate) fn research_report_titles(text: &str) -> Vec<&str> {
     let mut section = ResearchSection::Body;
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     let mut titles = Vec::new();
     for line in text.lines() {
+        if fence.feed(line) {
+            continue;
+        }
         if let Some(next) = parse_research_marker(line) {
             section = next;
         } else if section == ResearchSection::Body
@@ -1923,6 +1927,7 @@ pub(crate) fn research_report_titles(text: &str) -> Vec<&str> {
 /// 的串，减出来就是错的偏移，或在 debug 下直接溢出 panic）。
 pub(crate) fn research_report_title_span(text: &str) -> Option<std::ops::Range<usize>> {
     let mut section = ResearchSection::Body;
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     let mut offset = 0usize;
     // `split_inclusive` 保留换行，便于累加真实字节偏移；行内容与 `lines()`
     // 口径一致（去掉行尾的 `\n` 与 `\r`）。
@@ -1931,6 +1936,9 @@ pub(crate) fn research_report_title_span(text: &str) -> Option<std::ops::Range<u
         offset += chunk.len();
         let line = chunk.strip_suffix('\n').unwrap_or(chunk);
         let line = line.strip_suffix('\r').unwrap_or(line);
+        if fence.feed(line) {
+            continue;
+        }
         if let Some(next) = parse_research_marker(line) {
             section = next;
         } else if section == ResearchSection::Body
@@ -2306,6 +2314,17 @@ mod compact_style_tests {
 #[cfg(test)]
 mod research_marker_tests {
     use super::*;
+
+    #[test]
+    fn research_report_titles_ignore_fenced_examples() {
+        let text = "```\n# 代码里的标题\n<!-- [附录] -->\n```\n# 真实报告题名\n";
+        assert_eq!(research_report_titles(text), vec!["真实报告题名"]);
+        let span = research_report_title_span(text).expect("应有报告题名位置");
+        assert_eq!(&text[span], "真实报告题名");
+
+        let tilde = "~~~markdown\n# 波浪围栏示例\n~~~\n# 真实题名\n";
+        assert_eq!(research_report_titles(tilde), vec!["真实题名"]);
+    }
 
     #[test]
     fn part_marker_is_a_research_section_and_parts_are_not_report_titles() {

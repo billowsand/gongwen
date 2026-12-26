@@ -287,14 +287,10 @@ fn count_terms(
 /// 「一、工作背景」被切成「一」+「工作背景」之外还多出别的碎片。
 pub fn plain_text(markdown: &str) -> String {
     let mut out = String::with_capacity(markdown.len());
-    let mut in_code = false;
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     for raw in markdown.lines() {
         let line = raw.trim_end_matches('\r');
-        if line.trim_start().starts_with("```") {
-            in_code = !in_code;
-            continue;
-        }
-        if in_code {
+        if fence.feed(line) {
             continue;
         }
         let mut line = strip_html_comments(line);
@@ -366,6 +362,20 @@ fn strip_link_targets(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_text_skips_tilde_and_long_backtick_fences() {
+        let text =
+            plain_text("正文内容\n~~~~\n代码甲词\n~~~~\n中间词\n````\n```\n代码乙词\n````\n结尾词");
+        assert!(
+            text.contains("正文内容") && text.contains("中间词") && text.contains("结尾词"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("代码甲词") && !text.contains("代码乙词"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn plain_text_drops_code_blocks_and_markup() {

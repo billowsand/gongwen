@@ -148,14 +148,13 @@ pub(crate) fn is_toc_marker(line: &str) -> bool {
 
 /// 正文里有没有目录标记（代码围栏里的示例不算）。
 pub(crate) fn has_toc_marker(markdown: &str) -> bool {
-    let mut fence = false;
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     for line in markdown.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fence = !fence;
+        if fence.feed(line) {
             continue;
         }
-        if !fence && is_toc_marker(trimmed) {
+        if is_toc_marker(trimmed) {
             return true;
         }
     }
@@ -171,13 +170,13 @@ fn apply_toc_switch(markdown: &str, toc: Option<bool>) -> String {
         None => markdown.to_string(),
         Some(false) => {
             let mut output = String::with_capacity(markdown.len());
-            let mut fence = false;
+            let mut fence = crate::markdown_syntax::FenceTracker::new();
             for line in markdown.split_inclusive('\n') {
-                let trimmed = line.trim();
-                if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                    fence = !fence;
+                if fence.feed(line) {
+                    output.push_str(line);
+                    continue;
                 }
-                if !fence && is_toc_marker(trimmed) {
+                if is_toc_marker(line.trim()) {
                     continue;
                 }
                 output.push_str(line);
@@ -290,13 +289,14 @@ pub(crate) fn official_subtitle(markdown: &str) -> Option<String> {
 /// 非公文格式研报模板里把副标题标记行替换成空白行（跳过代码围栏），副标题文字行保留为普通正文。
 fn blank_subtitle_marker_lines(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
-    let mut fence = false;
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     for piece in body.split_inclusive('\n') {
-        let trimmed = piece.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fence = !fence;
+        if fence.feed(piece) {
+            out.push_str(piece);
+            continue;
         }
-        if !fence && super::parse_subtitle_marker(trimmed) {
+        let trimmed = piece.trim();
+        if super::parse_subtitle_marker(trimmed) {
             for ch in piece.chars() {
                 if ch == '\n' || ch == '\r' {
                     out.push(ch);

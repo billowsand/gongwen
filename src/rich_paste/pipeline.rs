@@ -191,11 +191,10 @@ pub(crate) fn external_text(source: &Source, material: bool) -> String {
 /// 中文不加空格、西文之间一个空格。
 fn inline_text(text: &str) -> String {
     let mut pieces: Vec<String> = Vec::new();
-    let mut fenced = false;
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     for raw in text.lines() {
         let trimmed = raw.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fenced = !fenced;
+        if fence.feed(raw) {
             continue;
         }
         if trimmed.is_empty() {

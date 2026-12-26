@@ -219,16 +219,20 @@ fn research_section_warnings(text: &str, warnings: &mut IssueList) {
     let mut spans = vec![(Section::Body, 0usize)];
     // 附录段里写过 `#` 就整体下移一级，`##` 不再是章——与 mdx 的判定一致。
     let mut saw_h1 = false;
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     for line in text.lines() {
+        if fence.feed(line) {
+            continue;
+        }
         if let Some(next) = export::parse_research_marker(line) {
             spans.push((next, 0));
             saw_h1 = false;
             continue;
         }
-        let level = line.len() - line.trim_start_matches('#').len();
-        if level == 0 || !line[level..].starts_with(' ') {
+        let Some((level, _)) = crate::markdown_syntax::parse_heading(line) else {
             continue;
-        }
+        };
+        let level = usize::from(level);
         let Some((section, chapters)) = spans.last_mut() else {
             continue;
         };
@@ -411,7 +415,12 @@ pub(crate) fn validate_issues(
     }
     if input.kind.is_research() {
         research_title_warnings(input, text, &mut warnings);
-        if !text.lines().any(|line| line.starts_with("## ")) {
+        let mut chapter_fence = crate::markdown_syntax::FenceTracker::new();
+        let has_chapter_heading = text.lines().any(|line| {
+            !chapter_fence.feed(line)
+                && crate::markdown_syntax::parse_heading(line).is_some_and(|(level, _)| level == 2)
+        });
+        if !has_chapter_heading {
             warnings.must("研究报告正文缺少“## 章标题”");
         }
         if text.starts_with("---") {
@@ -675,14 +684,9 @@ pub fn mustfix_issues(
 /// 代码围栏与表格行不算列表，遇到 `<!-- [正文] -->` 切回正文区段。
 fn body_has_markdown_list(text: &str) -> bool {
     let mut in_body = true;
-    let mut in_fence = false;
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
+        if fence.feed(line) {
             continue;
         }
         if let Some(section) = export::parse_section_marker(line) {
@@ -1286,16 +1290,15 @@ fn subtitle_marker_warnings(input: &DraftInput, text: &str, warnings: &mut Issue
     let lines = export::source_lines(text);
     let supported = input.kind == TemplateKind::PlainDocument
         || (input.kind.is_research() && input.research.template.is_official());
-    let mut fence = false;
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     let mut dangling_reported = false;
     let mut misplaced_reported = false;
     for (index, (offset, raw)) in lines.iter().enumerate() {
         let trimmed = raw.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fence = !fence;
+        if fence.feed(raw) {
             continue;
         }
-        if fence || !export::parse_subtitle_marker(trimmed) {
+        if !export::parse_subtitle_marker(trimmed) {
             continue;
         }
         if bound_offsets.contains(offset) {
@@ -1751,6 +1754,43 @@ mod tests {
             !separated.iter().any(|warning| warning.contains("附录")),
             "每份附录各带标识就不该再提示：{separated:?}"
         );
+    }
+
+    #[test]
+    fn fenced_examples_do_not_satisfy_or_trigger_research_structure_checks() {
+        let input = research_input();
+        let only_fenced_chapter = validate(
+            &input,
+            "# 题名\n\n<!-- [正文] -->\n\n正文。\n\n```\n## 示例章\n```\n",
+            &[],
+            &rules(),
+        );
+        assert!(
+            only_fenced_chapter
+                .iter()
+                .any(|w| w.contains("研究报告正文缺少")),
+            "{only_fenced_chapter:?}"
+        );
+
+        let ok = validate(
+            &input,
+            "# 题名\n\n<!-- [正文] -->\n\n## 研究背景\n\n正文。\n\n<!-- [附录] -->\n\n## 调查问卷\n\n~~~\n<!-- [附录] -->\n## 代码里的二级标题\n~~~\n",
+            &[],
+            &rules(),
+        );
+        assert!(
+            !ok.iter()
+                .any(|w| w.contains("每份附录前各写一个") || w.contains("研究报告正文缺少")),
+            "{ok:?}"
+        );
+
+        assert!(!body_has_markdown_list("~~~\n- 围栏列表\n~~~\n正文。"));
+        assert!(body_has_markdown_list(
+            "<!-- [正文] -->\n```\n<!-- [附件] -->\n```\n- 正文列表\n"
+        ));
+        assert!(body_has_markdown_list(
+            "````\n```\n- 仍在外层围栏内\n```\n````\n- 正文列表\n"
+        ));
     }
 
     fn research_input() -> DraftInput {
