@@ -1182,8 +1182,12 @@ impl GongwenApp {
         // 右端固定占位：新建按钮，多格时还要留出溢出下拉。
         let reserved = if self.tabs.len() > 1 { 104.0 } else { 48.0 };
         let usable = (ui.available_width() - reserved).max(DOC_TAB_MIN_WIDTH);
+        // 标签状态与标题每帧只算一次：宽度测量与绘制共用，不再各自重查脏标。
+        let labels: Vec<(&'static str, String)> = (0..self.tabs.len())
+            .map(|tab| self.tab_label(tab))
+            .collect();
         let desired: Vec<f32> = (0..self.tabs.len())
-            .map(|tab| self.tab_width(ui, tab))
+            .map(|tab| self.tab_width(ui, tab, &labels[tab].1))
             .collect();
 
         // 从左往右塞，塞不下的收进溢出下拉；当前这格必须留在可见区。
@@ -1215,7 +1219,8 @@ impl GongwenApp {
         ui.spacing_mut().item_spacing.x = 4.0;
         for (position, &tab) in shown.iter().enumerate() {
             let width = (desired[tab] * scale).max(DOC_TAB_MIN_WIDTH);
-            let (clicked, closed, rect, action) = self.tab_button(ui, tab, width);
+            let (clicked, closed, rect, action) =
+                self.tab_button(ui, tab, labels[tab].0, &labels[tab].1, width);
             if let Some(action) = action {
                 menu_action = Some((action, tab));
             }
@@ -1383,13 +1388,12 @@ impl GongwenApp {
     }
 
     /// 一格标签想要多宽：标题实际排版宽度加上标记与关闭按钮的固定占位。
-    pub(crate) fn tab_width(&self, ui: &egui::Ui, tab: usize) -> f32 {
-        let (_, title) = self.tab_label(tab);
+    pub(crate) fn tab_width(&self, ui: &egui::Ui, tab: usize, title: &str) -> f32 {
         let font = egui::TextStyle::Body.resolve(ui.style());
         let text = ui
             .painter()
             .layout_no_wrap(
-                truncate_middle(&title, self.tab_title_chars(tab)),
+                truncate_middle(title, self.tab_title_chars(tab)),
                 font,
                 theme::text(),
             )
@@ -1429,11 +1433,12 @@ impl GongwenApp {
         &mut self,
         ui: &mut egui::Ui,
         tab: usize,
+        mark: &'static str,
+        title: &str,
         width: f32,
     ) -> (bool, bool, egui::Rect, Option<TabMenuAction>) {
         let selected = tab == self.active_tab;
-        let (mark, title) = self.tab_label(tab);
-        let (icon, hover, busy) = match self.tabs[tab] {
+        let (icon, busy) = match self.tabs[tab] {
             TabRef::Doc(key) => match self.doc_index_of_key(key) {
                 Some(index) => {
                     let doc = &self.docs[index];
@@ -1443,22 +1448,17 @@ impl GongwenApp {
                         ManuscriptStatus::Archived => Some(theme::Icon::Archive),
                         _ => Some(theme::Icon::Publish),
                     };
-                    (icon, doc.tab_hover(), doc.busy)
+                    (icon, doc.busy)
                 }
-                None => (None, title.clone(), false),
+                None => (None, false),
             },
-            TabRef::Page(page) => (Some(page.icon()), page.label().to_string(), false),
+            TabRef::Page(page) => (Some(page.icon()), false),
             TabRef::Pdf(key) => match self.pdf_index_of_key(key) {
-                Some(index) => (
-                    Some(theme::Icon::FileTypePdf),
-                    self.pdfs[index].tab_hover(),
-                    self.pdfs[index].busy(),
-                ),
-                None => (Some(theme::Icon::FileTypePdf), title.clone(), false),
+                Some(index) => (Some(theme::Icon::FileTypePdf), self.pdfs[index].busy()),
+                None => (Some(theme::Icon::FileTypePdf), false),
             },
             TabRef::DraftPdf(key) => (
                 Some(theme::Icon::FileTypePdf),
-                title.clone(),
                 self.draft_pdfs.is_compiling(key),
             ),
         };
@@ -1619,7 +1619,7 @@ impl GongwenApp {
             );
         }
         let label_width = (content.available_width() - CLOSE_HIT - CLOSE_GAP).max(24.0);
-        let label_text = egui::RichText::new(truncate_middle(&title, self.tab_title_chars(tab)))
+        let label_text = egui::RichText::new(truncate_middle(title, self.tab_title_chars(tab)))
             .color(text_color);
         let label_response = content.add_sized(
             [label_width, TOOLBAR_CONTROL_HEIGHT - 8.0],
@@ -1634,9 +1634,23 @@ impl GongwenApp {
         if label_response.middle_clicked() || response.middle_clicked() {
             closed = true;
         }
-        label_response
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(hover);
+        let label_response = label_response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        // 悬停说明（含状态与文号）只在指针真停在标签上时才拼。
+        if label_response.hovered() {
+            let hover = match self.tabs[tab] {
+                TabRef::Doc(key) => match self.doc_index_of_key(key) {
+                    Some(index) => self.docs[index].tab_hover(),
+                    None => title.to_string(),
+                },
+                TabRef::Page(page) => page.label().to_string(),
+                TabRef::Pdf(key) => match self.pdf_index_of_key(key) {
+                    Some(index) => self.pdfs[index].tab_hover(),
+                    None => title.to_string(),
+                },
+                TabRef::DraftPdf(_) => title.to_string(),
+            };
+            label_response.on_hover_text(hover);
+        }
         let close_rect = close_button_rect(rect);
         // 自己 interact 再自己画，不走 Button：Button 的高度要跟行带的
         // interact_size 较劲（见 6bad39e），而这里的位置必须钉死；这样热区、

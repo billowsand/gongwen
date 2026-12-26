@@ -808,7 +808,7 @@ impl GongwenApp {
             };
             // 只把已落库的快照记成基线：绝不回写 generated_markdown 或 draft。
             // 若用户在后台写库期间又改了字，当前内容仍与基线不同，保持脏标下轮再存。
-            doc.saved_baseline = Some((draft_json, content));
+            doc.set_saved_baseline_from_json(&draft_json, content);
             doc.revalidate_due_at = Some(std::time::Instant::now() + QUIET_REVALIDATE_DEBOUNCE);
             any_saved = true;
         }

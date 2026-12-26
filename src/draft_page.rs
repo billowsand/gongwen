@@ -777,20 +777,20 @@ pub(crate) struct DraftSession {
     /// 这是「一轮几十次本地推理」能反复跑的前提。
     #[cfg(feature = "ai-workbench")]
     pub(crate) revise_cache: std::collections::BTreeMap<u64, Option<String>>,
-    /// 上次写入稿件库时的内容基线：`(要素 JSON, 正文)`。为 None 表示这篇
-    /// 还没入过库。脏判定就是拿它和当前内容比。
-    pub(crate) saved_baseline: Option<(String, String)>,
+    /// 上次写入稿件库时的内容基线：`(要素, 正文)`。为 None 表示这篇
+    /// 还没入过库。脏判定就是拿它和当前内容比；不再每帧序列化要素 JSON。
+    pub(crate) saved_baseline: Option<(DraftInput, String)>,
     /// 静默/后台自动保存后推迟跑 `revalidate` 的截止时刻：不跟着每次自动保存全量重跑，
     /// 合并成保存安静期后的一次校验。到期前界面继续编辑也不受影响。
     pub(crate) revalidate_due_at: Option<std::time::Instant>,
     /// 最新已提交版本的内容基线，判断“已存库但还没固化成版本”。
     /// 为 None 表示这篇一个版本都还没提交过。
-    pub(crate) committed_baseline: Option<(String, String)>,
+    pub(crate) committed_baseline: Option<(DraftInput, String)>,
     /// 稿件库里这条记录的生命周期状态。发布与归档的稿件开成只读标签。
     pub(crate) record_status: ManuscriptStatus,
-    /// 标签刚打开时的内容指纹。“第一次改动才自动入库”靠它区分
+    /// 标签刚打开时的内容基线。“第一次改动才自动入库”靠它区分
     /// “刚复制过来还没动” 和 “真的改了”。
-    opened_fingerprint: String,
+    opened_baseline: (DraftInput, String),
 }
 
 impl DraftSession {
@@ -947,19 +947,43 @@ impl DraftSession {
             revalidate_due_at: None,
             committed_baseline: None,
             record_status: ManuscriptStatus::Draft,
-            opened_fingerprint: String::new(),
+            opened_baseline: (DraftInput::default(), String::new()),
         };
-        session.opened_fingerprint = session.fingerprint();
+        session.opened_baseline = session.current_baseline();
         session
     }
 
-    /// 内容指纹：文档要素 + 正文。脏判定与“动过没有”都拿它比。
-    fn fingerprint(&self) -> String {
-        format!(
-            "{}\u{1}{}",
-            serde_json::to_string(&self.draft).unwrap_or_default(),
-            self.generated_markdown
-        )
+    /// 要素里不写入 JSON 的导入期标记不参与基线比较。
+    fn sanitize_baseline(draft: &mut DraftInput) {
+        for entry in &mut draft.profile.vocabulary_snapshot {
+            entry.seal_on_behalf_imported = false;
+        }
+    }
+
+    fn current_baseline(&self) -> (DraftInput, String) {
+        let mut draft = self.draft.clone();
+        Self::sanitize_baseline(&mut draft);
+        (draft, self.generated_markdown.clone())
+    }
+
+    fn draft_differs(&self, baseline: &DraftInput) -> bool {
+        if self
+            .draft
+            .profile
+            .vocabulary_snapshot
+            .iter()
+            .any(|entry| entry.seal_on_behalf_imported)
+        {
+            let mut current = self.draft.clone();
+            Self::sanitize_baseline(&mut current);
+            current != *baseline
+        } else {
+            self.draft != *baseline
+        }
+    }
+
+    fn content_matches(&self, baseline: &(DraftInput, String)) -> bool {
+        baseline.1 == self.generated_markdown && !self.draft_differs(&baseline.0)
     }
 
     /// 已发布或已归档：整篇只读，改不动也存不进去。
@@ -982,16 +1006,14 @@ impl DraftSession {
 
     /// 打开之后真的动过内容——尚未入库的新稿据此决定要不要自动建记录。
     pub(crate) fn touched(&self) -> bool {
-        self.fingerprint() != self.opened_fingerprint
+        !self.content_matches(&self.opened_baseline)
     }
 
     /// 把当前内容记为“已保存”。载入稿件、保存成功、载入版本之后都要调。
     pub(crate) fn mark_saved(&mut self) {
-        self.opened_fingerprint = self.fingerprint();
-        self.saved_baseline = Some((
-            serde_json::to_string(&self.draft).unwrap_or_default(),
-            self.generated_markdown.clone(),
-        ));
+        let baseline = self.current_baseline();
+        self.opened_baseline = baseline.clone();
+        self.saved_baseline = Some(baseline);
     }
 
     /// 起草页点了「打印…」：记下「导出完自动打开并弹打印对话框」。导出真开始了
@@ -1018,11 +1040,8 @@ impl DraftSession {
             return false;
         }
         match &self.saved_baseline {
-            // 正文是大头，先比它；一致时才去序列化要素。
-            Some((draft, content)) => {
-                *content != self.generated_markdown
-                    || serde_json::to_string(&self.draft).unwrap_or_default() != *draft
-            }
+            // 正文是大头，先比它；一致时再逐字段比要素，不做序列化。
+            Some(baseline) => !self.content_matches(baseline),
             None => {
                 !self.generated_markdown.trim().is_empty()
                     || !self.draft.title_hint.trim().is_empty()
@@ -1037,10 +1056,7 @@ impl DraftSession {
             return false;
         }
         match &self.committed_baseline {
-            Some((draft, content)) => {
-                *content != self.generated_markdown
-                    || serde_json::to_string(&self.draft).unwrap_or_default() != *draft
-            }
+            Some(baseline) => !self.content_matches(baseline),
             // 一版都没提交过：只要有正文，就还欠一个版本。
             None => !self.generated_markdown.trim().is_empty(),
         }
@@ -1059,7 +1075,22 @@ impl DraftSession {
 
     /// 记下最新已提交版本的内容，作为“未提交版本”判定的基线。
     pub(crate) fn set_committed_baseline(&mut self, latest: Option<(String, String)>) {
-        self.committed_baseline = latest;
+        self.committed_baseline = latest.and_then(|(json, content)| {
+            serde_json::from_str::<DraftInput>(&json)
+                .ok()
+                .map(|mut draft| {
+                    Self::sanitize_baseline(&mut draft);
+                    (draft, content)
+                })
+        });
+    }
+
+    /// 后台自动保存落库后，把已写入的要素 JSON 记成基线；解析失败保持原基线（仍脏）。
+    pub(crate) fn set_saved_baseline_from_json(&mut self, json: &str, content: String) {
+        if let Ok(mut draft) = serde_json::from_str::<DraftInput>(json) {
+            Self::sanitize_baseline(&mut draft);
+            self.saved_baseline = Some((draft, content));
+        }
     }
 
     /// 标签的悬停说明：完整标题加上身份与保存状态。
