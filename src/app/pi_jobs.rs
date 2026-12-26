@@ -165,19 +165,14 @@ impl GongwenApp {
                     );
                     return;
                 }
-                // 规整（清理、文种、validator、版式估算）之后才真正写进正文：对规整后的
-                // 稿件再过一遍同样的检查，选区与公文引用都要按实际写入的文本成立。
-                let result = crate::draft_page::reviewed_draft(
-                    &doc.draft,
-                    &self.config,
-                    &delivery.content,
-                    false,
-                );
-                // 规整全篇生效，但锁定选区只许改选区内：把选区外的规整改动还原成
-                // 模型提交的原文，免得「忠实复现选区外原文」反被第二道检查误拒。
+                // 完全取消旧模型规整改写（2026-12-26 用户确认）：只做剥思考块、外包围栏、
+                // BOM 与首尾寒暄等技术性清洗，不补标题/句号、不删「抄送：」等行、不改引用。
+                // 清洗若动了选区外字节（如首尾空白），还原为提交稿原文（其选区外已经
+                // 第一道检查核对过），再对实际写入文本过第二道技术与权限检查。
+                let cleaned = crate::pi_agent::clean_pi_delivery_markdown(&delivery.content);
                 let markdown = crate::pi_agent::restore_outside_selection(
                     &delivery.content,
-                    &result.markdown,
+                    &cleaned,
                     delivery.selection,
                 );
                 report.absorb(delivery_check(&self.config, &delivery, &markdown));
@@ -500,8 +495,82 @@ mod pi_job_tests {
         );
     }
 
-    /// 选区任务 × 规整：模型忠实复现选区外原文（含无句号的列表项），规整若给
-    /// 选区外补标点，写入时只保留选区内的规整，选区外逐字不动——不再整轮误拒。
+    /// Pi 自动交付不再做旧模型规整：剥 BOM/思考块/外包围栏/首尾寒暄后，正文里的
+    /// 「抄送：」「电话：」行、分隔线、`## 正文` 与 `[K3]` 引用标记全部原样保留。
+    #[test]
+    fn pi_auto_delivery_only_strips_technical_wrapper() {
+        let mut app = management_samples::fixture();
+        app.docs[0].draft.kind = crate::models::TemplateKind::PlainDocument;
+        let before = "# 通知\n\n原文。\n";
+        app.docs[0].generated_markdown = before.into();
+        app.docs[0].job_seq = 5;
+        app.docs[0].busy = true;
+        app.docs[0].ai_panel.push_turn(
+            "智能写作（Pi 试用）".into(),
+            "重写正文。".into(),
+            Vec::new(),
+            None,
+        );
+        let inner = "# 关于安全生产工作的通知\n\n1. 加强领导\n2. 落实责任。\n\n抄送：某某单位\n电话：12345678\n---\n\n## 正文\n\n依据材料 [K3] 起草。\n\n妥否，请指示。";
+        let submitted = format!(
+            "\u{feff}<think>先想一想结构</think>\n\n```markdown\n好的，以下是为您起草的公文：\n\n{inner}\n```\n"
+        );
+        let content = submitted.clone();
+        let key = app.docs[0].key;
+        app.apply_doc_job(
+            key,
+            5,
+            DocJob::PiDone(Box::new(Ok(PiOutcome::Document(delivery(
+                before, &content,
+            ))))),
+        );
+        assert_eq!(
+            app.docs[0].generated_markdown,
+            format!("{inner}\n"),
+            "不得删行、补句号、改标题或剥引用标记：\n{}",
+            app.docs[0].generated_markdown
+        );
+        let turn = app.docs[0].ai_panel.turns.last().unwrap();
+        assert_eq!(turn.state, TurnState::Accepted);
+        assert!(
+            turn.pi_write
+                .as_ref()
+                .is_some_and(|write| write.before == before)
+        );
+        assert!(turn.notes.iter().all(|note| !note.contains("事实提示")));
+    }
+
+    /// 模型没写 `# ` 主标题时不补 `# 【待核实：标题】`，列表项无句号也不代补。
+    #[test]
+    fn pi_auto_delivery_never_invents_title_or_list_periods() {
+        let mut app = management_samples::fixture();
+        app.docs[0].draft.kind = crate::models::TemplateKind::PlainDocument;
+        let before = "# 通知\n\n原文。\n";
+        app.docs[0].generated_markdown = before.into();
+        app.docs[0].draft.title_hint = "表单里的标题提示".into();
+        app.docs[0].job_seq = 5;
+        app.docs[0].busy = true;
+        app.docs[0].ai_panel.push_turn(
+            "智能写作（Pi 试用）".into(),
+            "重写正文。".into(),
+            Vec::new(),
+            None,
+        );
+        let content = "1. 第一条保持原样\n2. 第二条保持原样";
+        let key = app.docs[0].key;
+        app.apply_doc_job(
+            key,
+            5,
+            DocJob::PiDone(Box::new(Ok(PiOutcome::Document(delivery(before, content))))),
+        );
+        assert_eq!(app.docs[0].generated_markdown, format!("{content}\n"));
+        assert_eq!(
+            app.docs[0].ai_panel.turns.last().unwrap().state,
+            TurnState::Accepted
+        );
+    }
+
+    /// 选区任务：只做选区内技术性清洗且选区外逐字保持原样，不补标点、不删行。
     #[test]
     fn normalization_never_changes_text_outside_the_selection() {
         let mut app = management_samples::fixture();
@@ -517,33 +586,28 @@ mod pi_job_tests {
             None,
         );
         let start = before.find("第二段要改。").unwrap();
-        let mut rejected = delivery(before, &before.replace("第二段要改。", "第二段已改。"));
-        rejected.selection = Some(PiSelection {
+        let inside = "第二段已改。抄送：选区内内容";
+        let expected = format!(
+            "{}{}{}",
+            &before[..start],
+            inside,
+            &before[start + "第二段要改。".len()..]
+        );
+        let mut item = delivery(before, &expected);
+        item.selection = Some(PiSelection {
             start,
             end: start + "第二段要改。".len(),
         });
-        rejected.request = "只改第二段".into();
-        // 先确认规整确实会动选区外的列表标点——否则这条回归形同虚设。
-        let normalized = crate::draft_page::reviewed_draft(
-            &app.docs[0].draft,
-            &app.config,
-            &rejected.content,
-            false,
-        );
-        assert!(
-            normalized.markdown.contains("1. 加强领导。"),
-            "规整应给无句号的列表项补句号：{}",
-            normalized.markdown
-        );
+        item.request = "只改第二段".into();
         let key = app.docs[0].key;
         app.apply_doc_job(
             key,
             5,
-            DocJob::PiDone(Box::new(Ok(PiOutcome::Document(rejected)))),
+            DocJob::PiDone(Box::new(Ok(PiOutcome::Document(item)))),
         );
         assert_eq!(
-            app.docs[0].generated_markdown, "# 通知\n\n1. 加强领导\n\n第二段已改。\n\n第三段。\n",
-            "选区外必须逐字保持原样（含规整想补句号的列表项）"
+            app.docs[0].generated_markdown, expected,
+            "选区外必须逐字保持原样，选区内也不补标点/删回声行"
         );
         let turn = app.docs[0].ai_panel.turns.last().unwrap();
         assert_eq!(turn.state, TurnState::Accepted);

@@ -172,7 +172,7 @@ impl DeliveryReport {
         (!self.blockers.is_empty()).then(|| self.blockers.join("；"))
     }
 
-    /// 合并另一遍检查（如规整之后的稿件再查一次）的结果。
+    /// 合并另一遍检查（如纯技术性清洗后的稿件再查一次）的结果。
     pub(crate) fn absorb(&mut self, other: DeliveryReport) {
         self.blockers.extend(other.blockers);
         self.advisories.extend(other.advisories);
@@ -256,16 +256,27 @@ pub(crate) fn check_delivery(ctx: &DeliveryCheck<'_>) -> DeliveryReport {
     report
 }
 
-/// 规整只许改变选区内的字节：把规整稿在选区外的改动还原成模型提交的原文。
+/// Pi 自动交付前的纯技术性清洗（2026-12-26 用户确认「完全取消」旧模型规整）。
+///
+/// 只剥 BOM、思考块、外包装代码围栏、首尾模型寒暄与多余首尾空白；模型正文原样保留——
+/// 末尾统一保留单个换行。除此之外正文原样保留：不补 `# 标题`、不给列表项补句号、
+/// 不删「抄送：/电话：」等回声行或版记分隔线、
+/// 不改标题编号、不剥 `[K3]` 等引用标记。与 `check_delivery`「只做技术与权限检查」一致。
+pub(crate) fn clean_pi_delivery_markdown(raw: &str) -> String {
+    let text = crate::prompt::sanitize_model_markdown(raw.trim_start_matches('\u{feff}'));
+    format!("{text}\n")
+}
+
+/// 技术性清洗只许改变选区内的字节：把清洗稿在选区外的改动还原成模型提交的原文。
 ///
 /// 锁定选区的任务要求模型选区外逐字保持原样（第一道检查已保证提交稿选区外与
-/// 正文一致），但写入前还要过一遍确定性规整（清理版式回声、补标题、统一列表
-/// 标点），这些规整全篇生效，会改动选区外的字节，第二道检查因此把忠实复现
-/// 原文的稿子误拒。这里按字符做 Myers diff：规整造成的改动凡是不完全落在选区
-/// 内的，一律还原成提交稿原文；选区内的规整保留。没有选区时原样返回规整稿。
+/// 正文一致），但纯技术性清洗（如剥外层围栏、掐首尾寒暄与空白）全篇生效，可能
+/// 改动选区外的字节，第二道检查因此把忠实复现原文的稿子误拒。这里按字符做
+/// Myers diff：改动凡是不完全落在选区内的，一律还原成提交稿原文；选区内的清洗
+/// 保留。没有选区时原样返回清洗稿。
 ///
 /// diff 有 200ms 上限：超时会把剩余部分当成一大块替换，整块不落在选区内就整体
-/// 还原——最坏结果是这轮不做规整，交付检查的安全性不变。
+/// 还原——最坏结果是这轮不做选区内清洗，交付检查的安全性不变。
 pub(crate) fn restore_outside_selection(
     submitted: &str,
     normalized: &str,
@@ -327,17 +338,35 @@ mod tests {
         })
     }
 
+    #[test]
+    fn clean_pi_delivery_markdown_strips_wrapper_but_keeps_body_verbatim() {
+        let inner = "# 通知\n\n1. 加强领导\n2. 落实\n\n抄送：某某局\n电话：123\n\n引用 [K3]。";
+        let raw =
+            format!("\u{feff}<thinking>内部推理</thinking>\n```md\n下面是正文：\n\n{inner}\n```\n");
+        assert_eq!(
+            super::clean_pi_delivery_markdown(&raw),
+            format!("{inner}\n")
+        );
+    }
+
+    #[test]
+    fn clean_pi_delivery_markdown_keeps_headingless_and_chatter_like_lines() {
+        // 没有 `# ` 主标题时连首尾寒暄也不动；结语「妥否，请指示。」绝不删。
+        let raw = "第一段直接开始\n\n## 正文\n\n以上是我整理的内容\n\n妥否，请指示。";
+        assert_eq!(super::clean_pi_delivery_markdown(raw), format!("{raw}\n"));
+    }
+
     /// 没有任何阻止项，也没有事实提示。
     fn clean(report: &DeliveryReport) -> bool {
         report.blockers.is_empty() && report.advisories.is_empty()
     }
 
-    /// 规整只许改动选区内：选区外被规整（如列表项补句号、版式回声行被剔除）
-    /// 的字节一律还原成提交稿原文；选区内的规整保留。
+    /// 清洗改动只许落在选区内：选区外被清洗改动的字节一律还原成提交稿原文；
+    /// 选区内的改动保留。
     #[test]
     fn normalization_outside_the_selection_is_reverted() {
         let submitted = "# 通知\n\n1. 加强领导\n\n选中这段要改。\n";
-        // 规整：列表项补句号（选区外）、选区内文字按规整后的版本写入。
+        // 待过滤的选区外改动与选区内文字改动。
         let normalized = "# 通知\n\n1. 加强领导。\n\n选中这段已改。\n";
         let start = submitted.find("选中这段要改。").unwrap();
         let selection = PiSelection {
@@ -347,7 +376,7 @@ mod tests {
         let restored = restore_outside_selection(submitted, normalized, Some(selection));
         assert_eq!(
             restored, "# 通知\n\n1. 加强领导\n\n选中这段已改。\n",
-            "选区外的规整要还原，选区内的保留：{restored}"
+            "选区外的改动要还原，选区内的保留：{restored}"
         );
     }
 
@@ -365,7 +394,7 @@ mod tests {
         assert_eq!(restored, "正文。\n\n选中这段已改。\n", "{restored}");
     }
 
-    /// 没有选区：规整稿原样返回（整篇都允许规整）。
+    /// 没有选区：清洗稿原样返回（整篇都允许清洗）。
     #[test]
     fn without_a_selection_the_normalized_text_is_kept() {
         let submitted = "# 通知\n\n1. 加强领导\n";
@@ -380,7 +409,7 @@ mod tests {
     #[test]
     fn multibyte_text_splices_on_char_boundaries() {
         let submitted = "根据《通知》（某办函〔2026〕1号），选中这段要改。\n";
-        // 规整：选区内改写，文尾另起一行（选区外）——后者要还原。
+        // 选区内改写，文尾另起一行（选区外）——后者要还原。
         let normalized = "根据《通知》（某办函〔2026〕1号），选中这段已改。\n\n文末规整新增。\n";
         let start = submitted.find("选中这段要改。").unwrap();
         let selection = PiSelection {

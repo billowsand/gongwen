@@ -31,8 +31,8 @@ mod writing_context;
 
 pub(crate) use activity::PiActivity;
 pub(crate) use delivery::{
-    DeliveryCheck, DeliveryReport, PiSelection, check_delivery, restore_outside_selection,
-    sha256_hex, verify_submission,
+    DeliveryCheck, DeliveryReport, PiSelection, check_delivery, clean_pi_delivery_markdown,
+    restore_outside_selection, sha256_hex, verify_submission,
 };
 pub(crate) use materials::{MaterialRole, PiMaterialInput};
 pub(crate) use process::{
