@@ -87,6 +87,7 @@ impl GongwenApp {
             crate::app::import_flow::commit_staged_config(self, "保存词库", |staged_config| {
                 let merge = vocabulary_xlsx::merge(&mut staged_config.vocabulary, parsed.entries)?;
                 crate::units::normalize(&mut staged_config.vocabulary);
+                crate::units::identity::validate(&staged_config.vocabulary)?;
                 if !staged_config.vocabulary.is_empty() {
                     staged_config.vocabulary_setup = VocabularySetupStatus::Completed;
                 }

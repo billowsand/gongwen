@@ -1389,18 +1389,24 @@ impl GongwenApp {
                                 staged_config.vocabulary_setup =
                                     crate::models::VocabularySetupStatus::Completed;
                             }
-                            match storage::save(&staged_config) {
-                                Ok(()) => {
-                                    self.vocabulary_dirty = false;
-                                    self.config = staged_config;
-                                    message.push_str(&format!(
-                                        " 词库合并：新增 {}、更新 {}、不变 {} 条。",
-                                        report.added, report.updated, report.unchanged
-                                    ));
+                            if let Err(error) =
+                                crate::units::identity::validate(&staged_config.vocabulary)
+                            {
+                                message.push_str(&format!(" 词库未合并，校验未通过：{error}"));
+                            } else {
+                                match storage::save(&staged_config) {
+                                    Ok(()) => {
+                                        self.vocabulary_dirty = false;
+                                        self.config = staged_config;
+                                        message.push_str(&format!(
+                                            " 词库合并：新增 {}、更新 {}、不变 {} 条。",
+                                            report.added, report.updated, report.unchanged
+                                        ));
+                                    }
+                                    Err(error) => message.push_str(&format!(
+                                        " 词库未合并，保存失败：{error:#}（请检查配置目录权限）"
+                                    )),
                                 }
-                                Err(error) => message.push_str(&format!(
-                                    " 词库未合并，保存失败：{error:#}（请检查配置目录权限）"
-                                )),
                             }
                         }
                     }

@@ -2115,7 +2115,16 @@ impl GongwenApp {
 
     /// 显示类开关改完立即落盘，与功能区里同名的开关一致：两处读写同一份配置。
     fn persist_view_prefs(&mut self) {
-        let _ = crate::storage::save(&self.config);
+        let (outline, minimap, line_numbers) = (
+            self.config.show_source_outline,
+            self.config.show_source_minimap,
+            self.config.show_editor_line_numbers,
+        );
+        let _ = self.save_preference(move |c| {
+            c.show_source_outline = outline;
+            c.show_source_minimap = minimap;
+            c.show_editor_line_numbers = line_numbers;
+        });
     }
 
     /// 状态栏右端的「倍率」入口：百分比常显，点开选缩放档位或适应宽度。

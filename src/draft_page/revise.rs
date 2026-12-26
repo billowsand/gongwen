@@ -191,7 +191,8 @@ impl DraftPage<'_> {
             if !self.config.proofread.ignored.contains(&key) {
                 self.config.proofread.ignored.push(key);
             }
-            let _ = crate::storage::save(self.config);
+            let ignored = self.config.proofread.ignored.clone();
+            let _ = crate::storage::save_fields(move |c| c.proofread.ignored = ignored);
             *self.status = "已记下：这类写法以后不再提示。".into();
         } else {
             *self.status = "已忽略该建议，本篇内不再出现。".into();

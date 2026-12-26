@@ -214,7 +214,8 @@ impl GongwenApp {
         }
         if let Some((printer, prefs)) = prefs_update {
             self.config.print.printers.insert(printer, prefs);
-            let _ = crate::storage::save(&self.config);
+            let print_cfg = self.config.print.clone();
+            let _ = crate::storage::save_fields(move |c| c.print = print_cfg);
         }
         let Some(outcome) = outcome else {
             return;
@@ -373,7 +374,8 @@ impl GongwenApp {
         }
         if changed {
             // 记不住偏好不影响这次打印，失败了也不打扰。
-            let _ = crate::storage::save(&self.config);
+            let print_cfg = self.config.print.clone();
+            let _ = crate::storage::save_fields(move |c| c.print = print_cfg);
         }
         self.status = format!("正在打印 {}…", job.path.display());
         self.print_jobs_in_flight += 1;

@@ -28,7 +28,7 @@ fn nonce_from(bytes: &[u8]) -> Result<CipherNonce> {
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{LazyLock, Mutex, RwLock};
 use zeroize::Zeroizing;
 
 /// 锁文件在配置目录里的名字：中性，不带语义。
@@ -876,6 +876,67 @@ pub(crate) fn write_path(path: &Path, plain: &[u8]) -> Result<()> {
 
 /// 绑定显式句柄（`None` 表示未解锁明文模式）的写入实现，供 `SlotStorage` 与
 /// `write_path` 共用；kind 内部推导，落盘仍走原子写与 0600/0700 权限收紧。
+#[derive(Clone)]
+struct CiphertextStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    slot: DataSlot,
+    unlock_id: u128,
+}
+
+/// 已通过当前句柄校验（或刚由当前句柄写入）的密文文件指纹缓存：
+/// 连续保存同一文件时不必每次都把旧密文完整解密一遍。指纹不匹配
+/// （外部改写、mtime/长度变化、换句柄/换槽）一律重新执行预检。
+static VERIFIED_STAMPS: LazyLock<Mutex<std::collections::HashMap<PathBuf, CiphertextStamp>>> =
+    LazyLock::new(Default::default);
+
+#[cfg(test)]
+static PRECHECK_DECRYPTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn file_stamp(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+fn stamp_known(
+    handle: &KeyHandle,
+    path: &Path,
+    stamp: (u64, Option<std::time::SystemTime>),
+) -> bool {
+    VERIFIED_STAMPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(path)
+        .is_some_and(|s| {
+            s.len == stamp.0
+                && s.modified == stamp.1
+                && s.slot == handle.slot()
+                && s.unlock_id == handle.unlock_id
+        })
+}
+
+fn remember_stamp(handle: &KeyHandle, path: &Path) {
+    let Some((len, modified)) = file_stamp(path) else {
+        return;
+    };
+    if len > 1024 * 1024 {
+        return;
+    }
+    let mut map = VERIFIED_STAMPS.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 512 {
+        map.clear();
+    }
+    map.insert(
+        path.to_path_buf(),
+        CiphertextStamp {
+            len,
+            modified,
+            slot: handle.slot(),
+            unlock_id: handle.unlock_id,
+        },
+    );
+}
+
 pub(crate) fn write_path_with_handle(
     path: &Path,
     plain: &[u8],
@@ -888,13 +949,19 @@ pub(crate) fn write_path_with_handle(
             // 目标已存在且是密文时，先用当前密钥试解一次：解不开说明是另一代次 /
             // 另一槽 / 已损坏的密文，覆盖会毁掉唯一副本（配置解密失败后回落默认
             // 配置再保存就会走到这里）。大文件跳过这项检查，避免每次写都整份解密。
-            if verify_existing_ciphertext
-                && path.is_file()
-                && std::fs::metadata(path).is_ok_and(|meta| meta.len() <= 1024 * 1024)
+            let before_stamp = if verify_existing_ciphertext && path.is_file() {
+                file_stamp(path).filter(|(len, _)| *len <= 1024 * 1024)
+            } else {
+                None
+            };
+            if let Some(stamp) = before_stamp
+                && !stamp_known(handle, path, stamp)
             {
                 let raw = std::fs::read(path)
                     .with_context(|| format!("无法确认 {} 是否可解密", path.display()))?;
                 if is_sealed_file(&raw) {
+                    #[cfg(test)]
+                    PRECHECK_DECRYPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     open_path_bytes(handle, path, kind, &raw).with_context(|| {
                         format!(
                             "{} 已加密但当前密钥无法解开，拒绝覆盖（请先从备份恢复或确认锁设置）",
@@ -932,11 +999,18 @@ pub(crate) fn write_path_with_handle(
             plain.to_vec()
         }
     };
-    storage::atomic_write(path, |file| {
+    let outcome = storage::atomic_write(path, |file| {
         use std::io::Write as _;
         file.write_all(&bytes)?;
         Ok(())
-    })
+    });
+    // 刚用自己句柄封好并原子落盘的文件必然可被本句柄解开，记录新指纹供下一次写预检复用。
+    if outcome.is_ok()
+        && let Some(handle) = handle
+    {
+        remember_stamp(handle, path);
+    }
+    outcome
 }
 
 /// 应用管理文件统一读入口；`max_bytes` 限制解密后的明文，而非封套大小。
@@ -1907,6 +1981,38 @@ mod tests {
     fn reset() {
         crate::storage::set_test_config_dir(None);
         clear_key_handle();
+    }
+
+    #[test]
+    fn ciphertext_precheck_uses_stamp_but_still_rejects_foreign_overwrite() {
+        clear_key_handle();
+        let dir = use_temp_dir();
+        let path = dir.path().join("config.json");
+        let handle_a = KeyHandle {
+            dek: Zeroizing::new([11; DEK_LEN]),
+            db_active: true,
+            unlock_id: 0xA001,
+            slot: DataSlot::Real,
+        };
+        write_path_with_handle(&path, b"first", Some(&handle_a), true).unwrap();
+        let before = PRECHECK_DECRYPTS.load(std::sync::atomic::Ordering::Relaxed);
+        // 连续第二次写：命中刚写入的指纹缓存，不再重复解密旧密文。
+        write_path_with_handle(&path, b"second", Some(&handle_a), true).unwrap();
+        assert_eq!(
+            PRECHECK_DECRYPTS.load(std::sync::atomic::Ordering::Relaxed),
+            before
+        );
+        // 外部/另一代次密钥写入另一份密文后，指纹变化必须重新预检并拒绝覆盖。
+        let handle_b = KeyHandle {
+            dek: Zeroizing::new([22; DEK_LEN]),
+            db_active: true,
+            unlock_id: 0xB002,
+            slot: DataSlot::Real,
+        };
+        write_path_with_handle(&path, b"foreign", Some(&handle_b), false).unwrap();
+        let err = write_path_with_handle(&path, b"clobber", Some(&handle_a), true).unwrap_err();
+        assert!(format!("{err:#}").contains("拒绝覆盖"), "{err:#}");
+        reset();
     }
 
     /// 建一个带两张表的明文库，返回路径。

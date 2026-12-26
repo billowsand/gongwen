@@ -630,7 +630,7 @@ impl DraftPage<'_> {
             });
         if large != self.config.heading_focus_large {
             self.config.heading_focus_large = large;
-            let _ = crate::storage::save(self.config);
+            let _ = crate::storage::save_fields(move |c| c.heading_focus_large = large);
         }
         // 点遮罩关窗只在没改动时生效，免得手一滑丢掉一整组修改；Esc 与取消照常关。
         let escape = response.is_top_modal

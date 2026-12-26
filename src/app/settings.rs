@@ -517,7 +517,10 @@ impl GongwenApp {
             }
             _ => format!("界面主题已切换为「{}」。", theme::by_name(name).label),
         };
-        if let Err(error) = self.save_config() {
+        if let Err(error) = self.save_preference(|c| {
+            c.theme = name;
+            c.theme_follows_system = false;
+        }) {
             self.status = format!("界面主题已在本次生效，但配置保存失败：{error:#}");
         }
     }
@@ -550,7 +553,11 @@ impl GongwenApp {
                 theme::by_name(self.config.theme).label
             )
         };
-        if let Err(error) = self.save_config() {
+        let manual_theme = self.config.theme;
+        if let Err(error) = self.save_preference(move |c| {
+            c.theme_follows_system = follow;
+            c.theme = manual_theme;
+        }) {
             self.status = format!("界面明暗设置已在本次生效，但配置保存失败：{error:#}");
         }
     }
@@ -599,7 +606,7 @@ impl GongwenApp {
         self.config.paper = mode;
         theme::set_current_paper(mode);
         self.status = format!("公文纸面已切换为「{}」。", mode.label());
-        if let Err(error) = self.save_config() {
+        if let Err(error) = self.save_preference(|c| c.paper = mode) {
             self.status = format!("纸面显示已在本次生效，但配置保存失败：{error:#}");
         }
     }
@@ -610,7 +617,7 @@ impl GongwenApp {
         self.config.diagram_theme = diagram_theme;
         crate::mermaid::set_theme(diagram_theme);
         self.status = format!("图表样式已切换为「{}」。", diagram_theme.label());
-        if let Err(error) = self.save_config() {
+        if let Err(error) = self.save_preference(|c| c.diagram_theme = diagram_theme) {
             self.status = format!("图表样式已在本次生效，但配置保存失败：{error:#}");
         }
     }
@@ -629,7 +636,7 @@ impl GongwenApp {
         ctx.set_zoom_factor(scale);
         ctx.request_repaint();
         self.status = format!("界面缩放已调整为 {:.0}%。", scale * 100.0);
-        if let Err(error) = self.save_config() {
+        if let Err(error) = self.save_preference(|c| c.ui_scale = scale) {
             self.status = format!("界面缩放已在本次生效，但配置保存失败：{error:#}");
         }
     }
@@ -1686,7 +1693,8 @@ impl GongwenApp {
                     "允许未加密刻录到光盘 / IS903（关闭后介质刻录只能加密）",
                 )
                 .changed();
-            if changed && let Err(error) = self.save_config() {
+            let policy = self.config.export_policy;
+            if changed && let Err(error) = self.save_preference(|c| c.export_policy = policy) {
                 self.status = format!("保存明文导出设置失败：{error:#}");
             }
         });
@@ -2241,6 +2249,19 @@ mod tests {
             "没改动时不该出现保存条"
         );
 
+        // 纸面这类「点了立即生效」的入口只保存自己：没别的未保存改动时保存条不出现。
+        let original_paper = harness.state().config.paper;
+        harness.state_mut().apply_paper_mode(PaperMode::Dark);
+        harness.run();
+        assert!(
+            !harness.state().settings_dirty,
+            "只改已即时落盘的纸面不该算未保存"
+        );
+        assert!(
+            harness.query_by_label_contains("保存设置").is_none(),
+            "只改纸面时保存条不该出现"
+        );
+
         harness.get_by_label("Markdown 源码模式显示行号").click();
         harness.run();
         assert!(
@@ -2252,15 +2273,36 @@ mod tests {
             harness.query_by_label_contains("保存设置").is_some(),
             "有未保存改动时保存条要出现"
         );
+        let read_disk = || -> crate::models::AppConfig {
+            let path = crate::storage::config_path().unwrap();
+            let bytes = crate::vault::read_path(&path, 64 * 1024 * 1024).unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        let lines_on_disk_before = read_disk().show_editor_line_numbers;
 
-        // 纸面、缩放这类入口点一下就整份配置落盘，保存条要跟着收起。
+        // 再切纸面：纸面照常落盘，但不能把未保存的行号设置夹带进磁盘，也不能清掉它的脏标。
         harness.state_mut().apply_paper_mode(PaperMode::Light);
         harness.run();
-        assert!(!harness.state().settings_dirty, "即时保存后不该再算未保存");
-        assert!(
-            harness.query_by_label_contains("保存设置").is_none(),
-            "即时保存后保存条要收起"
+        let disk_after_paper = read_disk();
+        assert_eq!(disk_after_paper.paper, PaperMode::Light, "纸面应立即落盘");
+        assert_eq!(
+            disk_after_paper.show_editor_line_numbers, lines_on_disk_before,
+            "纸面即时保存不得夹带未保存的行号设置"
         );
+        assert!(
+            harness.state().settings_dirty,
+            "行号设置仍未保存，脏标不能被纸面保存清掉"
+        );
+
+        // 显式全量保存后才整份落盘并收起保存条（按钮标志由外层宿主消费，这里直接调保存入口）。
+        harness.state_mut().save_config().unwrap();
+        harness.run();
+        assert!(!harness.state().settings_dirty, "显式保存后脏标应清除");
+        assert_eq!(
+            read_disk().show_editor_line_numbers,
+            harness.state().config.show_editor_line_numbers
+        );
+        harness.state_mut().apply_paper_mode(original_paper);
         crate::storage::set_test_config_dir(None);
     }
 }

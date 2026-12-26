@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 const ZIP_PASSWORD_FILE: &str = ".zip-password";
 const MAX_REMEMBERED_PASSWORD_BYTES: u64 = 1024;
@@ -837,6 +838,7 @@ pub fn load() -> Result<(AppConfig, Option<PathBuf>)> {
         }
         // 旧词库可能已有同级重名或悬空关系，保留供界面核对，不能因此启动成空配置。
         write_config(&path, &config).context("保存身份迁移失败")?;
+        remember_persisted(&path, &config);
     }
     Ok((config, None))
 }
@@ -878,27 +880,159 @@ fn unreadable_config_path(path: &std::path::Path) -> PathBuf {
 /// 把配置写成目标形态：有句柄（应用锁启用中）写 AEAD 密文，没有写明文。
 /// 已启用时绝不能把明文写回磁盘——那等于把刚锁好的门又打开。
 fn write_config(path: &std::path::Path, config: &AppConfig) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(config).context("配置序列化失败")?;
-    crate::vault::write_path(path, &bytes)
+    write_config_with_handle(path, config, crate::vault::key_handle().as_ref())
 }
 
-/// 每成功写盘一次就加一。界面靠它判断「这一帧里的改动是不是已经落盘」，
-/// 不必把整份配置再读回来比一遍。
+fn write_config_with_handle(
+    path: &std::path::Path,
+    config: &AppConfig,
+    handle: Option<&crate::vault::KeyHandle>,
+) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(config).context("配置序列化失败")?;
+    crate::vault::write_path_with_handle(path, &bytes, handle, true)
+}
+
+/// 配置写盘串行锁：防止前台显式保存与后台合并偏好保存交错覆盖。
+static CONFIG_WRITE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Default::default);
+/// 最近一次成功落盘的 `(配置路径, 配置副本)`：按路径绑定，换目录/换槽不会串用。
+static LAST_PERSISTED_CONFIG: LazyLock<Mutex<Option<(PathBuf, AppConfig)>>> =
+    LazyLock::new(Default::default);
+
+/// 每成功全量写盘一次就加一。设置页 / AI 管理页靠它判断「整份配置已落盘」。
+/// 字段级偏好保存故意不动它：那会触发 `note_config_persisted` 把尚未保存的
+/// 设置页字段也标成干净基线。
 static SAVE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// 最近一次成功保存配置之后的计数。
+/// 最近一次成功全量保存配置之后的计数。
 pub(crate) fn save_generation() -> u64 {
     SAVE_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// 全量保存配置。不在这一底层入口跑全词库 `identity::validate`：
+/// 旧词库可能带历史同级重名/悬空关系（启动时专门保留供界面核对），
+/// 底层校验会把主题、缩放、回滚保存一并卡死。词库校验放在词库编辑/导入提交点。
 pub fn save(config: &AppConfig) -> Result<()> {
-    crate::units::identity::validate(&config.vocabulary).map_err(anyhow::Error::msg)?;
+    let _guard = CONFIG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = config_path()?;
     let outcome = write_config(&path, config).context("保存配置失败，上一次有效配置会在替换前保留");
     if outcome.is_ok() {
+        remember_persisted(&path, config);
         SAVE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     outcome
+}
+
+fn remember_persisted(path: &std::path::Path, config: &AppConfig) {
+    *LAST_PERSISTED_CONFIG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some((path.to_path_buf(), config.clone()));
+}
+
+fn persisted_config_base(
+    path: &std::path::Path,
+    handle: Option<&crate::vault::KeyHandle>,
+) -> Result<AppConfig> {
+    if let Some((_, cached)) = LAST_PERSISTED_CONFIG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|(saved_path, _)| saved_path == path)
+        .cloned()
+    {
+        return Ok(cached);
+    }
+    if !path.is_file() {
+        return Ok(AppConfig::default());
+    }
+    let bytes = crate::vault::read_path_with_handle(path, 64 * 1024 * 1024, handle)?;
+    serde_json::from_slice(&bytes).context("读取现有配置失败，已停止字段级保存以免覆盖")
+}
+
+/// 字段级保存：在磁盘当前配置副本上只应用 `patch` 指定字段并写盘。
+/// 不携带调用方 `self.config` 里设置页未保存的改动，不递增 `SAVE_GENERATION`。
+pub(crate) fn save_fields(patch: impl FnOnce(&mut AppConfig)) -> Result<()> {
+    let _guard = CONFIG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = config_path()?;
+    let handle = crate::vault::key_handle();
+    let mut disk = persisted_config_base(&path, handle.as_ref())?;
+    patch(&mut disk);
+    write_config_with_handle(&path, &disk, handle.as_ref())
+        .context("保存配置失败，上一次有效配置会在替换前保留")?;
+    remember_persisted(&path, &disk);
+    Ok(())
+}
+
+type PrefPatch = Box<dyn Fn(&mut AppConfig) + Send>;
+struct PrefJob {
+    path: PathBuf,
+    handle: Option<crate::vault::KeyHandle>,
+    slot: DataSlot,
+    snapshot: crate::app::import_flow::WorkerContextSnapshot,
+    patch: PrefPatch,
+}
+
+fn pref_sender() -> std::sync::mpsc::Sender<PrefJob> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<PrefJob>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<PrefJob>();
+        std::thread::spawn(move || {
+            loop {
+                let Ok(first) = rx.recv() else { return };
+                let mut batch = vec![first];
+                // 连续滚轮/拖动在一阵里合并成一次写盘：30ms 安静即落盘，最长攒 250ms。
+                let start = std::time::Instant::now();
+                while start.elapsed() < std::time::Duration::from_millis(250) {
+                    match rx.recv_timeout(std::time::Duration::from_millis(30)) {
+                        Ok(job) => batch.push(job),
+                        Err(
+                            std::sync::mpsc::RecvTimeoutError::Timeout
+                            | std::sync::mpsc::RecvTimeoutError::Disconnected,
+                        ) => break,
+                    }
+                }
+                let last = &batch[batch.len() - 1];
+                // 显式句柄 + 目标路径写盘，不依赖 worker 线程局部配置目录；
+                // 写入前确认会话未切换/未锁定，锁屏或换槽后丢弃过期偏好。
+                if !crate::vault::workspace_matches(last.handle.as_ref(), last.slot)
+                    || last.handle.as_ref().is_some_and(|h| h.slot() != last.slot)
+                {
+                    continue;
+                }
+                let path = last.path.clone();
+                let handle = last.handle.clone();
+                let _scope = last.snapshot.enter();
+                let _guard = CONFIG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let Ok(mut disk) = persisted_config_base(&path, handle.as_ref()) else {
+                    continue;
+                };
+                for job in &batch {
+                    (job.patch)(&mut disk);
+                }
+                if write_config_with_handle(&path, &disk, handle.as_ref()).is_ok() {
+                    remember_persisted(&path, &disk);
+                }
+            }
+        });
+        tx
+    })
+    .clone()
+}
+
+/// 高频连续偏好（如滚轮缩放字号）合并后台写盘：立即返回，不占界面线程做
+/// 全配置序列化 + AEAD + fsync。失败不影响界面当前值（下次全量保存仍带上）。
+pub(crate) fn schedule_preference_save(
+    patch: impl Fn(&mut AppConfig) + Send + 'static,
+) -> Result<()> {
+    let job = PrefJob {
+        path: config_path()?,
+        handle: crate::vault::key_handle(),
+        slot: current_slot(),
+        snapshot: crate::app::import_flow::WorkerContextSnapshot::capture(),
+        patch: Box::new(patch),
+    };
+    pref_sender()
+        .send(job)
+        .map_err(|_| anyhow::anyhow!("配置后台保存通道已关闭"))
 }
 
 /// 判断文件名是否是 `tempfile::NamedTempFile` 生成的原子写临时名（`.tmp` 后接随机字母数字）。
@@ -994,6 +1128,62 @@ mod tests {
     use crate::models::{
         JointIssuanceMode, LetterVersion, SecurityLevel, TemplateKind, VocabularyCategory,
     };
+
+    #[test]
+    fn save_fields_only_writes_patch_and_keeps_full_save_generation() {
+        crate::vault::clear_key_handle();
+        let prev_slot = current_slot();
+        set_current_slot(DataSlot::Real);
+        let dir = tempfile::tempdir().unwrap();
+        set_test_config_dir(Some(dir.path().to_path_buf()));
+        let base = AppConfig {
+            editor_font_size: 14.0,
+            proxy: crate::models::ProxyConfig {
+                url: "http://saved-proxy:7890".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        save(&base).unwrap();
+        let generation = save_generation();
+
+        // 模拟设置页有未保存的代理改动：字段级保存只落补丁字段，不夹带、不清全量代次。
+        // （注意 load() 内的身份迁移会调 save() 递增代次，所以代次断言放在 load() 之前。）
+        save_fields(|c| c.editor_font_size = 19.0).unwrap();
+        assert_eq!(save_generation(), generation);
+        let (on_disk, _) = load().unwrap();
+        assert_eq!(on_disk.editor_font_size, 19.0);
+        assert_eq!(
+            on_disk.proxy.url, "http://saved-proxy:7890",
+            "未保存的设置页代理字段不能被旁路保存夹带落盘"
+        );
+
+        // 高频合并后台保存同样只补丁目标字段。
+        for size in [20.0, 20.5, 21.0] {
+            schedule_preference_save(move |c| c.editor_font_size = size).unwrap();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let loaded = std::fs::read(config_path().unwrap())
+                .ok()
+                .and_then(|b| serde_json::from_slice::<AppConfig>(&b).ok());
+            if let Some(cfg) = loaded
+                && cfg.editor_font_size == 21.0
+            {
+                assert_eq!(cfg.proxy.url, "http://saved-proxy:7890");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "合并偏好保存超时未落盘"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        *LAST_PERSISTED_CONFIG.lock().unwrap() = None;
+        set_test_config_dir(None);
+        set_current_slot(prev_slot);
+    }
 
     #[test]
     fn ordinary_workspace_never_remembers_a_password_and_removes_the_legacy_plaintext() {

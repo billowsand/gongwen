@@ -885,13 +885,38 @@ impl GongwenApp {
         }
     }
 
-    /// 保存整份配置；成功后同步清掉设置页与 AI 管理页的脏标。
-    /// 主题、纸面、图表样式、缩放这些“点了立即生效并保存”的入口也走这里，
-    /// 否则整份配置已落盘、底部还挂着“有未保存改动”。
+    /// 显式全量保存配置；成功后同步清掉设置页与 AI 管理页的脏标。
+    /// 词库全表校验放在显式保存这一层（而不是底层 `storage::save`），
+    /// 避免旧词库历史不一致或连续偏好微调把后台/旁路保存卡死。
     pub(crate) fn save_config(&mut self) -> anyhow::Result<()> {
+        crate::units::identity::validate(&self.config.vocabulary).map_err(anyhow::Error::msg)?;
         storage::save(&self.config)?;
         self.note_config_persisted();
         Ok(())
+    }
+
+    /// 只保存一项/一组偏好字段：不把设置页尚未保存的其他改动顺带写盘，
+    /// 也不清除设置页/AI 管理页的脏标（已保存字段同步进基线，仍只比未保存项）。
+    pub(crate) fn save_preference(
+        &mut self,
+        patch: impl Fn(&mut crate::models::AppConfig) + Copy,
+    ) -> anyhow::Result<()> {
+        storage::save_fields(|c| patch(c))?;
+        self.apply_pref_patch_to_baselines(&patch);
+        Ok(())
+    }
+
+    pub(crate) fn apply_pref_patch_to_baselines(
+        &mut self,
+        patch: &impl Fn(&mut crate::models::AppConfig),
+    ) {
+        if let Some((cfg, _)) = self.settings_baseline.as_mut() {
+            patch(cfg);
+        }
+        #[cfg(feature = "ai-workbench")]
+        if let Some(cfg) = self.ai_baseline.as_mut() {
+            patch(cfg);
+        }
     }
 
     pub(super) fn try_persist(&mut self) -> bool {
@@ -1178,11 +1203,12 @@ impl GongwenApp {
                 }
             });
             if let Some(size) = next {
-                self.config.editor_font_size = size.clamp(
+                let size = size.clamp(
                     crate::models::EDITOR_FONT_SIZE_MIN,
                     crate::models::EDITOR_FONT_SIZE_MAX,
                 );
-                if let Err(error) = self.save_config() {
+                self.config.editor_font_size = size;
+                if let Err(error) = self.save_preference(|c| c.editor_font_size = size) {
                     self.status = format!("字号已在本次生效，但配置保存失败：{error:#}");
                 }
             }

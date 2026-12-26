@@ -381,7 +381,24 @@ impl DraftPage<'_> {
 
     /// 分区卡与折叠状态立刻落盘，与设置页里切主题的处理一致。
     pub(crate) fn persist_ribbon(&mut self) {
-        let _ = storage::save(self.config);
+        let (collapsed, tab, outline, minimap, line_numbers, pline, pnav) = (
+            self.config.ribbon_collapsed,
+            self.config.ribbon_tab,
+            self.config.show_source_outline,
+            self.config.show_source_minimap,
+            self.config.show_editor_line_numbers,
+            self.config.show_preview_line_numbers,
+            self.config.show_preview_navigator,
+        );
+        let _ = storage::save_fields(move |c| {
+            c.ribbon_collapsed = collapsed;
+            c.ribbon_tab = tab;
+            c.show_source_outline = outline;
+            c.show_source_minimap = minimap;
+            c.show_editor_line_numbers = line_numbers;
+            c.show_preview_line_numbers = pline;
+            c.show_preview_navigator = pnav;
+        });
     }
 
     /// 开始（推荐版）：撤销/复制、标题/加粗/楷体、常用插入、查找校验、快捷导出与智能写作。

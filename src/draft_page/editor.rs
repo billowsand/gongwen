@@ -1340,7 +1340,10 @@ impl DraftPage<'_> {
                             .clamp(EDITOR_FONT_SIZE_MIN, EDITOR_FONT_SIZE_MAX);
                         if size != self.config.editor_font_size {
                             self.config.editor_font_size = size;
-                            let _ = storage::save(self.config);
+                            // 滚轮连续变化合并到后台一次写盘，不占界面线程序列化整份配置。
+                            let _ = storage::schedule_preference_save(move |c| {
+                                c.editor_font_size = size
+                            });
                         }
                     }
                     if show_line_numbers {
