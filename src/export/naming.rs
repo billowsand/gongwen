@@ -107,10 +107,31 @@ pub(super) fn export_file_stem(
     ))
 }
 
+const TRANSMIT_FILE_PREFIX: &str = "传发任务单-";
+
+/// 是否为签收记录单成品（`<主干名>_签收记录单.docx` / `<主干名>_签收记录单.pdf`）。
+pub(crate) fn is_receipt_file_name(name: &str) -> bool {
+    name.ends_with("_签收记录单.docx") || name.ends_with("_签收记录单.pdf")
+}
+
+/// 是否为传发任务单成品（`传发任务单-<单位>.pdf`）。
+pub(crate) fn is_transmit_file_name(name: &str) -> bool {
+    name.starts_with(TRANSMIT_FILE_PREFIX) && name.ends_with(".pdf")
+}
+
+/// 两类随行单据的总判据：识别主成品时排除它们，归集随行件时只收它们。
+/// 不用 `contains` 宽松子串，免得标题里带「传发任务单-」或「_签收记录单.」的正文被误伤。
+pub(crate) fn is_supporting_form_file_name(name: &str) -> bool {
+    is_receipt_file_name(name) || is_transmit_file_name(name)
+}
+
 pub(super) fn transmit_file_name(unit: &str) -> String {
     format!(
-        "传发任务单-{}.pdf",
-        shorten(&safe_filename(unit), MAX_EXPORT_FILENAME_CHARS - 6 - 4)
+        "{TRANSMIT_FILE_PREFIX}{}.pdf",
+        shorten(
+            &safe_filename(unit),
+            MAX_EXPORT_FILENAME_CHARS - TRANSMIT_FILE_PREFIX.chars().count() - 4
+        )
     )
 }
 
@@ -157,7 +178,7 @@ pub(super) fn record_outputs(
         let names = files
             .iter()
             .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .filter(|n| n.starts_with("传发任务单-"))
+            .filter(|n| n.starts_with(TRANSMIT_FILE_PREFIX))
             .collect();
         update_slot(
             dir,
@@ -271,6 +292,23 @@ pub(super) fn remove_replaced_plaintext(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supporting_form_file_name_matches_canonical_patterns_only() {
+        assert!(is_supporting_form_file_name(
+            "某函〔2026〕1号-标题_签收记录单.pdf"
+        ));
+        assert!(is_supporting_form_file_name("某函-标题_签收记录单.docx"));
+        assert!(is_supporting_form_file_name("传发任务单-某某单位.pdf"));
+
+        assert!(!is_supporting_form_file_name("传发任务单-某某单位.docx"));
+        assert!(!is_supporting_form_file_name(
+            "关于规范传发任务单-流程的通知-签字版.pdf"
+        ));
+        assert!(!is_supporting_form_file_name(
+            "附件_签收记录单.样式说明.pdf"
+        ));
+    }
 
     #[test]
     fn minutes_filename_prefix_matches_letter_and_approval_rule() {

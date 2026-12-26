@@ -261,6 +261,28 @@ fn export_links_distinguishes_typst_package_from_markdown_archive() {
 }
 
 #[test]
+fn main_export_matching_only_excludes_canonical_supporting_forms() {
+    // 标题中间带「传发任务单-」或「_签收记录单.」的正常主成品不能被误排除。
+    assert!(
+        ExportKind::Pdf.matches_file(Path::new("关于规范传发任务单-管理流程的通知-签字版.pdf"))
+    );
+    assert!(
+        ExportKind::Word.matches_file(Path::new("关于规范传发任务单-管理流程的通知-签字版.docx"))
+    );
+    assert!(ExportKind::Pdf.matches_file(Path::new("附件_签收记录单.样式说明.pdf")));
+
+    // 规范命名的两类随行单据仍排除，且两种格式口径一致。
+    for name in [
+        "某函_签收记录单.pdf",
+        "某函_签收记录单.docx",
+        "传发任务单-某某单位.pdf",
+    ] {
+        assert!(!ExportKind::Pdf.matches_file(Path::new(name)), "{name}");
+        assert!(!ExportKind::Word.matches_file(Path::new(name)), "{name}");
+    }
+}
+
+#[test]
 fn encrypted_ofd_archive_is_recognized_as_ofd() {
     assert!(ExportKind::Ofd.matches_file(Path::new("正文.ofd")));
     assert!(ExportKind::Ofd.matches_file(Path::new("正文.ofd.7z")));

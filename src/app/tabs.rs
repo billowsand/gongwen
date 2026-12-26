@@ -1204,11 +1204,11 @@ fn render_save_copy_entries(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let is_receipt = selection.receipt
-            && (file_name.contains("_签收记录单.") || file_name.starts_with("传发任务单-"));
+        let is_supporting_form =
+            selection.receipt && crate::export::is_supporting_form_file_name(&file_name);
         let name = if is_workbook {
             format!("{main_stem}{}", crate::export::vocabulary::FILE_SUFFIX)
-        } else if is_receipt {
+        } else if is_supporting_form {
             file_name
         } else {
             continue;

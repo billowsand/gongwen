@@ -176,8 +176,7 @@ impl ExportKind {
     /// （签收记录单、传发任务单）都不能混进来。
     fn matches_file(self, path: &Path) -> bool {
         let name = path.file_name().and_then(|name| name.to_str());
-        if name.is_some_and(|name| name.contains("_签收记录单.") || name.contains("传发任务单-"))
-        {
+        if name.is_some_and(crate::export::is_supporting_form_file_name) {
             return false;
         }
         let extension_matches = path

@@ -406,9 +406,9 @@ impl SheetOutputs {
 }
 
 mod naming;
-pub(crate) use naming::document_stem_prefix;
 #[cfg(test)]
 use naming::{EXPORT_FILE_SUFFIXES, MAX_EXPORT_FILENAME_CHARS};
+pub(crate) use naming::{document_stem_prefix, is_supporting_form_file_name};
 use naming::{export_file_stem, transmit_file_name};
 
 /// 保存框的默认文件名与普通导出使用同一命名规则。
