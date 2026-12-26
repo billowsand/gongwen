@@ -1127,12 +1127,12 @@ impl DraftPage<'_> {
         let mut citation_action = None;
         // 研究报告的 `[@key]` 画线与悬停卡要看文献库；库按 .bib 内容缓存，这里只取一下。
         let bib = &self.doc.draft.research.bibliography_content;
-        let bib_library = self
-            .doc
-            .draft
-            .kind
-            .is_research()
-            .then(|| crate::export::bibliography::library(bib));
+        let bib_library = self.doc.draft.kind.is_research().then(|| {
+            (
+                crate::export::bibliography::library(bib),
+                crate::export::bibliography::content_hash(bib),
+            )
+        });
         let text = &mut self.doc.generated_markdown;
         let selection_memory = &mut self.doc.editor_selection;
         let highlighter = &mut self.doc.highlighter;
@@ -1320,12 +1320,12 @@ impl DraftPage<'_> {
                         citation_action =
                             super::citation_marks::show(ui, &output, text, index, editable);
                     }
-                    if let Some(library) = &bib_library
+                    if let Some((library, bib_hash)) = &bib_library
                         && self.doc.text_drag.is_none()
                     {
                         let ctx = ui.ctx().clone();
                         let markdown: &str = text;
-                        super::bib_marks::show(ui, &output, markdown, library, || {
+                        super::bib_marks::show(ui, &output, markdown, library, *bib_hash, || {
                             crate::preview::research_citations(&ctx, markdown, bib)
                         });
                     }

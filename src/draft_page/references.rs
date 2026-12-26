@@ -21,7 +21,7 @@ const LIST_HEIGHT: f32 = 248.0;
 const ROW_HEIGHT: f32 = 30.0;
 
 /// 来源在本机的位置。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum SourceKey {
     Manuscript(i64),
     Registry(i64),
@@ -181,13 +181,33 @@ impl ReferencePicker {
 #[derive(Default)]
 pub(crate) struct CitationIndex {
     sources: Vec<Source>,
+    /// 来源清单内容指纹：编辑器按 (指纹, 正文) 缓存分组结果，不必每帧重识别。
+    revision: u64,
 }
 
 impl CitationIndex {
     pub(crate) fn load(store: &mut ManuscriptStore, own: Option<i64>) -> anyhow::Result<Self> {
-        Ok(Self {
-            sources: load_sources(store, own)?,
-        })
+        let sources = load_sources(store, own)?;
+        let revision = Self::sources_revision(&sources);
+        Ok(Self { sources, revision })
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn sources_revision(sources: &[Source]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        sources.len().hash(&mut hasher);
+        for source in sources {
+            source.key.hash(&mut hasher);
+            source.title.hash(&mut hasher);
+            source.number.hash(&mut hasher);
+            source.origin.hash(&mut hasher);
+            source.aliases.hash(&mut hasher);
+        }
+        hasher.finish()
     }
 
     /// 已知的无文号文件名称：只有这些单独的书名号才认作引用。
@@ -1339,22 +1359,24 @@ mod tests {
 
     #[test]
     fn citations_group_and_match_sources_by_number_then_title() {
+        let sources = vec![
+            source(
+                SourceKey::Registry(1),
+                "关于调整安全检查的函",
+                "某办函〔2026〕13号",
+                &[("关于开展安全检查的函", "某办函〔2026〕12号")],
+            ),
+            source(
+                SourceKey::Manuscript(7),
+                "建设实施方案",
+                "项办函〔2026〕56号",
+                &[],
+            ),
+            source(SourceKey::Manuscript(8), "关于报请审定的请示", "", &[]),
+        ];
         let index = CitationIndex {
-            sources: vec![
-                source(
-                    SourceKey::Registry(1),
-                    "关于调整安全检查的函",
-                    "某办函〔2026〕13号",
-                    &[("关于开展安全检查的函", "某办函〔2026〕12号")],
-                ),
-                source(
-                    SourceKey::Manuscript(7),
-                    "建设实施方案",
-                    "项办函〔2026〕56号",
-                    &[],
-                ),
-                source(SourceKey::Manuscript(8), "关于报请审定的请示", "", &[]),
-            ],
+            revision: CitationIndex::sources_revision(&sources),
+            sources,
         };
         let markdown = "根据《建设实施方案》（项办函〔2026〕56号）和《建设实施方案》(项办函[2026]56号)，\
                         参照《关于开展安全检查的函》（某办函〔2026〕12号）、\

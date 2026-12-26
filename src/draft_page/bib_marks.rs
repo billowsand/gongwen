@@ -30,16 +30,33 @@ pub(super) fn show(
     output: &egui::text_edit::TextEditOutput,
     text: &str,
     library: &Library,
+    library_hash: u64,
     cited: impl FnOnce() -> Arc<Vec<CitedKey>>,
 ) {
     let state_id = egui::Id::unique("gw-bib-card");
-    let spans: Vec<_> = if text.contains('@') {
-        crossref::citation_marks(text, &|key| library.contains(key))
-            .into_iter()
-            .map(|mark| (mark.range, mark.keys))
-            .collect()
+    // 文献引用范围只在正文或 `.bib` 变化时重算；未改动时不再每帧跑全文正则。
+    let spans: Arc<Vec<(std::ops::Range<usize>, Vec<String>)>> = if text.contains('@') {
+        crate::preview::memo::memo(
+            ui.ctx(),
+            "bib-citation-marks",
+            crate::preview::memo::key((crate::preview::memo::key(text), library_hash)),
+            || {
+                crossref::citation_marks(text, &|key| library.contains(key))
+                    .into_iter()
+                    .map(|mark| {
+                        (
+                            mark.range,
+                            mark.keys
+                                .into_iter()
+                                .map(str::to_string)
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            },
+        )
     } else {
-        Vec::new()
+        Arc::new(Vec::new())
     };
     if spans.is_empty() {
         ui.data_mut(|data| data.remove::<CardState>(state_id));
@@ -118,7 +135,7 @@ pub(super) fn show(
 fn card(
     ui: &egui::Ui,
     anchor: egui::Rect,
-    keys: &[&str],
+    keys: &[String],
     library: &Library,
     cited: &[CitedKey],
 ) -> egui::Rect {
@@ -142,12 +159,14 @@ fn card(
                     ui.label(egui::RichText::new("文献引用").strong());
                     let mut seen: Vec<&str> = Vec::new();
                     for key in keys {
-                        if seen.contains(key) {
+                        if seen.contains(&key.as_str()) {
                             continue;
                         }
-                        seen.push(key);
+                        seen.push(key.as_str());
                         ui.add_space(4.0);
-                        let cited = cited.iter().find(|cited| cited.key == *key);
+                        let cited = cited
+                            .iter()
+                            .find(|cited| cited.key.as_str() == key.as_str());
                         entry_card(
                             ui,
                             key,

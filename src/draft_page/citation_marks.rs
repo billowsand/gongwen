@@ -38,7 +38,13 @@ pub(crate) fn show(
     index: &CitationIndex,
     editable: bool,
 ) -> Option<CardAction> {
-    let groups = index.groups(text);
+    // 引用分组只在正文或来源清单变化时重算；滚动/悬停/光标闪烁不再扫全文。
+    let groups = crate::preview::memo::memo(
+        ui.ctx(),
+        "citation-groups",
+        crate::preview::memo::key((index.revision(), crate::preview::memo::key(text))),
+        || index.groups(text),
+    );
     let state_id = egui::Id::unique("gw-citation-card");
     let mut state: CardState = ui.data(|data| data.get_temp(state_id)).unwrap_or_default();
     if groups.is_empty() {

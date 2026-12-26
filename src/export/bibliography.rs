@@ -67,12 +67,17 @@ impl Library {
     }
 }
 
+/// `.bib` 内容指纹：文献库与编辑器的文献引用标记缓存共用。
+pub(crate) fn content_hash(bib: &str) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    bib.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// 取 `bib` 对应的文献库：内容没变就复用上一次的结果。
 pub(crate) fn library(bib: &str) -> Arc<Library> {
     static CACHE: Mutex<Option<(u64, Arc<Library>)>> = Mutex::new(None);
-    let mut hasher = std::hash::DefaultHasher::new();
-    bib.hash(&mut hasher);
-    let key = hasher.finish();
+    let key = content_hash(bib);
     if let Ok(cache) = CACHE.lock()
         && let Some((cached, library)) = cache.as_ref()
         && *cached == key

@@ -189,7 +189,7 @@ impl Default for ResearchMetadata {
 /// 研究报告的版式与正文格式；旧稿件没有字段时沿用经典版式。
 /// `Official` 是公文格式：正文按普通公文排版（仿宋三号、公文标题层级），
 /// 封面、目录、摘要、参考文献与公式保留。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ResearchTemplate {
     #[default]

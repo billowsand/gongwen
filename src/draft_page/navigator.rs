@@ -323,6 +323,7 @@ fn tick_length(level: u8) -> f32 {
 impl DraftPage<'_> {
     /// 当前稿件的导航条目：文种、编号设置与研究报告版式都取自当前稿件，
     /// 导航、源码大纲与候选区共用这一份入口，免得哪一处忘了带版式。
+    #[cfg(test)]
     pub(crate) fn nav_entries(&self) -> Vec<NavEntry> {
         collect_entries_for(
             &self.doc.generated_markdown,
@@ -332,13 +333,37 @@ impl DraftPage<'_> {
         )
     }
 
+    /// 预览导航大纲：按正文、编号与版式缓存，每帧只做一次哈希键比对，
+    /// 不再在滚动/悬停时重跑整篇解析（研究报告尤其重）。
+    fn nav_entries_cached(&self, ctx: &egui::Context) -> std::sync::Arc<Vec<NavEntry>> {
+        let markdown = &self.doc.generated_markdown;
+        crate::preview::memo::memo(
+            ctx,
+            "preview-nav-entries",
+            crate::preview::memo::key((
+                crate::preview::memo::key(markdown),
+                self.config.numbering,
+                self.doc.draft.kind,
+                self.doc.draft.research.template,
+            )),
+            || {
+                collect_entries_for(
+                    markdown,
+                    &self.config.numbering,
+                    self.doc.draft.kind,
+                    Some(self.doc.draft.research.template),
+                )
+            },
+        )
+    }
+
     /// 在 `region` 的右缘画导航刻度。必须在版式预览画完之后调用——
     /// 标题的屏幕位置是回查预览本帧注册的 widget 得来的。
     pub(crate) fn navigator_overlay(&mut self, ui: &mut egui::Ui, region: egui::Rect) {
         if !self.config.show_preview_navigator {
             return;
         }
-        let entries = self.nav_entries();
+        let entries = self.nav_entries_cached(ui.ctx());
         // 只有一个文档标题不值得画刻度：全文就一处，还在最顶上。
         if !entries.iter().any(|entry| entry.level >= 2) {
             return;

@@ -7,7 +7,7 @@ use crate::models::{DraftInput, StyleMode, split_units};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum TemplateKind {
     #[default]
     OfficialLetter,
