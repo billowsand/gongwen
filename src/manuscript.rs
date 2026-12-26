@@ -414,13 +414,43 @@ pub struct ManuscriptStore {
 
 impl ManuscriptStore {
     pub fn open(path: &Path) -> Result<Self> {
-        let db = crate::platform::db::Db::open(path)?;
+        Self::open_with_options(path, &crate::platform::db::DbOpenOptions::read_write())
+    }
+
+    pub(crate) fn open_with_options(
+        path: &Path,
+        options: &crate::platform::db::DbOpenOptions,
+    ) -> Result<Self> {
+        let conn = crate::platform::db::open_connection(path, options)?;
         let mut store = Self {
-            conn: db.into_connection(),
+            conn,
             source_path: (path != Path::new(":memory:")).then(|| path.to_path_buf()),
         };
         store.migrate()?;
         Ok(store)
+    }
+
+    /// 界面线程持有的库连接：写锁最多等 300ms，绝不睡满默认的 10 秒 busy_timeout。
+    /// 遇到后台批量写入短暂占锁时快速报错，由调用方延后重试或交给用户重按。
+    pub(crate) fn open_ui(path: &Path) -> Result<Self> {
+        Self::open_with_options(
+            path,
+            &crate::platform::db::DbOpenOptions {
+                busy_timeout_ms: 300,
+                ..crate::platform::db::DbOpenOptions::read_write()
+            },
+        )
+    }
+
+    /// 后台自动保存 worker 专用连接：写锁等待容忍到 1.5 秒，避免与界面显式保存短暂交错时丢轮次。
+    pub(crate) fn open_autosave(path: &Path) -> Result<Self> {
+        Self::open_with_options(
+            path,
+            &crate::platform::db::DbOpenOptions {
+                busy_timeout_ms: 1_500,
+                ..crate::platform::db::DbOpenOptions::read_write()
+            },
+        )
     }
 
     /// 磁盘库路径；内存库返回 `None`。后台只读查询可据此另开连接。
@@ -646,85 +676,163 @@ impl ManuscriptStore {
             .clone()
             .or_else(|| (status == ManuscriptStatus::Archived).then(|| now.clone()));
         let document_uuid = uuid::Uuid::new_v4().to_string();
-        self.conn.execute(
-            "INSERT INTO manuscripts (snapshot_json, content_markdown, notes, title, kind, status, doc_number, doc_date, doc_date_iso, source_id, created_at, updated_at, published_at, archived_at, document_uuid)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-            params![
-                snapshot_json,
-                new.content_markdown,
-                new.notes,
-                title,
-                kind_to_str(new.snapshot.kind),
-                status_to_str(status),
-                doc_number,
-                doc_date,
-                doc_date_iso,
-                source_id,
-                created_at,
-                updated_at,
-                published_at,
-                archived_at,
-                document_uuid,
-            ],
-        )?;
-        let id = self.conn.last_insert_rowid();
-        search::index_row(&self.conn, id, &title, &new.content_markdown)?;
-        ledger::upsert_auto(
-            &self.conn,
-            id,
-            &title,
-            &new.snapshot,
-            status,
-            None,
-            &Local::now().to_rfc3339(),
-        )?;
-        Ok(id)
+        // jieba/bigram 分词放在写事务外，缩短持写锁时间。
+        let tokens = crate::platform::search::index_text(&title, &new.content_markdown);
+        crate::platform::db::with_immediate_transaction(&self.conn, |conn| -> Result<i64> {
+            conn.execute(
+                "INSERT INTO manuscripts (snapshot_json, content_markdown, notes, title, kind, status, doc_number, doc_date, doc_date_iso, source_id, created_at, updated_at, published_at, archived_at, document_uuid)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                params![
+                    snapshot_json,
+                    new.content_markdown,
+                    new.notes,
+                    title,
+                    kind_to_str(new.snapshot.kind),
+                    status_to_str(status),
+                    doc_number,
+                    doc_date,
+                    doc_date_iso,
+                    source_id,
+                    created_at,
+                    updated_at,
+                    published_at,
+                    archived_at,
+                    document_uuid,
+                ],
+            )?;
+            let id = conn.last_insert_rowid();
+            search::index_row_tokens(conn, id, &tokens)?;
+            ledger::upsert_auto(
+                conn,
+                id,
+                &title,
+                &new.snapshot,
+                status,
+                None,
+                &Local::now().to_rfc3339(),
+            )?;
+            Ok(id)
+        })
     }
 
     /// 更新快照/正文/备注。归档稿件拒绝；历史遗留的“新建”记录在首次修改时兜底提升为草稿。
     pub fn update(&mut self, id: i64, upd: &ManuscriptUpdate) -> Result<()> {
-        let current = self.status_of(id)?.context("稿件不存在")?;
-        if current == ManuscriptStatus::Archived {
-            bail!("归档稿件不可修改");
-        }
-        let status = if current == ManuscriptStatus::New {
-            ManuscriptStatus::Draft
-        } else {
-            current
-        };
-        let snapshot_json = serde_json::to_string(&upd.snapshot).context("序列化稿件快照失败")?;
         let title = document_title(&upd.snapshot, &upd.content_markdown);
+        let tokens = crate::platform::search::index_text(&title, &upd.content_markdown);
+        self.update_inner(id, upd, &title, &tokens, None)?;
+        Ok(())
+    }
+
+    /// 自动保存专用条件更新（CAS）：主线程派发前只读 `updated_at`，worker 在 `BEGIN IMMEDIATE`
+    /// 写锁内比对，若期间已有显式保存、版本回退、同步合并等其它写入改过库（`updated_at` 变了），
+    /// 或稿件已转发布/归档/被删除，则返回 `Ok(false)` 不覆盖，交由下一轮按新状态再存。
+    /// 事务内只写预分词好的 FTS 索引与台账，单事务提交保证正文、索引、台账一致。
+    pub(crate) fn update_autosave_cas(
+        &mut self,
+        id: i64,
+        upd: &ManuscriptUpdate,
+        expected_updated_at: &str,
+    ) -> Result<bool> {
+        let title = document_title(&upd.snapshot, &upd.content_markdown);
+        let tokens = crate::platform::search::index_text(&title, &upd.content_markdown);
+        self.update_inner(id, upd, &title, &tokens, Some(expected_updated_at))
+    }
+
+    /// 主线程派发自动保存前的轻量预检：按主键一次取出 `(状态, updated_at, 备注)`，
+    /// 不读快照 JSON 与正文 BLOB。
+    pub(crate) fn autosave_row_info(
+        &self,
+        id: i64,
+    ) -> Result<Option<(ManuscriptStatus, String, String)>> {
+        let row: Option<(String, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT status, updated_at, COALESCE(notes, '') FROM manuscripts WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(status, updated_at, notes)| {
+            str_to_status(&status).map(|status| (status, updated_at, notes))
+        }))
+    }
+
+    fn update_inner(
+        &mut self,
+        id: i64,
+        upd: &ManuscriptUpdate,
+        title: &str,
+        tokens: &str,
+        expected_updated_at: Option<&str>,
+    ) -> Result<bool> {
+        let snapshot_json = serde_json::to_string(&upd.snapshot).context("序列化稿件快照失败")?;
         let doc_number = upd.snapshot.profile.document_number.trim().to_string();
         let doc_date = upd.snapshot.date.trim().to_string();
         let doc_date_iso = parse_doc_date_iso(&doc_date);
         let now = Local::now().to_rfc3339();
-        self.conn.execute(
-            "UPDATE manuscripts SET snapshot_json=?1, content_markdown=?2, notes=?3, title=?4, kind=?5, status=?6, doc_number=?7, doc_date=?8, doc_date_iso=?9, updated_at=?10 WHERE id=?11",
-            params![
-                snapshot_json,
-                upd.content_markdown,
-                upd.notes,
-                title,
-                kind_to_str(upd.snapshot.kind),
-                status_to_str(status),
-                doc_number,
-                doc_date,
-                doc_date_iso,
-                now,
+        crate::platform::db::with_immediate_transaction(&self.conn, |conn| -> Result<bool> {
+            let row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT status, updated_at FROM manuscripts WHERE id=?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((status_raw, current_updated_at)) = row else {
+                return match expected_updated_at {
+                    Some(_) => Ok(false),
+                    None => bail!("稿件不存在"),
+                };
+            };
+            let current = str_to_status(&status_raw).context("未知稿件状态")?;
+            if let Some(expected) = expected_updated_at {
+                if current_updated_at != expected
+                    || matches!(
+                        current,
+                        ManuscriptStatus::Archived | ManuscriptStatus::Published
+                    )
+                {
+                    return Ok(false);
+                }
+            } else if current == ManuscriptStatus::Archived {
+                bail!("归档稿件不可修改");
+            }
+            let status = if current == ManuscriptStatus::New {
+                ManuscriptStatus::Draft
+            } else {
+                current
+            };
+            let changed = conn.execute(
+                "UPDATE manuscripts SET snapshot_json=?1, content_markdown=?2, notes=?3, title=?4, kind=?5, status=?6, doc_number=?7, doc_date=?8, doc_date_iso=?9, updated_at=?10 WHERE id=?11",
+                params![
+                    snapshot_json,
+                    upd.content_markdown,
+                    upd.notes,
+                    title,
+                    kind_to_str(upd.snapshot.kind),
+                    status_to_str(status),
+                    doc_number,
+                    doc_date,
+                    doc_date_iso,
+                    now,
+                    id,
+                ],
+            )?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            search::index_row_tokens(conn, id, tokens)?;
+            ledger::upsert_auto(
+                conn,
                 id,
-            ],
-        )?;
-        search::index_row(&self.conn, id, &title, &upd.content_markdown)?;
-        ledger::upsert_auto(
-            &self.conn,
-            id,
-            &title,
-            &upd.snapshot,
-            status,
-            None,
-            &Local::now().to_rfc3339(),
-        )?;
-        Ok(())
+                title,
+                &upd.snapshot,
+                status,
+                None,
+                &Local::now().to_rfc3339(),
+            )?;
+            Ok(true)
+        })
     }
 
     /// 在同一事务内先更新活稿快照/正文再提交一个新版本，且仅允许 `New`/`Draft` 状态稿件。
@@ -1833,6 +1941,72 @@ pub(crate) fn str_to_kind(s: &str) -> Option<TemplateKind> {
 mod tests {
     use super::*;
     use crate::models::TemplateProfile;
+
+    #[test]
+    fn autosave_cas_updates_fts_once_and_skips_stale_or_archived() {
+        let mut store = ManuscriptStore::open(Path::new(":memory:")).unwrap();
+        let snapshot = sample_snapshot(TemplateKind::OfficialLetter);
+        let id = store
+            .create(
+                &NewManuscript {
+                    snapshot: snapshot.clone(),
+                    content_markdown: "初稿正文，含初始关键词".into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(store.search_index_counts().unwrap(), (1, 1));
+        let (status, updated_at0, _) = store.autosave_row_info(id).unwrap().unwrap();
+        assert_eq!(status, ManuscriptStatus::Draft);
+        assert!(!updated_at0.is_empty());
+
+        let upd = |content: &str| ManuscriptUpdate {
+            snapshot: snapshot.clone(),
+            content_markdown: content.to_string(),
+            notes: "备注".into(),
+        };
+        // 第一轮 CAS 写库成功，正文、FTS 同步更新，updated_at 前进。
+        assert!(
+            store
+                .update_autosave_cas(id, &upd("第二稿正文，含紫阳花标记"), &updated_at0)
+                .unwrap()
+        );
+        let (_, updated_at1, notes1) = store.autosave_row_info(id).unwrap().unwrap();
+        assert_eq!(notes1, "备注");
+        assert_ne!(updated_at0, updated_at1);
+        assert_eq!(
+            store.get_for_editor(id).unwrap().unwrap().content_markdown,
+            "第二稿正文，含紫阳花标记"
+        );
+        assert!(!store.search_content("紫阳花", 10).unwrap().is_empty());
+
+        // 拿旧 updated_at 再来一次 CAS（模拟后台保存期间用户按了 Ctrl+S 或回退版本）：
+        // 必须跳过，不能覆盖新内容，也不污染 FTS。
+        assert!(
+            !store
+                .update_autosave_cas(id, &upd("过期后台快照含幽灵词"), &updated_at0)
+                .unwrap()
+        );
+        assert_eq!(
+            store.get_for_editor(id).unwrap().unwrap().content_markdown,
+            "第二稿正文，含紫阳花标记"
+        );
+        assert!(store.search_content("幽灵词", 10).unwrap().is_empty());
+        assert!(!store.search_content("紫阳花", 10).unwrap().is_empty());
+
+        // 归档后即使 updated_at 匹配也拒绝自动保存。
+        store.set_status(id, ManuscriptStatus::Archived).unwrap();
+        let (_, updated_at2, _) = store.autosave_row_info(id).unwrap().unwrap();
+        assert!(
+            !store
+                .update_autosave_cas(id, &upd("归档后改动"), &updated_at2)
+                .unwrap()
+        );
+        // 普通 update 对归档仍然报错，对不存在记录也报错（语义未变）。
+        assert!(store.update(id, &upd("普通更新")).is_err());
+        assert!(store.update(999_999, &upd("不存在")).is_err());
+    }
 
     fn sample_snapshot(kind: TemplateKind) -> DraftInput {
         DraftInput {

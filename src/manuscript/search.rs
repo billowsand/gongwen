@@ -19,6 +19,11 @@ pub(super) fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
 /// 写入一篇稿件的正文索引。标题与正文一起进 tokens，标题命中也能被搜到。
 pub(super) fn index_row(conn: &Connection, id: i64, title: &str, content: &str) -> Result<()> {
     let tokens = index_text(title, content);
+    index_row_tokens(conn, id, &tokens)
+}
+
+/// 写入已在事务外分词好的索引 tokens，避免持 SQLite 写锁跑 jieba/bigram 计算。
+pub(super) fn index_row_tokens(conn: &Connection, id: i64, tokens: &str) -> Result<()> {
     conn.execute("DELETE FROM manuscript_fts WHERE rowid=?1", [id])?;
     conn.execute(
         "INSERT INTO manuscript_fts(rowid, tokens) VALUES (?1, ?2)",

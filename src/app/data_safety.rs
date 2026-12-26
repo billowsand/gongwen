@@ -654,7 +654,7 @@ impl GongwenApp {
                 return;
             }
         };
-        self.manuscript_store = match ManuscriptStore::open(&path) {
+        self.manuscript_store = match ManuscriptStore::open_ui(&path) {
             Ok(store) => {
                 self.manuscript_error = None;
                 Some(store)

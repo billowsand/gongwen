@@ -15,6 +15,68 @@ use crate::theme;
 use eframe::egui;
 use std::path::PathBuf;
 
+/// 静默保存后的 `revalidate` 防抖窗口：连续自动保存/打字只合并跑一次。
+const QUIET_REVALIDATE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(1_500);
+/// 切标签触发的自动保存最小派发间隔，避免连续点标签连发 worker。
+const TAB_SWITCH_AUTOSAVE_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(2);
+
+struct AutosaveJobItem {
+    doc_key: DocKey,
+    manuscript_id: i64,
+    expected_updated_at: String,
+    draft_json: String,
+    content: String,
+    snapshot: crate::models::DraftInput,
+    notes: String,
+}
+
+enum AutosaveItemResult {
+    Saved {
+        doc_key: DocKey,
+        manuscript_id: i64,
+        draft_json: String,
+        content: String,
+    },
+    Skipped,
+}
+
+/// 在 worker 线程内逐篇执行 CAS 写库。`update_autosave_cas` 内部单事务提交正文、
+/// 预分词 FTS 与台账；CAS 未中（期间有其它写入改了库）或临时失败只跳过该篇。
+fn run_autosave_items(
+    store: &mut crate::manuscript::ManuscriptStore,
+    items: Vec<AutosaveJobItem>,
+) -> Vec<AutosaveItemResult> {
+    items
+        .into_iter()
+        .map(
+            |AutosaveJobItem {
+                 doc_key,
+                 manuscript_id,
+                 expected_updated_at,
+                 draft_json,
+                 content,
+                 snapshot,
+                 notes,
+             }| {
+                let upd = crate::manuscript::ManuscriptUpdate {
+                    snapshot,
+                    content_markdown: content.clone(),
+                    notes,
+                };
+                match store.update_autosave_cas(manuscript_id, &upd, &expected_updated_at) {
+                    Ok(true) => AutosaveItemResult::Saved {
+                        doc_key,
+                        manuscript_id,
+                        draft_json,
+                        content,
+                    },
+                    Ok(false) | Err(_) => AutosaveItemResult::Skipped,
+                }
+            },
+        )
+        .collect()
+}
+
 /// 退出前的汇总确认。上区必须处理，下区只是提醒。
 ///
 /// 记的是稿件 `key` 而不是 `docs` 下标：汇总框开着时 `docs` 仍可能增删，
@@ -625,20 +687,170 @@ impl GongwenApp {
         self.remember_session();
     }
 
-    /// 定时自动保存：把有改动且已入库的稿件静默写回。
-    pub(crate) fn autosave_tick(&mut self) {
+    /// 定时或切标签触发的自动保存：主线程只收集脏稿快照与 `updated_at` 预检，
+    /// 写库、jieba 分词、FTS 更新全部放到后台 worker；磁盘库后台执行，内存库（测试）同步执行。
+    pub(crate) fn autosave_tick(&mut self, ctx: &egui::Context) {
         if !self.config.auto_save || self.manuscript_import_busy {
+            self.autosave_requested = false;
             return;
         }
+        if self.autosave_in_flight {
+            return;
+        }
+        let now = std::time::Instant::now();
         let interval =
             std::time::Duration::from_secs(self.config.clamped_auto_save_interval_secs());
-        if self.last_autosave.elapsed() < interval {
+        let timer_due = now.duration_since(self.last_autosave) >= interval;
+        // 切标签挂起的请求最多每 2 秒派发一轮，避免连续点标签连发 worker。
+        let kick_due = self.autosave_requested
+            && now.duration_since(self.last_autosave_dispatch) >= TAB_SWITCH_AUTOSAVE_MIN_GAP;
+        if !timer_due && !kick_due {
             return;
         }
-        self.last_autosave = std::time::Instant::now();
-        self.autosave_all();
+        self.autosave_requested = false;
+        self.last_autosave = now;
+        self.last_autosave_dispatch = now;
+        self.run_autosave_round(ctx);
     }
 
+    fn run_autosave_round(&mut self, ctx: &egui::Context) {
+        let items = {
+            let store = self.manuscript_store.as_ref();
+            let mut items = Vec::new();
+            for doc in &self.docs {
+                let Some(id) = doc.manuscript_id else {
+                    continue;
+                };
+                if !doc.is_dirty() || doc.busy || doc.read_only() {
+                    continue;
+                }
+                let Some(store) = store else {
+                    break;
+                };
+                // 预检只读主键索引上的 (status, updated_at, notes)，不解码快照与正文。
+                let Ok(Some((status, updated_at, notes))) = store.autosave_row_info(id) else {
+                    continue;
+                };
+                if matches!(
+                    status,
+                    crate::models::ManuscriptStatus::Archived
+                        | crate::models::ManuscriptStatus::Published
+                ) {
+                    continue;
+                }
+                items.push(AutosaveJobItem {
+                    doc_key: doc.key,
+                    manuscript_id: id,
+                    expected_updated_at: updated_at,
+                    draft_json: serde_json::to_string(&doc.draft).unwrap_or_default(),
+                    content: doc.generated_markdown.clone(),
+                    snapshot: doc.draft.clone(),
+                    notes,
+                });
+            }
+            items
+        };
+        if items.is_empty() {
+            return;
+        }
+        let db_path = self
+            .manuscript_store
+            .as_ref()
+            .and_then(|store| store.source_path())
+            .map(PathBuf::from);
+        if let Some(path) = db_path {
+            self.autosave_in_flight = true;
+            self.spawn_guarded_task_with_abort(
+                ctx,
+                move || match crate::manuscript::ManuscriptStore::open_autosave(&path) {
+                    Ok(mut store) => run_autosave_items(&mut store, items),
+                    Err(_) => items
+                        .into_iter()
+                        .map(|_| AutosaveItemResult::Skipped)
+                        .collect(),
+                },
+                |app, results| {
+                    app.autosave_in_flight = false;
+                    app.apply_autosave_results(results);
+                },
+                |app, _results| {
+                    // 工作区已切槽/锁定：绝不把旧工作区的写库结果套进新工作区内存。
+                    app.autosave_in_flight = false;
+                },
+                |app| {
+                    app.autosave_in_flight = false;
+                },
+            );
+        } else if let Some(store) = self.manuscript_store.as_mut() {
+            let results = run_autosave_items(store, items);
+            self.apply_autosave_results(results);
+        }
+    }
+
+    fn apply_autosave_results(&mut self, results: Vec<AutosaveItemResult>) {
+        let mut any_saved = false;
+        for result in results {
+            let AutosaveItemResult::Saved {
+                doc_key,
+                manuscript_id,
+                draft_json,
+                content,
+            } = result
+            else {
+                continue;
+            };
+            let Some(doc) = self
+                .docs
+                .iter_mut()
+                .find(|doc| doc.key == doc_key && doc.manuscript_id == Some(manuscript_id))
+            else {
+                continue;
+            };
+            // 只把已落库的快照记成基线：绝不回写 generated_markdown 或 draft。
+            // 若用户在后台写库期间又改了字，当前内容仍与基线不同，保持脏标下轮再存。
+            doc.saved_baseline = Some((draft_json, content));
+            doc.revalidate_due_at = Some(std::time::Instant::now() + QUIET_REVALIDATE_DEBOUNCE);
+            any_saved = true;
+        }
+        if any_saved {
+            self.manuscript_dirty = true;
+        }
+    }
+
+    /// 静默保存后的校验防抖：到期后在主线程跑一次（含 `capture_input` 等既有副作用），
+    /// 若本次保存后文档没有被继续改动，重跑校验前后都是干净基线，不让校验副作用把脏标顶回来。
+    pub(crate) fn schedule_quiet_revalidation(&mut self, index: usize) {
+        if let Some(doc) = self.docs.get_mut(index) {
+            doc.revalidate_due_at = Some(std::time::Instant::now() + QUIET_REVALIDATE_DEBOUNCE);
+        }
+    }
+
+    pub(crate) fn has_pending_revalidation(&self) -> bool {
+        self.docs.iter().any(|doc| doc.revalidate_due_at.is_some())
+    }
+
+    pub(crate) fn flush_due_revalidations(&mut self) {
+        let now = std::time::Instant::now();
+        let due: Vec<usize> = self
+            .docs
+            .iter()
+            .enumerate()
+            .filter(|(_, doc)| doc.revalidate_due_at.is_some_and(|at| at <= now))
+            .map(|(index, _)| index)
+            .collect();
+        for index in due {
+            let was_clean = !self.docs[index].is_dirty();
+            self.draft_page_at(index).revalidate();
+            let doc = &mut self.docs[index];
+            doc.revalidate_due_at = None;
+            if was_clean {
+                doc.mark_saved();
+            }
+        }
+    }
+
+    /// 同步静默保存全部脏稿：只留给关窗前兜底落盘这类「下一行代码就要判断 is_dirty」的路径。
+    /// 平时切标签与定时自动保存都走 [`Self::autosave_tick`] 的后台派发。
     pub(crate) fn autosave_all(&mut self) {
         if !self.config.auto_save || self.manuscript_import_busy {
             return;
@@ -1038,4 +1250,195 @@ pub(super) fn save_ai_session(
             .then_some(&make as &dyn Fn() -> SavedProposal),
         true,
     )
+}
+
+#[cfg(test)]
+mod autosave_tests {
+    use super::*;
+    use crate::app::management_samples::fixture;
+    use crate::manuscript::{ManuscriptStore, NewManuscript};
+    use crate::models::ManuscriptStatus;
+
+    fn content_in_db(app: &mut GongwenApp, id: i64) -> String {
+        app.manuscript_store
+            .as_ref()
+            .unwrap()
+            .get_for_editor(id)
+            .unwrap()
+            .unwrap()
+            .content_markdown
+    }
+
+    #[test]
+    fn activate_tab_only_queues_request_and_tick_saves_with_deferred_revalidate() {
+        let mut app = fixture();
+        app.config.auto_save = true;
+        app.doc_mut().draft.title_hint = "切标签自动保存测试".into();
+        app.doc_mut().generated_markdown = "初稿".into();
+        app.try_save_to_manuscript_library().unwrap();
+        let id = app.doc().manuscript_id.unwrap();
+        app.doc_mut().revalidate_due_at = None;
+
+        app.doc_mut().generated_markdown = "用户编辑后的第二稿".into();
+        app.open_page(NavPage::Settings);
+        // 切标签绝不在 UI 线程同步写库：数据库里仍是旧稿，只挂了请求。
+        assert_eq!(content_in_db(&mut app, id), "初稿");
+        assert!(app.autosave_requested);
+
+        let ctx = egui::Context::default();
+        app.autosave_tick(&ctx);
+        assert!(!app.autosave_requested);
+        assert_eq!(content_in_db(&mut app, id), "用户编辑后的第二稿");
+        let doc = &app.docs[0];
+        assert!(!doc.is_dirty(), "内存库分支已同步落库并更新基线");
+        assert!(
+            doc.revalidate_due_at.is_some(),
+            "静默保存后 revalidate 应挂防抖而非立即跑"
+        );
+
+        app.docs[0].revalidate_due_at = Some(std::time::Instant::now());
+        app.flush_due_revalidations();
+        assert!(app.docs[0].revalidate_due_at.is_none());
+        assert!(!app.docs[0].is_dirty());
+
+        // 显式保存仍立即 revalidate 且清掉待执行的防抖项。
+        app.doc_mut().generated_markdown = "第三稿，用户主动保存。".into();
+        app.save_to_manuscript_library();
+        assert!(app.docs[0].revalidate_due_at.is_none());
+        assert!(!app.docs[0].is_dirty());
+    }
+
+    #[test]
+    fn background_autosave_updates_baseline_without_clobbering_later_typing() {
+        let mut app = fixture();
+        app.doc_mut().draft.title_hint = "CAS 测试".into();
+        app.doc_mut().generated_markdown = "第一稿".into();
+        app.try_save_to_manuscript_library().unwrap();
+        let id = app.doc().manuscript_id.unwrap();
+        app.doc_mut().revalidate_due_at = None;
+        let (_, updated_at0, notes) = app
+            .manuscript_store
+            .as_ref()
+            .unwrap()
+            .autosave_row_info(id)
+            .unwrap()
+            .unwrap();
+
+        let item = AutosaveJobItem {
+            doc_key: app.doc().key,
+            manuscript_id: id,
+            expected_updated_at: updated_at0,
+            draft_json: serde_json::to_string(&app.doc().draft).unwrap(),
+            content: "后台快照A".into(),
+            snapshot: app.doc().draft.clone(),
+            notes,
+        };
+        // 后台写库期间用户继续在编辑器里敲字。
+        app.doc_mut().generated_markdown = "后台快照A 又加了一句新字".into();
+        let results = run_autosave_items(app.manuscript_store.as_mut().unwrap(), vec![item]);
+        app.apply_autosave_results(results);
+
+        assert_eq!(content_in_db(&mut app, id), "后台快照A");
+        assert_eq!(app.doc().generated_markdown, "后台快照A 又加了一句新字");
+        assert!(app.doc().is_dirty(), "快照之后的新输入必须保持脏标");
+        assert_eq!(
+            app.doc()
+                .saved_baseline
+                .as_ref()
+                .map(|pair| pair.1.as_str()),
+            Some("后台快照A")
+        );
+        assert!(app.docs[0].revalidate_due_at.is_some());
+    }
+
+    #[test]
+    fn stale_autosave_snapshot_is_skipped_after_explicit_save() {
+        let mut app = fixture();
+        app.doc_mut().draft.title_hint = "CAS 冲突测试".into();
+        app.doc_mut().generated_markdown = "第一稿".into();
+        app.try_save_to_manuscript_library().unwrap();
+        let id = app.doc().manuscript_id.unwrap();
+        app.doc_mut().revalidate_due_at = None;
+        let (_, updated_at0, notes) = app
+            .manuscript_store
+            .as_ref()
+            .unwrap()
+            .autosave_row_info(id)
+            .unwrap()
+            .unwrap();
+
+        let stale_item = AutosaveJobItem {
+            doc_key: app.doc().key,
+            manuscript_id: id,
+            expected_updated_at: updated_at0,
+            draft_json: serde_json::to_string(&app.doc().draft).unwrap(),
+            content: "过期的自动保存快照".into(),
+            snapshot: app.doc().draft.clone(),
+            notes,
+        };
+        // worker 写库前，用户已经显式保存了更新的内容。
+        app.doc_mut().generated_markdown = "用户显式保存的新版本B".into();
+        app.try_save_to_manuscript_library().unwrap();
+
+        let results = run_autosave_items(app.manuscript_store.as_mut().unwrap(), vec![stale_item]);
+        app.apply_autosave_results(results);
+
+        assert_eq!(content_in_db(&mut app, id), "用户显式保存的新版本B");
+        assert_eq!(app.doc().generated_markdown, "用户显式保存的新版本B");
+        assert!(
+            !app.doc().is_dirty(),
+            "过期快照被拒绝后不应把文档改回脏状态"
+        );
+    }
+
+    #[test]
+    fn background_autosave_worker_persists_to_disk_store_off_ui_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manuscripts.db");
+        let mut store = ManuscriptStore::open_ui(&path).unwrap();
+        let mut app = fixture();
+        app.config.auto_save = true;
+        let id = store
+            .create(
+                &NewManuscript {
+                    snapshot: app.doc().draft.clone(),
+                    content_markdown: "磁盘初稿".into(),
+                    status: ManuscriptStatus::Draft,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        app.manuscript_store = Some(store);
+        app.doc_mut().manuscript_id = Some(id);
+        app.doc_mut().generated_markdown = "磁盘初稿".into();
+        app.doc_mut().mark_saved();
+        app.doc_mut().generated_markdown = "后台 worker 写进磁盘的正文".into();
+        app.autosave_requested = true;
+
+        let ctx = egui::Context::default();
+        app.autosave_tick(&ctx);
+        assert!(app.autosave_in_flight, "磁盘库自动保存应派发后台 worker");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.autosave_in_flight && std::time::Instant::now() < deadline {
+            app.poll_background_tasks(&ctx);
+            if app.autosave_in_flight {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert!(
+            !app.autosave_in_flight,
+            "后台自动保存应按时完成并回主线程收尾"
+        );
+
+        // 另开全新连接读磁盘库，确认不是内存假象；FTS 也已一并入库。
+        let reader = ManuscriptStore::open_ui(&path).unwrap();
+        assert_eq!(
+            reader.get_for_editor(id).unwrap().unwrap().content_markdown,
+            "后台 worker 写进磁盘的正文"
+        );
+        assert!(!reader.search_content("磁盘", 10).unwrap().is_empty());
+        assert!(!app.docs[0].is_dirty());
+    }
 }

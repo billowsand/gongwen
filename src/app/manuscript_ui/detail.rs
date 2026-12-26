@@ -1103,9 +1103,17 @@ impl GongwenApp {
                         self.doc_mut().generated_markdown = content;
                     }
                 }
-                self.draft_page().revalidate();
-                self.doc_mut().mark_saved();
-                self.refresh_committed_baseline(self.active_doc);
+                if normalize {
+                    // 显式保存立即刷新校验与版本基线，并撤销未到期的静默防抖。
+                    self.draft_page().revalidate();
+                    self.doc_mut().revalidate_due_at = None;
+                    self.doc_mut().mark_saved();
+                    self.refresh_committed_baseline(self.active_doc);
+                } else {
+                    // 静默保存不在保存当帧全量 revalidate，合并成防抖后的轻量刷新。
+                    self.doc_mut().mark_saved();
+                    self.schedule_quiet_revalidation(self.active_doc);
+                }
                 self.status = if corrected.changed() {
                     format!(
                         "{message} 已自动规范 {} 处：{}。",

@@ -261,35 +261,6 @@ where
     }
 }
 
-pub(crate) struct Db {
-    conn: Connection,
-}
-
-impl Db {
-    pub(crate) fn open(path: &Path) -> Result<Self> {
-        let conn = open_connection(path, &DbOpenOptions::read_write())?;
-        Ok(Self { conn })
-    }
-
-    pub(crate) fn into_connection(self) -> Connection {
-        self.conn
-    }
-
-    pub(crate) fn connection(&self) -> &Connection {
-        &self.conn
-    }
-
-    pub(crate) fn transaction<T>(
-        &mut self,
-        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
-    ) -> Result<T> {
-        let tx = self.conn.transaction()?;
-        let value = f(&tx)?;
-        tx.commit()?;
-        Ok(value)
-    }
-}
-
 /// 一条迁移：版本号、名字、执行函数。执行函数必须幂等或只在 `version` 未到
 /// 时跑一次；失败整条回滚，`user_version` 不前进。
 pub(crate) struct Migration {

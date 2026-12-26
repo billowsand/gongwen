@@ -701,6 +701,9 @@ pub(crate) struct DraftSession {
     /// 上次写入稿件库时的内容基线：`(要素 JSON, 正文)`。为 None 表示这篇
     /// 还没入过库。脏判定就是拿它和当前内容比。
     pub(crate) saved_baseline: Option<(String, String)>,
+    /// 静默/后台自动保存后推迟跑 `revalidate` 的截止时刻：不跟着每次自动保存全量重跑，
+    /// 合并成保存安静期后的一次校验。到期前界面继续编辑也不受影响。
+    pub(crate) revalidate_due_at: Option<std::time::Instant>,
     /// 最新已提交版本的内容基线，判断“已存库但还没固化成版本”。
     /// 为 None 表示这篇一个版本都还没提交过。
     pub(crate) committed_baseline: Option<(String, String)>,
@@ -862,6 +865,7 @@ impl DraftSession {
             #[cfg(feature = "ai-workbench")]
             revise_cache: std::collections::BTreeMap::new(),
             saved_baseline: None,
+            revalidate_due_at: None,
             committed_baseline: None,
             record_status: ManuscriptStatus::Draft,
             opened_fingerprint: String::new(),

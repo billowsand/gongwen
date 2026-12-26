@@ -398,6 +398,12 @@ pub struct GongwenApp {
     exit_confirmed: bool,
     /// 上次定时自动保存的时刻。
     last_autosave: std::time::Instant,
+    /// 上次派发后台自动保存的时刻（切标签触发的自动保存做最小间隔限流）。
+    last_autosave_dispatch: std::time::Instant,
+    /// 是否有后台自动保存 worker 正在写库（同一时刻最多一个）。
+    autosave_in_flight: bool,
+    /// 切标签等触发的待派发自动保存标记：下一帧 `autosave_tick` 派给后台 worker。
+    autosave_requested: bool,
     status: String,
     /// 本次启动时损坏的配置文件被挪到了哪里；有值时首帧弹一次说明。
     config_recovered_from: Option<PathBuf>,
@@ -770,7 +776,7 @@ impl GongwenApp {
         let docs = vec![DraftSession::blank(0, &config)];
         // 稿件库打开失败不阻塞启动：其余标签页照常可用，稿件管理页显示错误。
         let (manuscript_store, manuscript_error) = match storage::manuscript_db_path() {
-            Ok(path) => match manuscript::ManuscriptStore::open(&path) {
+            Ok(path) => match manuscript::ManuscriptStore::open_ui(&path) {
                 Ok(store) => {
                     // 旧库第一次打开时 FTS 是空的：后台补建，不占启动和界面线程。
                     let needs_index = store
@@ -1015,6 +1021,9 @@ impl GongwenApp {
             exit_prompt: None,
             exit_confirmed: false,
             last_autosave: std::time::Instant::now(),
+            last_autosave_dispatch: std::time::Instant::now() - std::time::Duration::from_secs(60),
+            autosave_in_flight: false,
+            autosave_requested: false,
             status: startup_status,
             config_recovered_from,
             crash_report_pending,
@@ -1640,6 +1649,7 @@ impl GongwenApp {
         // 起草页在借出会话的那一帧里做不了的事，到这里统一执行。
         self.apply_draft_actions(&ctx);
         self.auto_create_touched_doc();
+        self.flush_due_revalidations();
         #[cfg(feature = "ai-workbench")]
         if let Some(request) = self.task_ui.request_fill.take() {
             self.start_task_fill(request);
@@ -1664,7 +1674,7 @@ impl GongwenApp {
         {
             self.start_task_extraction(title, text, source_ref);
         }
-        self.autosave_tick();
+        self.autosave_tick(&ctx);
         self.close_confirm_window(&ctx);
         self.handle_close_request(&ctx);
         self.exit_prompt_window(&ctx);
@@ -1698,7 +1708,11 @@ impl GongwenApp {
         self.ime.end_frame(&ctx);
         #[cfg(feature = "ai-workbench")]
         self.tick_model_health(&ctx);
-        if self.any_busy() {
+        if self.any_busy()
+            || self.autosave_in_flight
+            || self.autosave_requested
+            || self.has_pending_revalidation()
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }

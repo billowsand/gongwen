@@ -164,10 +164,11 @@ impl GongwenApp {
         let Some(&item) = self.tabs.get(tab) else {
             return;
         };
-        // 切走之前先把手上这篇写回去，免得改了半天停在别的标签上没存。
+        // 切走之前把改动写回是自动保存的职责，但绝不在 UI 线程同步写库：
+        // 只挂起请求，同帧稍后由 `autosave_tick` 交给后台 worker 落库。
         if tab != self.active_tab {
             self.manuscript_row_click = None;
-            self.autosave_all();
+            self.autosave_requested = true;
         }
         self.active_tab = tab;
         if let TabRef::Doc(key) = item

@@ -256,15 +256,30 @@ struct Global {
     slot: crate::storage::DataSlot,
 }
 
+/// 资源写专用连接：与读连接、`GLOBAL_MUTEX` 分开。`put` 不再持有读锁跨 `BEGIN IMMEDIATE`
+/// 和 BLOB 写入，界面读图（`get`/`meta`）不会被后台写图事务卡住；锁等待上限 500ms。
+struct WriteGlobal {
+    conn: Connection,
+    #[cfg(not(test))]
+    config_dir: PathBuf,
+    #[cfg(not(test))]
+    slot: crate::storage::DataSlot,
+}
+
+const RESOURCE_BUSY_TIMEOUT_MS: u32 = 500;
+
 /// 生产构建是进程级单例：界面线程与后台线程共用同一个 SQLCipher 连接。
 #[cfg(not(test))]
 static GLOBAL_MUTEX: Mutex<Option<Global>> = Mutex::new(None);
+#[cfg(not(test))]
+static WRITE_GLOBAL_MUTEX: Mutex<Option<WriteGlobal>> = Mutex::new(None);
 
 // 测试构建改成线程局部：测试并行跑时各用各的临时库，互不覆盖。
 // 生产语义（进程级、锁保护）不变。
 #[cfg(test)]
 thread_local! {
     static GLOBAL_TEST: RefCell<Option<Global>> = const { RefCell::new(None) };
+    static WRITE_GLOBAL_TEST: RefCell<Option<WriteGlobal>> = const { RefCell::new(None) };
 }
 
 #[cfg(not(test))]
@@ -280,6 +295,19 @@ fn with_global<R>(f: impl FnOnce(&mut Option<Global>) -> R) -> R {
     GLOBAL_TEST.with(|cell| f(&mut cell.borrow_mut()))
 }
 
+#[cfg(not(test))]
+fn with_write_global<R>(f: impl FnOnce(&mut Option<WriteGlobal>) -> R) -> R {
+    let mut guard = WRITE_GLOBAL_MUTEX
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    f(&mut guard)
+}
+
+#[cfg(test)]
+fn with_write_global<R>(f: impl FnOnce(&mut Option<WriteGlobal>) -> R) -> R {
+    WRITE_GLOBAL_TEST.with(|cell| f(&mut cell.borrow_mut()))
+}
+
 /// 按当前槽位打开资源库。解锁进入工作区时调用；失败时图片/图表仍按文件读写。
 pub(crate) fn init() -> Result<()> {
     let path = crate::storage::manuscript_db_path()?;
@@ -288,37 +316,57 @@ pub(crate) fn init() -> Result<()> {
 
 /// [`init`] 的显式路径入口，供测试与显式数据库路径复用。
 pub(crate) fn init_at(path: &Path) -> Result<()> {
-    let conn = crate::platform::db::open_connection(
-        path,
-        &crate::platform::db::DbOpenOptions::read_write(),
-    )?;
+    let open_options = || crate::platform::db::DbOpenOptions {
+        busy_timeout_ms: RESOURCE_BUSY_TIMEOUT_MS,
+        ..crate::platform::db::DbOpenOptions::read_write()
+    };
+    let conn = crate::platform::db::open_connection(path, &open_options())?;
     crate::platform::db::ensure_module_schema(
         &conn,
         "resources",
         RESOURCES_SCHEMA_VERSION,
         ensure_schema,
     )?;
+    let write_conn = crate::platform::db::open_connection(path, &open_options())?;
+    #[cfg(not(test))]
+    let config_dir = crate::storage::config_dir()?;
+    #[cfg(not(test))]
+    let slot_now = crate::storage::current_slot();
+    // 两个全局槽位顺序加锁，任何路径都不嵌套持有两把锁。
+    with_write_global(|slot| {
+        #[cfg(test)]
+        {
+            *slot = Some(WriteGlobal { conn: write_conn });
+        }
+        #[cfg(not(test))]
+        {
+            *slot = Some(WriteGlobal {
+                conn: write_conn,
+                config_dir: config_dir.clone(),
+                slot: slot_now,
+            });
+        }
+    });
     with_global(|slot| {
         #[cfg(test)]
         {
-            let _ = slot;
             *slot = Some(Global { conn });
         }
         #[cfg(not(test))]
         {
             *slot = Some(Global {
                 conn,
-                config_dir: crate::storage::config_dir()?,
-                slot: crate::storage::current_slot(),
+                config_dir,
+                slot: slot_now,
             });
         }
-        Ok::<(), anyhow::Error>(())
-    })?;
+    });
     Ok(())
 }
 
 /// 锁定、切槽或重建数据库之前关掉连接；在打开的写事务之前调用一次。
 pub(crate) fn close() {
+    with_write_global(|slot| *slot = None);
     with_global(|slot| *slot = None);
 }
 
@@ -406,7 +454,7 @@ pub(crate) fn put(
         };
         (config_dir, crate::storage::current_slot())
     };
-    with_global(|slot| {
+    with_write_global(|slot| {
         let Some(global) = slot.as_ref() else {
             return Ok(false);
         };
@@ -414,27 +462,10 @@ pub(crate) fn put(
         if global.config_dir != expected_dir || global.slot != expected_slot {
             return Ok(false);
         }
-        global
-            .conn
-            .execute_batch("BEGIN IMMEDIATE")
-            .context("开始资源事务失败")?;
-        let result = put_with(&global.conn, logical, original_name, media_override, bytes);
-        match result {
-            Ok(()) => {
-                // COMMIT 自己也可能失败（磁盘满、忙碌）：事务在连接上残留时，
-                // 下一次 BEGIN IMMEDIATE 会报「cannot start a transaction within
-                // a transaction」，此后所有资源写入一直失败直到重启——必须回滚清场。
-                if let Err(error) = global.conn.execute_batch("COMMIT") {
-                    let _ = global.conn.execute_batch("ROLLBACK");
-                    return Err(error).context("提交资源事务失败");
-                }
-                Ok(true)
-            }
-            Err(error) => {
-                let _ = global.conn.execute_batch("ROLLBACK");
-                Err(error)
-            }
-        }
+        crate::platform::db::with_immediate_transaction(&global.conn, |conn| {
+            put_with(conn, logical, original_name, media_override, bytes)
+        })?;
+        Ok(true)
     })
 }
 
@@ -615,5 +646,21 @@ mod tests {
             "认不出格式的内容不能进资源库"
         );
         assert!(get_with(&conn, "images/x").unwrap().is_none());
+    }
+
+    #[test]
+    fn global_put_roundtrips_via_dedicated_write_connection_and_close_resets() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("manuscripts.db");
+        // 预建主库表由 init_at 的 ensure_module_schema 独立完成（空库即可建资源表）。
+        init_at(&db_path).unwrap();
+        assert!(available());
+        let png = b"\x89PNG\r\n\x1a\ndedicated-writer";
+        assert!(put("images/w1", "图.png", None, png).unwrap());
+        assert_eq!(get("images/w1").unwrap().as_deref(), Some(&png[..]));
+        assert!(meta("images/w1").unwrap().is_some());
+        close();
+        assert!(!available());
+        assert!(!put("images/w2", "图2.png", None, png).unwrap());
     }
 }
