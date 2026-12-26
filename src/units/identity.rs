@@ -640,6 +640,40 @@ pub(crate) fn ensure_historical_references(
 }
 
 impl<'a> UnitDisplay<'a> {
+    /// 当前稿没有词库快照时，沿用 `self` 的词库和预计算索引，只重建本稿实际引用
+    /// 单位的显示名。返回值借用 `self`，省掉 `for_input` 每帧深拷贝整份词库并丢掉
+    /// 索引的成本；有历史快照的稿件仍走 `for_input` 的 owned 路径。
+    pub(crate) fn for_input_borrowed<'b>(
+        &'b self,
+        input: &crate::models::DraftInput,
+    ) -> Option<UnitDisplay<'b>>
+    where
+        'a: 'b,
+    {
+        if !input.profile.vocabulary_snapshot.is_empty() {
+            return None;
+        }
+        let entries: &'b [Entry] = self.vocab.as_ref();
+        let keys = active_keys(input, true);
+        let mut seen = HashSet::new();
+        let chosen: Vec<_> = keys
+            .iter()
+            .filter(|(_, category, _)| *category == Category::Unit)
+            .filter_map(|(key, category, _)| self.resolve_category(*category, key))
+            .filter(|entry| seen.insert(entry.key()))
+            .collect();
+        let (labels, ambiguous) =
+            qualified_labels(entries, &chosen, input.uses_external_unit_names());
+        Some(UnitDisplay {
+            vocab: std::borrow::Cow::Borrowed(entries),
+            labels,
+            ambiguous,
+            internal_labels: std::sync::OnceLock::new(),
+            external_labels: std::sync::OnceLock::new(),
+            index: self.index,
+        })
+    }
+
     /// 历史与当前稿均优先用稿件快照，整稿同名项使用一份显示计划。
     pub(crate) fn for_input(&self, input: &crate::models::DraftInput) -> UnitDisplay<'static> {
         let entries = if input.profile.vocabulary_snapshot.is_empty() {

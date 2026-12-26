@@ -799,3 +799,29 @@ fn ambiguous_legacy_phone_record_unit_requires_reselection() {
     );
     assert!(UnitDisplay::new(&entries).people_of("办公室").is_empty());
 }
+
+#[test]
+fn current_draft_display_borrows_vocabulary_and_keeps_the_cached_index() {
+    let entries = fixture();
+    let index = crate::units::index::VocabularyIndex::build(&entries);
+    let display = UnitDisplay::with_index(&entries, &index);
+    let mut input = DraftInput::default();
+    input.profile.issuing_unit = key(&entries, "A0101");
+    input.profile.recipient = key(&entries, "B0101");
+
+    let owned = display.for_input(&input);
+    let borrowed = display
+        .for_input_borrowed(&input)
+        .expect("空历史快照应走借用路径");
+    assert!(std::ptr::eq(borrowed.entries().as_ptr(), entries.as_ptr()));
+    for unit in [&input.profile.issuing_unit, &input.profile.recipient] {
+        assert_eq!(borrowed.full_name(unit), owned.full_name(unit));
+    }
+
+    let mut historical = input.clone();
+    historical.profile.vocabulary_snapshot = entries.clone();
+    assert!(
+        display.for_input_borrowed(&historical).is_none(),
+        "历史快照必须保留自己的词库，不能误用当前词库索引"
+    );
+}

@@ -621,8 +621,6 @@ fn official_preview_inner(
     line_numbers: bool,
     elements: &ElementMarks,
 ) -> PreviewOutput {
-    let scoped_display = display.for_input(input);
-    let display = &scoped_display;
     super::layout::clear_hovered(ui.ctx());
     if input.kind == TemplateKind::PhoneRecord {
         return super::phone_record::show(
@@ -650,6 +648,17 @@ fn official_preview_inner(
             line_numbers,
         );
     }
+    // 只有下面的普通公文与红头呈批件预览需要显示计划。电话记录和研究报告
+    // 不走这里，先返回避免每帧白白复制整份词库。
+    let owned_display;
+    let display = match display.for_input_borrowed(input) {
+        Some(scoped) => scoped,
+        None => {
+            owned_display = display.for_input(input);
+            owned_display
+        }
+    };
+    let display = &display;
     // 自适应缩放要按“看得见的宽度”算：滚动方向上的 available_width 是无穷大，
     // 拿它算会把整页放大到上限。裁剪矩形就是滚动区的可视范围，再与窗口取交集兜底。
     let visible = ui

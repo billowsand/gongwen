@@ -1870,8 +1870,15 @@ pub(crate) fn red_approval_print_preview(
     elements: &ElementMarks,
     captions: &crate::export::caption::OfficialCaptions,
 ) {
-    let scoped_display = display.for_input(input);
-    let display = &scoped_display;
+    let owned_display;
+    let display = match display.for_input_borrowed(input) {
+        Some(scoped) => scoped,
+        None => {
+            owned_display = display.for_input(input);
+            owned_display
+        }
+    };
+    let display = &display;
     // 分页要把整篇正文量一遍，长稿每帧好几毫秒。结果只取决于下面这些输入，
     // 没变就复用上一次的版面。版面里存着 galley，字体图集一重建字形坐标就作废，
     // 所以图集的「代」也进键（`memo::font_epoch`）。
