@@ -999,10 +999,18 @@ impl GongwenApp {
                 }
             },
             |app| {
-                app.pi_workspace_busy = false;
-                app.status = "统计 Pi 工作区占用异常中断，请重试。".into();
+                app.pi_workspace_usage_aborted();
             },
         );
+    }
+
+    /// 工作区占用统计异常中断后留下失败标记，阻止页面下一次重绘自动重派。
+    fn pi_workspace_usage_aborted(&mut self) {
+        self.pi_workspace_busy = false;
+        // 页面每次重绘都会调用 refresh_pi_workspace_usage，且只有
+        // busy/usage/error 全空才会起任务；只清 busy 会在下一帧再次遍历目录。
+        self.pi_workspace_error = Some("统计工作区占用异常中断，请重试。".into());
+        self.status = "统计 Pi 工作区占用异常中断，请重试。".into();
     }
 
     /// 清理旧 Pi 工作区，保留每组最近 3 轮。
@@ -1064,6 +1072,23 @@ impl GongwenApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aborted_pi_usage_scan_does_not_auto_restart() {
+        let mut app = crate::app::management_samples::fixture();
+        app.pi_workspace_busy = true;
+        app.pi_workspace_usage = None;
+        app.pi_workspace_error = None;
+        app.pi_workspace_usage_aborted();
+        let ctx = egui::Context::default();
+        app.refresh_pi_workspace_usage(&ctx);
+        assert!(!app.pi_workspace_busy);
+        assert!(app.pi_workspace_error.is_some());
+        assert!(
+            app.task_center.is_empty(),
+            "异常中断后面向页面重绘的自动统计不能立刻重派"
+        );
+    }
 
     #[test]
     fn cancelled_calibration_discards_an_already_queued_success_without_touching_the_document() {

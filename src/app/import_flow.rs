@@ -989,9 +989,9 @@ impl GongwenApp {
             // 否则最后一个任务完成时队列已空、不再重绘，状态栏一直停在「进行中」。
             ctx.request_repaint();
         }
-        if !self.task_center.is_empty() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        }
+        // TaskCenter 的 worker 完成时会自己 request_repaint，不需要在等待期间
+        // 用定时重绘轮询。这里曾在所有任务在途时按 100ms 重绘整个工作区，服务商
+        // 探测这类长网络请求会让空闲界面也持续重绘。
     }
 }
 
@@ -1529,5 +1529,40 @@ mod tests {
                 .any(|e| e.contains("超出单次") && e.contains("未导入")),
             "应给出超出上限未导入提示：{errors:?}"
         );
+    }
+
+    #[test]
+    fn pending_task_center_work_does_not_schedule_timed_repaints() {
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&observed);
+        ctx.set_repaint_observer(move |info| {
+            seen.lock().unwrap().push(info.delay);
+        });
+        let (release_worker, worker) = std::sync::mpsc::channel::<()>();
+        let (started_sender, started) = std::sync::mpsc::channel::<()>();
+        app.task_center.spawn(
+            &ctx,
+            move || {
+                let _ = started_sender.send(());
+                let _ = worker.recv();
+            },
+            |_, ()| {},
+        );
+        started
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        observed.lock().unwrap().clear();
+        app.poll_background_tasks(&ctx);
+        assert!(
+            !observed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|delay| *delay == std::time::Duration::from_millis(100)),
+            "等待中的 TaskCenter 任务不应迫使空闲界面按 100ms 定时重绘"
+        );
+        release_worker.send(()).unwrap();
     }
 }

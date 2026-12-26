@@ -488,10 +488,19 @@ impl GongwenApp {
                 app.system_fonts = fonts;
             },
             |app| {
-                app.system_fonts_busy = false;
-                app.status = "扫描本机字体异常中断，请重试。".into();
+                app.system_font_scan_aborted();
             },
         );
+    }
+
+    /// 字体扫描 worker 异常中断：停在「已尝试」，避免设置页每帧自动重派。
+    pub(crate) fn system_font_scan_aborted(&mut self) {
+        self.system_fonts_busy = false;
+        // 字体设置页在「未扫描且不忙」时自动起扫；异常中断后必须落一个
+        // 已尝试标记，否则一次 panic 会变成每帧重新起线程扫描字体目录。
+        // 用户仍可用页内的「重新扫描本机字体」手动重试。
+        self.system_fonts_scanned = true;
+        self.status = "扫描本机字体异常中断，请重试。".into();
     }
 
     /// 检查最新发布。只发一次请求，结果回到关于窗内联显示。非 AI 版没有这个入口。
@@ -2213,6 +2222,19 @@ mod tests {
             Some("未找到相关资料 · 查知识库 · 整改时限")
         );
         assert_eq!(item.steps, ["查知识库 · 整改时限 · 未找到相关资料"]);
+    }
+
+    #[test]
+    fn aborted_font_scan_does_not_auto_restart() {
+        let mut app = management_samples::fixture();
+        app.system_fonts_busy = true;
+        app.system_fonts_scanned = false;
+        app.system_font_scan_aborted();
+        assert!(!app.system_fonts_busy);
+        assert!(
+            app.system_fonts_scanned,
+            "异常中断也要记已尝试，否则字体设置页下一帧会再起线程"
+        );
     }
 
     /// Pi 候选只报进度：不再切到「AI 工作稿」，正文保持原样等交付。
