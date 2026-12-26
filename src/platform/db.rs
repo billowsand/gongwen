@@ -223,7 +223,38 @@ pub(crate) fn ensure_column(
     Ok(())
 }
 
-/// 可重入事务：不在事务里时开 `unchecked_transaction` 并提交；已在外层事务里直接执行。
+/// 嵌套事务隔离：已在外层事务里时，内层闭包包在独立 SAVEPOINT 中执行。
+/// 内层中途报错只回滚到该 SAVEPOINT，不把半截 SQL 写进外层事务；外层可自行决定
+/// 忽略内层错误继续提交其余部分。名称只含常量前缀与原子序号（非用户输入）。
+fn run_in_nested_savepoint<T, E>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> Result<T, E>,
+) -> Result<T, E>
+where
+    E: From<rusqlite::Error>,
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    let name = format!("gw_db_tx_{}", SEQ.fetch_add(1, Ordering::Relaxed));
+    conn.execute_batch(&format!("SAVEPOINT {name}"))?;
+    match f(conn) {
+        Ok(out) => {
+            if let Err(error) = conn.execute_batch(&format!("RELEASE {name}")) {
+                let _ = conn.execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}"));
+                return Err(E::from(error));
+            }
+            Ok(out)
+        }
+        Err(error) => {
+            let _ = conn.execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}"));
+            Err(error)
+        }
+    }
+}
+
+/// 可重入事务：不在事务里时开 `unchecked_transaction` 并提交；已在外层事务里用
+/// SAVEPOINT 隔离，内层失败回滚内层而不污染外层。
 pub(crate) fn with_transaction<T, E>(
     conn: &Connection,
     f: impl FnOnce(&Connection) -> Result<T, E>,
@@ -237,12 +268,13 @@ where
         tx.commit()?;
         Ok(out)
     } else {
-        f(conn)
+        run_in_nested_savepoint(conn, f)
     }
 }
 
 /// 可重入 IMMEDIATE 写事务：不在事务里时开 `BEGIN IMMEDIATE`（进事务即拿写锁，
-/// `busy_timeout` 正常重试，事务内读的是最新已提交快照）；已在外层事务里直接执行。
+/// `busy_timeout` 正常重试，事务内读的是最新已提交快照）；已在外层事务里用
+/// SAVEPOINT 隔离，内层失败回滚内层而不污染外层。
 pub(crate) fn with_immediate_transaction<T, E>(
     conn: &Connection,
     f: impl FnOnce(&Connection) -> Result<T, E>,
@@ -257,7 +289,7 @@ where
         tx.commit()?;
         Ok(out)
     } else {
-        f(conn)
+        run_in_nested_savepoint(conn, f)
     }
 }
 
@@ -286,6 +318,88 @@ mod tests {
         .unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(!schema_versions_current(&conn, &[("demo", 2)]).unwrap());
+    }
+
+    #[test]
+    fn nested_transactions_roll_back_only_inner_writes_on_error() {
+        for use_immediate in [false, true] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch("CREATE TABLE items(v INTEGER NOT NULL)")
+                .unwrap();
+            let outer = |conn: &Connection| -> anyhow::Result<()> {
+                conn.execute("INSERT INTO items VALUES(1)", [])?;
+                // 内层先写一行再报错：外层捕获后应只回滚这半截内层写入。
+                let inner_failed = if use_immediate {
+                    with_immediate_transaction(conn, |c| -> anyhow::Result<()> {
+                        c.execute("INSERT INTO items VALUES(99)", [])?;
+                        anyhow::bail!("内层主动失败")
+                    })
+                } else {
+                    with_transaction(conn, |c| -> anyhow::Result<()> {
+                        c.execute("INSERT INTO items VALUES(99)", [])?;
+                        anyhow::bail!("内层主动失败")
+                    })
+                };
+                assert!(inner_failed.is_err());
+
+                // 内层成功路径应随外层一起提交。
+                if use_immediate {
+                    with_immediate_transaction(conn, |c| -> anyhow::Result<()> {
+                        c.execute("INSERT INTO items VALUES(2)", [])?;
+                        Ok(())
+                    })?;
+                } else {
+                    with_transaction(conn, |c| -> anyhow::Result<()> {
+                        c.execute("INSERT INTO items VALUES(2)", [])?;
+                        Ok(())
+                    })?;
+                }
+                conn.execute("INSERT INTO items VALUES(3)", [])?;
+                Ok(())
+            };
+            let result = if use_immediate {
+                with_immediate_transaction(&conn, outer)
+            } else {
+                with_transaction(&conn, outer)
+            };
+            result.unwrap();
+            let values: Vec<i64> = {
+                let mut stmt = conn.prepare("SELECT v FROM items ORDER BY v").unwrap();
+                stmt.query_map([], |row| row.get(0))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect()
+            };
+            assert_eq!(values, vec![1, 2, 3], "immediate={use_immediate}");
+            assert!(conn.is_autocommit());
+
+            // 外层整体失败时，所有内外层写入都应回滚干净。
+            let outer_fail = if use_immediate {
+                with_immediate_transaction(&conn, |c| -> anyhow::Result<()> {
+                    c.execute("INSERT INTO items VALUES(4)", [])?;
+                    let _ = with_transaction(c, |ic| -> anyhow::Result<()> {
+                        ic.execute("INSERT INTO items VALUES(5)", [])?;
+                        Ok(())
+                    });
+                    anyhow::bail!("外层失败")
+                })
+            } else {
+                with_transaction(&conn, |c| -> anyhow::Result<()> {
+                    c.execute("INSERT INTO items VALUES(4)", [])?;
+                    let _ = with_immediate_transaction(c, |ic| -> anyhow::Result<()> {
+                        ic.execute("INSERT INTO items VALUES(5)", [])?;
+                        Ok(())
+                    });
+                    anyhow::bail!("外层失败")
+                })
+            };
+            assert!(outer_fail.is_err());
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 3, "外层回滚后不应残留新行 immediate={use_immediate}");
+            assert!(conn.is_autocommit());
+        }
     }
 
     #[test]
