@@ -56,7 +56,19 @@ impl GongwenApp {
         } else {
             None
         };
-        self.manuscript_zip_password = Some(ZipPasswordDialog::new(purpose, remembered));
+        self.enqueue_zip_password_dialog(ZipPasswordDialog::new(purpose, remembered));
+    }
+
+    /// 密码框入队并尝试补位：当前已有密码框/风险确认/导出向导时只排队，绝不直接覆盖；
+    /// 队列满时给出状态提示丢弃（ZipPasswordDialog 无外部回调，无悬挂等待方）。
+    fn enqueue_zip_password_dialog(&mut self, dialog: ZipPasswordDialog) {
+        if self.manuscript_zip_password_queue.len() >= crate::app::export_flow::MAX_QUEUED_PROMPTS {
+            self.status = "密码输入请求过多，请先处理当前密码窗口后再试。".into();
+            return;
+        }
+        let seq = self.next_prompt_seq();
+        self.manuscript_zip_password_queue.push_back((seq, dialog));
+        self.refill_modal_prompts();
     }
 
     pub(crate) fn run_zip_password_action(
@@ -897,6 +909,7 @@ impl GongwenApp {
     /// 口令框、导入预览或待处理分支合并框是否开着。开着时新来的包先排队。
     fn import_dialog_open(&self) -> bool {
         self.manuscript_zip_password.is_some()
+            || !self.manuscript_zip_password_queue.is_empty()
             || self.manuscript_import_preview.is_some()
             || self.import_preparation.is_some()
             || self.import_auto_probe.is_some()
@@ -958,6 +971,7 @@ impl GongwenApp {
         self.import_auto_probe = Some(ImportAutoProbe {
             path: path.clone(),
             rx,
+            guard: WorkspaceGuard::capture(),
         });
         thread::spawn(move || {
             for candidate in &candidates {
@@ -987,15 +1001,35 @@ impl GongwenApp {
         let Some(probe) = self.import_auto_probe.take() else {
             return;
         };
-        match probe.rx.try_recv() {
-            Ok(ImportProbeEvent::Opened(password)) => {
+        let event = match probe.rx.try_recv() {
+            Ok(event) => event,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.import_auto_probe = Some(probe);
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if probe.guard.verify().is_err() {
+                    return;
+                }
+                // 后台探测异常退出时退回手动密码框，不让导入无声消失。
+                self.open_zip_password_dialog(ZipPasswordPurpose::Import(probe.path));
+                return;
+            }
+        };
+        // 切槽/锁定/换解锁后晚到的自动试密结果不再弹密码框、不进预览。
+        if probe.guard.verify().is_err() {
+            self.status = "工作区已切换或锁定，已放弃稿件包自动试密结果。".into();
+            return;
+        }
+        match event {
+            ImportProbeEvent::Opened(password) => {
                 self.prepare_import_manuscript(probe.path, password, false);
                 self.status = "已使用本机保存的密码打开稿件包，正在读取导入预览…".into();
             }
-            Ok(ImportProbeEvent::NeedPassword) => {
+            ImportProbeEvent::NeedPassword => {
                 self.open_zip_password_dialog(ZipPasswordPurpose::Import(probe.path));
             }
-            Ok(ImportProbeEvent::Skip(detail)) => {
+            ImportProbeEvent::Skip(detail) => {
                 let name = probe
                     .path
                     .file_name()
@@ -1004,13 +1038,6 @@ impl GongwenApp {
                 self.status = format!(
                     "未导入「{name}」：{detail}。如需导入词表、备份或接口配置，请到对应功能页操作。"
                 );
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                self.import_auto_probe = Some(probe);
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                // 后台探测异常退出时退回手动密码框，不让导入无声消失。
-                self.open_zip_password_dialog(ZipPasswordPurpose::Import(probe.path));
             }
         }
     }
@@ -1185,7 +1212,7 @@ impl GongwenApp {
                     dialog.password = pending.password;
                     dialog.remember = pending.remember;
                     dialog.error = Some(self.status.clone());
-                    self.manuscript_zip_password = Some(dialog);
+                    self.enqueue_zip_password_dialog(dialog);
                 } else {
                     // 密码已正确但包内无稿件清单或内容损坏：不再弹密码框诱导无限重输。
                     let name = pending
@@ -2368,6 +2395,34 @@ mod document_drop_tests {
             storage::DataSlot::Real
         };
         wrong
+    }
+
+    #[test]
+    fn stale_auto_probe_cannot_open_password_dialog_or_overwrite_workspace() {
+        let mut app = crate::app::management_samples::fixture();
+        let wrong_guard = wrong_slot_guard(&WorkspaceGuard::capture());
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(ImportProbeEvent::NeedPassword).unwrap();
+        app.import_auto_probe = Some(ImportAutoProbe {
+            path: PathBuf::from("旧工作区.gwx"),
+            rx,
+            guard: wrong_guard,
+        });
+        app.poll_import_auto_probe();
+        assert!(app.import_auto_probe.is_none());
+        assert!(app.manuscript_zip_password.is_none());
+        assert!(app.manuscript_zip_password_queue.is_empty());
+
+        // 同工作区的 NeedPassword 正常弹出密码框。
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(ImportProbeEvent::NeedPassword).unwrap();
+        app.import_auto_probe = Some(ImportAutoProbe {
+            path: PathBuf::from("当前工作区.gwx"),
+            rx,
+            guard: WorkspaceGuard::capture(),
+        });
+        app.poll_import_auto_probe();
+        assert!(app.manuscript_zip_password.is_some());
     }
 
     #[test]

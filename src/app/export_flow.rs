@@ -337,6 +337,7 @@ type InboundSubmitFn = Box<dyn FnOnce(&mut GongwenApp, String) + 'static>;
 type InboundCancelFn = Box<dyn FnOnce(&mut GongwenApp) + 'static>;
 
 pub(crate) struct InboundPasswordPrompt {
+    seq: u64,
     pub(crate) title: String,
     pub(crate) subtitle: String,
     pub(crate) password: Zeroizing<String>,
@@ -347,6 +348,7 @@ pub(crate) struct InboundPasswordPrompt {
 }
 
 pub(crate) struct QuickRiskConfirm {
+    seq: u64,
     operation: String,
     risks: RiskFlags,
     scope: WorkspaceScope,
@@ -493,13 +495,18 @@ impl GongwenApp {
         risks: RiskFlags,
         action: impl FnOnce(&mut GongwenApp) + 'static,
     ) {
+        let seq = self.next_prompt_seq();
         let prompt = QuickRiskConfirm {
+            seq,
             operation: operation.into(),
             risks,
             scope: WorkspaceScope::capture(),
             action: Box::new(action),
         };
-        if self.export_quick_risk.is_none() && self.inbound_password.is_none() {
+        if self.export_quick_risk.is_none()
+            && self.inbound_password.is_none()
+            && self.manuscript_zip_password.is_none()
+        {
             self.export_quick_risk = Some(prompt);
         } else if self.export_quick_risk_queue.len() < MAX_QUEUED_PROMPTS {
             // 导入密码框正开着时也进队列，避免 active 同时 Some 后两个窗口互相让步死锁。
@@ -511,6 +518,7 @@ impl GongwenApp {
 
     pub(crate) fn export_windows_ui(&mut self, ctx: &egui::Context) {
         self.poll_import_sessions(ctx);
+        self.refill_modal_prompts();
         self.export_session_window(ctx);
         self.export_quick_risk_window(ctx);
         self.inbound_password_window(ctx);
@@ -566,7 +574,9 @@ impl GongwenApp {
         on_submit: InboundSubmitFn,
         on_cancel: Option<InboundCancelFn>,
     ) {
+        let seq = self.next_prompt_seq();
         let prompt = InboundPasswordPrompt {
+            seq,
             title,
             subtitle,
             password: Zeroizing::new(initial_password.to_owned()),
@@ -607,9 +617,7 @@ impl GongwenApp {
         {
             return;
         }
-        if self.inbound_password.is_none() {
-            self.inbound_password = self.inbound_password_queue.pop_front();
-        }
+        self.refill_modal_prompts();
         let Some(pending) = self.inbound_password.as_mut() else {
             return;
         };
@@ -621,7 +629,7 @@ impl GongwenApp {
             egui::Id::unique("inbound_password_prompt"),
             title.as_str(),
             480.0,
-            Dismiss::EscOrBackdrop,
+            Dismiss::EscOnly,
             |ui| {
                 ui.label(&pending.subtitle);
                 ui.add_space(8.0);
@@ -654,12 +662,7 @@ impl GongwenApp {
             {
                 on_cancel(self);
             }
-            if self.inbound_password.is_none()
-                && self.export_quick_risk.is_none()
-                && !self.other_modal_password_open()
-            {
-                self.inbound_password = self.inbound_password_queue.pop_front();
-            }
+            self.refill_modal_prompts();
             // 不覆盖全局 status：回调（如 ImportSession 取消汇总）或后台任务可自行写状态提示。
             return;
         }
@@ -670,25 +673,41 @@ impl GongwenApp {
             }
             let password = pending.password.to_string();
             (pending.on_submit)(self, password);
-            // 回调里可能刚打开了快速风险确认：对方 active 时绝不补位密码框。
-            if self.inbound_password.is_none()
-                && self.export_quick_risk.is_none()
-                && !self.other_modal_password_open()
-            {
-                self.inbound_password = self.inbound_password_queue.pop_front();
-            }
+            // 回调里可能刚打开了密码框或快速风险确认：refill 只在三个提示槽全空时按序补位。
+            self.refill_modal_prompts();
         }
     }
 
-    /// 从 QuickRisk 队列补位：只有当前没有活跃密码框、且密码队列也为空时才补，
-    /// 保证排在 QuickRisk 后面进来的密码请求不会被后续 QuickRisk 插队。
-    fn refill_export_quick_risk_slot(&mut self) {
-        if self.export_quick_risk.is_none()
-            && self.inbound_password.is_none()
-            && self.inbound_password_queue.is_empty()
-            && self.export_session.is_none()
+    pub(crate) fn next_prompt_seq(&mut self) -> u64 {
+        self.prompt_seq = self.prompt_seq.wrapping_add(1);
+        self.prompt_seq
+    }
+
+    /// 跨队列统一补位：导出向导或任一提示框 active 时不动作；全空时比较三个等待队列
+    /// 队首的全局入队序号（seq），取最早入队者进入 active，严格 FIFO 不互相插队。
+    pub(crate) fn refill_modal_prompts(&mut self) {
+        if self.export_session.is_some()
+            || self.inbound_password.is_some()
+            || self.export_quick_risk.is_some()
+            || self.manuscript_zip_password.is_some()
         {
+            return;
+        }
+        let inb = self.inbound_password_queue.front().map(|p| p.seq);
+        let risk = self.export_quick_risk_queue.front().map(|p| p.seq);
+        let zip = self
+            .manuscript_zip_password_queue
+            .front()
+            .map(|(seq, _)| *seq);
+        let Some(min_seq) = [inb, risk, zip].into_iter().flatten().min() else {
+            return;
+        };
+        if inb == Some(min_seq) {
+            self.inbound_password = self.inbound_password_queue.pop_front();
+        } else if risk == Some(min_seq) {
             self.export_quick_risk = self.export_quick_risk_queue.pop_front();
+        } else if let Some((_, dialog)) = self.manuscript_zip_password_queue.pop_front() {
+            self.manuscript_zip_password = Some(dialog);
         }
     }
 
@@ -700,13 +719,13 @@ impl GongwenApp {
         {
             return;
         }
-        self.refill_export_quick_risk_slot();
+        self.refill_modal_prompts();
         let Some(pending) = self.export_quick_risk.as_ref() else {
             return;
         };
         if pending.scope.verify().is_err() {
             self.export_quick_risk = None;
-            self.refill_export_quick_risk_slot();
+            self.refill_modal_prompts();
             self.status = "加密状态已变化，本次操作已取消。".into();
             return;
         }
@@ -735,7 +754,7 @@ impl GongwenApp {
         if cancel || response.dismissed {
             self.export_quick_risk = None;
             self.status = "已取消操作。".into();
-            self.refill_export_quick_risk_slot();
+            self.refill_modal_prompts();
             return;
         }
         if ok && let Some(pending) = self.export_quick_risk.take() {
@@ -744,7 +763,7 @@ impl GongwenApp {
             } else {
                 (pending.action)(self);
             }
-            self.refill_export_quick_risk_slot();
+            self.refill_modal_prompts();
         }
     }
 
@@ -1489,6 +1508,8 @@ impl GongwenApp {
         self.export_quick_risk_queue.clear();
         self.inbound_password = None;
         self.inbound_password_queue.clear();
+        self.manuscript_zip_password = None;
+        self.manuscript_zip_password_queue.clear();
     }
 
     pub(crate) fn export_flow_busy(&self) -> bool {
@@ -2680,6 +2701,118 @@ mod tests {
         assert_eq!(app.status, "second:two");
         assert!(app.inbound_password.is_none());
         assert!(app.export_quick_risk.is_none());
+    }
+
+    #[test]
+    fn zip_password_requests_queue_fifo_without_overwriting_and_lock_clears_them() {
+        let (_dir, _reset) = plain_workspace();
+        let mut app = crate::app::management_samples::fixture();
+        app.open_export_risk_confirm("先出的风险确认", RiskFlags::CLIPBOARD, |app| {
+            app.status = "risk-done".into();
+        });
+        // QuickRisk 开着时开 `.gwx` 密码框：必须排队，不得顶掉 QuickRisk，也不得 active。
+        app.open_zip_password_dialog(crate::app::manuscript_ui::ZipPasswordPurpose::Import(
+            PathBuf::from("甲.gwx"),
+        ));
+        assert!(app.manuscript_zip_password.is_none());
+        assert!(app.export_quick_risk.is_some());
+        assert_eq!(app.manuscript_zip_password_queue.len(), 1);
+
+        // 再开一个 `.gwx`：不得直接覆盖当前/排队中的第一个，只进队列。
+        app.open_zip_password_dialog(crate::app::manuscript_ui::ZipPasswordPurpose::Import(
+            PathBuf::from("乙.gwx"),
+        ));
+        assert_eq!(app.manuscript_zip_password_queue.len(), 2);
+
+        // 取消当前风险确认后，按跨队列 seq 顺序：甲.gwx 上位，乙.gwx 仍排队。
+        app.export_quick_risk = None;
+        app.refill_modal_prompts();
+        assert!(app.manuscript_zip_password.is_some());
+        assert_eq!(app.manuscript_zip_password_queue.len(), 1);
+
+        // 甲.gwx 关闭后由 UI 循环补位，乙.gwx 自动上位。
+        app.manuscript_zip_password = None;
+        let mut harness = harness_ui_state(
+            |ui: &mut egui::Ui, app: &mut &mut GongwenApp| {
+                app.zip_password_window(ui.ctx());
+                app.export_windows_ui(ui.ctx());
+            },
+            &mut app,
+        );
+        harness.run_steps(3);
+        drop(harness);
+        assert!(app.manuscript_zip_password.is_some(), "乙.gwx 应按序补位");
+        assert!(app.manuscript_zip_password_queue.is_empty());
+
+        // 锁定清理同时关闭密码框并清空密码队列。
+        app.open_zip_password_dialog(crate::app::manuscript_ui::ZipPasswordPurpose::Import(
+            PathBuf::from("丙.gwx"),
+        ));
+        app.cancel_export_session_on_lock();
+        assert!(app.manuscript_zip_password.is_none());
+        assert!(app.manuscript_zip_password_queue.is_empty());
+    }
+
+    #[test]
+    fn inbound_password_backdrop_click_keeps_password_esc_cancels_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_dir, _reset) = plain_workspace();
+        let mut app = crate::app::management_samples::fixture();
+        let cancelled = std::sync::Arc::new(AtomicUsize::new(0));
+        let flag = std::sync::Arc::clone(&cancelled);
+        app.request_inbound_password_full(
+            "加密文件密码",
+            "请输入密码",
+            None,
+            "",
+            |_app, _pw| {},
+            move |_app| {
+                flag.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        let mut harness = harness_ui_state(
+            |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_windows_ui(ui.ctx()),
+            &mut app,
+        );
+        harness.run_steps(3);
+        let pos = egui::pos2(5.0, 5.0);
+        let btn = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        harness
+            .input_mut()
+            .events
+            .extend([egui::Event::PointerMoved(pos), btn(true)]);
+        harness.step();
+        harness.input_mut().events.push(btn(false));
+        harness.step();
+        harness.run_steps(2);
+        drop(harness);
+        assert!(
+            app.inbound_password.is_some(),
+            "输入密码途中误点遮罩不得丢掉已敲密码并取消导入"
+        );
+
+        let mut harness = harness_ui_state(
+            |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_windows_ui(ui.ctx()),
+            &mut app,
+        );
+        harness.run_steps(2);
+        harness.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+        harness.run_steps(2);
+        drop(harness);
+        assert!(app.inbound_password.is_none(), "Esc 应关闭密码框");
+        assert_eq!(cancelled.load(Ordering::SeqCst), 1, "取消回调只调用一次");
     }
 
     #[test]

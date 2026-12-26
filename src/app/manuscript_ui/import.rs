@@ -352,6 +352,11 @@ impl crate::app::GongwenApp {
     /// 所以它挂在帧末的全局窗口里，不跟着任何标签页渲染；否则在设置页点
     /// 「导出备份…」时，密码框要等用户切到稿件库页才看得见。
     pub(crate) fn zip_password_window(&mut self, ctx: &egui::Context) {
+        self.refill_modal_prompts();
+        // 固定绘制优先级：导出向导 > 稿件包/备份密码框 > 导入密码框 > 快速风险确认。
+        if self.export_session.is_some() {
+            return;
+        }
         let Some(password) = self.manuscript_zip_password.as_mut() else {
             return;
         };
@@ -372,6 +377,7 @@ impl crate::app::GongwenApp {
             self.submit_zip_password();
         } else if dialog.dismissed {
             self.manuscript_zip_password = None;
+            self.refill_modal_prompts();
         }
     }
 }

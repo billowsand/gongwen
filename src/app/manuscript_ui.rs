@@ -203,6 +203,8 @@ pub(super) enum ImportProbeEvent {
 pub(super) struct ImportAutoProbe {
     pub(super) path: PathBuf,
     pub(super) rx: std::sync::mpsc::Receiver<ImportProbeEvent>,
+    /// 发起自动试密时的工作区快照：切槽/锁定/换解锁后晚到结果不再开框或写正文预览。
+    pub(super) guard: crate::app::import_flow::WorkspaceGuard,
 }
 
 pub(crate) struct PendingMergeDialog {

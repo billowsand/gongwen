@@ -52,6 +52,8 @@ pub(crate) fn fixture() -> GongwenApp {
         deferred_import_password_cancels: Vec::new(),
         task_center: Default::default(),
         inbound_password_queue: std::collections::VecDeque::new(),
+        manuscript_zip_password_queue: std::collections::VecDeque::new(),
+        prompt_seq: 0,
         clipboard: super::clipboard::Clipboard::default(),
         send_package: None,
         send_package_export: None,

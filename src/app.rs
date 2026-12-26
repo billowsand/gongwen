@@ -253,6 +253,10 @@ pub struct GongwenApp {
     /// 并发导入任务同时请求密码时的排队队列：避免后到的请求直接覆盖前一个回调。
     pub(crate) inbound_password_queue:
         std::collections::VecDeque<export_flow::InboundPasswordPrompt>,
+    /// `.gwx` / 备份导入密码框的 FIFO 等待队列（元素带全局序号，与导入密码、QuickRisk 跨队列按序补位）。
+    pub(crate) manuscript_zip_password_queue: std::collections::VecDeque<(u64, ZipPasswordDialog)>,
+    /// 密码/风险确认排队单调序号，只增不减，用于跨队列 FIFO。
+    prompt_seq: u64,
     clipboard: clipboard::Clipboard,
     /// 送批材料面板；None 表示未打开。
     send_package: Option<SendPackagePanel>,
@@ -877,6 +881,8 @@ impl GongwenApp {
             deferred_import_password_cancels: Vec::new(),
             task_center: Default::default(),
             inbound_password_queue: std::collections::VecDeque::new(),
+            manuscript_zip_password_queue: std::collections::VecDeque::new(),
+            prompt_seq: 0,
             clipboard: clipboard::Clipboard::default(),
             send_package: None,
             send_package_export: None,
