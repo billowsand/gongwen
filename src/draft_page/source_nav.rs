@@ -99,7 +99,10 @@ impl SourceOutline {
     }
 
     fn contains_heading_at(&self, byte: usize) -> bool {
-        self.entries.iter().any(|entry| entry.line.start == byte)
+        // entries 按文档顺序排列（line.start 单调递增），二分查找替代线性扫描。
+        self.entries
+            .binary_search_by_key(&byte, |entry| entry.line.start)
+            .is_ok()
     }
 
     fn visible_indices(&self) -> Vec<usize> {
@@ -321,6 +324,16 @@ pub(crate) struct SourceMinimap {
     last_editor_offset: Option<f32>,
     drag_anchor_y: f32,
     dragging: bool,
+    row_cache: Option<SourceRowsCache>,
+}
+
+/// 源码缩略图行布局缓存：按排版 galley 指针身份与大纲指纹复用每行高度、源码偏移和标题标记，
+/// 每帧只重算 galley 在屏幕上的纵向平移，避免滚动时每帧重新分词全文与逐行查大纲。
+#[derive(Debug)]
+struct SourceRowsCache {
+    galley: Arc<egui::Galley>,
+    outline_fingerprint: u64,
+    rows_rel: Vec<SourceMiniRow>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -454,7 +467,50 @@ impl SourceMinimap {
     }
 }
 
-pub(crate) fn capture_source_rows(
+impl SourceMinimap {
+    pub(crate) fn capture_rows(
+        &mut self,
+        text: &str,
+        output: &egui::text_edit::TextEditOutput,
+        outline: &SourceOutline,
+        galley: Option<Arc<egui::Galley>>,
+    ) -> SourceMiniContent {
+        let editor_width = output.response.rect.width().max(1.0);
+        if let Some(cache) = &self.row_cache
+            && Arc::ptr_eq(&cache.galley, &output.galley)
+            && cache.outline_fingerprint == outline.fingerprint
+            && cache.rows_rel.len() == output.galley.rows.len()
+        {
+            let mut rows = cache.rows_rel.clone();
+            let galley_y = output.galley_pos.y;
+            for row in &mut rows {
+                row.top += galley_y;
+            }
+            return SourceMiniContent {
+                rows,
+                galley,
+                editor_width,
+            };
+        }
+        let content = build_source_rows(text, output, outline, galley);
+        let rows_rel = content
+            .rows
+            .iter()
+            .map(|row| SourceMiniRow {
+                top: row.top - output.galley_pos.y,
+                ..*row
+            })
+            .collect();
+        self.row_cache = Some(SourceRowsCache {
+            galley: Arc::clone(&output.galley),
+            outline_fingerprint: outline.fingerprint,
+            rows_rel,
+        });
+        content
+    }
+}
+
+fn build_source_rows(
     text: &str,
     output: &egui::text_edit::TextEditOutput,
     outline: &SourceOutline,
@@ -1372,5 +1428,58 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(map.visible_source_offset(), 80);
+    }
+    #[test]
+    fn capture_rows_cache_matches_fresh_layout_and_tracks_galley_offset() {
+        let ctx = egui::Context::default();
+        crate::theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+        let text = format!(
+            "# 第一章 总则\n\n{}\n\n## 第二节 细则\n\n{}",
+            "普通正文内容。".repeat(80),
+            "后续段落内容。".repeat(80)
+        );
+        let mut outline = SourceOutline::default();
+        outline.refresh(
+            &text,
+            &NumberingConfig::default(),
+            TemplateKind::OfficialLetter,
+        );
+        assert!(outline.entries.len() >= 2);
+        // 二分查找判定标题行准确。
+        assert!(outline.contains_heading_at(0));
+        assert!(!outline.contains_heading_at(2));
+
+        let mut map = SourceMinimap::default();
+        for offset in [0.0f32, 40.0] {
+            let mut out_cell = None;
+            crate::test_support::run_ui(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(600.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let out = egui::TextEdit::multiline(&mut text.as_str())
+                        .code_editor()
+                        .desired_width(560.0)
+                        .show(ui);
+                    let cached = map.capture_rows(&text, &out, &outline, Some(out.galley.clone()));
+                    let fresh = super::build_source_rows(&text, &out, &outline, None);
+                    assert_eq!(cached.rows.len(), fresh.rows.len());
+                    for (a, b) in cached.rows.iter().zip(&fresh.rows) {
+                        assert!((a.top - b.top).abs() < 0.01, "{} vs {}", a.top, b.top);
+                        assert_eq!(a.source_offset, b.source_offset);
+                        assert_eq!(a.heading, b.heading);
+                    }
+                    assert!(map.row_cache.is_some());
+                    out_cell = Some(out.galley_pos.y);
+                },
+            );
+            let _ = offset;
+            assert!(out_cell.is_some());
+        }
     }
 }

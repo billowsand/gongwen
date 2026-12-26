@@ -80,12 +80,10 @@ pub(crate) enum WorkerResult {
     /// 「忙」状态，也不该被同一篇稿件的其他任务作废；是否过期按稿件、基准版与
     /// 正文哈希三者判断——只看正文哈希的话，任务在途时换了基准版，晚到的旧基准
     /// 结果会被当成新的收下。
-    Redline {
+    DraftDiff {
         key: DocKey,
-        base: (i64, i64),
-        hash: u64,
-        // 装箱：RedlineDoc 带要素标注后比其他变体大不少，枚举就地传递不划算。
-        doc: Box<crate::redline::RedlineDoc>,
+        // 装箱：整份 diff + 花脸稿数据只在后台回包传一次，放堆上减小枚举尺寸。
+        payload: Box<crate::draft_page::DraftDiffPayload>,
     },
     /// 后台读取剪贴板并转换完成；真正的正文替换在主线程按粘贴快照执行。
     SmartPasteDone {
@@ -533,7 +531,13 @@ impl GongwenApp {
     }
 
     pub(crate) fn poll_worker(&mut self, ctx: &egui::Context) {
-        while let Ok(result) = self.receiver.try_recv() {
+        // 单帧最多处理固定条数：避免 AI 流式/批量回调瞬时灌满队列时一帧处理上千条卡死界面；
+        // 达到上限时已通过下方 ctx.request_repaint() 排好下一帧，剩余消息下一帧继续消化。
+        const MAX_RESULTS_PER_FRAME: usize = 64;
+        for _ in 0..MAX_RESULTS_PER_FRAME {
+            let Ok(result) = self.receiver.try_recv() else {
+                break;
+            };
             if let WorkerResult::Doc { key, job, .. } = &result
                 && job.is_terminal()
                 && let Some(doc) = self.docs.iter_mut().find(|doc| doc.key == *key)
@@ -662,14 +666,13 @@ impl GongwenApp {
                 WorkerResult::Doc { key, seq, job } => {
                     self.apply_doc_job_with(Some(ctx), key, seq, job)
                 }
-                WorkerResult::Redline {
-                    key,
-                    base,
-                    hash,
-                    doc,
-                } => {
+                WorkerResult::DraftDiff { key, payload } => {
                     if let Some(session) = self.docs.iter_mut().find(|session| session.key == key) {
-                        session.draft_diff.accept_redline(base, hash, *doc);
+                        session.draft_diff.accept_draft_diff(
+                            *payload,
+                            &session.generated_markdown,
+                            &session.draft,
+                        );
                     }
                 }
                 #[cfg(feature = "ai-workbench")]

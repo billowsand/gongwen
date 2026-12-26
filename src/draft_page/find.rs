@@ -59,7 +59,7 @@ pub(crate) struct DraftDiffState {
     pub(crate) text_hash: u64,
     /// `cache` 对应的文档要素：要素没变就不重算字段对照。
     pub(crate) last_draft: Option<crate::models::DraftInput>,
-    /// 花脸稿防抖：`(正文哈希, 开始等待的时刻)`。
+    /// 花脸稿与差异块重算防抖：`(输入哈希（正文+要素）, 开始等待的时刻)`。
     pub(crate) redline_wait: Option<(u64, f64)>,
     /// 正在后台算的花脸稿：`((稿件, 基准版), 正文哈希)`。
     pub(crate) redline_in_flight: Option<((i64, i64), u64)>,

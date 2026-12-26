@@ -750,9 +750,27 @@ pub(crate) fn paint_editor_line_numbers(
     let x = output.galley_pos.x - 10.0;
     let painter = ui.painter();
     let font = egui::FontId::new(font_size, family);
-    let mut index = 0;
-    let mut first = true;
-    for row in &output.galley.rows {
+    // 只画裁剪框内的视觉行：长文档几千行时不再每帧 layout 全部行号。
+    let clip_top = ui.clip_rect().top() - output.galley_pos.y;
+    let clip_bottom = ui.clip_rect().bottom() - output.galley_pos.y;
+    // partition_point 按行底部坐标单调递增求可视起点。
+    let start_row = output
+        .galley
+        .rows
+        .partition_point(|row| row.pos.y + row.size.y < clip_top);
+    let end_row = output
+        .galley
+        .rows
+        .partition_point(|row| row.pos.y <= clip_bottom)
+        .max(start_row);
+    // index 与原全量遍历同步：原逻辑在 first（首行或上一行末尾换行）时先 index += 1 再画。
+    let newline_before = output.galley.rows[..start_row]
+        .iter()
+        .filter(|row| row.ends_with_newline)
+        .count();
+    let mut index = newline_before;
+    let mut first = start_row == 0 || output.galley.rows[start_row - 1].ends_with_newline;
+    for row in &output.galley.rows[start_row..end_row] {
         if first {
             index += 1;
             let number =
@@ -1334,7 +1352,7 @@ impl DraftPage<'_> {
                         );
                     }
                     if source_mode {
-                        source_content = crate::draft_page::source_nav::capture_source_rows(
+                        source_content = self.doc.source_minimap.capture_rows(
                             text,
                             &output,
                             &self.doc.source_outline,

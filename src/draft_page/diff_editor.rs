@@ -103,7 +103,7 @@ pub(crate) fn diff_editor(
                 hunks[index]
                     .deleted
                     .iter()
-                    .map(|row| deleted_galley(ui, row, wrap, font_size, fonts, research))
+                    .map(|row| cached_deleted_galley(ui, row, wrap, font_size, fonts, research))
                     .collect()
             })
             .collect();
@@ -344,6 +344,63 @@ fn paint_bar(
         0.0,
         color,
     );
+}
+
+// 已删除行的排版缓存：行内容哈希 + 字体/字号/危险色签名命中时直接复用 Arc<Galley>，
+// 不再每帧对所有删除行重跑高亮与字体布局。
+thread_local! {
+    static DELETED_GALLEY_CACHE: std::cell::RefCell<(u64, std::collections::HashMap<u64, Arc<Galley>>)> =
+        std::cell::RefCell::new((0, std::collections::HashMap::new()));
+}
+
+fn deleted_galley_key(row: &DeletedRow, wrap: f32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    wrap.to_bits().hash(&mut hasher);
+    for span in &row.spans {
+        (span.kind as u8).hash(&mut hasher);
+        span.text.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn cached_deleted_galley(
+    ui: &egui::Ui,
+    row: &DeletedRow,
+    wrap: f32,
+    font_size: f32,
+    fonts: &EditorFontScheme,
+    research: bool,
+) -> Arc<Galley> {
+    use std::hash::{Hash, Hasher};
+    let mut sig_hasher = std::hash::DefaultHasher::new();
+    font_size.to_bits().hash(&mut sig_hasher);
+    fonts.hash(&mut sig_hasher);
+    research.hash(&mut sig_hasher);
+    theme::danger().hash(&mut sig_hasher);
+    let style_sig = sig_hasher.finish();
+    let key = deleted_galley_key(row, wrap);
+
+    let hit = DELETED_GALLEY_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.0 != style_sig {
+            cache.0 = style_sig;
+            cache.1.clear();
+        }
+        cache.1.get(&key).cloned()
+    });
+    if let Some(galley) = hit {
+        return galley;
+    }
+    let galley = deleted_galley(ui, row, wrap, font_size, fonts, research);
+    DELETED_GALLEY_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.1.len() >= 8192 {
+            cache.1.clear();
+        }
+        cache.1.insert(key, Arc::clone(&galley));
+    });
+    galley
 }
 
 /// 一条已删除旧行的排版：与编辑器同一套高亮与字号，真正删掉的字加深底色。

@@ -1182,9 +1182,9 @@ pub(crate) fn diagram_image_block(
     } else {
         crate::mermaid::Style::Official
     };
-    match crate::mermaid::cache(source, style, crate::mermaid::Format::Png) {
-        Ok(src) => {
-            if let Some(warning) = crate::mermaid::cached_warning(&src) {
+    match crate::mermaid::preview_png(ui.ctx(), source, style) {
+        crate::mermaid::MermaidPreview::Ready { src, warning } => {
+            if let Some(warning) = warning {
                 ui.label(
                     egui::RichText::new(format!("图表警告：{warning}"))
                         .color(egui::Color32::from_rgb(160, 95, 20)),
@@ -1192,15 +1192,150 @@ pub(crate) fn diagram_image_block(
             }
             figure_block(ui, metrics, "图表", &src, research);
         }
-        Err(error) => image_placeholder(ui, metrics, "图表", "Mermaid", &error.to_string()),
+        crate::mermaid::MermaidPreview::Rendering => {
+            // 防抖到期前即便用户不再敲字也要继续推进帧，触发生成与收结果。
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(60));
+            image_placeholder(ui, metrics, "图表", "Mermaid", "正在生成图表…");
+        }
+        crate::mermaid::MermaidPreview::Failed(error) => {
+            image_placeholder(ui, metrics, "图表", "Mermaid", &error)
+        }
     }
+}
+
+/// 预览插图内存缓存：避免每帧每张图跑多次 SQL 查询并把整张 BLOB 从加密库解出到内存。
+/// TTL 内零 SQL；TTL 外只查轻量 meta 比对内容指纹，指纹不变不重读 BLOB。
+struct CachedFigureSource {
+    meta: Option<images::ImageMeta>,
+    stamp: u64,
+    bytes: Option<std::sync::Arc<[u8]>>,
+    error: Option<String>,
+    checked_at: std::time::Instant,
+    size: usize,
+}
+
+#[derive(Default)]
+struct FigureSourceCache {
+    entries: std::collections::HashMap<String, CachedFigureSource>,
+    total_bytes: usize,
+}
+
+thread_local! {
+    static FIGURE_SOURCE_CACHE: std::cell::RefCell<FigureSourceCache> =
+        std::cell::RefCell::new(FigureSourceCache::default());
+}
+
+const FIGURE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+const FIGURE_CACHE_MAX_BYTES: usize = 96 * 1024 * 1024;
+const FIGURE_CACHE_MAX_ENTRIES: usize = 256;
+
+fn cached_figure_source(src: &str) -> CachedFigureSource {
+    let now = std::time::Instant::now();
+    let hit = FIGURE_SOURCE_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(entry) = cache.entries.get_mut(src)
+            && now.duration_since(entry.checked_at) < FIGURE_CACHE_TTL
+        {
+            entry.checked_at = now;
+            return Some(CachedFigureSource {
+                meta: entry.meta.clone(),
+                stamp: entry.stamp,
+                bytes: entry.bytes.clone(),
+                error: entry.error.clone(),
+                checked_at: now,
+                size: entry.size,
+            });
+        }
+        None
+    });
+    if let Some(hit) = hit {
+        return hit;
+    }
+
+    let meta = images::meta(src);
+    let stamp = meta
+        .as_ref()
+        .and_then(images::stamp_of)
+        .unwrap_or_else(|| images::stamp(src));
+    let is_pdf = meta
+        .as_ref()
+        .is_some_and(|meta| meta.media_type == "application/pdf");
+
+    // 指纹没变：只刷新检查时刻，复用已读字节，不重读 BLOB。
+    let reused = FIGURE_SOURCE_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(entry) = cache.entries.get_mut(src)
+            && entry.stamp == stamp
+            && entry.meta.as_ref().map(|m| m.sha256.as_str())
+                == meta.as_ref().map(|m| m.sha256.as_str())
+        {
+            entry.meta = meta.clone();
+            entry.checked_at = now;
+            return Some(CachedFigureSource {
+                meta: meta.clone(),
+                stamp,
+                bytes: entry.bytes.clone(),
+                error: entry.error.clone(),
+                checked_at: now,
+                size: entry.size,
+            });
+        }
+        None
+    });
+    if let Some(reused) = reused {
+        return reused;
+    }
+
+    let (bytes, error): (Option<std::sync::Arc<[u8]>>, Option<String>) = if is_pdf {
+        (None, None)
+    } else {
+        match images::read(src) {
+            Ok(bytes) => (Some(std::sync::Arc::from(bytes)), None),
+            Err(error) => (None, Some(format!("{error:#}"))),
+        }
+    };
+    let size = bytes.as_ref().map_or(0, |b| b.len());
+    let fresh = CachedFigureSource {
+        meta,
+        stamp,
+        bytes,
+        error,
+        checked_at: now,
+        size,
+    };
+    FIGURE_SOURCE_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(old) = cache.entries.remove(src) {
+            cache.total_bytes = cache.total_bytes.saturating_sub(old.size);
+        }
+        if cache.total_bytes.saturating_add(size) > FIGURE_CACHE_MAX_BYTES
+            || cache.entries.len() >= FIGURE_CACHE_MAX_ENTRIES
+        {
+            cache.entries.clear();
+            cache.total_bytes = 0;
+        }
+        cache.total_bytes += size;
+        cache.entries.insert(
+            src.to_string(),
+            CachedFigureSource {
+                meta: fresh.meta.clone(),
+                stamp: fresh.stamp,
+                bytes: fresh.bytes.clone(),
+                error: fresh.error.clone(),
+                checked_at: fresh.checked_at,
+                size: fresh.size,
+            },
+        );
+    });
+    fresh
 }
 
 /// `research` 为真时按 `figure_size` 定宽居中，否则是公文的排法。
 fn figure_block(ui: &mut egui::Ui, metrics: &Metrics, alt: &str, src: &str, research: bool) {
-    // 一次 meta 查询拿全：原名、MIME 与内容指纹。这个函数每帧都跑，
-    // 分开调 display_name/is_pdf/stamp 会让每张图每帧多查好几次资源库。
-    let meta = images::meta(src);
+    let cached = cached_figure_source(src);
+    let meta = cached.meta;
+    let stamp = cached.stamp;
     // 引用里的 `#page=N`（从 1 起）；没带锚或写错时按第一页。占位卡片上的文件名
     // 也不该带锚。
     let (path, page) = images::split_page_anchor(src);
@@ -1214,10 +1349,6 @@ fn figure_block(ui: &mut egui::Ui, metrics: &Metrics, alt: &str, src: &str, rese
         .as_ref()
         .is_some_and(|meta| meta.media_type == "application/pdf")
     {
-        let stamp = meta
-            .as_ref()
-            .and_then(images::stamp_of)
-            .unwrap_or_else(|| images::stamp(src));
         return pdf_block(
             ui,
             metrics,
@@ -1229,24 +1360,10 @@ fn figure_block(ui: &mut egui::Ui, metrics: &Metrics, alt: &str, src: &str, rese
             research,
         );
     }
-    let bytes = match images::read(src) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return image_placeholder(
-                ui,
-                metrics,
-                alt,
-                &file_name,
-                &format!("无法读取：{error:#}"),
-            );
-        }
+    let Some(bytes) = cached.bytes else {
+        let reason = cached.error.unwrap_or_else(|| "未知错误".to_string());
+        return image_placeholder(ui, metrics, alt, &file_name, &format!("无法读取：{reason}"));
     };
-    // 每张图片一个固定 uri，egui 的 ImageCache 按 uri 缓存解码结果，避免每帧重读重解码。
-    // 后缀带上资源内容指纹：同一个路径换了对象（比如重导入）就换 uri，不会继续用旧纹理。
-    let stamp = meta
-        .as_ref()
-        .and_then(images::stamp_of)
-        .unwrap_or_else(|| images::stamp(src));
     let uri = format!("bytes://{src}@{stamp}");
     // 用 fit_to_original_size 按纹理尺寸布局，再受 max_size 限制（宽=版心、高不设限）。
     // 不能用默认的 Fraction 适配：滚动区里 available_size.y 是无穷大，会把图片高度

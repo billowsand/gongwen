@@ -64,6 +64,7 @@ mod table;
 mod tasks;
 mod timeline;
 mod version_diff;
+pub(crate) use version_diff::DraftDiffPayload;
 mod versions;
 #[cfg(feature = "ai-workbench")]
 pub(crate) mod writing;

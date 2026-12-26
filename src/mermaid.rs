@@ -14,6 +14,7 @@ use crate::document::figure_size;
 use crate::models::DiagramTheme;
 use crate::storage::MERMAID_CACHE_DIR;
 use anyhow::{Context, Result, anyhow, bail};
+use eframe::egui;
 use merman::svg::{
     CssOverridePolicy, RootBackgroundPostprocessor, ScopedCssPostprocessor, SvgPipeline,
 };
@@ -666,10 +667,6 @@ fn warning_reference(relative: &str) -> String {
     format!("{relative}.warning")
 }
 
-pub(crate) fn cached_warning(path: &str) -> Option<String> {
-    warning_at(&crate::storage::config_dir().ok()?, path)
-}
-
 fn warning_at(base: &Path, path: &str) -> Option<String> {
     let bytes =
         crate::images::read_limited_from_base(base, &warning_reference(path), MAX_WARNING_BYTES)
@@ -1305,15 +1302,135 @@ fn cache_at(
     Ok(relative)
 }
 
-/// 按当前配色生成（或取缓存）一张图，返回相对用户目录的路径。
-pub(crate) fn cache(source: &str, style: Style, format: Format) -> Result<String> {
-    cache_at(
-        &crate::storage::config_dir()?,
-        source,
-        style,
-        current_theme(),
-        format,
-    )
+/// 预览窗格的 Mermaid 生成状态：Ready/Failed 直接驻留内存（含警告文本，不再每帧查资源库）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MermaidPreview {
+    Ready {
+        src: String,
+        warning: Option<String>,
+    },
+    Rendering,
+    Failed(String),
+}
+
+struct PreviewMermaidEntry {
+    state: Option<MermaidPreview>,
+    first_requested: std::time::Instant,
+    spawned: bool,
+}
+
+#[derive(Default)]
+struct PreviewMermaidCache {
+    entries: HashMap<String, PreviewMermaidEntry>,
+    in_flight: usize,
+}
+
+fn preview_mermaid_cache() -> &'static Mutex<PreviewMermaidCache> {
+    static CACHE: std::sync::OnceLock<Mutex<PreviewMermaidCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PreviewMermaidCache::default()))
+}
+
+const MERMAID_PREVIEW_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
+const MERMAID_PREVIEW_MAX_IN_FLIGHT: usize = 2;
+const MERMAID_PREVIEW_MAX_ENTRIES: usize = 256;
+
+/// 仅供界面预览使用的异步图表入口：
+///
+/// - 内存已命中立即返回（零 SQL、零图片读取）；
+/// - 未命中先等防抖（250ms）确认源码停下改动，再放到后台线程渲染（最多 2 个并发）；
+///   编辑过程中的半截源码只生成 Pending 占位，不会在主线程跑布局或写资源库。
+///
+/// 导出路径仍走同步 [`materialize`]（内部调 `cache_at`），不受影响。
+pub(crate) fn preview_png(ctx: &egui::Context, source: &str, style: Style) -> MermaidPreview {
+    let Ok(base) = crate::storage::config_dir() else {
+        return MermaidPreview::Failed("无法确定配置目录".into());
+    };
+    let resolved_theme = resolve(current_theme(), style);
+    let relative = cache_relative(source, style, resolved_theme, Format::Png);
+    let now = std::time::Instant::now();
+    let spawn_work = {
+        let mut cache = preview_mermaid_cache()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !cache.entries.contains_key(&relative)
+            && cache.entries.len() >= MERMAID_PREVIEW_MAX_ENTRIES
+        {
+            // 先清已完成的 Ready/Failed；仍超限则只保留正在后台执行的任务。
+            cache.entries.retain(|_, entry| entry.state.is_none());
+            if cache.entries.len() >= MERMAID_PREVIEW_MAX_ENTRIES {
+                cache.entries.retain(|_, entry| entry.spawned);
+            }
+        }
+        let in_flight = cache.in_flight;
+        let entry = cache
+            .entries
+            .entry(relative.clone())
+            .or_insert_with(|| PreviewMermaidEntry {
+                state: None,
+                first_requested: now,
+                spawned: false,
+            });
+        if let Some(state) = &entry.state {
+            return state.clone();
+        }
+        if !entry.spawned
+            && now.duration_since(entry.first_requested) >= MERMAID_PREVIEW_DEBOUNCE
+            && in_flight < MERMAID_PREVIEW_MAX_IN_FLIGHT
+        {
+            entry.spawned = true;
+            cache.in_flight += 1;
+            Some((relative.clone(), source.to_owned()))
+        } else {
+            None
+        }
+    };
+
+    if let Some((relative_for_worker, source_for_worker)) = spawn_work {
+        let ctx = ctx.clone();
+        #[cfg(test)]
+        let test_config_dir = crate::storage::config_dir().ok();
+        let key_handle = crate::vault::key_handle();
+        std::thread::spawn(move || {
+            #[cfg(test)]
+            if let Some(dir) = test_config_dir {
+                crate::storage::set_test_config_dir_in_current_thread(dir);
+            }
+            let _guard = crate::vault::enter_worker_handle(key_handle);
+            let outcome = match cache_at(
+                &base,
+                &source_for_worker,
+                style,
+                resolved_theme,
+                Format::Png,
+            ) {
+                Ok(src) => {
+                    let warning = warning_at(&base, &src);
+                    MermaidPreview::Ready { src, warning }
+                }
+                Err(error) => MermaidPreview::Failed(format!("{error:#}")),
+            };
+            {
+                let mut cache = preview_mermaid_cache()
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                if let Some(entry) = cache.entries.get_mut(&relative_for_worker) {
+                    entry.state = Some(outcome);
+                } else {
+                    cache.entries.insert(
+                        relative_for_worker,
+                        PreviewMermaidEntry {
+                            state: Some(outcome),
+                            first_requested: std::time::Instant::now(),
+                            spawned: true,
+                        },
+                    );
+                }
+                cache.in_flight = cache.in_flight.saturating_sub(1);
+            }
+            ctx.request_repaint();
+        });
+    }
+    MermaidPreview::Rendering
 }
 
 /// 将围栏临时换为图片引用，让已有公文与 mdx 导出器继续排版；不修改用户正文。
@@ -2308,5 +2425,41 @@ mod tests {
         })();
         crate::storage::set_test_config_dir(None);
         outcome.unwrap();
+    }
+    #[test]
+    fn preview_png_renders_in_background_and_then_hits_memory() {
+        struct ResetConfigDir;
+        impl Drop for ResetConfigDir {
+            fn drop(&mut self) {
+                crate::storage::set_test_config_dir(None);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::set_test_config_dir(Some(dir.path().to_path_buf()));
+        let _reset = ResetConfigDir;
+        let ctx = egui::Context::default();
+        let source = "graph TD\n  A_PREVIEW_UNIQUE --> B_PREVIEW_UNIQUE".to_string();
+        assert_eq!(
+            preview_png(&ctx, &source, Style::Official),
+            MermaidPreview::Rendering
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            match preview_png(&ctx, &source, Style::Official) {
+                MermaidPreview::Ready { src, warning: _ } => {
+                    assert!(src.starts_with("mermaid-cache/"), "{src}");
+                    assert!(matches!(
+                        preview_png(&ctx, &source, Style::Official),
+                        MermaidPreview::Ready { .. }
+                    ));
+                    break;
+                }
+                MermaidPreview::Rendering => {
+                    assert!(std::time::Instant::now() < deadline, "后台渲染超时未完成");
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                }
+                MermaidPreview::Failed(error) => panic!("预览渲染失败：{error}"),
+            }
+        }
     }
 }

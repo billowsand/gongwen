@@ -3,7 +3,8 @@
 //!
 //! 可编辑路径沿用两层 diff：左栏是 Markdown 源码代码 diff（`diff::manuscript_diff`）与
 //! `diff_editor`，右栏把视觉 diff 引擎产出的带哨兵 Markdown 交给 `preview::official_preview`。
-//! 花脸稿要跑 jieba，可编辑路径首帧同步计算，后续后台线程防抖；历史版本不可变，
+//! 左栏代码 diff 首次同步建块（进入当帧即可操作），后续编辑与右栏花脸稿合并为同一后台任务
+//! 防抖重算，正文/要素/基准版任一变了旧结果一律丢弃；历史版本不可变，
 //! 由共享组件按版本对同步计算并缓存。
 //!
 //! 两栏只通过源码字节范围互相定位（`version_link::ChangeLinks`）：点击互跳、
@@ -71,6 +72,25 @@ fn text_hash(text: &str) -> u64 {
     hasher.finish()
 }
 
+fn draft_hash_of(draft: &DraftInput) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    serde_json::to_string(draft)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    hasher.finish()
+}
+
+/// 后台一次算好的「代码 diff + 变更块 + 花脸稿」：三者同源，一起落地才不会左右两栏错位。
+#[derive(Clone)]
+pub(crate) struct DraftDiffPayload {
+    pub(crate) base: (i64, i64),
+    pub(crate) hash: u64,
+    pub(crate) draft_hash: u64,
+    pub(crate) report: Box<diff::ManuscriptDiff>,
+    pub(crate) hunks: Vec<super::diff_hunks::Hunk>,
+    pub(crate) doc: Box<redline::RedlineDoc>,
+}
+
 /// 版本对缓存键里「工作区新侧」的内容哈希：正文 + 文档要素 + 备注，
 /// 任一变了哈希就变，缓存自然失效。
 fn pair_content_hash(input: &DraftInput, markdown: &str, notes: &str) -> u64 {
@@ -87,26 +107,47 @@ fn line_offset(text: &str, line: usize) -> usize {
 }
 
 impl super::DraftDiffState {
-    /// 后台算好的花脸稿回来了：只收与当前稿件、基准版和正文都对得上的那一份，
+    /// 后台算好的代码 diff 与花脸稿一起回来：只收与当前基准版、正文和要素都对得上的那一份，
     /// 过期的直接丢。任务在途时换了基准版而正文没动，正文哈希照样对得上，
-    /// 不核对基准版就会把旧基准的花脸稿收下，而且之后哈希一致、再不重算。
-    pub(crate) fn accept_redline(&mut self, base: (i64, i64), hash: u64, doc: redline::RedlineDoc) {
-        if self.redline_in_flight == Some((base, hash)) {
+    /// 不核对基准版就会把旧基准的结果收下，而且之后哈希一致、再不重算。
+    pub(crate) fn accept_draft_diff(
+        &mut self,
+        payload: DraftDiffPayload,
+        current_markdown: &str,
+        current_draft: &DraftInput,
+    ) {
+        if self.redline_in_flight == Some((payload.base, payload.hash)) {
             self.redline_in_flight = None;
         }
-        let current = self.baseline.as_ref().map(Baseline::key);
-        if current != Some(base) || hash != self.text_hash {
+        if self.baseline.as_ref().map(Baseline::key) != Some(payload.base)
+            || text_hash(current_markdown) != payload.hash
+            || draft_hash_of(current_draft) != payload.draft_hash
+        {
             return;
         }
-        let (Some((_, report)), Some(baseline)) = (&self.cache, &self.baseline) else {
+        let was_first_redline = self.redline.is_none();
+        let Some(baseline) = self.baseline.as_ref() else {
             return;
         };
         let links = ChangeLinks::new(
-            &report.body,
+            &payload.report.body,
             &baseline.snapshot.content_markdown,
-            &doc.spans,
+            &payload.doc.spans,
         );
-        self.redline = Some(RedlineView { doc, links, hash });
+        self.hunks = payload.hunks;
+        self.cache = Some((payload.hash, *payload.report));
+        self.text_hash = payload.hash;
+        self.last_draft = Some(current_draft.clone());
+        self.redline = Some(RedlineView {
+            doc: *payload.doc,
+            links,
+            hash: payload.hash,
+        });
+        self.redline_wait = None;
+        if was_first_redline {
+            self.preview_target = None;
+            self.preview_hover = None;
+        }
     }
 
     /// 第 `change` 处逐行变更属于哪个可编辑变更块。
@@ -486,6 +527,9 @@ impl DraftPage<'_> {
             .or_else(|| focus.and_then(|unit| state.marked_of_unit(unit)));
         let scroll = std::mem::take(&mut state.preview_scroll) && left_hover.is_none();
         let Some(view) = state.redline.as_ref() else {
+            // 首次花脸稿在后台生成中：给出轻量占位并持续排帧，不阻塞左栏编辑。
+            ui.ctx().request_repaint_after(Duration::from_millis(60));
+            ui.label("正在生成花脸稿…");
             return;
         };
         let display = UnitDisplay::new(&self.config.vocabulary);
@@ -1051,6 +1095,14 @@ impl DraftPage<'_> {
             return;
         }
         let state = &self.doc.draft_diff;
+        // diff 还在后台追赶正文时，左栏旧 hunks 的行号已不对应当前文本，拒绝按旧块还原。
+        if state.text_hash != text_hash(&self.doc.generated_markdown)
+            || state.last_draft.as_ref() != Some(&self.doc.draft)
+        {
+            *self.status = "差异正在后台更新，请稍候再还原这一块。".into();
+            ctx.request_repaint();
+            return;
+        }
         let (Some(baseline), Some(hunk)) = (&state.baseline, state.hunks.get(index)) else {
             return;
         };
@@ -1229,9 +1281,9 @@ impl DraftPage<'_> {
 
     /// 让对照结果跟上当前内容：
     /// - 基准快照与备注只在换稿件 / 换基准版时读一次库；
-    /// - 代码 diff（便宜）在正文或要素变了的那一帧同步重算；
-    /// - 花脸稿（要跑 jieba）第一次同步算，之后放后台线程、停手 150ms 再算，
-    ///   结果带正文哈希回来，过期的丢掉（见 [`super::DraftDiffState::accept_redline`]）。
+    /// - 左栏代码 diff 在首次进入时同步算一次（当帧就有变更块可操作），后续正文或要素
+    ///   改动与右栏花脸稿合并为一个后台任务，停手防抖后才发线程；
+    /// - 结果带 `(基准版, 正文哈希, 要素哈希)` 回来，任一与当前不符就丢掉。
     pub(crate) fn sync_draft_diff(&mut self, ctx: &egui::Context, id: i64, base: i64) {
         let fresh_base = !self
             .doc
@@ -1269,12 +1321,12 @@ impl DraftPage<'_> {
         }
 
         let hash = text_hash(&self.doc.generated_markdown);
+        let draft_hash = draft_hash_of(&self.doc.draft);
         let state = &mut self.doc.draft_diff;
         let Some(baseline) = state.baseline.as_ref() else {
             return;
         };
-        let draft_changed = state.last_draft.as_ref() != Some(&self.doc.draft);
-        if state.cache.is_none() || state.text_hash != hash || draft_changed {
+        if state.cache.is_none() {
             let new = diff::ContentSnapshot::new(
                 self.doc.draft.clone(),
                 self.doc.generated_markdown.clone(),
@@ -1287,68 +1339,73 @@ impl DraftPage<'_> {
             state.last_draft = Some(self.doc.draft.clone());
         }
 
-        let old = &baseline.snapshot.content_markdown;
-        match &state.redline {
-            None => {
-                // 第一次进对照模式：同步算一次，右栏不空着等。要素标注按新旧
-                // DraftInput 就地对照（旧快照在 Baseline.snapshot 里）。
-                let display = UnitDisplay::new(&self.config.vocabulary);
-                let doc = redline::build_with_inputs(
-                    old,
-                    &self.doc.generated_markdown,
-                    &baseline.snapshot.snapshot,
-                    &self.doc.draft,
-                    &display,
-                );
-                let Some((_, report)) = &state.cache else {
-                    return;
-                };
-                let links = ChangeLinks::new(&report.body, old, &doc.spans);
-                state.redline = Some(RedlineView { doc, links, hash });
-                state.preview_target = None;
-                state.preview_hover = None;
+        let draft_changed = state.last_draft.as_ref() != Some(&self.doc.draft);
+        let need_diff = state.text_hash != hash || draft_changed;
+        let need_redline = state.redline.as_ref().is_none_or(|view| view.hash != hash);
+        if !need_diff && !need_redline {
+            state.redline_wait = None;
+            if state.redline_in_flight.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(60));
             }
-            Some(view) if view.hash == hash => state.redline_wait = None,
-            Some(_) => {
-                // 防抖：正文每变一次就重新计时，停手够久才发后台任务。
-                let now = ctx.input(|input| input.time);
-                let since = match state.redline_wait {
-                    Some((waiting, since)) if waiting == hash => since,
-                    _ => {
-                        state.redline_wait = Some((hash, now));
-                        now
-                    }
-                };
-                let waited = now - since;
-                if waited < REDLINE_DEBOUNCE {
-                    ctx.request_repaint_after(Duration::from_secs_f64(REDLINE_DEBOUNCE - waited));
-                } else if state.redline_in_flight != Some((baseline.key(), hash)) {
-                    let base = baseline.key();
-                    state.redline_in_flight = Some((base, hash));
-                    let old = old.clone();
-                    let new = self.doc.generated_markdown.clone();
-                    // 要素标注要在后台线程里对照新旧 DraftInput：旧值取基准快照，
-                    // 新值取当前表单；词库随任务带走，UnitDisplay 就地重建。
-                    let old_input = baseline.snapshot.snapshot.clone();
-                    let new_input = self.doc.draft.clone();
-                    let vocabulary = self.config.vocabulary.clone();
-                    let key = self.doc.key;
-                    let tx = self.sender.clone();
-                    thread::spawn(move || {
-                        let display = UnitDisplay::new(&vocabulary);
-                        let doc = redline::build_with_inputs(
-                            &old, &new, &old_input, &new_input, &display,
-                        );
-                        let _ = tx.send(WorkerResult::Redline {
-                            key,
-                            base,
-                            hash,
-                            doc: Box::new(doc),
-                        });
-                    });
+            return;
+        }
+
+        // 首次进入只差花脸稿：不额外等防抖立即后台渲染；后续正文/要素改动先停手防抖。
+        let immediate = state.redline.is_none() && !need_diff;
+        let now = ctx.input(|input| input.time);
+        let input_sig = hash ^ draft_hash.rotate_left(7);
+        if !immediate {
+            let since = match state.redline_wait {
+                Some((waiting, since)) if waiting == input_sig => since,
+                _ => {
+                    state.redline_wait = Some((input_sig, now));
+                    now
                 }
+            };
+            let waited = now - since;
+            if waited < REDLINE_DEBOUNCE {
+                ctx.request_repaint_after(Duration::from_secs_f64(REDLINE_DEBOUNCE - waited));
+                return;
             }
         }
+        // 同一篇稿件同一时刻最多一个在跑的重算任务；跑完后再按最新正文排下一轮。
+        if state.redline_in_flight.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(60));
+            return;
+        }
+
+        let base_key = baseline.key();
+        state.redline_in_flight = Some((base_key, hash));
+        state.redline_wait = None;
+        let old = baseline.snapshot.content_markdown.clone();
+        let new = self.doc.generated_markdown.clone();
+        let notes = baseline.notes.clone();
+        // 要素标注在后台线程里对照新旧 DraftInput：旧值取基准快照，新值取当前表单。
+        let old_input = baseline.snapshot.snapshot.clone();
+        let old_base_snapshot = baseline.snapshot.clone();
+        let new_input = self.doc.draft.clone();
+        let vocabulary = self.config.vocabulary.clone();
+        let key = self.doc.key;
+        let tx = self.sender.clone();
+        thread::spawn(move || {
+            let new_snapshot = diff::ContentSnapshot::new(new_input.clone(), new.clone(), notes);
+            let report = diff::manuscript_diff(&old_base_snapshot, &new_snapshot);
+            let hunks = diff_hunks::hunks(&report.body, &new);
+            let display = UnitDisplay::new(&vocabulary);
+            let doc = redline::build_with_inputs(&old, &new, &old_input, &new_input, &display);
+            let payload = DraftDiffPayload {
+                base: base_key,
+                hash,
+                draft_hash,
+                report: Box::new(report),
+                hunks,
+                doc: Box::new(doc),
+            };
+            let _ = tx.send(WorkerResult::DraftDiff {
+                key,
+                payload: Box::new(payload),
+            });
+        });
     }
 }
 
@@ -1425,6 +1482,42 @@ mod tests {
                 metrics: crate::metrics::Metrics::default(),
                 clock: 0.0,
                 receiver,
+            }
+        }
+
+        fn pump_worker_results(&mut self) {
+            while let Ok(message) = self.receiver.try_recv() {
+                if let WorkerResult::DraftDiff { payload, .. } = message {
+                    self.doc.draft_diff.accept_draft_diff(
+                        *payload,
+                        &self.doc.generated_markdown,
+                        &self.doc.draft,
+                    );
+                }
+            }
+        }
+
+        /// 驱动若干帧直到后台 diff 与花脸稿追上当前正文（含防抖与 worker 完成）。
+        fn settle_diff(&mut self) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                self.pump_worker_results();
+                self.frame(Vec::new());
+                self.pump_worker_results();
+                let hash = text_hash(&self.doc.generated_markdown);
+                let state = &self.doc.draft_diff;
+                let fresh = state.text_hash == hash
+                    && state.last_draft.as_ref() == Some(&self.doc.draft)
+                    && state.redline.as_ref().is_some_and(|view| view.hash == hash);
+                if fresh && state.redline_in_flight.is_none() {
+                    self.frame(Vec::new());
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "等待后台 diff 与花脸稿更新超时"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
 
@@ -1569,6 +1662,7 @@ mod tests {
     #[test]
     fn both_panes_render_and_share_one_change_list() {
         let mut harness = Harness::new();
+        harness.settle_diff();
         let output = harness.frame(Vec::new());
         let text = texts(&output);
         // 左栏：编辑器里的新文本、空隙里的旧行都画出来了。
@@ -1720,6 +1814,7 @@ mod tests {
     #[test]
     fn clicking_an_unchanged_line_moves_the_preview_there() {
         let mut harness = Harness::new();
+        harness.settle_diff();
         let output = harness.frame(Vec::new());
         let focus = harness.doc.draft_diff.view.focus();
         let (pos, editor) = find_text(&output, "各单位要高度重视").unwrap();
@@ -1742,6 +1837,7 @@ mod tests {
     #[test]
     fn clicking_an_unchanged_preview_block_moves_the_cursor_there() {
         let mut harness = Harness::new();
+        harness.settle_diff();
         let output = harness.frame(Vec::new());
         let (pos, galley) = find_preview_text(&output, "各单位要高度重视").expect("预览里画出这段");
         let byte = galley.text().find("各单位").unwrap();
@@ -1795,8 +1891,7 @@ mod tests {
                 .generated_markdown
                 .contains("请于八月十日前报送材料。")
         );
-        harness.frame(Vec::new());
-        harness.frame(Vec::new());
+        harness.settle_diff();
         assert_eq!(
             harness.doc.draft_diff.hunks.len(),
             hunks - 1,
@@ -1817,6 +1912,7 @@ mod tests {
     #[test]
     fn an_added_blank_line_shows_a_placeholder() {
         let mut harness = Harness::new();
+        harness.settle_diff();
         let before = texts(&harness.frame(Vec::new()))
             .matches("（空行）")
             .count();
@@ -1824,7 +1920,7 @@ mod tests {
             .doc
             .generated_markdown
             .replace("\n\n各单位要高度重视。", "\n\n\n各单位要高度重视。");
-        harness.frame(Vec::new());
+        harness.settle_diff();
         let output = harness.frame(Vec::new());
         let text = texts(&output);
         assert_eq!(
@@ -1836,17 +1932,18 @@ mod tests {
         assert!(!harness.doc.generated_markdown.contains("（空行）"));
     }
 
-    /// 改字之后花脸稿在后台防抖重算：停手之前不发任务；回来的结果若已过期就丢掉。
+    /// 改字之后 diff 与花脸稿一起后台防抖重算：停手之前不发任务；回来的结果若已过期就丢掉。
     #[test]
-    fn the_redline_catches_up_in_the_background() {
+    fn diff_and_redline_catch_up_in_the_background() {
         let mut harness = Harness::new();
-        harness.frame(Vec::new());
+        harness.settle_diff();
         let first_hash = harness.doc.draft_diff.redline.as_ref().unwrap().hash;
         harness.doc.generated_markdown.push_str("\n\n再加一段。");
         harness.frame(Vec::new());
-        // 代码 diff 立刻跟上，花脸稿还是旧的。
-        let hash = harness.doc.draft_diff.text_hash;
+        let hash = text_hash(&harness.doc.generated_markdown);
         assert_ne!(hash, first_hash);
+        // 防抖期内不重算：左栏 diff、右栏花脸稿都还是旧的。
+        assert_eq!(harness.doc.draft_diff.text_hash, first_hash);
         assert_eq!(
             harness.doc.draft_diff.redline.as_ref().unwrap().hash,
             first_hash
@@ -1855,6 +1952,30 @@ mod tests {
             harness.doc.draft_diff.redline_in_flight.is_none(),
             "防抖期内不发任务"
         );
+        // 差异未追上正文前，按旧 hunks 还原被拒绝。
+        {
+            let before = harness.doc.generated_markdown.clone();
+            let ctx = harness.ctx.clone();
+            let mut page = DraftPage {
+                doc: &mut harness.doc,
+                config: &mut harness.config,
+                store: Some(&mut harness.store),
+                sender: &harness.sender,
+                status: &mut harness.status,
+                version_switch: &mut harness.version_switch,
+                revert_confirm: &mut harness.revert_confirm,
+                actions: &mut harness.actions,
+                export_links: &mut harness.export_links,
+                metrics: &mut harness.metrics,
+            };
+            page.revert_hunk(&ctx, 0);
+            assert_eq!(harness.doc.generated_markdown, before);
+            assert!(
+                harness.status.contains("差异正在后台更新"),
+                "{}",
+                harness.status
+            );
+        }
         // 停手 150ms 以上：发后台任务。
         for _ in 0..5 {
             harness.frame(Vec::new());
@@ -1864,36 +1985,38 @@ mod tests {
         let result = harness
             .receiver
             .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("后台花脸稿");
-        let WorkerResult::Redline {
-            base: done_base,
-            hash: done,
-            doc,
-            ..
-        } = result
-        else {
-            panic!("应是花脸稿结果");
+            .expect("后台 diff 与花脸稿结果");
+        let WorkerResult::DraftDiff { payload, .. } = result else {
+            panic!("应是合并 diff 结果");
         };
-        assert_eq!(done_base, base);
-        // 过期的结果（哈希对不上）丢掉。
-        harness
-            .doc
-            .draft_diff
-            .accept_redline(base, done ^ 1, (*doc).clone());
+        assert_eq!((payload.base, payload.hash), (base, hash));
+        // 过期的结果（哈希对不上）丢掉，且右栏旧花脸稿保持原样。
+        let mut stale = (*payload).clone();
+        stale.hash ^= 1;
+        harness.doc.draft_diff.accept_draft_diff(
+            stale,
+            &harness.doc.generated_markdown,
+            &harness.doc.draft,
+        );
         assert_eq!(
             harness.doc.draft_diff.redline.as_ref().unwrap().hash,
             first_hash
         );
-        harness.doc.draft_diff.accept_redline(base, done, *doc);
+        harness.doc.draft_diff.accept_draft_diff(
+            *payload,
+            &harness.doc.generated_markdown,
+            &harness.doc.draft,
+        );
         let view = harness.doc.draft_diff.redline.as_ref().unwrap();
         assert_eq!(view.hash, hash);
+        assert_eq!(harness.doc.draft_diff.text_hash, hash);
         assert!(crate::export::strip_redline(&view.doc.markdown).contains("再加一段"));
     }
 
-    /// 后台花脸稿在途时换了基准版、正文没动：晚到的旧基准结果正文哈希照样对得上，
+    /// 后台任务在途时换了基准版：晚到的旧基准结果正文哈希照样对得上，
     /// 必须按基准版丢掉，右栏保持对着新基准算的那一份。
     #[test]
-    fn a_late_redline_for_the_previous_baseline_is_dropped() {
+    fn a_late_diff_for_the_previous_baseline_is_dropped() {
         let mut harness = Harness::new();
         let id = harness.doc.manuscript_id.unwrap();
         // 再提交一版：基准默认跟最新版走（v2），v1 是更早的一版。
@@ -1902,33 +2025,28 @@ mod tests {
             .store
             .commit_manuscript_version(id, "二稿", "", &DraftInput::default(), v2, "")
             .unwrap();
-        harness.frame(Vec::new());
+        harness.settle_diff();
         harness.doc.generated_markdown.push_str("\n\n再加一段。");
         for _ in 0..6 {
             harness.frame(Vec::new());
         }
-        let hash = harness.doc.draft_diff.text_hash;
+        let hash = text_hash(&harness.doc.generated_markdown);
         assert_eq!(
             harness.doc.draft_diff.redline_in_flight,
             Some(((id, 2), hash)),
             "对着 v2 发出后台任务"
         );
-        let WorkerResult::Redline {
-            base,
-            hash: done,
-            doc,
-            ..
-        } = harness
+        let WorkerResult::DraftDiff { payload, .. } = harness
             .receiver
             .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("后台花脸稿")
+            .expect("后台合并 diff 结果")
         else {
-            panic!("应是花脸稿结果");
+            panic!("应是合并 diff 结果");
         };
-        assert_eq!((base, done), ((id, 2), hash));
+        assert_eq!((payload.base, payload.hash), ((id, 2), hash));
         // 结果回来之前，用户把基准换成 v1（正文不动）。
         harness.doc.draft_diff.base = Some(1);
-        harness.frame(Vec::new());
+        harness.settle_diff();
         let expected = redline::build(OLD, &harness.doc.generated_markdown).markdown;
         assert_eq!(
             harness
@@ -1943,7 +2061,11 @@ mod tests {
             "换基准后右栏对着 v1 重算"
         );
         // 晚到的 v2 结果：正文哈希对得上，但基准不对，丢掉。
-        harness.doc.draft_diff.accept_redline(base, done, *doc);
+        harness.doc.draft_diff.accept_draft_diff(
+            *payload,
+            &harness.doc.generated_markdown,
+            &harness.doc.draft,
+        );
         assert_eq!(
             harness
                 .doc
@@ -2217,6 +2339,7 @@ mod tests {
     #[test]
     fn preview_scale_stays_frozen_while_the_width_is_changing() {
         let mut harness = Harness::new();
+        harness.settle_diff();
         for _ in 0..3 {
             harness.frame_sized(1600.0, Vec::new());
         }

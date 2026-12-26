@@ -1349,3 +1349,75 @@ fn ribbon_output_does_not_scroll_when_the_row_fits() {
         }
     }
 }
+
+#[test]
+fn line_numbers_only_paint_visible_rows_when_scrolled() {
+    let ctx = egui::Context::default();
+    crate::theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+    let text = (1..=160)
+        .map(|i| format!("第 {i} 行内容"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let full = crate::test_support::run_ui(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(700.0, 1000.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            let out = egui::TextEdit::multiline(&mut text.clone())
+                .font(egui::FontId::monospace(16.0))
+                .code_editor()
+                .desired_width(600.0)
+                .show(ui);
+            // 模拟滚动到正文 600..800 像素的可视窗口：直接限定 child ui 的 clip_rect。
+            let top = out.galley_pos.y + 600.0;
+            let visible =
+                egui::Rect::from_min_max(egui::pos2(0.0, top), egui::pos2(700.0, top + 180.0));
+            let mut sub = ui.new_child(egui::UiBuilder::new().max_rect(visible));
+            sub.set_clip_rect(visible);
+            super::editor::paint_editor_line_numbers(&sub, &out, 13.0, egui::FontFamily::Monospace);
+        },
+    );
+    fn collect_digits(shape: &egui::epaint::Shape, out: &mut Vec<usize>) {
+        match shape {
+            egui::epaint::Shape::Text(text_shape) => {
+                let t = text_shape.galley.text().trim().to_string();
+                if !t.is_empty()
+                    && t.chars().all(|c| c.is_ascii_digit())
+                    && let Ok(n) = t.parse::<usize>()
+                {
+                    out.push(n);
+                }
+            }
+            egui::epaint::Shape::Vec(inner) => {
+                for item in inner {
+                    collect_digits(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut nums = Vec::new();
+    for clipped in &full.shapes {
+        collect_digits(&clipped.shape, &mut nums);
+    }
+    nums.sort_unstable();
+    nums.dedup();
+    assert!(
+        nums.len() >= 5 && nums.len() < 40,
+        "只画可视范围行号，实际画了 {} 个：{nums:?}",
+        nums.len()
+    );
+    assert!(
+        nums.windows(2).all(|w| w[1] == w[0] + 1),
+        "行号连续无跳号：{nums:?}"
+    );
+    assert!(
+        !nums.contains(&1) && !nums.contains(&160),
+        "滚到中部不应画第 1/末行行号：{nums:?}"
+    );
+}
