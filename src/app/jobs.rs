@@ -39,6 +39,7 @@ use crate::theme;
 use crate::units::UnitDisplay;
 use eframe::egui;
 use std::path::PathBuf;
+#[cfg(feature = "ai-workbench")]
 use std::thread;
 
 pub(crate) enum WorkerResult {
@@ -46,36 +47,14 @@ pub(crate) enum WorkerResult {
     ManuscriptSearchIndexed(Result<usize, String>),
     /// 稿件包已复制到私有暂存目录；导入只在主线程继续排队。
     ImportPackageStaged(Result<PathBuf, String>),
-    /// 起草页「插入图片」后台按图注/页码入库完成：返回待插入的图片 Markdown 行。
-    DraftImagesInsertFinished {
-        key: crate::draft_page::DocKey,
-        anchor: crate::draft_page::InsertionAnchor,
-        result: Result<Vec<String>, String>,
-    },
-    /// 探测一家提供商：连接结果与已加载模型清单。
-    /// `probed_kinds` 是服务原生接口自报的模型用途（目前只有 LM Studio 给），
-    /// 写回配置前还要过一遍 `classify_model` 补名字启发式。
-    #[cfg(feature = "ai-workbench")]
-    ProviderModels {
-        provider_id: String,
-        result: Result<Vec<String>, String>,
-        probed_kinds: std::collections::HashMap<String, ModelKind>,
-    },
     #[cfg(feature = "ai-workbench")]
     WritingModelHealth {
         revision: u64,
         result: super::model_health::ProbeResult,
     },
-    /// 真跑一次 rerank 的验证结果（端点路径 + 响应字段是否对得上）。
-    #[cfg(feature = "ai-workbench")]
-    RerankVerify(Result<String, String>),
     /// 某一篇稿件的任务结果。`key` 认稿件、`seq` 认这一次任务：稿件关了或者
     /// 同一篇又发起了新任务，回来的结果就已作废。
-    Doc {
-        key: DocKey,
-        seq: u64,
-        job: DocJob,
-    },
+    Doc { key: DocKey, seq: u64, job: DocJob },
     /// 版本对照右栏的花脸稿在后台算好了。不走 `Doc` 的任务序号：它不占用
     /// 「忙」状态，也不该被同一篇稿件的其他任务作废；是否过期按稿件、基准版与
     /// 正文哈希三者判断——只看正文哈希的话，任务在途时换了基准版，晚到的旧基准
@@ -86,9 +65,7 @@ pub(crate) enum WorkerResult {
         payload: Box<crate::draft_page::DraftDiffPayload>,
     },
     /// 后台读取剪贴板并转换完成；真正的正文替换在主线程按粘贴快照执行。
-    SmartPasteDone {
-        key: DocKey,
-    },
+    SmartPasteDone { key: DocKey },
     ExternalPaste {
         sequence: u64,
         result: Result<String, String>,
@@ -98,11 +75,6 @@ pub(crate) enum WorkerResult {
     Knowledge(KnowledgeJob),
     /// 公文词表任务：语料扫描的进度与结果。
     Lexicon(crate::app::LexiconJob),
-    /// 扫描本机字体目录的结果。中文字体文件很大，扫描放在后台线程。
-    SystemFonts(Vec<system_fonts::SystemFont>),
-    /// 关于窗的更新检查结果。非 AI 版没有检查更新入口。
-    #[cfg(feature = "ai-workbench")]
-    UpdateChecked(Result<crate::update_check::ReleaseInfo, String>),
     /// 校验备份文件：ZIP 路径与条目概要。
     BackupInspected {
         path: PathBuf,
@@ -126,15 +98,11 @@ pub(crate) enum WorkerResult {
         result: Result<Vec<(String, Vec<u8>)>, String>,
     },
     /// 统一导出会话的进度文本与完成结果。
-    ExportFlowProgress {
-        session_id: u64,
-        message: String,
-    },
+    ExportFlowProgress { session_id: u64, message: String },
     ExportFlowFinished {
         session_id: u64,
         result: Result<crate::app::export_flow::FlowOutcome, String>,
     },
-    DisposalFormsPrepared(Result<crate::manuscript::disposal::DisposalBatch, String>),
     /// PDF 渲染线程的消息：打开完成、某一页光栅化完成或失败。
     /// 纹理在主线程收到后创建。
     Pdf {
@@ -170,11 +138,7 @@ pub(crate) enum WorkerResult {
         result: Result<Option<Vec<u8>>, String>,
     },
     /// 打印进度：已送页数 / 总页数（Windows 每页一次，CUPS 不报）。
-    PrintProgress {
-        dialog: u64,
-        done: u32,
-        total: u32,
-    },
+    PrintProgress { dialog: u64, done: u32, total: u32 },
     /// 打印对话框打开时从 PDF 自身测得的版式事实。读不出来是 `None`。
     PdfInspected {
         dialog: u64,
@@ -195,12 +159,6 @@ pub(crate) enum WorkerResult {
         dialog: Option<u64>,
         result: Result<crate::print::PrintOutcome, String>,
     },
-    /// Pi 工作区占用统计结果：总字节数与轮次数。
-    #[cfg(feature = "ai-workbench")]
-    PiWorkspaceUsage(Result<(u64, usize), String>),
-    /// 清理旧 Pi 工作区：清掉几轮、释放多少字节。
-    #[cfg(feature = "ai-workbench")]
-    PiWorkspacePruned(Result<(usize, u64), String>),
 }
 
 /// 知识库后台任务的结果。
@@ -396,7 +354,7 @@ impl GongwenApp {
     ///
     /// 各家独立进行，互不阻塞；状态挂在提供商卡片上（`provider_status`）。
     #[cfg(feature = "ai-workbench")]
-    pub(crate) fn start_provider_probe(&mut self, provider_id: &str) {
+    pub(crate) fn start_provider_probe(&mut self, provider_id: &str, ctx: &egui::Context) {
         let Some(provider) = self.config.provider(provider_id) else {
             return;
         };
@@ -413,27 +371,90 @@ impl GongwenApp {
         let api_key = provider.api_key.clone();
         let timeout = self.config.lm_studio.timeout_seconds;
         let pid = provider_id.to_string();
-        let tx = self.sender.clone();
-        thread::spawn(move || {
-            let result = lmstudio::list_models_at(&base_url, &api_key, timeout)
-                .map_err(|e| format!("{e:#}"));
-            // 顺带问原生接口要模型用途；不是 LM Studio 就空表，靠名字归类。
-            let probed_kinds = if result.is_ok() {
-                lmstudio::native_model_kinds(&base_url, &api_key, timeout).unwrap_or_default()
-            } else {
-                std::collections::HashMap::new()
-            };
-            let _ = tx.send(WorkerResult::ProviderModels {
-                provider_id: pid,
-                result,
-                probed_kinds,
-            });
-        });
+        let abort_pid = pid.clone();
+        self.task_center.spawn_with_abort(
+            ctx,
+            move || {
+                let result = lmstudio::list_models_at(&base_url, &api_key, timeout)
+                    .map_err(|e| format!("{e:#}"));
+                // 顺带问原生接口要模型用途；不是 LM Studio 就空表，靠名字归类。
+                let probed_kinds = if result.is_ok() {
+                    lmstudio::native_model_kinds(&base_url, &api_key, timeout).unwrap_or_default()
+                } else {
+                    std::collections::HashMap::new()
+                };
+                (pid, result, probed_kinds)
+            },
+            |app, (provider_id, result, probed_kinds)| {
+                app.apply_provider_models(provider_id, result, probed_kinds);
+            },
+            move |app| {
+                if let Some(status) = app.provider_status.get_mut(&abort_pid) {
+                    status.busy = false;
+                }
+                app.status = "服务商连接检测异常中断，请重试。".into();
+            },
+        );
+    }
+
+    #[cfg(feature = "ai-workbench")]
+    fn apply_provider_models(
+        &mut self,
+        provider_id: String,
+        result: Result<Vec<String>, String>,
+        probed_kinds: std::collections::HashMap<String, ModelKind>,
+    ) {
+        let status = self.provider_status.entry(provider_id.clone()).or_default();
+        status.busy = false;
+        let name = self
+            .config
+            .provider(&provider_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| provider_id.clone());
+        match result {
+            Ok(models) => {
+                status.connected = true;
+                status.note = if models.is_empty() {
+                    "已连接，但没有已加载模型。".into()
+                } else {
+                    format!("连接成功，发现 {} 个模型。", models.len())
+                };
+                // 只有一个模型且写作模型还没选时自动选上，省去手选。
+                if self.config.pi_model.is_empty() && models.len() == 1 {
+                    self.config.pi_model = crate::models::ModelRef {
+                        provider_id: provider_id.clone(),
+                        model: models[0].clone(),
+                    };
+                }
+                if let Some(provider) = self.config.provider_mut(&provider_id) {
+                    // 用途归类：服务自报优先，其余按名字，认不出留 Unknown。
+                    provider.kinds = models
+                        .iter()
+                        .map(|model| {
+                            (
+                                model.clone(),
+                                crate::models::classify_model(
+                                    model,
+                                    probed_kinds.get(model).copied(),
+                                ),
+                            )
+                        })
+                        .collect();
+                    provider.models = models;
+                }
+                self.status = format!("「{name}」{}", self.provider_status[&provider_id].note);
+            }
+            Err(error) => {
+                status.connected = false;
+                status.note = format!("连接失败：{error}");
+                self.status = format!("「{name}」连接失败：{error}");
+            }
+        }
     }
 
     /// 刷新所有已启用提供商的模型清单。
     #[cfg(feature = "ai-workbench")]
-    pub(crate) fn start_all_provider_probes(&mut self) {
+    pub(crate) fn start_all_provider_probes(&mut self, ctx: &egui::Context) {
         let ids: Vec<String> = self
             .config
             .providers
@@ -442,21 +463,35 @@ impl GongwenApp {
             .map(|p| p.id.clone())
             .collect();
         for id in ids {
-            self.start_provider_probe(&id);
+            self.start_provider_probe(&id, ctx);
         }
     }
 
     /// 扫描本机字体。中文字体文件动辄十几兆，整轮扫描要一两秒，放后台线程做。
-    pub(crate) fn start_system_font_scan(&mut self) {
+    pub(crate) fn start_system_font_scan(&mut self, ctx: &egui::Context) {
         if self.system_fonts_busy {
             return;
         }
         self.system_fonts_busy = true;
         self.status = "正在扫描本机字体…".into();
-        let tx = self.sender.clone();
-        thread::spawn(move || {
-            let _ = tx.send(WorkerResult::SystemFonts(system_fonts::scan()));
-        });
+        self.task_center.spawn_with_abort(
+            ctx,
+            system_fonts::scan,
+            |app, fonts| {
+                app.system_fonts_busy = false;
+                app.system_fonts_scanned = true;
+                app.status = if fonts.is_empty() {
+                    "没有在本机字体目录里找到可用的 ttf/otf 字体。".into()
+                } else {
+                    format!("已找到 {} 个本机字体。", fonts.len())
+                };
+                app.system_fonts = fonts;
+            },
+            |app| {
+                app.system_fonts_busy = false;
+                app.status = "扫描本机字体异常中断，请重试。".into();
+            },
+        );
     }
 
     /// 检查最新发布。只发一次请求，结果回到关于窗内联显示。非 AI 版没有这个入口。
@@ -476,15 +511,35 @@ impl GongwenApp {
             return;
         }
         self.update_check = crate::update_check::UpdateCheckState::Checking;
-        let tx = self.sender.clone();
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            let result = crate::update_check::fetch_latest(&url, std::time::Duration::from_secs(5))
-                .and_then(|body| crate::update_check::parse_latest_release(&body))
-                .map_err(|error| format!("{error:#}"));
-            let _ = tx.send(WorkerResult::UpdateChecked(result));
-            ctx.request_repaint();
-        });
+        self.task_center.spawn_with_abort(
+            ctx,
+            move || {
+                crate::update_check::fetch_latest(&url, std::time::Duration::from_secs(5))
+                    .and_then(|body| crate::update_check::parse_latest_release(&body))
+                    .map_err(|error| format!("{error:#}"))
+            },
+            |app, result| {
+                app.update_check = match result {
+                    Ok(info) => {
+                        if crate::update_check::compare_versions(
+                            env!("CARGO_PKG_VERSION"),
+                            &info.version,
+                        ) == std::cmp::Ordering::Less
+                        {
+                            crate::update_check::UpdateCheckState::Available(info)
+                        } else {
+                            crate::update_check::UpdateCheckState::Latest
+                        }
+                    }
+                    Err(error) => crate::update_check::UpdateCheckState::Failed(error),
+                };
+            },
+            |app| {
+                app.update_check = crate::update_check::UpdateCheckState::Failed(
+                    "更新检查异常中断，请重试。".into(),
+                );
+            },
+        );
     }
 
     /// 真跑一次 rerank，验证端点路径与响应字段是否对得上。
@@ -493,7 +548,7 @@ impl GongwenApp {
     /// `Unexpected endpoint or method` 却仍返回 200，于是"连接成功"，
     /// 而每次检索的 rerank 都在静默失败。
     #[cfg(feature = "ai-workbench")]
-    pub(crate) fn start_rerank_verify(&mut self) {
+    pub(crate) fn start_rerank_verify(&mut self, ctx: &egui::Context) {
         if self.rerank_verify_busy {
             return;
         }
@@ -520,16 +575,41 @@ impl GongwenApp {
                 return;
             }
         };
-        let tx = self.sender.clone();
-        thread::spawn(move || {
-            let result = match mode {
-                RerankMode::Llm => crate::rag_client::probe_rerank_llm(&chat),
-                _ => crate::rag_client::probe_rerank(&cfg),
-            }
-            .map(|n| format!("重排验证通过，返回 {n} 条排序结果。"))
-            .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(WorkerResult::RerankVerify(result));
-        });
+        self.task_center.spawn_with_abort(
+            ctx,
+            move || {
+                match mode {
+                    RerankMode::Llm => crate::rag_client::probe_rerank_llm(&chat),
+                    _ => crate::rag_client::probe_rerank(&cfg),
+                }
+                .map(|n| format!("重排验证通过，返回 {n} 条排序结果。"))
+                .map_err(|e| format!("{e:#}"))
+            },
+            |app, result| {
+                app.rerank_verify_busy = false;
+                app.rerank_verify_result = Some(match result {
+                    Ok(message) => (true, message),
+                    Err(error) => (
+                        false,
+                        match app.config.rag.rerank.mode {
+                            RerankMode::Llm => format!(
+                                "用对话大模型重排失败：{error}　可换一个指令跟随更好的对话模型，或把重排方式改为「不重排」。",
+                            ),
+                            _ => format!(
+                                "rerank 端点验证失败：{error}　请核对「端点路径」——服务对不认识的路径可能照样返回 200，看着像连上了，实际每次重排都会静默失败。LM Studio / Ollama 目前不提供 rerank 专用接口，可改用「用对话大模型重排」。",
+                            ),
+                        },
+                    ),
+                });
+                if let Some((_, message)) = &app.rerank_verify_result {
+                    app.status = message.clone();
+                }
+            },
+            |app| {
+                app.rerank_verify_busy = false;
+                app.status = "重排验证异常中断，请重试。".into();
+            },
+        );
     }
 
     pub(crate) fn poll_worker(&mut self, ctx: &egui::Context) {
@@ -548,60 +628,6 @@ impl GongwenApp {
             }
             match result {
                 #[cfg(feature = "ai-workbench")]
-                WorkerResult::ProviderModels {
-                    provider_id,
-                    result,
-                    probed_kinds,
-                } => {
-                    let status = self.provider_status.entry(provider_id.clone()).or_default();
-                    status.busy = false;
-                    let name = self
-                        .config
-                        .provider(&provider_id)
-                        .map(|p| p.name.clone())
-                        .unwrap_or_else(|| provider_id.clone());
-                    match result {
-                        Ok(models) => {
-                            status.connected = true;
-                            status.note = if models.is_empty() {
-                                "已连接，但没有已加载模型。".into()
-                            } else {
-                                format!("连接成功，发现 {} 个模型。", models.len())
-                            };
-                            // 只有一个模型且写作模型还没选时自动选上，省去手选。
-                            if self.config.pi_model.is_empty() && models.len() == 1 {
-                                self.config.pi_model = crate::models::ModelRef {
-                                    provider_id: provider_id.clone(),
-                                    model: models[0].clone(),
-                                };
-                            }
-                            if let Some(provider) = self.config.provider_mut(&provider_id) {
-                                // 用途归类：服务自报优先，其余按名字，认不出留 Unknown。
-                                provider.kinds = models
-                                    .iter()
-                                    .map(|model| {
-                                        (
-                                            model.clone(),
-                                            crate::models::classify_model(
-                                                model,
-                                                probed_kinds.get(model).copied(),
-                                            ),
-                                        )
-                                    })
-                                    .collect();
-                                provider.models = models;
-                            }
-                            self.status =
-                                format!("「{name}」{}", self.provider_status[&provider_id].note);
-                        }
-                        Err(error) => {
-                            status.connected = false;
-                            status.note = format!("连接失败：{error}");
-                            self.status = format!("「{name}」连接失败：{error}");
-                        }
-                    }
-                }
-                #[cfg(feature = "ai-workbench")]
                 WorkerResult::WritingModelHealth { revision, result } => {
                     self.model_health.complete(revision, result);
                 }
@@ -619,30 +645,6 @@ impl GongwenApp {
                         Err(error) => self.status = format!("无法导入稿件包：{error}"),
                     }
                     self.pump_package_staging();
-                }
-                WorkerResult::DraftImagesInsertFinished {
-                    key,
-                    anchor,
-                    result,
-                } => {
-                    if let Some(index) = self.doc_index_of_key(key) {
-                        match result {
-                            Ok(markdowns) => {
-                                let active_now =
-                                    self.tabs.get(self.active_tab) == Some(&TabRef::Doc(key));
-                                self.draft_page_at(index).finish_background_images_insert(
-                                    ctx, active_now, &anchor, &markdowns,
-                                );
-                            }
-                            Err(error) => {
-                                self.status = format!("插入图片失败：{error}");
-                            }
-                        }
-                    } else if let Ok(markdowns) = result {
-                        crate::images::discard_markdown_refs(&markdowns);
-                        self.status =
-                            "目标稿件标签已关闭，未插入图片，本次导入的图片已清理。".into();
-                    }
                 }
                 WorkerResult::SmartPasteDone { key } => {
                     let Some(index) = self.doc_index_of_key(key) else {
@@ -680,33 +682,6 @@ impl GongwenApp {
                 #[cfg(feature = "ai-workbench")]
                 WorkerResult::Knowledge(job) => self.apply_knowledge_job(job),
                 WorkerResult::Lexicon(job) => self.handle_lexicon_job(job),
-                WorkerResult::SystemFonts(fonts) => {
-                    self.system_fonts_busy = false;
-                    self.system_fonts_scanned = true;
-                    self.status = if fonts.is_empty() {
-                        "没有在本机字体目录里找到可用的 ttf/otf 字体。".into()
-                    } else {
-                        format!("已找到 {} 个本机字体。", fonts.len())
-                    };
-                    self.system_fonts = fonts;
-                }
-                #[cfg(feature = "ai-workbench")]
-                WorkerResult::UpdateChecked(result) => {
-                    self.update_check = match result {
-                        Ok(info) => {
-                            if crate::update_check::compare_versions(
-                                env!("CARGO_PKG_VERSION"),
-                                &info.version,
-                            ) == std::cmp::Ordering::Less
-                            {
-                                crate::update_check::UpdateCheckState::Available(info)
-                            } else {
-                                crate::update_check::UpdateCheckState::Latest
-                            }
-                        }
-                        Err(error) => crate::update_check::UpdateCheckState::Failed(error),
-                    };
-                }
                 WorkerResult::BackupInspected { path, result } => {
                     self.backup_busy = false;
                     match result {
@@ -751,27 +726,6 @@ impl GongwenApp {
                         }
                     }
                 }
-                #[cfg(feature = "ai-workbench")]
-                WorkerResult::RerankVerify(result) => {
-                    self.rerank_verify_busy = false;
-                    self.rerank_verify_result = Some(match result {
-                        Ok(message) => (true, message),
-                        Err(error) => (
-                            false,
-                            match self.config.rag.rerank.mode {
-                                RerankMode::Llm => format!(
-                                    "用对话大模型重排失败：{error}　可换一个指令跟随更好的对话模型，或把重排方式改为「不重排」。",
-                                ),
-                                _ => format!(
-                                    "rerank 端点验证失败：{error}　请核对「端点路径」——服务对不认识的路径可能照样返回 200，看着像连上了，实际每次重排都会静默失败。LM Studio / Ollama 目前不提供 rerank 专用接口，可改用「用对话大模型重排」。",
-                                ),
-                            },
-                        ),
-                    });
-                    if let Some((_, message)) = &self.rerank_verify_result {
-                        self.status = message.clone();
-                    }
-                }
                 WorkerResult::SendPackage(event) => self.handle_send_package_event(event),
                 WorkerResult::ManuscriptImportDone {
                     manifest_hash,
@@ -788,9 +742,6 @@ impl GongwenApp {
                 }
                 WorkerResult::ExportFlowFinished { session_id, result } => {
                     self.handle_export_flow_finished(session_id, result);
-                }
-                WorkerResult::DisposalFormsPrepared(result) => {
-                    self.disposal_forms_prepared(result);
                 }
                 WorkerResult::Pdf { key, message } => {
                     if let Some(index) = self.pdf_index_of_key(key) {
@@ -839,39 +790,6 @@ impl GongwenApp {
                     dialog,
                     result,
                 } => self.apply_pdf_printed(path, printer, dialog, result),
-                #[cfg(feature = "ai-workbench")]
-                WorkerResult::PiWorkspaceUsage(result) => {
-                    self.pi_workspace_busy = false;
-                    match result {
-                        Ok((bytes, runs)) => {
-                            self.pi_workspace_usage = Some((bytes, runs));
-                            self.pi_workspace_error = None;
-                        }
-                        Err(error) => {
-                            // 留个失败标记，别每帧重新起线程。
-                            self.pi_workspace_usage = None;
-                            self.pi_workspace_error = Some(error.clone());
-                            self.status = format!("读取 Pi 工作区占用失败：{error}");
-                        }
-                    }
-                }
-                #[cfg(feature = "ai-workbench")]
-                WorkerResult::PiWorkspacePruned(result) => {
-                    self.pi_workspace_busy = false;
-                    // 清完让下一次进页面重新统计，看到的是清理后的占用。
-                    self.pi_workspace_usage = None;
-                    match result {
-                        Ok((pruned, bytes)) => {
-                            self.status = format!(
-                                "已清理 {pruned} 个旧工作区，释放 {} MB（只删已写入正文的旧轮次和孤儿目录）",
-                                bytes / (1024 * 1024)
-                            );
-                        }
-                        Err(error) => {
-                            self.status = format!("清理 Pi 工作区失败：{error}");
-                        }
-                    }
-                }
             }
             ctx.request_repaint();
         }
@@ -1301,7 +1219,9 @@ impl GongwenApp {
         self.knowledge_index_progress = Some((0, items.len(), String::new()));
         let tx = self.sender.clone();
         let import_guard = crate::app::import_flow::WorkspaceGuard::capture();
+        let worker_ctx = crate::app::import_flow::WorkerContextSnapshot::capture();
         thread::spawn(move || {
+            let _worker_scope = worker_ctx.enter();
             let mut ok = 0usize;
             let mut auto_materials = Vec::new();
             let mut store = match knowledge::KnowledgeStore::open(&db_path) {
@@ -1522,9 +1442,16 @@ impl GongwenApp {
         let kind = self.knowledge_filter_kind;
         let history = self.knowledge_qa_history.clone();
         let tx = self.sender.clone();
+        let qa_guard = crate::app::import_flow::WorkspaceGuard::capture();
+        let worker_ctx = crate::app::import_flow::WorkerContextSnapshot::capture();
         thread::spawn(move || {
-            let result = qa::qa_answer(&cfg, &chat, &db_path, &history, &question, kind)
-                .map_err(|error| format!("{error:#}"));
+            let _worker_scope = worker_ctx.enter();
+            let result = if qa_guard.verify().is_err() {
+                Err("工作区已锁定或切换，已取消问答".to_string())
+            } else {
+                qa::qa_answer(&cfg, &chat, &db_path, &history, &question, kind)
+                    .map_err(|error| format!("{error:#}"))
+            };
             let _ = tx.send(WorkerResult::Knowledge(KnowledgeJob::QaDone {
                 question,
                 result,

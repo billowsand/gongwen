@@ -868,7 +868,7 @@ impl GongwenApp {
     pub(crate) fn font_settings_ui(&mut self, ui: &mut egui::Ui) {
         // 界面字体和编译字体共用本机字体列表；进入字体设置后只扫描一次。
         if !self.system_fonts_scanned && !self.system_fonts_busy {
-            self.start_system_font_scan();
+            self.start_system_font_scan(ui.ctx());
         }
         let before = self.config.fonts.clone();
 
@@ -951,7 +951,7 @@ impl GongwenApp {
                 )
                 .clicked()
             {
-                self.start_system_font_scan();
+                self.start_system_font_scan(ui.ctx());
             }
             if self.system_fonts_busy {
                 ui.weak("正在扫描…");
@@ -1433,9 +1433,9 @@ impl GongwenApp {
             {
                 let pid = self.config.pi_model.provider_id.clone();
                 if pid.is_empty() {
-                    self.start_all_provider_probes();
+                    self.start_all_provider_probes(ui.ctx());
                 } else {
-                    self.start_provider_probe(&pid);
+                    self.start_provider_probe(&pid, ui.ctx());
                 }
             }
         });

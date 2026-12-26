@@ -1467,24 +1467,47 @@ impl GongwenApp {
 
         let workspace_slot = crate::storage::current_slot();
         let workspace_unlock = crate::vault::key_handle();
-        let worker_ctx = crate::app::import_flow::WorkerContextSnapshot::capture();
-        let tx = self.sender.clone();
-        let wake = ctx.clone();
-        std::thread::spawn(move || {
-            let _worker_scope = worker_ctx.enter();
-            let result =
-                if crate::vault::workspace_matches(workspace_unlock.as_ref(), workspace_slot) {
-                    crate::images::import_with_captions(&items).map_err(|e| format!("{e:#}"))
-                } else {
-                    Err("工作区已锁定或切换，已取消图片导入".to_string())
-                };
-            let _ = tx.send(crate::app::WorkerResult::DraftImagesInsertFinished {
-                key,
-                anchor,
-                result,
-            });
-            wake.request_repaint();
-        });
+        let ctx_for_done = ctx.clone();
+        self.spawn_guarded_task(
+            ctx,
+            move || {
+                let result =
+                    if crate::vault::workspace_matches(workspace_unlock.as_ref(), workspace_slot) {
+                        crate::images::import_with_captions(&items).map_err(|e| format!("{e:#}"))
+                    } else {
+                        Err("工作区已锁定或切换，已取消图片导入".to_string())
+                    };
+                (key, anchor, result)
+            },
+            move |app, (key, anchor, result)| {
+                if let Some(index) = app.doc_index_of_key(key) {
+                    match result {
+                        Ok(markdowns) => {
+                            let active_now =
+                                app.tabs.get(app.active_tab) == Some(&TabRef::Doc(key));
+                            app.draft_page_at(index).finish_background_images_insert(
+                                &ctx_for_done,
+                                active_now,
+                                &anchor,
+                                &markdowns,
+                            );
+                        }
+                        Err(error) => {
+                            app.status = format!("插入图片失败：{error}");
+                        }
+                    }
+                } else if let Ok(markdowns) = result {
+                    crate::images::discard_markdown_refs(&markdowns);
+                    app.status = "目标稿件标签已关闭，未插入图片，本次导入的图片已清理。".into();
+                }
+            },
+            |app, (_key, _anchor, result)| {
+                if let Ok(markdowns) = result {
+                    crate::images::discard_markdown_refs(&markdowns);
+                }
+                app.status = "工作区已锁定或切换，已取消图片导入，导入的图片已清理。".into();
+            },
+        );
     }
 }
 

@@ -285,7 +285,16 @@ impl GongwenApp {
         let proofread = self.config.proofread.clone();
         let vocabulary = self.config.vocabulary.clone();
         let tx = self.sender.clone();
+        let worker_ctx = crate::app::import_flow::WorkerContextSnapshot::capture();
+        let workspace_guard = crate::app::import_flow::WorkspaceGuard::capture();
         thread::spawn(move || {
+            let _worker_scope = worker_ctx.enter();
+            if workspace_guard.verify().is_err() {
+                let _ = tx.send(WorkerResult::Lexicon(LexiconJob::ScanFinished(Err(
+                    "工作区已锁定或切换，已取消词表扫描".into(),
+                ))));
+                return;
+            }
             let progress_tx = tx.clone();
             let result = scan::run_scan_with(
                 db_path,

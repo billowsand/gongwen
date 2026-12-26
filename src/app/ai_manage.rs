@@ -641,7 +641,7 @@ impl GongwenApp {
                         )
                         .clicked()
                     {
-                        self.start_rerank_verify();
+                        self.start_rerank_verify(ui.ctx());
                     }
                 });
                 if let Some((ok, message)) = self.rerank_verify_result.clone() {
@@ -684,7 +684,7 @@ impl GongwenApp {
         }
         self.poll_pi_calibration();
         // 进入这一页顺手统计一次工作区占用；失败留标记，不每帧重试。
-        self.refresh_pi_workspace_usage();
+        self.refresh_pi_workspace_usage(ui.ctx());
         if self.pi_calibration_rx.is_some() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(500));
@@ -741,7 +741,7 @@ impl GongwenApp {
             },
         );
         if prune {
-            self.start_pi_workspace_prune();
+            self.start_pi_workspace_prune(ui.ctx());
         }
     }
 
@@ -971,7 +971,7 @@ impl GongwenApp {
     }
 
     /// 进入模型服务页时统计一次 Pi 工作区占用。失败留标记，不每帧重试。
-    fn refresh_pi_workspace_usage(&mut self) {
+    fn refresh_pi_workspace_usage(&mut self, ctx: &egui::Context) {
         if self.pi_workspace_busy
             || self.pi_workspace_usage.is_some()
             || self.pi_workspace_error.is_some()
@@ -979,16 +979,34 @@ impl GongwenApp {
             return;
         }
         self.pi_workspace_busy = true;
-        let sender = self.sender.clone();
         // 统计要遍历工作区目录，放到后台线程，别卡住界面。
-        std::thread::spawn(move || {
-            let result = crate::pi_agent::workspace_usage();
-            let _ = sender.send(crate::app::WorkerResult::PiWorkspaceUsage(result));
-        });
+        self.task_center.spawn_with_abort(
+            ctx,
+            crate::pi_agent::workspace_usage,
+            |app, result| {
+                app.pi_workspace_busy = false;
+                match result {
+                    Ok((bytes, runs)) => {
+                        app.pi_workspace_usage = Some((bytes, runs));
+                        app.pi_workspace_error = None;
+                    }
+                    Err(error) => {
+                        // 留个失败标记，别每帧重新起线程。
+                        app.pi_workspace_usage = None;
+                        app.pi_workspace_error = Some(error.clone());
+                        app.status = format!("读取 Pi 工作区占用失败：{error}");
+                    }
+                }
+            },
+            |app| {
+                app.pi_workspace_busy = false;
+                app.status = "统计 Pi 工作区占用异常中断，请重试。".into();
+            },
+        );
     }
 
     /// 清理旧 Pi 工作区，保留每组最近 3 轮。
-    fn start_pi_workspace_prune(&mut self) {
+    fn start_pi_workspace_prune(&mut self, ctx: &egui::Context) {
         if self.pi_workspace_busy {
             return;
         }
@@ -1010,15 +1028,36 @@ impl GongwenApp {
                 }
             };
         self.pi_workspace_busy = true;
-        let sender = self.sender.clone();
-        std::thread::spawn(move || {
-            let result = crate::pi_agent::prune_workspaces(
-                3,
-                std::time::Duration::from_secs(7 * 24 * 60 * 60),
-                &protected,
-            );
-            let _ = sender.send(crate::app::WorkerResult::PiWorkspacePruned(result));
-        });
+        self.task_center.spawn_with_abort(
+            ctx,
+            move || {
+                crate::pi_agent::prune_workspaces(
+                    3,
+                    std::time::Duration::from_secs(7 * 24 * 60 * 60),
+                    &protected,
+                )
+            },
+            |app, result| {
+                app.pi_workspace_busy = false;
+                // 清完让下一次进页面重新统计，看到的是清理后的占用。
+                app.pi_workspace_usage = None;
+                match result {
+                    Ok((pruned, bytes)) => {
+                        app.status = format!(
+                            "已清理 {pruned} 个旧工作区，释放 {} MB（只删已写入正文的旧轮次和孤儿目录）",
+                            bytes / (1024 * 1024)
+                        );
+                    }
+                    Err(error) => {
+                        app.status = format!("清理 Pi 工作区失败：{error}");
+                    }
+                }
+            },
+            |app| {
+                app.pi_workspace_busy = false;
+                app.status = "清理 Pi 工作区异常中断，请重试。".into();
+            },
+        );
     }
 }
 

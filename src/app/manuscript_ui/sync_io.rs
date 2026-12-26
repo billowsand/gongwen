@@ -458,7 +458,9 @@ impl GongwenApp {
         self.package_staging_busy = true;
         self.status = format!("正在暂存稿件包 {}…", path.display());
         let tx = self.sender.clone();
+        let worker_ctx = crate::app::import_flow::WorkerContextSnapshot::capture();
         thread::spawn(move || {
+            let _worker_scope = worker_ctx.enter();
             let result = package_file::staging_root()
                 .and_then(|root| package_file::stage(&path, &root))
                 .map_err(|error| format!("{error:#}"));

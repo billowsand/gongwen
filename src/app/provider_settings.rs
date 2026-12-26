@@ -314,7 +314,7 @@ impl GongwenApp {
                 );
             });
         if let Some(preset) = preset_to_add {
-            self.add_provider_from_preset(preset);
+            self.add_provider_from_preset(preset, ui.ctx());
         }
         ui.add_space(18.0);
         ui.horizontal(|ui| {
@@ -329,7 +329,7 @@ impl GongwenApp {
                     .on_hover_text("测试所有已启用的服务商，并更新模型清单")
                     .clicked()
                 {
-                    self.start_all_provider_probes();
+                    self.start_all_provider_probes(ui.ctx());
                 }
             });
         });
@@ -358,7 +358,7 @@ impl GongwenApp {
         }
         if let Some((id, action)) = pending {
             match action {
-                ProviderAction::Probe => self.start_provider_probe(&id),
+                ProviderAction::Probe => self.start_provider_probe(&id, ui.ctx()),
                 ProviderAction::Edit => {
                     if !self.provider_edit.remove(&id) {
                         self.provider_edit.insert(id);
@@ -373,7 +373,7 @@ impl GongwenApp {
             }
         }
     }
-    fn add_provider_from_preset(&mut self, preset: &ProviderPreset) {
+    fn add_provider_from_preset(&mut self, preset: &ProviderPreset, ctx: &egui::Context) {
         let id = self.config.next_provider_id();
         self.config.providers.push(ProviderConfig {
             id: id.clone(),
@@ -387,7 +387,7 @@ impl GongwenApp {
             self.provider_edit.insert(id.clone());
         }
         if !preset.base_url.is_empty() && !preset.needs_key {
-            self.start_provider_probe(&id);
+            self.start_provider_probe(&id, ctx);
         }
         self.status = format!("已添加「{}」。", preset.name);
     }

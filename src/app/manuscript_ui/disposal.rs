@@ -2,7 +2,7 @@
 
 use crate::app::export_flow::{DestinationOffer, ExportRequest, PasswordOffer, SealOffer};
 use crate::app::manuscript_ui::large_dialog_size;
-use crate::app::{GongwenApp, WorkerResult, centered_cell_text, centered_header, warn};
+use crate::app::{GongwenApp, centered_cell_text, centered_header, warn};
 use crate::export::pipeline::policy::Sensitivity;
 use crate::manuscript::ManuscriptStore;
 use crate::manuscript::disposal::{DisposalBatch, FormKind};
@@ -51,15 +51,23 @@ impl GongwenApp {
             }
         };
         self.manuscript_disposal = Some(DisposalDialog::Preparing);
-        let tx = self.sender.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let result = ManuscriptStore::open(&db_path)
-                .and_then(|store| store.disposal_batch(&ids))
-                .map_err(|error| format!("{error:#}"));
-            let _ = tx.send(WorkerResult::DisposalFormsPrepared(result));
-            ctx.request_repaint();
-        });
+        self.spawn_guarded_task_with_abort(
+            ctx,
+            move || {
+                ManuscriptStore::open(&db_path)
+                    .and_then(|store| store.disposal_batch(&ids))
+                    .map_err(|error| format!("{error:#}"))
+            },
+            |app, result| app.disposal_forms_prepared(result),
+            |app, _result| {
+                app.manuscript_disposal = None;
+                app.status = "工作区已切换或锁定，已取消读取销毁审批表。".into();
+            },
+            |app| {
+                app.manuscript_disposal = None;
+                app.status = "读取销毁审批表数据异常中断，请重试。".into();
+            },
+        );
     }
 
     pub(crate) fn disposal_forms_prepared(&mut self, result: Result<DisposalBatch, String>) {

@@ -1,5 +1,6 @@
 //! 知识库本地全文检索与旧库补索引的后台调度。
 
+use super::import_flow::{WorkerContextSnapshot, WorkspaceGuard};
 use super::jobs::KnowledgeJob;
 use super::{GongwenApp, WorkerResult};
 use crate::{knowledge, storage};
@@ -29,15 +30,22 @@ impl GongwenApp {
         self.knowledge_error = None;
         let kind = self.knowledge_filter_kind;
         let tx = self.sender.clone();
+        let worker_ctx = WorkerContextSnapshot::capture();
+        let workspace_guard = WorkspaceGuard::capture();
         thread::spawn(move || {
-            let result = (|| -> anyhow::Result<Vec<crate::knowledge::LocalSearchHit>> {
-                let mut store = crate::knowledge::KnowledgeStore::open(&db_path)?;
-                for id in store.unindexed_local_doc_ids()? {
-                    store.index_local_document(id)?;
-                }
-                store.local_search(&query, kind, 50)
-            })()
-            .map_err(|error| format!("{error:#}"));
+            let _worker_scope = worker_ctx.enter();
+            let result = if workspace_guard.verify().is_err() {
+                Err("工作区已锁定或切换，已取消本地检索".to_string())
+            } else {
+                (|| -> anyhow::Result<Vec<crate::knowledge::LocalSearchHit>> {
+                    let mut store = crate::knowledge::KnowledgeStore::open(&db_path)?;
+                    for id in store.unindexed_local_doc_ids()? {
+                        store.index_local_document(id)?;
+                    }
+                    store.local_search(&query, kind, 50)
+                })()
+                .map_err(|error| format!("{error:#}"))
+            };
             let _ = tx.send(WorkerResult::Knowledge(KnowledgeJob::LocalSearchDone {
                 query,
                 kind,
@@ -59,9 +67,19 @@ impl GongwenApp {
         self.knowledge_progress_verb = "正在建立本地全文索引";
         self.knowledge_index_progress = Some((0, 0, String::new()));
         let tx = self.sender.clone();
+        let worker_ctx = WorkerContextSnapshot::capture();
+        let workspace_guard = WorkspaceGuard::capture();
         thread::spawn(move || {
+            let _worker_scope = worker_ctx.enter();
             let mut failed = Vec::new();
             let mut ok = 0;
+            if workspace_guard.verify().is_err() {
+                let _ = tx.send(WorkerResult::Knowledge(KnowledgeJob::LocalBackfillDone {
+                    ok,
+                    failed: vec![("知识库".into(), "工作区已锁定或切换，已取消补建".into())],
+                }));
+                return;
+            }
             match knowledge::KnowledgeStore::open(&db_path) {
                 Ok(mut store) => {
                     let ids = match store.unindexed_local_doc_ids() {
@@ -76,6 +94,10 @@ impl GongwenApp {
                         }
                     };
                     for (index, id) in ids.iter().enumerate() {
+                        if workspace_guard.verify().is_err() {
+                            failed.push(("知识库".into(), "工作区已锁定或切换，已取消补建".into()));
+                            break;
+                        }
                         let title = store
                             .get_doc_content(*id)
                             .ok()
