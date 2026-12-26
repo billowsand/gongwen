@@ -47,6 +47,8 @@ pub struct MarkdownHighlighter {
 struct Cached {
     key: u64,
     width: u32,
+    /// 字体图集代次。未换代时无需再向 epaint 送整份 LayoutJob 探测。
+    font_epoch: u64,
     job: LayoutJob,
     /// epaint 上一次给出的 galley，仅用于指针判等。
     raw: Arc<egui::Galley>,
@@ -63,10 +65,14 @@ fn cached_galley(
     build: impl FnOnce() -> LayoutJob,
     post: impl FnOnce(&mut Arc<egui::Galley>),
 ) -> Arc<egui::Galley> {
+    let font_epoch = crate::preview::memo::font_epoch(ui.ctx());
     if let Some(cached) = slot.as_mut()
         && cached.key == key
         && cached.width == width
     {
+        if cached.font_epoch == font_epoch {
+            return cached.galley.clone();
+        }
         let raw = ui
             .ctx()
             .fonts_mut(|fonts| fonts.layout_job(cached.job.clone()));
@@ -77,6 +83,7 @@ fn cached_galley(
             cached.raw = raw;
             cached.galley = galley;
         }
+        cached.font_epoch = font_epoch;
         return cached.galley.clone();
     }
     let job = build();
@@ -86,6 +93,7 @@ fn cached_galley(
     *slot = Some(Cached {
         key,
         width,
+        font_epoch,
         job,
         raw,
         galley: galley.clone(),
