@@ -110,43 +110,113 @@ pub(crate) fn is_job_skill(name: &str) -> bool {
     is_task_skill(name) || is_wiki_skill(name)
 }
 
-pub(crate) const BUILTINS: &[&str] = &[
-    "gongwen-draft",
-    "gongwen-revise",
-    "gongwen-imitate",
-    "gongwen-research",
-    "gongwen-reply",
-    "gongwen-extract",
-    TASK_EXTRACT_SKILL,
-    TASK_FILL_SKILL,
-    WIKI_FRAME_SKILL,
-    WIKI_WRITE_SKILL,
-    WIKI_UPDATE_SKILL,
-    STYLE_SKILL,
+/// 内置技能单表：管理页固定顺序、中文显示名与是否仍对新任务开放集中在这里，
+/// 不再分散在 `BUILTINS` / `RETIRED` / `builtin_label` 三处平行维护。
+pub(crate) struct BuiltinSkill {
+    pub(crate) name: &'static str,
+    pub(crate) label: &'static str,
+    /// 是否列入可执行目录。已退出新任务的审校技能为 false，只保留历史副本显示名。
+    pub(crate) active: bool,
+}
+
+pub(crate) const BUILTIN_SKILLS: &[BuiltinSkill] = &[
+    BuiltinSkill {
+        name: "gongwen-draft",
+        label: "起草",
+        active: true,
+    },
+    BuiltinSkill {
+        name: "gongwen-revise",
+        label: "修改",
+        active: true,
+    },
+    BuiltinSkill {
+        name: "gongwen-imitate",
+        label: "仿写",
+        active: true,
+    },
+    BuiltinSkill {
+        name: "gongwen-research",
+        label: "研究报告",
+        active: true,
+    },
+    BuiltinSkill {
+        name: "gongwen-reply",
+        label: "复函",
+        active: true,
+    },
+    BuiltinSkill {
+        name: "gongwen-extract",
+        label: "要点提炼",
+        active: true,
+    },
+    BuiltinSkill {
+        name: TASK_EXTRACT_SKILL,
+        label: "任务材料整理",
+        active: true,
+    },
+    BuiltinSkill {
+        name: TASK_FILL_SKILL,
+        label: "任务表单填写",
+        active: true,
+    },
+    BuiltinSkill {
+        name: WIKI_FRAME_SKILL,
+        label: "维基框架归纳",
+        active: true,
+    },
+    BuiltinSkill {
+        name: WIKI_WRITE_SKILL,
+        label: "维基页面整编",
+        active: true,
+    },
+    BuiltinSkill {
+        name: WIKI_UPDATE_SKILL,
+        label: "维基页面更新",
+        active: true,
+    },
+    BuiltinSkill {
+        name: STYLE_SKILL,
+        label: "风格学习",
+        active: true,
+    },
+    BuiltinSkill {
+        name: "gongwen-review",
+        label: "审核",
+        active: false,
+    },
+    BuiltinSkill {
+        name: "gongwen-policy-check",
+        label: "政策依据核对",
+        active: false,
+    },
 ];
 
-/// 已退出新任务的审校技能。历史文件和用户副本保留，不再列入可执行目录。
-pub(crate) const RETIRED: &[&str] = &["gongwen-review", "gongwen-policy-check"];
+pub(crate) fn active_builtin_names() -> impl Iterator<Item = &'static str> {
+    BUILTIN_SKILLS
+        .iter()
+        .filter(|skill| skill.active)
+        .map(|skill| skill.name)
+}
 
-/// 内置技能的中文显示名。用户副本没有写 metadata 显示名时沿用。
+pub(crate) fn is_active_builtin(name: &str) -> bool {
+    BUILTIN_SKILLS
+        .iter()
+        .any(|skill| skill.active && skill.name == name)
+}
+
+pub(crate) fn is_retired_builtin(name: &str) -> bool {
+    BUILTIN_SKILLS
+        .iter()
+        .any(|skill| !skill.active && skill.name == name)
+}
+
+/// 内置技能的中文显示名（含已退役技能）。用户副本没有写 metadata 显示名时沿用。
 pub(crate) fn builtin_label(name: &str) -> Option<&'static str> {
-    match name {
-        "gongwen-style-learn" => Some("风格学习"),
-        "gongwen-draft" => Some("起草"),
-        "gongwen-revise" => Some("修改"),
-        "gongwen-review" => Some("审核"),
-        "gongwen-imitate" => Some("仿写"),
-        "gongwen-research" => Some("研究报告"),
-        "gongwen-reply" => Some("复函"),
-        "gongwen-extract" => Some("要点提炼"),
-        TASK_EXTRACT_SKILL => Some("任务材料整理"),
-        TASK_FILL_SKILL => Some("任务表单填写"),
-        WIKI_FRAME_SKILL => Some("维基框架归纳"),
-        WIKI_WRITE_SKILL => Some("维基页面整编"),
-        WIKI_UPDATE_SKILL => Some("维基页面更新"),
-        "gongwen-policy-check" => Some("政策依据核对"),
-        _ => None,
-    }
+    BUILTIN_SKILLS
+        .iter()
+        .find(|skill| skill.name == name)
+        .map(|skill| skill.label)
 }
 
 /// 内置技能包里的一个文件；没有登记就返回 `None`。
@@ -202,11 +272,12 @@ mod tests {
 
     #[test]
     fn active_builtin_skills_are_valid_standard_skills() {
-        assert_eq!(BUILTINS.len(), 12);
-        for name in BUILTINS {
+        let names: Vec<&str> = active_builtin_names().collect();
+        assert_eq!(names.len(), 12);
+        for name in names {
             let text = builtin_text(name).unwrap_or_else(|| panic!("{name} 缺 SKILL.md"));
             let parsed = parser::parse(name, text).unwrap_or_else(|error| panic!("{error}"));
-            assert_eq!(parsed.name, *name);
+            assert_eq!(parsed.name, name);
             assert!(!parsed.description.is_empty());
             assert!(!text.contains("```flow"));
             assert!(!text.contains("{{"));
@@ -218,6 +289,17 @@ mod tests {
             );
             assert!(builtin_label(name).is_some());
         }
+    }
+
+    #[test]
+    fn retired_builtins_keep_labels_but_cannot_be_used_as_builtin_packages() {
+        for name in ["gongwen-review", "gongwen-policy-check"] {
+            assert!(is_retired_builtin(name));
+            assert!(!is_active_builtin(name));
+            assert!(builtin_label(name).is_some());
+            assert!(store::builtin_package(name).is_err());
+        }
+        assert_eq!(BUILTIN_SKILLS.len(), 14);
     }
 
     #[test]
@@ -234,17 +316,17 @@ mod tests {
 
     #[test]
     fn every_builtin_skill_has_its_skill_md_and_registered_references() {
-        for name in BUILTINS {
+        for name in active_builtin_names() {
             assert!(builtin_text(name).is_some(), "{name} 缺 SKILL.md");
             assert!(
                 FILES
                     .iter()
-                    .any(|(skill, path, _)| skill == name && *path != "SKILL.md"),
+                    .any(|(skill, path, _)| *skill == name && *path != "SKILL.md"),
                 "{name} 没有任何参考文件"
             );
         }
         // SKILL.md 里点名的 references/... 必须真的在包里，否则模型会读空气。
-        for name in BUILTINS {
+        for name in active_builtin_names() {
             let text = builtin_text(name).unwrap();
             for relative in referenced_files(text) {
                 assert!(

@@ -91,7 +91,7 @@ impl Catalog {
             }
             return Ok(None);
         };
-        if super::RETIRED.contains(&selected) {
+        if super::is_retired_builtin(selected) {
             return Err(
                 "AI 全面审校与事实核查已下线；查错别字请使用文字复核。历史结果仍可查看。".into(),
             );
@@ -123,8 +123,7 @@ impl Catalog {
 pub(crate) fn builtins() -> Catalog {
     let disabled = std::collections::BTreeSet::new();
     Catalog {
-        entries: super::BUILTINS
-            .iter()
+        entries: super::active_builtin_names()
             .map(|name| builtin_entry(name, &disabled))
             .collect(),
         ..Default::default()
@@ -147,7 +146,7 @@ pub(crate) fn load() -> Catalog {
     match store::user_dirs() {
         Ok(dirs) => {
             for (name, dir) in dirs {
-                if super::RETIRED.contains(&name.as_str()) {
+                if super::is_retired_builtin(&name) {
                     continue;
                 }
                 if name == store::RESERVED_NAME {
@@ -168,9 +167,9 @@ pub(crate) fn load() -> Catalog {
         }
         Err(error) => {
             catalog.notes.push(error.clone());
-            for name in super::BUILTINS {
+            for name in super::active_builtin_names() {
                 user_entries.insert(
-                    (*name).to_string(),
+                    name.to_string(),
                     broken_entry(
                         name,
                         false,
@@ -181,8 +180,8 @@ pub(crate) fn load() -> Catalog {
         }
     }
 
-    for name in super::BUILTINS {
-        let mut entry = match user_entries.remove(*name) {
+    for name in super::active_builtin_names() {
+        let mut entry = match user_entries.remove(name) {
             Some(entry) => entry,
             None => builtin_entry(name, &disabled),
         };

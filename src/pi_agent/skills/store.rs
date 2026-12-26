@@ -164,7 +164,7 @@ pub(crate) fn known_name(name: &str) -> bool {
 /// 内置技能的完整包：SKILL.md 与它按需读取的 references 一起编进二进制。
 /// 新建工作区、复制为用户副本、导出都走这一份，不在源码目录之外另找文件。
 pub(crate) fn builtin_package(name: &str) -> Result<Package, String> {
-    if !super::BUILTINS.contains(&name) {
+    if !super::is_active_builtin(name) {
         return Err(format!("没有名为「{name}」的内置 Pi 技能"));
     }
     let mut package = Package::default();

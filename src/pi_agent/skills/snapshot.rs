@@ -462,7 +462,7 @@ mod tests {
         assert!(error.contains("删除"), "{error}");
         SkillSnapshot::build(&catalog, None)
             .unwrap_or_else(|error| panic!("自动快照失败：{error}"));
-        for name in crate::pi_agent::pi_skills::BUILTINS {
+        for name in crate::pi_agent::pi_skills::active_builtin_names() {
             store::set_enabled(name, false).unwrap();
         }
         let error =
