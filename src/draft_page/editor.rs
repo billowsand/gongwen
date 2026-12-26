@@ -1629,11 +1629,17 @@ impl DraftPage<'_> {
                 .map_or(byte, |correction| correction.byte_to_new(byte))
         });
         preview::set_text_cursor(ui.ctx(), preview_markdown, preview_caret);
+        let vocab_key = crate::app::widgets::vocabulary_key(&self.config.vocabulary);
+        let vocabulary_index = crate::app::widgets::vocabulary_index_for_key(
+            ui.ctx(),
+            &self.config.vocabulary,
+            vocab_key,
+        );
         let scrolled = egui::ScrollArea::both()
             .id_salt("render_scroll")
             .auto_shrink([false; 2])
             .show(ui, |ui| {
-                let display = UnitDisplay::new(&self.config.vocabulary);
+                let display = UnitDisplay::with_index(&self.config.vocabulary, &vocabulary_index);
                 let anchor = selection.or_else(|| {
                     self.doc
                         .preview_anchor

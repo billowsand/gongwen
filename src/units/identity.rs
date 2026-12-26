@@ -1,5 +1,6 @@
 //! 词条永久身份、唯一解析、消歧与稿件快照。名称无法唯一确定时不猜配。
 use super::UnitDisplay;
+use super::index::VocabularyIndex;
 use crate::models::{TemplateProfile, VocabularyCategory as Category, VocabularyEntry as Entry};
 use std::collections::{HashMap, HashSet};
 
@@ -62,9 +63,7 @@ pub(crate) fn resolve<'a>(
     let mut matches = entries.iter().filter(|entry| {
         entry.category == category
             && if let Some(identity) = &reference {
-                entry.identity == *identity
-                    || uuid::Uuid::parse_str(&entry.identity)
-                        .is_ok_and(|id| id.to_string() == *identity)
+                identity_matches(&entry.identity, identity)
             } else {
                 entry.canonical.trim() == key
                     || (category == Category::Unit && !entry.code.is_empty() && entry.code == key)
@@ -72,6 +71,32 @@ pub(crate) fn resolve<'a>(
     });
     let entry = matches.next()?;
     matches.next().is_none().then_some(entry)
+}
+
+/// 与 `uuid::Uuid::parse_str(entry.identity) == canonical` 等价，但常规规范写法
+/// 只比较忽略横线与大小写的字符，不再为每个候选做一次 UUID 解析。
+fn identity_matches(candidate: &str, canonical: &str) -> bool {
+    if candidate == canonical {
+        return true;
+    }
+    let mut left = candidate
+        .bytes()
+        .filter(|byte| *byte != b'-')
+        .map(|byte| byte.to_ascii_lowercase());
+    let mut right = canonical.bytes().filter(|byte| *byte != b'-');
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if a == b => {}
+            (Some(_), Some(_)) | (None, Some(_)) | (Some(_), None) => {
+                if candidate.bytes().any(|byte| byte == b'{' || byte == b':') {
+                    return uuid::Uuid::parse_str(candidate)
+                        .is_ok_and(|id| id.to_string() == canonical);
+                }
+                return false;
+            }
+        }
+    }
 }
 
 /// 优先永久父身份，其次明确的业务编码；真正旧格式仅兼容唯一的完整名称。
@@ -114,15 +139,64 @@ pub(crate) fn validate(entries: &[Entry]) -> Result<(), String> {
     let mut codes = HashSet::new();
     let mut names = HashSet::new();
     let mut people = HashSet::new();
-    for e in entries {
+    let mut unit_by_identity: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut unit_by_code: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut unit_by_canonical: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.category == Category::Unit {
+            if !entry.identity.is_empty() {
+                unit_by_identity
+                    .entry(entry.identity.as_str())
+                    .or_default()
+                    .push(index);
+            }
+            if !entry.code.is_empty() {
+                unit_by_code
+                    .entry(entry.code.as_str())
+                    .or_default()
+                    .push(index);
+            }
+            unit_by_canonical
+                .entry(entry.canonical.trim())
+                .or_default()
+                .push(index);
+        }
+    }
+    let resolve_parent = |entry: &Entry| -> Option<usize> {
+        if !entry.owner_identity.is_empty() {
+            return unit_by_identity
+                .get(entry.owner_identity.as_str())
+                .filter(|list| list.len() == 1)
+                .map(|list| list[0]);
+        }
+        let code = if entry.category == Category::Unit {
+            entry.parent.as_str()
+        } else {
+            entry.unit.as_str()
+        };
+        if code.is_empty() {
+            return None;
+        }
+        match unit_by_code.get(code) {
+            Some(list) if list.len() == 1 => Some(list[0]),
+            Some(_) => None,
+            None => unit_by_canonical
+                .get(code.trim())
+                .filter(|list| list.len() == 1)
+                .map(|list| list[0]),
+        }
+    };
+    for (index, e) in entries.iter().enumerate() {
         if e.canonical.trim().is_empty() {
             return Err("词条名称不能为空，请补齐或删除空词条".into());
         }
-        if !e.identity.is_empty()
-            && (uuid::Uuid::parse_str(&e.identity).is_err()
-                || !identities.insert(uuid::Uuid::parse_str(&e.identity).ok()))
-        {
-            return Err(format!("身份编码无效或重复：{}", e.canonical));
+        if !e.identity.is_empty() {
+            let Ok(identity) = uuid::Uuid::parse_str(&e.identity) else {
+                return Err(format!("身份编码无效或重复：{}", e.canonical));
+            };
+            if !identities.insert(identity) {
+                return Err(format!("身份编码无效或重复：{}", e.canonical));
+            }
         }
         if e.category == Category::Unit {
             if !e.code.is_empty() && !codes.insert(&e.code) {
@@ -140,23 +214,24 @@ pub(crate) fn validate(entries: &[Entry]) -> Result<(), String> {
             return Err(format!("同一单位下人员编码重复：{} / {}", e.unit, e.code));
         }
         let mut visited = HashSet::new();
-        let mut current = e;
+        let mut current = index;
         for _ in 0..=super::MAX_DEPTH {
-            if !visited.insert(current.key()) {
+            let entry = &entries[current];
+            if !visited.insert(entry.key()) {
                 return Err(format!("单位关系成环：{}", e.canonical));
             }
-            let owner = if current.category == Category::Unit {
-                &current.parent
+            let owner = if entry.category == Category::Unit {
+                &entry.parent
             } else {
-                &current.unit
+                &entry.unit
             };
             if owner.is_empty() {
                 break;
             }
-            current = parent(entries, current).ok_or_else(|| {
+            current = resolve_parent(entry).ok_or_else(|| {
                 format!(
                     "{}的所属／上级单位不存在或编码重复：{owner}",
-                    current.canonical
+                    entry.canonical
                 )
             })?;
             if visited.len() > super::MAX_DEPTH {
@@ -182,6 +257,15 @@ pub(crate) fn labels(
     external: bool,
 ) -> HashMap<String, String> {
     qualified_labels(entries, selected, external).0
+}
+
+/// 整份词库全部单位的消歧显示名，供预计算索引使用。
+pub(crate) fn all_unit_labels(entries: &[Entry], external: bool) -> HashMap<String, String> {
+    let units: Vec<_> = entries
+        .iter()
+        .filter(|e| e.category == Category::Unit)
+        .collect();
+    qualified_labels(entries, &units, external).0
 }
 
 fn qualified_labels(
@@ -344,11 +428,33 @@ fn fields(profile: &mut TemplateProfile, mut visit: impl FnMut(&mut String, Cate
 }
 
 pub(crate) fn selected(profile: &TemplateProfile) -> Vec<String> {
-    let mut profile = profile.clone();
     let mut keys = Vec::new();
-    fields(&mut profile, |value, _| {
-        keys.extend(crate::models::split_units(value))
-    });
+    let mut push = |value: &str| keys.extend(crate::models::split_units(value));
+    for value in [
+        &profile.issuing_unit,
+        &profile.joint_issuing_units,
+        &profile.main_issuing_unit,
+        &profile.recipient,
+        &profile.copies_to,
+        &profile.responsible_unit,
+        &profile.joint_responsible_units,
+        &profile.signing_unit,
+        &profile.contact_person,
+        &profile.reporting_leaders,
+    ] {
+        push(value);
+    }
+    for contact in profile
+        .joint_contacts
+        .iter()
+        .chain(&profile.additional_responsible_contacts)
+    {
+        push(&contact.unit);
+        push(&contact.name);
+    }
+    for contact in &profile.receiving_contacts {
+        push(&contact.name);
+    }
     keys
 }
 
@@ -360,81 +466,126 @@ pub(crate) fn capture(profile: &mut TemplateProfile, vocabulary: &[Entry]) {
         .iter()
         .map(|e| e.key())
         .collect();
-    capture_with_keys(profile, vocabulary, keep);
+    let index = VocabularyIndex::build(vocabulary);
+    capture_with_keys_indexed(profile, vocabulary, &index, keep);
 }
 
-fn capture_with_keys(profile: &mut TemplateProfile, vocabulary: &[Entry], extra: Vec<String>) {
-    let old = profile.vocabulary_snapshot.clone();
+enum SnapshotPick {
+    Old(usize),
+    Vocab(usize),
+}
+
+fn capture_with_keys_indexed(
+    profile: &mut TemplateProfile,
+    vocabulary: &[Entry],
+    index: &VocabularyIndex,
+    extra: Vec<String>,
+) {
+    let old = std::mem::take(&mut profile.vocabulary_snapshot);
     let contact_name = profile.contact_person.clone();
     let contact_phone = profile.contact_phone.clone();
     fields(profile, |value, category| {
         let keys: Vec<_> = crate::models::split_units(value)
             .into_iter()
             .map(|key| {
-                if !is_ref(&key)
-                    && vocabulary
-                        .iter()
-                        .filter(|e| {
-                            e.category == category
-                                && (e.canonical.trim() == key
-                                    || (category == Category::Unit && e.code == key))
-                        })
-                        .count()
-                        > 1
-                {
+                if !is_ref(&key) && index.plain_match_count(category, &key) > 1 {
                     return format!("@unresolved:{key}");
                 }
-                resolve(vocabulary, category, &key)
-                    .filter(|e| {
-                        category != Category::Person
-                            || key != contact_name
-                            || is_ref(&key)
-                            || contact_phone.is_empty()
-                            || contact_phone == e.phone
-                            || contact_phone == e.office_phone
-                    })
-                    .map_or(key.clone(), |e| {
-                        if available(vocabulary, e) {
-                            e.key()
+                let matched = index.resolve_index(category, &key).filter(|&position| {
+                    let entry = &vocabulary[position];
+                    category != Category::Person
+                        || key != contact_name
+                        || is_ref(&key)
+                        || contact_phone.is_empty()
+                        || contact_phone == entry.phone
+                        || contact_phone == entry.office_phone
+                });
+                match matched {
+                    Some(position) => {
+                        let entry = &vocabulary[position];
+                        if index.available(position) {
+                            entry.key()
                         } else {
-                            format!("@unresolved:{}", e.canonical)
+                            format!("@unresolved:{}", entry.canonical)
                         }
-                    })
+                    }
+                    None => key,
+                }
             })
             .collect();
-        *value = crate::models::join_units(&keys);
+        let next = crate::models::join_units(&keys);
+        if *value != next {
+            *value = next;
+        }
     });
-    let mut snapshots = Vec::new();
+
+    // 快照沿用原有“先旧快照、再当前词库”的解析顺序；键序列没变时直接放回旧快照，
+    // 不再每帧克隆全部快照条目。
+    let old_keys: Vec<String> = old.iter().map(Entry::key).collect();
+    let mut old_lookup: HashMap<&str, usize> = HashMap::with_capacity(old_keys.len());
+    for (position, key) in old_keys.iter().enumerate() {
+        old_lookup.entry(key.as_str()).or_insert(position);
+    }
+    let mut picks = Vec::new();
     let mut seen = HashSet::new();
     for key in selected(profile)
         .into_iter()
         .chain(extra)
         .filter(|k| is_ref(k))
     {
-        let entry = old
-            .iter()
-            .find(|e| e.key() == key)
-            .or_else(|| vocabulary.iter().find(|e| e.key() == key));
-        let Some(mut entry) = entry else {
+        let Some(mut current) = old_lookup
+            .get(key.as_str())
+            .map(|&position| SnapshotPick::Old(position))
+            .or_else(|| index.index_of_key(&key).map(SnapshotPick::Vocab))
+        else {
             continue;
         };
         for _ in 0..=super::MAX_DEPTH {
-            if !seen.insert(entry.key()) {
+            let entry_key = match current {
+                SnapshotPick::Old(position) => old_keys[position].clone(),
+                SnapshotPick::Vocab(position) => vocabulary[position].key(),
+            };
+            if !seen.insert(entry_key.clone()) {
                 break;
             }
-            snapshots.push(entry.clone());
-            let source = if old.iter().any(|e| e.key() == entry.key()) {
-                old.as_slice()
-            } else {
-                vocabulary
+            let next = match current {
+                SnapshotPick::Old(position) => {
+                    picks.push(SnapshotPick::Old(position));
+                    parent(&old, &old[position])
+                        .and_then(|p| old.iter().position(|e| std::ptr::eq(e, p)))
+                        .map(SnapshotPick::Old)
+                }
+                SnapshotPick::Vocab(position) => {
+                    picks.push(SnapshotPick::Vocab(position));
+                    if old_lookup.contains_key(entry_key.as_str()) {
+                        parent(&old, &vocabulary[position])
+                            .and_then(|p| old.iter().position(|e| std::ptr::eq(e, p)))
+                            .map(SnapshotPick::Old)
+                    } else {
+                        index.parent_index(position).map(SnapshotPick::Vocab)
+                    }
+                }
             };
-            let Some(p) = parent(source, entry) else {
-                break;
-            };
-            entry = p;
+            let Some(next) = next else { break };
+            current = next;
         }
     }
-    profile.vocabulary_snapshot = snapshots;
+    let same = picks.len() == old_keys.len()
+        && picks.iter().enumerate().all(|(position, pick)| match pick {
+            SnapshotPick::Old(index) => old_keys[position] == old_keys[*index],
+            SnapshotPick::Vocab(index) => old_keys[position] == vocabulary[*index].key(),
+        });
+    if same {
+        profile.vocabulary_snapshot = old;
+    } else {
+        profile.vocabulary_snapshot = picks
+            .into_iter()
+            .map(|pick| match pick {
+                SnapshotPick::Old(position) => old[position].clone(),
+                SnapshotPick::Vocab(position) => vocabulary[position].clone(),
+            })
+            .collect();
+    }
 }
 
 /// 补齐活稿排版副本内缺少的永久引用，优先保留随稿快照的值和归属。
@@ -512,6 +663,7 @@ impl<'a> UnitDisplay<'a> {
             ambiguous,
             internal_labels: std::sync::OnceLock::new(),
             external_labels: std::sync::OnceLock::new(),
+            index: None,
         }
     }
 
@@ -520,7 +672,7 @@ impl<'a> UnitDisplay<'a> {
     }
 
     pub(crate) fn person_name(&self, key: &str) -> String {
-        resolve(&self.vocab, Category::Person, key)
+        self.resolve_category(Category::Person, key)
             .map(|e| {
                 if self
                     .vocab
@@ -602,6 +754,7 @@ pub(crate) fn update_owners(entries: &mut [Entry]) {
     }
 }
 
+#[cfg(any(test, feature = "ai-workbench"))]
 pub(crate) fn display_values(entries: &[Entry], value: &str) -> String {
     crate::models::split_units(value)
         .iter()
@@ -704,13 +857,23 @@ fn extra_keys(input: &crate::models::DraftInput) -> Vec<String> {
 }
 
 pub(crate) fn capture_input(input: &mut crate::models::DraftInput, vocabulary: &[Entry]) {
+    let index = VocabularyIndex::build(vocabulary);
+    capture_input_with_index(input, vocabulary, &index);
+}
+
+pub(crate) fn capture_input_with_index(
+    input: &mut crate::models::DraftInput,
+    vocabulary: &[Entry],
+    index: &VocabularyIndex,
+) {
     for value in [
         &mut input.phone_record.institution,
         &mut input.phone_record.caller_unit,
         &mut input.minutes.printing_unit,
     ] {
-        if let Some(unit) = resolve(vocabulary, Category::Unit, value) {
-            *value = if available(vocabulary, unit) {
+        if let Some(position) = index.resolve_index(Category::Unit, value) {
+            let unit = &vocabulary[position];
+            *value = if index.available(position) {
                 unit.key()
             } else {
                 format!("@unresolved:{}", unit.canonical)
@@ -729,7 +892,7 @@ pub(crate) fn capture_input(input: &mut crate::models::DraftInput, vocabulary: &
         }
     }
     let extra = extra_keys(input);
-    capture_with_keys(&mut input.profile, vocabulary, extra);
+    capture_with_keys_indexed(&mut input.profile, vocabulary, index, extra);
 }
 
 pub(crate) fn readable_phone_record(
@@ -743,75 +906,6 @@ pub(crate) fn readable_phone_record(
     result.profile.responsible_unit = display.abbr(&input.profile.responsible_unit);
     result.profile.contact_person = display.person_name(&input.profile.contact_person);
     result
-}
-
-/// 只禁用有冲突的节点及其下属范围；其余有效分支仍可正常填写。
-pub(crate) fn available(entries: &[Entry], entry: &Entry) -> bool {
-    let mut current = entry;
-    let mut visited = HashSet::new();
-    for _ in 0..=super::MAX_DEPTH {
-        if !visited.insert(current.key()) {
-            return false;
-        }
-        if !current.identity.is_empty()
-            && entries
-                .iter()
-                .filter(|e| e.identity == current.identity)
-                .count()
-                != 1
-        {
-            return false;
-        }
-        if current.category == Category::Person
-            && !current.code.is_empty()
-            && entries
-                .iter()
-                .filter(|e| {
-                    e.category == Category::Person
-                        && e.unit == current.unit
-                        && e.code == current.code
-                })
-                .count()
-                != 1
-        {
-            return false;
-        }
-        if current.category == Category::Unit {
-            if entries
-                .iter()
-                .filter(|e| e.category == Category::Unit && e.code == current.code)
-                .count()
-                != 1
-            {
-                return false;
-            }
-            if entries
-                .iter()
-                .filter(|e| {
-                    e.category == Category::Unit
-                        && e.parent == current.parent
-                        && e.canonical.trim() == current.canonical.trim()
-                })
-                .count()
-                != 1
-            {
-                return false;
-            }
-        }
-        let owner = if current.category == Category::Unit {
-            &current.parent
-        } else {
-            &current.unit
-        };
-        if owner.is_empty() {
-            return true;
-        }
-        let Some(p) = parent(entries, current) else {
-            return false;
-        };
-        current = p;
-    }
-    false
 }
 
 /// 只有用户明确重新选择时刷新该词条与祖先；其余已绑定快照保留。
@@ -845,28 +939,33 @@ pub(crate) fn snapshot_notice(
     input: &crate::models::DraftInput,
     vocabulary: &[Entry],
 ) -> Option<String> {
+    let mut first: HashMap<&str, &Entry> = HashMap::with_capacity(vocabulary.len());
+    for entry in vocabulary {
+        first.entry(entry.identity.as_str()).or_insert(entry);
+    }
     let changed = input.profile.vocabulary_snapshot.iter().any(|old| {
-        vocabulary
-            .iter()
-            .find(|e| e.identity == old.identity)
-            .is_none_or(|e| {
-                e.canonical != old.canonical
-                    || e.external_name != old.external_name
-                    || e.abbr != old.abbr
-                    || e.phone != old.phone
-                    || e.office_phone != old.office_phone
-                    || e.position != old.position
-                    || e.owner_identity != old.owner_identity
-                    || e.can_handle_parent_unit != old.can_handle_parent_unit
-                    || e.seal_on_behalf != old.seal_on_behalf
-                    || e.department_code != old.department_code
-                    || e.approval_department_code != old.approval_department_code
-            })
+        first
+            .get(old.identity.as_str())
+            .is_none_or(|e| snapshot_entry_changed(e, old))
     });
     changed.then(|| {
         "词库资料与稿件快照不一致：当前稿仍按原快照显示；如需更新，请重新选择对应单位或人员。"
             .into()
     })
+}
+
+fn snapshot_entry_changed(entry: &Entry, old: &Entry) -> bool {
+    entry.canonical != old.canonical
+        || entry.external_name != old.external_name
+        || entry.abbr != old.abbr
+        || entry.phone != old.phone
+        || entry.office_phone != old.office_phone
+        || entry.position != old.position
+        || entry.owner_identity != old.owner_identity
+        || entry.can_handle_parent_unit != old.can_handle_parent_unit
+        || entry.seal_on_behalf != old.seal_on_behalf
+        || entry.department_code != old.department_code
+        || entry.approval_department_code != old.approval_department_code
 }
 
 /// 词条写进正文的纯文字：单位、人员都取规范名称，不带消歧前缀与编号。

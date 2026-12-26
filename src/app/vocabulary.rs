@@ -186,7 +186,12 @@ impl GongwenApp {
             self.vocabulary_setup_ui(ui);
             return;
         }
-        if let Err(error) = units::identity::validate(&self.config.vocabulary) {
+        let vocab_key = crate::app::widgets::vocabulary_key(&self.config.vocabulary);
+        let validation =
+            crate::preview::memo::memo(ui.ctx(), "vocabulary-validate", vocab_key, || {
+                units::identity::validate(&self.config.vocabulary)
+            });
+        if let Err(error) = validation.as_ref() {
             ui.colored_label(warn(), format!("词库需核对：{error}"));
         }
         let mut action = None;
@@ -594,7 +599,8 @@ impl GongwenApp {
         } else {
             Vec::new()
         };
-        let display = UnitDisplay::new(&self.config.vocabulary);
+        let index = crate::app::widgets::vocabulary_index(ctx, &self.config.vocabulary);
+        let display = UnitDisplay::with_index(&self.config.vocabulary, &index);
         let destinations = self
             .config
             .vocabulary
@@ -1245,7 +1251,9 @@ impl GongwenApp {
         let mut structure_changed = false;
         let width = (ui.available_width() - 170.0).clamp(180.0, 520.0);
         let is_unit = self.config.vocabulary[index].category == VocabularyCategory::Unit;
-        let display = UnitDisplay::new(&self.config.vocabulary);
+        let vocabulary_index =
+            crate::app::widgets::vocabulary_index(ui.ctx(), &self.config.vocabulary);
+        let display = UnitDisplay::with_index(&self.config.vocabulary, &vocabulary_index);
         let heading = if is_unit {
             display.full_name(&self.config.vocabulary[index].code)
         } else {
@@ -1534,7 +1542,9 @@ impl GongwenApp {
             .into_iter()
             .map(|i| self.config.vocabulary[i].code.trim().to_string())
             .collect::<Vec<_>>();
-        let display = UnitDisplay::new(&self.config.vocabulary);
+        let vocabulary_index =
+            crate::app::widgets::vocabulary_index(ui.ctx(), &self.config.vocabulary);
+        let display = UnitDisplay::with_index(&self.config.vocabulary, &vocabulary_index);
         let parent_options = self
             .config
             .vocabulary
@@ -1732,7 +1742,9 @@ impl GongwenApp {
         if name.is_empty() {
             ui.colored_label(warn(), "单位名称为空：下级单位和人员无法挂靠。");
         }
-        let abbr = UnitDisplay::new(&self.config.vocabulary)
+        let vocabulary_index =
+            crate::app::widgets::vocabulary_index(ui.ctx(), &self.config.vocabulary);
+        let abbr = UnitDisplay::with_index(&self.config.vocabulary, &vocabulary_index)
             .abbr_spaced(&self.config.vocabulary[index].code);
         ui.weak(format!("版记承办单位用简称；电话通知落款显示为“{abbr}”。"));
         structure_changed
@@ -1745,7 +1757,9 @@ impl GongwenApp {
         width: f32,
     ) -> bool {
         let structure_changed = false;
-        let display = UnitDisplay::new(&self.config.vocabulary);
+        let vocabulary_index =
+            crate::app::widgets::vocabulary_index(ui.ctx(), &self.config.vocabulary);
+        let display = UnitDisplay::with_index(&self.config.vocabulary, &vocabulary_index);
         let unit_options = self
             .config
             .vocabulary

@@ -24,7 +24,7 @@ impl VocabularyCategory {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct VocabularyEntry {
     /// 词条稳定标识。树形界面用它记录展开与选中状态，重排序、改名都不受影响。

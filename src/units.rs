@@ -16,6 +16,9 @@ use std::collections::HashMap;
 pub(crate) mod identity;
 #[cfg(test)]
 mod identity_tests;
+pub(crate) mod index;
+
+use index::VocabularyIndex;
 
 /// 层级编码每一级占用的位数。超过 99 个同级单位时该级会自动加宽，
 /// 因此解析上下级关系一律用“最长前缀匹配”，不要按固定位数切片。
@@ -820,6 +823,7 @@ pub struct UnitDisplay<'a> {
     ambiguous: std::collections::HashSet<String>,
     internal_labels: std::sync::OnceLock<HashMap<String, String>>,
     external_labels: std::sync::OnceLock<HashMap<String, String>>,
+    index: Option<&'a VocabularyIndex>,
 }
 
 impl<'a> UnitDisplay<'a> {
@@ -830,12 +834,47 @@ impl<'a> UnitDisplay<'a> {
             ambiguous: std::collections::HashSet::new(),
             internal_labels: std::sync::OnceLock::new(),
             external_labels: std::sync::OnceLock::new(),
+            index: None,
+        }
+    }
+
+    /// 借用预计算索引的构造器：解析、上级链与消歧名都不再临时扫描词库。
+    pub(crate) fn with_index(vocab: &'a [VocabularyEntry], index: &'a VocabularyIndex) -> Self {
+        Self {
+            vocab: Cow::Borrowed(vocab),
+            labels: HashMap::new(),
+            ambiguous: std::collections::HashSet::new(),
+            internal_labels: std::sync::OnceLock::new(),
+            external_labels: std::sync::OnceLock::new(),
+            index: Some(index),
+        }
+    }
+
+    fn resolve_category(
+        &self,
+        category: VocabularyCategory,
+        key: &str,
+    ) -> Option<&VocabularyEntry> {
+        let key = key.trim();
+        match self.index {
+            Some(index) => index.resolve(&self.vocab, category, key),
+            None => identity::resolve(&self.vocab, category, key),
         }
     }
 
     fn find(&self, key: &str) -> Option<&VocabularyEntry> {
-        let key = key.trim();
-        identity::resolve(&self.vocab, VocabularyCategory::Unit, key)
+        self.resolve_category(VocabularyCategory::Unit, key)
+    }
+
+    fn find_person(&self, key: &str) -> Option<&VocabularyEntry> {
+        self.resolve_category(VocabularyCategory::Person, key)
+    }
+
+    fn parent_of(&self, entry: &VocabularyEntry) -> Option<&VocabularyEntry> {
+        match self.index {
+            Some(index) => index.parent_entry(&self.vocab, entry),
+            None => identity::parent(&self.vocab, entry),
+        }
     }
 
     fn name_entry(entry: &VocabularyEntry, external: bool) -> &str {
@@ -848,6 +887,9 @@ impl<'a> UnitDisplay<'a> {
 
     /// 候选池共用一次消歧计算；只查电话／代字时不构建名称缓存。
     fn cached_name(&self, entry: &VocabularyEntry, external: bool) -> String {
+        if let Some(index) = self.index {
+            return index.unit_name(entry, external);
+        }
         let cache = if external {
             &self.external_labels
         } else {
@@ -1056,7 +1098,7 @@ impl<'a> UnitDisplay<'a> {
         let origin = self.find(key).map(|e| e.key());
         let mut current = self.find(key);
         for _ in 0..MAX_DEPTH {
-            let Some(parent) = current.and_then(|e| identity::parent(&self.vocab, e)) else {
+            let Some(parent) = current.and_then(|e| self.parent_of(e)) else {
                 break;
             };
             let key = parent.key();
@@ -1213,17 +1255,39 @@ impl<'a> UnitDisplay<'a> {
 
     /// 返回属于指定单位的人员（姓名、电话）对，用于“人随事走”过滤。
     pub fn people_of(&self, unit: &str) -> Vec<(String, String)> {
+        if let Some(index) = self.index {
+            let Some(selected) = index.resolve_index(VocabularyCategory::Unit, unit) else {
+                return Vec::new();
+            };
+            return self.people_of_index(index, selected);
+        }
         let Some(selected) = self.find(unit) else {
             return Vec::new();
         };
+        let selected_key = selected.key();
         self.vocab
             .iter()
             .filter(|e| e.category == VocabularyCategory::Person)
             .filter(|person| {
-                identity::parent(&self.vocab, person)
-                    .is_some_and(|owner| owner.key() == selected.key())
+                self.parent_of(person)
+                    .is_some_and(|owner| owner.key() == selected_key)
             })
             .map(|person| {
+                let contact = crate::platform::doc::contact_of(person);
+                (person.key(), contact.preferred_office_first().to_string())
+            })
+            .collect()
+    }
+
+    fn people_of_index(&self, index: &VocabularyIndex, selected: usize) -> Vec<(String, String)> {
+        self.vocab
+            .iter()
+            .enumerate()
+            .filter(|(position, entry)| {
+                entry.category == VocabularyCategory::Person
+                    && index.parent_index(*position) == Some(selected)
+            })
+            .map(|(_, person)| {
                 let contact = crate::platform::doc::contact_of(person);
                 (person.key(), contact.preferred_office_first().to_string())
             })
@@ -1256,25 +1320,59 @@ impl<'a> UnitDisplay<'a> {
     /// 直属人员始终可选；勾选“承办上级单位”的人员，还可在其所属单位的任一级
     /// 上级单位中被选中。该权限只用于公函版记，不影响白头件呈报领导过滤。
     pub fn responsible_people_of(&self, unit: &str) -> Vec<(String, String)> {
+        if let Some(index) = self.index {
+            let Some(selected) = index.resolve_index(VocabularyCategory::Unit, unit) else {
+                return Vec::new();
+            };
+            return self
+                .vocab
+                .iter()
+                .enumerate()
+                .filter(|(position, entry)| {
+                    if entry.category != VocabularyCategory::Person {
+                        return false;
+                    }
+                    let mut current = index.parent_index(*position);
+                    for _ in 0..=MAX_DEPTH {
+                        let Some(owner) = current else {
+                            return false;
+                        };
+                        if owner == selected {
+                            return true;
+                        }
+                        if !entry.can_handle_parent_unit {
+                            return false;
+                        }
+                        current = index.parent_index(owner);
+                    }
+                    false
+                })
+                .map(|(_, person)| {
+                    let contact = crate::platform::doc::contact_of(person);
+                    (person.key(), contact.preferred_office_first().to_string())
+                })
+                .collect();
+        }
         let Some(selected) = self.find(unit) else {
             return Vec::new();
         };
+        let selected_key = selected.key();
         self.vocab
             .iter()
             .filter(|e| e.category == VocabularyCategory::Person)
             .filter(|person| {
-                let mut current = identity::parent(&self.vocab, person);
+                let mut current = self.parent_of(person);
                 for _ in 0..=MAX_DEPTH {
                     let Some(owner) = current else {
                         return false;
                     };
-                    if owner.key() == selected.key() {
+                    if owner.key() == selected_key {
                         return true;
                     }
                     if !person.can_handle_parent_unit {
                         return false;
                     }
-                    current = identity::parent(&self.vocab, owner);
+                    current = self.parent_of(owner);
                 }
                 false
             })
@@ -1292,6 +1390,25 @@ impl<'a> UnitDisplay<'a> {
         let mut result = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut visited = std::collections::HashSet::new();
+        if let Some(index) = self.index {
+            let mut visited_indices = std::collections::HashSet::new();
+            let mut current = index.resolve_index(VocabularyCategory::Unit, unit);
+            for _ in 0..=MAX_DEPTH {
+                let Some(owner) = current else {
+                    break;
+                };
+                if !visited_indices.insert(owner) {
+                    break;
+                }
+                for person in self.people_of_index(index, owner) {
+                    if seen.insert(person.0.clone()) {
+                        result.push(person);
+                    }
+                }
+                current = index.parent_index(owner);
+            }
+            return result;
+        }
         let mut current = self.find(unit);
         for _ in 0..=MAX_DEPTH {
             let Some(owner) = current else {
@@ -1305,7 +1422,7 @@ impl<'a> UnitDisplay<'a> {
                     result.push(person);
                 }
             }
-            current = identity::parent(&self.vocab, owner);
+            current = self.parent_of(owner);
         }
         result
     }
@@ -1319,23 +1436,21 @@ impl<'a> UnitDisplay<'a> {
             return String::new();
         }
 
+        let selected_keys: std::collections::HashSet<String> = selected
+            .iter()
+            .filter_map(|key| self.find_person(key).map(|entry| entry.key()))
+            .collect();
         let mut ordered = self
             .vocab
             .iter()
-            .filter(|entry| entry.category == VocabularyCategory::Person)
             .filter(|entry| {
-                selected.iter().any(|key| {
-                    identity::resolve(&self.vocab, VocabularyCategory::Person, key)
-                        .is_some_and(|person| person.key() == entry.key())
-                })
+                entry.category == VocabularyCategory::Person && selected_keys.contains(&entry.key())
             })
             .collect::<Vec<_>>();
         // 旧配置中的词库外值保持勾选/手填时的相对顺序，并排在已编码人员之后。
         let unknown = selected
             .iter()
-            .filter(|name| {
-                identity::resolve(&self.vocab, VocabularyCategory::Person, name).is_none()
-            })
+            .filter(|name| self.find_person(name).is_none())
             .cloned()
             .collect::<Vec<_>>();
 
@@ -1360,10 +1475,7 @@ impl<'a> UnitDisplay<'a> {
                 .iter()
                 .filter(|p| {
                     p.category == VocabularyCategory::Person
-                        && selected.iter().any(|key| {
-                            identity::resolve(&self.vocab, VocabularyCategory::Person, key)
-                                .is_some_and(|e| e.key() == p.key())
-                        })
+                        && selected_keys.contains(&p.key())
                         && person_surname(&p.canonical) == person_surname(&entry.canonical)
                 })
                 .count()
@@ -1423,7 +1535,7 @@ impl<'a> UnitDisplay<'a> {
             if !code.is_empty() {
                 return code.to_string();
             }
-            current = identity::parent(&self.vocab, entry);
+            current = self.parent_of(entry);
         }
         String::new()
     }

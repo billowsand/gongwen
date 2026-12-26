@@ -20,7 +20,6 @@ use crate::platform::doc::NumberingScheme;
 use crate::proofread;
 use crate::proofread_rules;
 use crate::theme;
-use crate::units;
 use crate::units::UnitDisplay;
 use crate::validator;
 use eframe::egui;
@@ -790,37 +789,6 @@ impl DraftPage<'_> {
         self.doc.warnings.dedup_by(|a, b| a.message == b.message);
     }
 
-    /// 起草页各单位下拉框的候选池，按词库的树形顺序排列。
-    /// 缩进和标签由 `layout_options` 按实际参与的子集算，这里只提供取值、全称和上级。
-    pub(crate) fn unit_pool(&self, external: bool) -> Vec<SelectOption> {
-        let display = UnitDisplay::new(&self.config.vocabulary);
-        self.config
-            .vocabulary
-            .iter()
-            .filter(|entry| entry.category == VocabularyCategory::Unit)
-            .filter(|entry| {
-                !entry.canonical.trim().is_empty()
-                    && crate::units::identity::available(&self.config.vocabulary, entry)
-            })
-            .map(|entry| SelectOption {
-                full: display.full_name_for(&entry.key(), external),
-                parent: crate::units::identity::parent(&self.config.vocabulary, entry)
-                    .map(|p| p.key())
-                    .unwrap_or_default(),
-                label: display.name_for(&entry.key(), external),
-                value: entry.key(),
-                search_terms: format!(
-                    "{} {} {} {}",
-                    entry.external_name,
-                    entry.abbr,
-                    entry.code,
-                    entry.aliases.join(" ")
-                ),
-                depth: 0,
-            })
-            .collect()
-    }
-
     /// 联系人及其绑定电话，两者始终成对取用。
     pub(crate) fn contacts(&self) -> Vec<(String, String)> {
         self.config
@@ -833,11 +801,15 @@ impl DraftPage<'_> {
     }
 
     /// 呈报领导取落款单位及其各级上级单位的领导。
-    fn leaders_for_signing_units(&self, units: &[String]) -> Vec<(String, String)> {
+    fn leaders_for_signing_units(
+        &self,
+        units: &[String],
+        index: &crate::units::index::VocabularyIndex,
+    ) -> Vec<(String, String)> {
         if units.is_empty() {
             return self.contacts();
         }
-        let display = UnitDisplay::new(&self.config.vocabulary);
+        let display = UnitDisplay::with_index(&self.config.vocabulary, index);
         let mut seen = HashSet::new();
         units
             .iter()
@@ -1016,10 +988,18 @@ impl DraftPage<'_> {
     }
 
     pub(crate) fn form_ui(&mut self, ui: &mut egui::Ui, available_width: f32) {
-        crate::units::identity::capture_input(&mut self.doc.draft, &self.config.vocabulary);
-        if let Some(notice) =
-            crate::units::identity::snapshot_notice(&self.doc.draft, &self.config.vocabulary)
-        {
+        let vocab_key = crate::app::widgets::vocabulary_key(&self.config.vocabulary);
+        let index = crate::app::widgets::vocabulary_index_for_key(
+            ui.ctx(),
+            &self.config.vocabulary,
+            vocab_key,
+        );
+        crate::units::identity::capture_input_with_index(
+            &mut self.doc.draft,
+            &self.config.vocabulary,
+            &index,
+        );
+        if let Some(notice) = index.snapshot_notice(&self.config.vocabulary, &self.doc.draft) {
             ui.colored_label(warn(), notice);
         }
         // 左侧是输入表单，不使用表格的交替行底色。所有可交互控件统一为白色表面和
@@ -1035,19 +1015,24 @@ impl DraftPage<'_> {
             return;
         }
         if self.doc.draft.kind == TemplateKind::PhoneRecord {
-            self.phone_record_form_ui(ui, available_width);
-            crate::units::identity::capture_input(&mut self.doc.draft, &self.config.vocabulary);
+            self.phone_record_form_ui(ui, available_width, &index, vocab_key);
+            crate::units::identity::capture_input_with_index(
+                &mut self.doc.draft,
+                &self.config.vocabulary,
+                &index,
+            );
             return;
         }
         let free_text = self.config.allow_free_text;
         // 单位共用一份名录：发文、主送、抄送、承办、落款都从这里选，一律按层级缩进显示。
         let external_names = self.doc.draft.kind == TemplateKind::OfficialLetter
             && self.doc.draft.profile.correspondence_scope == CorrespondenceScope::External;
-        let unit_pool = self.unit_pool(external_names);
-        let units = layout_options(&unit_pool, None);
+        let cached_units =
+            crate::app::widgets::unit_options(ui.ctx(), vocab_key, &index, external_names);
+        let units: &[SelectOption] = cached_units.as_slice();
+        let unit_pool = units;
         // 公函与红头呈批件分别使用各自的代字，不混用候选项。
-        let approval_department_codes =
-            plain_options(&units::approval_department_codes(&self.config.vocabulary));
+        let approval_department_codes = plain_options(index.approval_department_codes());
         // 规格 §2.4：一个单位只能占发文、主送、抄送三者之一，勾选时互相禁用。
         let picked_as_recipient = split_units(&self.doc.draft.profile.recipient);
         let picked_as_copy = split_units(&self.doc.draft.profile.copies_to);
@@ -1063,7 +1048,7 @@ impl DraftPage<'_> {
         let approval = self.doc.draft.kind.is_approval();
         let signing_units = split_units(&self.doc.draft.profile.signing_unit);
         let contacts = if approval {
-            self.leaders_for_signing_units(&signing_units)
+            self.leaders_for_signing_units(&signing_units, &index)
         } else {
             Vec::new()
         };
@@ -1076,10 +1061,7 @@ impl DraftPage<'_> {
                     } else {
                         Some(format!(
                             "呈报领导已按落款单位“{}”及其上级领导过滤。",
-                            crate::units::identity::display_values(
-                                &self.config.vocabulary,
-                                &units.join("、")
-                            )
+                            index.display_values(&self.config.vocabulary, &units.join("、"))
                         ))
                     }
                 }
@@ -1090,10 +1072,7 @@ impl DraftPage<'_> {
                     } else {
                         Some(format!(
                             "呈报领导已按落款单位“{}”及其上级领导过滤；承办联系人在各承办条目内按单位过滤。",
-                            crate::units::identity::display_values(
-                                &self.config.vocabulary,
-                                &units.join("、")
-                            )
+                            index.display_values(&self.config.vocabulary, &units.join("、"))
                         ))
                     }
                 }
@@ -1105,14 +1084,11 @@ impl DraftPage<'_> {
         let leader_options = contacts
             .iter()
             .map(|(name, _)| {
-                let entry = crate::units::identity::resolve(
-                    &self.config.vocabulary,
-                    VocabularyCategory::Person,
-                    name,
-                );
+                let entry =
+                    index.resolve(&self.config.vocabulary, VocabularyCategory::Person, name);
                 let position = entry.map(|entry| entry.position.trim()).unwrap_or_default();
                 let code = entry.map(|entry| entry.code.trim()).unwrap_or_default();
-                let label = crate::units::identity::label(&self.config.vocabulary, name);
+                let label = index.label(&self.config.vocabulary, name);
                 let full = if position.is_empty() {
                     label
                 } else {
@@ -1304,7 +1280,7 @@ impl DraftPage<'_> {
                                     ui,
                                     "joint_issuing_units",
                                     &mut self.doc.draft.profile.joint_issuing_units,
-                                    &units,
+                                    units,
                                     &self.config.vocabulary,
                                     &[],
                                     "",
@@ -1319,7 +1295,7 @@ impl DraftPage<'_> {
                                 ui,
                                 "issuing_unit",
                                 &mut self.doc.draft.profile.issuing_unit,
-                                &units,
+                                units,
                                 &self.config.vocabulary,
                                 &mut self.doc.manual_fields,
                                 free_text,
@@ -1350,7 +1326,7 @@ impl DraftPage<'_> {
                                     self.doc.draft.profile.main_issuing_unit =
                                         selected_issuing.first().cloned().unwrap_or_default();
                                 }
-                                let display = UnitDisplay::new(&self.config.vocabulary);
+                                let display = UnitDisplay::with_index(&self.config.vocabulary, &index);
                                 let issuing_preview = selected_issuing.iter()
                                     .map(|unit| display.full_name_for(unit, external_names))
                                     .collect::<Vec<_>>().join("、");
@@ -1368,7 +1344,7 @@ impl DraftPage<'_> {
                                     ui,
                                     "main_issuing_unit",
                                     &mut self.doc.draft.profile.main_issuing_unit,
-                                    &layout_options(&unit_pool, Some(&selected_issuing)),
+                                    &layout_options(unit_pool, Some(&selected_issuing)),
                                     &self.config.vocabulary,
                                     &mut self.doc.manual_fields,
                                     false,
@@ -1393,7 +1369,7 @@ impl DraftPage<'_> {
                                 "例如：X政函",
                                 "department_code",
                             );
-                            self.issue_number_hint_row(ui, NumberingScheme::Letter, field_width);
+                            self.issue_number_hint_row(ui, NumberingScheme::Letter, field_width, &index);
                         }
                         TemplateKind::PhoneNotice => {
                             required_row_label(
@@ -1405,7 +1381,7 @@ impl DraftPage<'_> {
                                 ui,
                                 "phone_notice_issuing_unit",
                                 &mut self.doc.draft.profile.issuing_unit,
-                                &units,
+                                units,
                                 &self.config.vocabulary,
                                 &mut self.doc.manual_fields,
                                 free_text,
@@ -1433,7 +1409,7 @@ impl DraftPage<'_> {
                                 ui,
                                 "red_approval_issuing_unit",
                                 &mut self.doc.draft.profile.issuing_unit,
-                                &units,
+                                units,
                                 &self.config.vocabulary,
                                 &mut self.doc.manual_fields,
                                 free_text,
@@ -1462,7 +1438,7 @@ impl DraftPage<'_> {
                                 "例如：X政呈",
                                 "red_approval_department_code",
                             );
-                            self.issue_number_hint_row(ui, NumberingScheme::Approval, field_width);
+                            self.issue_number_hint_row(ui, NumberingScheme::Approval, field_width, &index);
                         }
                         TemplateKind::MeetingMinutes => {
                             required_row_label(
@@ -1474,7 +1450,7 @@ impl DraftPage<'_> {
                                 ui,
                                 "minutes_issuing_unit",
                                 &mut self.doc.draft.profile.issuing_unit,
-                                &units,
+                                units,
                                 &self.config.vocabulary,
                                 &mut self.doc.manual_fields,
                                 free_text,
@@ -1509,7 +1485,7 @@ impl DraftPage<'_> {
                             ui.end_row();
 
                             minutes_number_row(ui, &mut self.doc.draft.profile);
-                            self.issue_number_hint_row(ui, NumberingScheme::Minutes, field_width);
+                            self.issue_number_hint_row(ui, NumberingScheme::Minutes, field_width, &index);
                         }
                         TemplateKind::PhoneRecord | TemplateKind::PlainDocument
                         | TemplateKind::MeetingAgenda
@@ -1552,7 +1528,7 @@ impl DraftPage<'_> {
                 .show(ui, |ui| {
                     match kind {
                         TemplateKind::OfficialLetter => {
-                            let recipient_preview = UnitDisplay::new(&self.config.vocabulary)
+                            let recipient_preview = UnitDisplay::with_index(&self.config.vocabulary, &index)
                                 .join_hierarchical_for(
                                     &split_units(&self.doc.draft.profile.recipient),
                                     external_names,
@@ -1570,7 +1546,7 @@ impl DraftPage<'_> {
                                 ui,
                                 "recipient",
                                 &mut self.doc.draft.profile.recipient,
-                                &units,
+                                units,
                                 &self.config.vocabulary,
                                 &blocked_for_recipient,
                                 "已在发文或抄送中选择",
@@ -1595,7 +1571,7 @@ impl DraftPage<'_> {
                                 ui,
                                 "phone_notice_recipient",
                                 &mut self.doc.draft.profile.recipient,
-                                &units,
+                                units,
                                 &self.config.vocabulary,
                                 &[],
                                 "",
@@ -1701,7 +1677,7 @@ impl DraftPage<'_> {
                             ui.end_row();
                         }
                         TemplateKind::WhitePaper | TemplateKind::RedHeadApproval => {
-                            let leaders_display = UnitDisplay::new(&self.config.vocabulary)
+                            let leaders_display = UnitDisplay::with_index(&self.config.vocabulary, &index)
                                 .reporting_leaders(&self.doc.draft.profile.reporting_leaders);
                             let mut leader_tip = people_filter_note.clone().unwrap_or_else(|| {
                                 "呈报领导从标准词库中的人员条目选择，可为落款单位的领导或其上级领导。"
@@ -1799,7 +1775,7 @@ impl DraftPage<'_> {
                 .show(ui, |ui| {
                     match kind {
                         TemplateKind::OfficialLetter => {
-                            let copies_preview = UnitDisplay::new(&self.config.vocabulary)
+                            let copies_preview = UnitDisplay::with_index(&self.config.vocabulary, &index)
                                 .join_hierarchical_for(
                                     &split_units(&self.doc.draft.profile.copies_to),
                                     external_names,
@@ -1818,7 +1794,7 @@ impl DraftPage<'_> {
                                 ui,
                                 "copies_to",
                                 &mut self.doc.draft.profile.copies_to,
-                                &units,
+                                units,
                                 &self.config.vocabulary,
                                 &blocked_for_copies,
                                 "已在发文或主送中选择",
@@ -1838,7 +1814,7 @@ impl DraftPage<'_> {
 
                             let single = self.doc.draft.profile.joint_issuance_mode == JointIssuanceMode::Single;
                             let mut responsible_units = Vec::new();
-                            if single && let Some(issuing) = units::identity::resolve(
+                            if single && let Some(issuing) = index.resolve(
                                 &self.config.vocabulary,
                                 VocabularyCategory::Unit,
                                 &self.doc.draft.profile.issuing_unit,
@@ -1846,7 +1822,7 @@ impl DraftPage<'_> {
                                 let issuing_key = issuing.key();
                                 // 候选池按树形顺序排列，上级总在下级之前。
                                 let mut subtree = HashSet::new();
-                                for unit in &unit_pool {
+                                for unit in unit_pool {
                                     if unit.value == issuing_key || subtree.contains(unit.parent.as_str()) {
                                         subtree.insert(unit.value.as_str());
                                     }
@@ -1863,7 +1839,8 @@ impl DraftPage<'_> {
                                 preferred.extend(other);
                                 responsible_units = preferred;
                             }
-                            let responsible_units = if responsible_units.is_empty() { &units } else { &responsible_units };
+                            let responsible_units: &[SelectOption] =
+                                if responsible_units.is_empty() { units } else { &responsible_units };
                             row_label_with_info(ui, "承办信息", if single {
                                 "每行填写一组承办单位、联系人和电话。优先列出发文单位及其下级单位。"
                             } else {
@@ -1875,6 +1852,7 @@ impl DraftPage<'_> {
                                 TemplateKind::OfficialLetter,
                                 responsible_units,
                                 &self.config.vocabulary,
+                                &index,
                                 &mut self.doc.manual_fields,
                                 free_text,
                                 field_width,
@@ -1891,8 +1869,9 @@ impl DraftPage<'_> {
                                 ui,
                                 &mut self.doc.draft.profile,
                                 TemplateKind::RedHeadApproval,
-                                &units,
+                                units,
                                 &self.config.vocabulary,
+                                &index,
                                 &mut self.doc.manual_fields,
                                 free_text,
                                 field_width,
@@ -1909,7 +1888,7 @@ impl DraftPage<'_> {
                                 ui,
                                 "red_approval_signing_unit",
                                 &mut self.doc.draft.profile.signing_unit,
-                                &units,
+                                units,
                                 &self.config.vocabulary,
                                 &[],
                                 "",
@@ -1949,7 +1928,7 @@ impl DraftPage<'_> {
                                 ui,
                                 "signing_unit",
                                 &mut self.doc.draft.profile.signing_unit,
-                                &units,
+                                units,
                                 &self.config.vocabulary,
                                 &[],
                                 "",
@@ -1979,7 +1958,7 @@ impl DraftPage<'_> {
                                     &mut self.doc.draft.profile.use_short_name_for_signature,
                                     "使用简称",
                                 );
-                                let display = UnitDisplay::new(&self.config.vocabulary);
+                                let display = UnitDisplay::with_index(&self.config.vocabulary, &index);
                                 let example = split_units(&self.doc.draft.profile.signing_unit)
                                     .into_iter()
                                     .filter(|unit| !unit.trim().is_empty())
@@ -2024,7 +2003,7 @@ impl DraftPage<'_> {
                                 ui,
                                 "minutes_copies_to",
                                 &mut self.doc.draft.profile.copies_to,
-                                &units,
+                                units,
                                 &self.config.vocabulary,
                                 &[],
                                 "",
@@ -2051,7 +2030,7 @@ impl DraftPage<'_> {
                                 ui,
                                 "minutes_printing_unit",
                                 &mut self.doc.draft.minutes.printing_unit,
-                                &units,
+                                units,
                                 &self.config.vocabulary,
                                 &mut self.doc.manual_fields,
                                 free_text,
@@ -2208,6 +2187,7 @@ impl DraftPage<'_> {
                                 &mut self.doc.draft.profile,
                                 &receiving_units,
                                 &self.config.vocabulary,
+                                &index,
                                 external_names,
                                 field_width,
                             );
@@ -2224,7 +2204,11 @@ impl DraftPage<'_> {
             });
         }
         ui.add_space(8.0);
-        crate::units::identity::capture_input(&mut self.doc.draft, &self.config.vocabulary);
+        crate::units::identity::capture_input_with_index(
+            &mut self.doc.draft,
+            &self.config.vocabulary,
+            &index,
+        );
     }
 }
 
@@ -2232,7 +2216,13 @@ impl DraftPage<'_> {
     /// 文号行下方的取号卡：按「单位 + 方案 + 年度」查一次池，显示已用到几号、
     /// 下一号、缺号，并把选中的号写回序号字段。查询请求交给 `create_ui` 在
     /// `form_ui` 之后执行，避免在表单绘制中间开库。
-    fn issue_number_hint_row(&mut self, ui: &mut egui::Ui, scheme: NumberingScheme, width: f32) {
+    fn issue_number_hint_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        scheme: NumberingScheme,
+        width: f32,
+        index: &crate::units::index::VocabularyIndex,
+    ) {
         ui.label("");
         ui.vertical(|ui| {
             ui.set_max_width(width);
@@ -2250,7 +2240,7 @@ impl DraftPage<'_> {
             let unit_keys = issue_unit_keys(&self.config.vocabulary, &unit);
             let signature = format!("{}|{}|{}", unit_keys.join("\u{1f}"), scheme.as_str(), year);
             if self.doc.issue_hint_request.is_none() && self.doc.issue_hint.signature != signature {
-                let display = UnitDisplay::new(&self.config.vocabulary);
+                let display = UnitDisplay::with_index(&self.config.vocabulary, index);
                 self.doc.issue_hint_request = Some(crate::draft_page::IssueHintRequest {
                     signature,
                     unit_keys,

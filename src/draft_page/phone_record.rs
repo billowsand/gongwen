@@ -1,20 +1,26 @@
 //! 电话记录单要素，与发文表单分开维护。
 use super::DraftPage;
 use super::form::{check_form, field_error};
-use crate::app::widgets::{
-    SelectOption, contact_pair, layout_options, plain_options, single_select,
-};
+use crate::app::widgets::{SelectOption, contact_pair, plain_options, single_select};
 use crate::models::SecurityLevel;
+use crate::units::index::VocabularyIndex;
 use eframe::egui;
 
 impl DraftPage<'_> {
-    pub(crate) fn phone_record_form_ui(&mut self, ui: &mut egui::Ui, width: f32) {
+    pub(crate) fn phone_record_form_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        width: f32,
+        index: &VocabularyIndex,
+        vocab_key: u64,
+    ) {
         ui.weak("记录收到的电话通知；首长批示栏导出时留空供人工填写。");
-        let units = layout_options(&self.unit_pool(false), None);
+        let cached_units = crate::app::widgets::unit_options(ui.ctx(), vocab_key, index, false);
+        let units = cached_units.as_slice();
         let caller_contacts = if self.doc.draft.phone_record.caller_unit.trim().is_empty() {
             self.contacts()
         } else {
-            crate::units::UnitDisplay::new(&self.config.vocabulary)
+            crate::units::UnitDisplay::with_index(&self.config.vocabulary, index)
                 .people_of(&self.doc.draft.phone_record.caller_unit)
         };
         let rules = self.config.security_rules.clone();
@@ -30,7 +36,7 @@ impl DraftPage<'_> {
                     ui,
                     "record_institution",
                     &mut r.institution,
-                    &units,
+                    units,
                     &self.config.vocabulary,
                     &mut self.doc.manual_fields,
                     self.config.allow_free_text,
@@ -50,7 +56,7 @@ impl DraftPage<'_> {
                     ui,
                     "record_unit",
                     &mut r.caller_unit,
-                    &units,
+                    units,
                     &self.config.vocabulary,
                     &mut self.doc.manual_fields,
                     true,
@@ -71,7 +77,7 @@ impl DraftPage<'_> {
                 let names = caller_contacts
                     .iter()
                     .map(|(key, _)| {
-                        let label = crate::units::identity::label(&self.config.vocabulary, key);
+                        let label = index.label(&self.config.vocabulary, key);
                         SelectOption {
                             value: key.clone(),
                             full: label.clone(),
@@ -172,7 +178,7 @@ impl DraftPage<'_> {
                     ui,
                     "record_responsible",
                     &mut self.doc.draft.profile.responsible_unit,
-                    &units,
+                    units,
                     &self.config.vocabulary,
                     &mut self.doc.manual_fields,
                     self.config.allow_free_text,
@@ -184,14 +190,16 @@ impl DraftPage<'_> {
                 }
                 ui.end_row();
                 ui.label("联系人及电话");
-                let contacts = crate::units::UnitDisplay::new(&self.config.vocabulary)
-                    .responsible_people_of(&self.doc.draft.profile.responsible_unit);
+                let contacts =
+                    crate::units::UnitDisplay::with_index(&self.config.vocabulary, index)
+                        .responsible_people_of(&self.doc.draft.profile.responsible_unit);
                 contact_pair(
                     ui,
                     &mut self.doc.draft.profile,
                     self.doc.draft.kind,
                     &contacts,
                     &self.config.vocabulary,
+                    index,
                     &mut self.doc.manual_fields,
                     self.config.allow_free_text,
                     field_width,

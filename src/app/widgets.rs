@@ -14,9 +14,64 @@ use crate::orphan_probe;
 use crate::system_fonts;
 use crate::theme;
 use crate::units::UnitDisplay;
+use crate::units::index::VocabularyIndex;
 use eframe::egui;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// 词库内容指纹，用来做索引与候选池的缓存键。
+pub(crate) fn vocabulary_key(vocabulary: &[VocabularyEntry]) -> u64 {
+    crate::preview::memo::key(vocabulary)
+}
+
+/// 当前词库的派生索引：按词库内容哈希缓存在 egui 临时数据里，词库改动才重建。
+pub(crate) fn vocabulary_index(
+    ctx: &egui::Context,
+    vocabulary: &[VocabularyEntry],
+) -> Arc<VocabularyIndex> {
+    let key = vocabulary_key(vocabulary);
+    vocabulary_index_for_key(ctx, vocabulary, key)
+}
+
+pub(crate) fn vocabulary_index_for_key(
+    ctx: &egui::Context,
+    vocabulary: &[VocabularyEntry],
+    key: u64,
+) -> Arc<VocabularyIndex> {
+    crate::preview::memo::memo(ctx, "vocabulary-index", key, || {
+        VocabularyIndex::build(vocabulary)
+    })
+}
+
+/// 起草页单位候选池（已按层级摆放）：词库没变时整份复用，不再每帧克隆与重排。
+pub(crate) fn unit_options(
+    ctx: &egui::Context,
+    vocab_key: u64,
+    index: &VocabularyIndex,
+    external: bool,
+) -> Arc<Vec<SelectOption>> {
+    crate::preview::memo::memo(
+        ctx,
+        "unit-options",
+        crate::preview::memo::key((vocab_key, external)),
+        || {
+            let pool: Vec<SelectOption> = index
+                .pool(external)
+                .iter()
+                .map(|item| SelectOption {
+                    value: item.key.clone(),
+                    label: item.label.clone(),
+                    full: item.full.clone(),
+                    search_terms: item.search_terms.clone(),
+                    parent: item.parent.clone(),
+                    depth: 0,
+                })
+                .collect();
+            layout_options(&pool, None)
+        },
+    )
+}
 
 mod selection_search;
 use selection_search::search_options;
@@ -420,29 +475,43 @@ pub(crate) fn layout_options(
     pool: &[SelectOption],
     allowed: Option<&[String]>,
 ) -> Vec<SelectOption> {
-    let mut placed: Vec<SelectOption> = Vec::new();
+    let by_value: HashMap<&str, &SelectOption> = pool
+        .iter()
+        .map(|option| (option.value.as_str(), option))
+        .collect();
+    let allowed: Option<std::collections::HashSet<&str>> = allowed.map(|items| {
+        items
+            .iter()
+            .map(|item| item.trim())
+            .collect::<std::collections::HashSet<_>>()
+    });
+    let mut placed_depth: HashMap<&str, usize> = HashMap::with_capacity(pool.len());
+    let mut placed: Vec<SelectOption> = Vec::with_capacity(pool.len());
     for option in pool.iter().filter(|option| {
-        allowed.is_none_or(|allowed| allowed.iter().any(|item| item.trim() == option.value))
+        allowed
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(option.value.as_str()))
     }) {
-        let mut ancestor = option.parent.clone();
+        let mut ancestor = option.parent.as_str();
         let mut parent_depth = None;
         while !ancestor.is_empty() {
-            if let Some(found) = placed.iter().find(|kept| kept.value == ancestor) {
-                parent_depth = Some(found.depth);
+            if let Some(depth) = placed_depth.get(ancestor) {
+                parent_depth = Some(*depth);
                 break;
             }
-            let Some(next) = pool.iter().find(|candidate| candidate.value == ancestor) else {
+            let Some(next) = by_value.get(ancestor) else {
                 break;
             };
             if next.parent == ancestor {
                 break;
             }
-            ancestor = next.parent.clone();
+            ancestor = next.parent.as_str();
         }
         let (depth, label) = match parent_depth {
             Some(depth) => (depth + 1, option.label.clone()),
             None => (0, option.full.clone()),
         };
+        placed_depth.insert(option.value.as_str(), depth);
         placed.push(SelectOption {
             label,
             depth,
@@ -577,6 +646,7 @@ pub(crate) fn responsible_editor(
     kind: crate::models::TemplateKind,
     unit_options: &[SelectOption],
     vocabulary: &[VocabularyEntry],
+    vocabulary_index: &VocabularyIndex,
     manual_fields: &mut BTreeSet<String>,
     allow_free_text: bool,
     width: f32,
@@ -590,7 +660,7 @@ pub(crate) fn responsible_editor(
         profile.joint_responsible_rows()
     };
     let mode = if single { "single" } else { "joint" };
-    let display = crate::units::UnitDisplay::new(vocabulary);
+    let display = crate::units::UnitDisplay::with_index(vocabulary, vocabulary_index);
     let mut changed = false;
     let mut refresh = Vec::new();
     let mut remove_index = None;
@@ -653,7 +723,7 @@ pub(crate) fn responsible_editor(
                 } else {
                     display.responsible_people_of(&entry.unit)
                 };
-                let names = person_options(&people, vocabulary);
+                let names = person_options(&people, vocabulary, vocabulary_index);
                 manual_contact = single
                     && allow_free_text
                     && (manual_fields.contains(&contact_key) || names.is_empty());
@@ -954,10 +1024,11 @@ pub(crate) fn receiving_contacts_editor(
     profile: &mut crate::models::TemplateProfile,
     units: &[String],
     vocabulary: &[VocabularyEntry],
+    index: &VocabularyIndex,
     external_names: bool,
     width: f32,
 ) -> bool {
-    let display = crate::units::UnitDisplay::new(vocabulary);
+    let display = crate::units::UnitDisplay::with_index(vocabulary, index);
     // 先按当前单位清单对齐：单位改了，条目跟着增删。
     let mut entries: Vec<crate::models::ReceivingContact> =
         crate::models::sync_receiving_contacts(profile, units);
@@ -982,7 +1053,7 @@ pub(crate) fn receiving_contacts_editor(
             let selected_text = if chosen.is_empty() {
                 "（未选，单子上手写）".to_string()
             } else {
-                crate::units::identity::label(vocabulary, &chosen)
+                index.label(vocabulary, &chosen)
             };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -1020,7 +1091,7 @@ pub(crate) fn receiving_contacts_editor(
                             ui.weak("该单位下暂无可选收件人");
                         }
                         for (person, phone) in &people {
-                            let label = crate::units::identity::label(vocabulary, person);
+                            let label = index.label(vocabulary, person);
                             if ui.selectable_label(chosen == *person, label).clicked() {
                                 entry.name = person.clone();
                                 entry.phone = phone.clone();
@@ -1043,11 +1114,12 @@ pub(crate) fn receiving_contacts_editor(
 fn person_options(
     contacts: &[(String, String)],
     vocabulary: &[VocabularyEntry],
+    index: &VocabularyIndex,
 ) -> Vec<SelectOption> {
     contacts
         .iter()
         .map(|(key, _)| {
-            let label = crate::units::identity::label(vocabulary, key);
+            let label = index.label(vocabulary, key);
             SelectOption {
                 value: key.clone(),
                 label: label.clone(),
@@ -1070,11 +1142,12 @@ pub(crate) fn contact_pair(
     kind: crate::models::TemplateKind,
     contacts: &[(String, String)],
     vocabulary: &[VocabularyEntry],
+    index: &VocabularyIndex,
     manual_fields: &mut BTreeSet<String>,
     allow_free_text: bool,
     width: f32,
 ) {
-    let names = person_options(contacts, vocabulary);
+    let names = person_options(contacts, vocabulary, index);
     let manual = manual_fields.contains("contact_person") || names.is_empty();
     ui.vertical(|ui| {
         if single_select(
@@ -1114,10 +1187,7 @@ pub(crate) fn contact_pair(
                     } else {
                         format!(
                             "“{}”在词库中未维护电话",
-                            crate::units::identity::display_values(
-                                vocabulary,
-                                &profile.contact_person
-                            )
+                            index.display_values(vocabulary, &profile.contact_person)
                         )
                     },
                 );
