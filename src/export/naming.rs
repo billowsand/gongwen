@@ -55,7 +55,7 @@ fn prefix(input: &DraftInput, numbered: bool) -> String {
     };
     if matches!(
         input.kind,
-        TemplateKind::OfficialLetter | TemplateKind::RedHeadApproval
+        TemplateKind::OfficialLetter | TemplateKind::RedHeadApproval | TemplateKind::MeetingMinutes
     ) {
         let code = input.profile.department_code.trim();
         let serial = input.profile.document_number.trim();
@@ -271,6 +271,47 @@ pub(super) fn remove_replaced_plaintext(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minutes_filename_prefix_matches_letter_and_approval_rule() {
+        let mut input = DraftInput {
+            kind: TemplateKind::MeetingMinutes,
+            ..Default::default()
+        };
+        input.profile.department_code = "某纪".into();
+        input.profile.document_number = "12".into();
+        input.date = "2026年11月6日".into();
+        input.profile.letter_version = LetterVersion::Preview;
+        let dir = document_stem_prefix(&input, "例会纪要");
+        assert_eq!(dir, "会议纪要-某纪-例会纪要");
+        assert_eq!(
+            export_file_stem(&input, "例会纪要", None, "").unwrap(),
+            "会议纪要-某纪-例会纪要-签字版"
+        );
+        input.profile.letter_version = LetterVersion::Formal;
+        assert_eq!(document_stem_prefix(&input, "例会纪要"), dir);
+        assert_eq!(
+            export_file_stem(&input, "例会纪要", None, "").unwrap(),
+            "会议纪要-某纪〔2026〕12号-例会纪要-盖章版"
+        );
+        let formal_stem = export_file_stem(&input, "例会纪要", None, "").unwrap();
+        for suffix in EXPORT_FILE_SUFFIXES {
+            assert!(
+                formal_stem.chars().count() + suffix.chars().count() <= MAX_EXPORT_FILENAME_CHARS
+            );
+        }
+
+        // 纪要代字可空：预览用标题主干，盖章版带〔年〕序号。
+        input.profile.department_code.clear();
+        assert_eq!(
+            document_stem_prefix(&input, "例会纪要"),
+            "会议纪要-例会纪要"
+        );
+        assert_eq!(
+            export_file_stem(&input, "例会纪要", None, "").unwrap(),
+            "会议纪要-〔2026〕12号-例会纪要-盖章版"
+        );
+    }
 
     #[test]
     fn middle_elision_preserves_unicode_ends_including_titles_longer_than_eighty() {
