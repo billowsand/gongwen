@@ -1,4 +1,5 @@
 //! 电话记录单纸面预览：左栏来电与建议，右栏首长批示留白。
+use super::layout::{TextRun, line_block_runs_spaced};
 use super::render::PreviewOutput;
 use super::*;
 use crate::{export, models::DraftInput};
@@ -173,8 +174,8 @@ pub(super) fn show(
             .with_bold_style(ui.ctx())
             .with_line_numbers(line_numbers);
         body_m.content = xs[4] - xs[0] - m.mm(4.0);
-        body_m.body_pt = 16.0;
-        body_m.line = m.pt(28.98 * 72.0 / 72.27);
+        body_m.body_pt = BODY_PT;
+        body_m.line = m.pt(LINE_PT);
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(egui::Rect::from_min_size(
@@ -240,18 +241,22 @@ pub(super) fn show(
             stroke,
         );
         ui.add_space(m.mm(2.0));
-        line_block(
+        // PDF 页脚为 14pt 配 leading 6pt（20pt 行框），不套正文固定行距。
+        line_block_runs_spaced(
             ui,
             &m,
-            &format!(
-                "承办单位：{}　联系人：{}　电话：{}",
-                input.profile.responsible_unit,
-                input.profile.contact_person,
-                input.profile.contact_phone
-            ),
-            theme::FONT_FANGSONG,
-            14.0,
+            &[TextRun {
+                text: &format!(
+                    "承办单位：{}　联系人：{}　电话：{}",
+                    input.profile.responsible_unit,
+                    input.profile.contact_person,
+                    input.profile.contact_phone
+                ),
+                family: theme::FONT_FANGSONG,
+                size: 14.0,
+            }],
             egui::Align::Min,
+            m.pt(20.0),
         );
         for located in &blocks[attachment..] {
             if matches!(located.block, export::MarkdownBlock::Marker(_))

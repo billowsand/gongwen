@@ -86,12 +86,14 @@ pub(crate) use tail::{signature_seal_mark, signature_unit};
 const PT: f32 = 96.0 / 72.0;
 
 // 与 export::docx 的常量对应（那边是半磅，这里是磅）。
-// 三号：TeX 的 \zihao{3} 是 15.75bp，版心 156mm（442.2pt）恰好容 28 字；
-// 取 16pt 则只装得下 27.6 字，预览每行会少一个字。
-const BODY_PT: f32 = 15.75;
+// 三号 16pt：服从 PDF（gongwen.typ body-size = 16pt）与 Word（BODY_SIZE = 32 半磅），
+// 不再沿用旧 TeX \zihao{3} 的 15.75bp。
+const BODY_PT: f32 = 16.0;
 const TITLE_PT: f32 = 22.0; // 二号
 const TABLE_PT: f32 = 14.0; // 四号
-const LINE_PT: f32 = 28.0; // 固定行距
+// 固定行距：PDF 的 pitch 为 28.98 TeX pt（折合约 28.87bp），与 Word 577 缇（28.85bp）同源。
+const BODY_LINE_PT: f32 = 28.98 * 72.0 / 72.27;
+const LINE_PT: f32 = BODY_LINE_PT;
 const TABLE_LINE_PT: f32 = 21.0; // 表格内行距（420 缇）
 const INDENT_CHARS: f32 = 2.0; // 首行缩进 2 字
 
@@ -158,7 +160,7 @@ const RESEARCH_TABLE_LINE_PT: f32 = 18.0;
 /// 研究报告的公文格式正文：与 PDF 模板的三号、28.98 TeX pt 行距一致，
 /// 页面几何仍沿用研究报告版心。
 const RESEARCH_OFFICIAL_BODY_PT: f32 = 16.0;
-const RESEARCH_OFFICIAL_LINE_PT: f32 = 28.98 * 72.0 / 72.27;
+const RESEARCH_OFFICIAL_LINE_PT: f32 = BODY_LINE_PT;
 
 /// 缩放后的版式尺寸，单位都是 egui 逻辑像素。
 pub(crate) struct Metrics {
@@ -764,6 +766,21 @@ mod tests {
             signature_seal_mark(&input, &UnitDisplay::new(&vocabulary)),
             Some("（代章）")
         );
+    }
+
+    #[test]
+    fn official_body_typography_matches_pdf_and_word() {
+        let metrics = Metrics::new(1000.0, Some(1.0));
+        assert!((metrics.body_pt - 16.0).abs() < 1e-4, "正文三号须为 16pt");
+        assert!(
+            (metrics.line - metrics.pt(28.98 * 72.0 / 72.27)).abs() < 1e-3,
+            "正文行距须与 PDF 28.98 TeX pt（pitch）一致"
+        );
+        assert_eq!(RESEARCH_OFFICIAL_BODY_PT, BODY_PT);
+        assert!((RESEARCH_OFFICIAL_LINE_PT - LINE_PT).abs() < 1e-6);
+        let leader = Metrics::new(1000.0, Some(1.0))
+            .with_leader_reading(Some(crate::models::LeaderReading { bold: false }));
+        assert!(leader.body_pt > metrics.body_pt && leader.line > metrics.line);
     }
 
     #[test]
