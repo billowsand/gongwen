@@ -675,6 +675,9 @@ impl AppShell {
         };
         // 不绘制工作区，但继续消费后台终态，让停止标志和忙状态能够收敛。
         app.poll_workspace_results(ctx);
+        // TaskCenter 的任务也要在锁屏期间收尾。这里漏泵时，正在准备的销毁审批表
+        // 会一直占用 disposal_forms_busy，使下面的保存/退出等待永远不成立。
+        app.poll_background_tasks(ctx);
         #[cfg(feature = "ai-workbench")]
         app.task_auto_queue.clear();
         if app.take_force_relock() {
@@ -3187,6 +3190,50 @@ mod lifecycle_tests {
             });
             output.textures_delta.clear();
             assert!(matches!(shell.phase, ShellPhase::Gate(_)));
+        });
+    }
+
+    #[test]
+    fn environment_lock_drains_task_center_before_saving() {
+        isolated(|| {
+            let mut app = crate::app::management_samples::fixture();
+            app.config.auto_save = false;
+            app.manuscript_disposal = Some(crate::app::manuscript_ui::DisposalDialog::Preparing);
+            let ctx = egui::Context::default();
+            let (release_worker, worker) = std::sync::mpsc::channel();
+            app.task_center.spawn(
+                &ctx,
+                move || {
+                    worker.recv_timeout(Duration::from_secs(5)).unwrap();
+                },
+                |app, ()| app.manuscript_disposal = None,
+            );
+            release_worker.send(()).unwrap();
+
+            let mut shell = AppShell::gate(GateState::unlock(), None);
+            shell.phase = ShellPhase::Ready(Box::new(app));
+            shell.environment_lock = Some(EnvironmentLock {
+                reason: "测试".into(),
+                error: None,
+                last_save_attempt: None,
+                confirm_exit: false,
+                exit_requested: false,
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |_| {
+                    shell.environment_lock_frame(&ctx);
+                });
+                output.textures_delta.clear();
+                if matches!(shell.phase, ShellPhase::Gate(_)) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "环境锁帧必须泵 TaskCenter，准备中的销毁审批表收尾后应能保存并锁定"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
         });
     }
 
