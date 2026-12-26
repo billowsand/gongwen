@@ -462,23 +462,19 @@ mod tests {
         }
 
         // 表格以分隔行的列数为准整形（`parse_table_cells`）：某一行多出来的单元格会被
-        // 悄悄丢掉，正文里就少了字。解析器自己只认「含 `|` 且至少两格」的表头行与
-        // 「每格至少三个短横」的分隔行，这里照它的判据扫一遍源码。
+        // 悄悄丢掉，正文里就少了字。判据直接复用 `markdown_syntax`（SSOT），不再维护副本。
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
         let mut index = 0usize;
         while index < lines.len() {
-            let row_is_table = lines[index].contains('|') && table_cells(lines[index]).len() >= 2;
+            let row_is_table = crate::markdown_syntax::is_table_row(lines[index]);
             let next_is_separator = lines
                 .get(index + 1)
-                .is_some_and(|line| is_table_separator_line(line));
+                .is_some_and(|line| crate::markdown_syntax::is_table_separator(line));
             if row_is_table && next_is_separator {
-                let width = table_cells(lines[index + 1]).len();
+                let width = crate::markdown_syntax::table_cells(lines[index + 1]);
                 let mut row = index + 2;
-                while row < lines.len()
-                    && lines[row].contains('|')
-                    && table_cells(lines[row]).len() >= 2
-                {
-                    let cells = table_cells(lines[row]).len();
+                while row < lines.len() && crate::markdown_syntax::is_table_row(lines[row]) {
+                    let cells = crate::markdown_syntax::table_cells(lines[row]);
                     if cells > width {
                         problems.push(format!(
                             "第{}行表格有 {cells} 格，多于分隔行的 {width} 列，多出来的格会被丢掉",
@@ -493,29 +489,6 @@ mod tests {
             index += 1;
         }
         problems
-    }
-
-    /// 与 `export::parse::table_source_cells` 同一口径：剥掉首尾各一根竖线后按 `|` 切。
-    fn table_cells(line: &str) -> Vec<&str> {
-        let mut value = line.trim();
-        if let Some(rest) = value.strip_prefix('|') {
-            value = rest;
-        }
-        if let Some(rest) = value.strip_suffix('|') {
-            value = rest;
-        }
-        value.split('|').collect()
-    }
-
-    /// 与 `export::parse::is_table_separator` 同一口径：至少两格，每格去掉冒号后
-    /// 至少三个短横。
-    fn is_table_separator_line(line: &str) -> bool {
-        let cells = table_cells(line);
-        cells.len() >= 2
-            && cells.iter().all(|cell| {
-                let value = cell.trim().trim_matches(':');
-                value.chars().count() >= 3 && value.chars().all(|ch| ch == '-')
-            })
     }
 
     /// 评测用的一份稿件：文种与最低限度的锁定要素。要素本身的告警在模板与模型稿
