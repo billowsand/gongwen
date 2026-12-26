@@ -139,6 +139,10 @@ impl FenceTracker {
         Self::default()
     }
 
+    pub(crate) fn in_fence(&self) -> bool {
+        self.open.is_some()
+    }
+
     pub(crate) fn feed(&mut self, line: &str) -> bool {
         let trimmed = line.trim_start();
         let first = trimmed.chars().next();

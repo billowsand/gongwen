@@ -393,14 +393,10 @@ impl Parser {
 
 /// 代码块与独占一行的公式块的开头，返回收尾记号。
 fn fence_open(trimmed: &str) -> Option<&'static str> {
-    if trimmed.starts_with("```") {
-        Some("```")
-    } else if trimmed.starts_with("~~~") {
-        Some("~~~")
-    } else if trimmed == "$$" {
+    if trimmed == "$$" {
         Some("$$")
     } else {
-        None
+        crate::markdown_syntax::fence_marker(trimmed)
     }
 }
 

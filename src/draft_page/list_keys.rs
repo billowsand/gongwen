@@ -306,34 +306,17 @@ fn replace_line(
 }
 
 fn in_fenced_code(markdown: &str, target: usize) -> bool {
-    let mut fence: Option<(u8, usize)> = None;
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     for line in markdown.split('\n').take(target) {
+        // 列表续行只认最多三个空格后的围栏，与编辑器的缩进规则一致。
         let trimmed = line.trim_start_matches(' ');
         let indent = line.len() - trimmed.len();
-        if indent > 3 {
+        if indent > 3 || !trimmed.starts_with(['`', '~']) {
             continue;
         }
-        let Some(&marker) = trimmed.as_bytes().first() else {
-            continue;
-        };
-        if !matches!(marker, b'`' | b'~') {
-            continue;
-        }
-        let count = trimmed.bytes().take_while(|byte| *byte == marker).count();
-        if count < 3 {
-            continue;
-        }
-        match fence {
-            None => fence = Some((marker, count)),
-            Some((active, width))
-                if marker == active && count >= width && trimmed[count..].trim().is_empty() =>
-            {
-                fence = None
-            }
-            _ => {}
-        }
+        fence.feed(trimmed);
     }
-    fence.is_some()
+    fence.in_fence()
 }
 
 /// 光标是否位于 Markdown 围栏代码块内，供输入事件按源码位置避开代码内容。

@@ -183,11 +183,10 @@ fn parenthesized(text: &str) -> Option<(&str, usize)> {
 fn plain_segments(markdown: &str) -> Vec<Range<usize>> {
     let mut segments = Vec::new();
     let mut offset = 0;
-    let mut fence = None;
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     let mut math: Option<usize> = None;
     for line in markdown.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if !fence_line(trimmed, &mut fence) && fence.is_none() {
+        if !fence.feed(line) {
             let mut index = 0;
             let mut start = 0;
             let mut code: Option<usize> = None;
@@ -249,24 +248,6 @@ fn plain_segments(markdown: &str) -> Vec<Range<usize>> {
         offset += line.len();
     }
     segments
-}
-
-fn fence_line(line: &str, fence: &mut Option<(char, usize)>) -> bool {
-    let Some(ch @ ('`' | '~')) = line.chars().next() else {
-        return false;
-    };
-    let length = line.chars().take_while(|next| *next == ch).count();
-    if length < 3 {
-        return false;
-    }
-    if let Some((opening, minimum)) = *fence {
-        if opening == ch && length >= minimum && line[length..].trim().is_empty() {
-            *fence = None;
-        }
-    } else {
-        *fence = Some((ch, length));
-    }
-    true
 }
 
 /// 文字校对屏蔽公文引用：引用的名称与文号是事实，不能被词表或规则改写。

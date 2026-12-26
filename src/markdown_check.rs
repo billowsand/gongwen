@@ -392,52 +392,6 @@ impl From<MarkdownIssue> for Check {
     }
 }
 
-/// 检查与 Python `FenceTracker`（亦即 `markdown_syntax::FenceTracker`）完全一致的围栏状态。
-struct FenceScan {
-    open: Option<(char, usize)>,
-}
-
-impl FenceScan {
-    fn new() -> Self {
-        Self { open: None }
-    }
-
-    fn in_fence(&self) -> bool {
-        self.open.is_some()
-    }
-
-    fn feed(&mut self, line: &str) -> bool {
-        let trimmed = line.trim_start();
-        match self.open {
-            Some((open_ch, open_len)) => {
-                let count = trimmed.chars().take_while(|ch| *ch == open_ch).count();
-                if count >= open_len {
-                    let byte_len = count * open_ch.len_utf8();
-                    if trimmed[byte_len..].chars().all(char::is_whitespace) {
-                        self.open = None;
-                    }
-                }
-                true
-            }
-            None => {
-                let Some(ch @ ('`' | '~')) = trimmed.chars().next() else {
-                    return false;
-                };
-                let count = trimmed.chars().take_while(|c| *c == ch).count();
-                if count < 3 {
-                    return false;
-                }
-                let info = &trimmed[count * ch.len_utf8()..];
-                if ch == '`' && info.contains('`') {
-                    return false;
-                }
-                self.open = Some((ch, count));
-                true
-            }
-        }
-    }
-}
-
 struct Patterns {
     heading_anchor_strip: Regex,
     link: Regex,
@@ -674,7 +628,7 @@ pub(crate) fn check_markdown(text: &str, kind: TemplateKind) -> Vec<MarkdownIssu
     let mut subtitle_text_line_no = 0usize;
     let mut anchors: BTreeSet<String> = BTreeSet::new();
     let mut refs: Vec<(usize, String)> = Vec::new();
-    let mut fence = FenceScan::new();
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     let mut open_fence_line = 0usize;
 
     for (index, (raw, line)) in raw_lines.iter().zip(stripped.iter()).enumerate() {
@@ -1072,7 +1026,7 @@ pub(crate) fn check_markdown(text: &str, kind: TemplateKind) -> Vec<MarkdownIssu
 
 fn check_tables(lines: &[&str], report: &mut Issues) {
     let mut index = 0usize;
-    let mut fence = FenceScan::new();
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     while index < lines.len() {
         let line = lines[index];
         if fence.feed(line) {
