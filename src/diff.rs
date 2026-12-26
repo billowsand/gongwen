@@ -327,25 +327,15 @@ fn block_role(text: &str) -> BlockRole {
     let trimmed = text.trim_start();
     if trimmed.is_empty() {
         BlockRole::Blank
-    } else if trimmed.starts_with('#') {
+    } else if crate::markdown_syntax::parse_heading(trimmed).is_some() {
         BlockRole::Heading
-    } else if trimmed.starts_with('|') {
+    } else if crate::markdown_syntax::is_table_row(trimmed) {
         BlockRole::TableRow
-    } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") || ordered_item(trimmed) {
+    } else if crate::markdown_syntax::parse_list_item(trimmed).is_some() {
         BlockRole::ListItem
     } else {
         BlockRole::Paragraph
     }
-}
-
-/// `1. ` / `12) ` 这类有序列表项。
-fn ordered_item(text: &str) -> bool {
-    let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
-    if digits.is_empty() {
-        return false;
-    }
-    let rest = &text[digits.len()..];
-    rest.starts_with(". ") || rest.starts_with(") ")
 }
 
 /// 把攒下的删除 / 新增块配对成改动项：同角色且相似度够高的配成 `Replace`，
@@ -1656,5 +1646,18 @@ mod tests {
         let snapshot: ContentSnapshot = record.into();
         assert_eq!(snapshot.content_markdown, "# 甲");
         assert_eq!(snapshot.notes, "备注");
+    }
+
+    #[test]
+    fn block_roles_follow_markdown_syntax() {
+        assert_eq!(block_role("   "), BlockRole::Blank);
+        assert_eq!(block_role("# 标题"), BlockRole::Heading);
+        assert_eq!(block_role("#没有空格"), BlockRole::Paragraph);
+        assert_eq!(block_role("甲 | 乙"), BlockRole::TableRow);
+        assert_eq!(block_role("| 甲 | 乙 |"), BlockRole::TableRow);
+        assert_eq!(block_role("- 项目"), BlockRole::ListItem);
+        assert_eq!(block_role("  * 项目"), BlockRole::ListItem);
+        assert_eq!(block_role("12. 项目"), BlockRole::ListItem);
+        assert_eq!(block_role("1) 旧写法"), BlockRole::Paragraph);
     }
 }
