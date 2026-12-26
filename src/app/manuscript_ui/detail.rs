@@ -105,7 +105,13 @@ impl GongwenApp {
                         // 密级按文档类型取：研究报告的在封面元数据里，不在版式要素里。
                         let (level, period) = detail.snapshot.security_marking();
                         metadata_grid_row(ui, "密级", joined_metadata(&[level, period]).as_str());
-                        metadata_grid_row(ui, "文号", present_or_dash(&detail.doc_number));
+                        metadata_grid_row(
+                            ui,
+                            "文号",
+                            present_or_dash(&export::element_display::official_number_label(
+                                &detail.snapshot,
+                            )),
+                        );
                         if detail.kind.has_document_number() {
                             metadata_grid_row(
                                 ui,

@@ -1066,11 +1066,9 @@ impl DraftSession {
     pub(crate) fn tab_hover(&self) -> String {
         let mut lines = vec![self.title()];
         lines.push(format!("文种：{}", self.draft.kind.label()));
-        if !self.draft.profile.document_number.trim().is_empty() {
-            lines.push(format!(
-                "文号：{}",
-                self.draft.profile.document_number.trim()
-            ));
+        let number_label = export::element_display::official_number_label(&self.draft);
+        if !number_label.is_empty() {
+            lines.push(format!("文号：{number_label}"));
         }
         lines.push(match self.manuscript_id {
             Some(id) => format!("稿件库记录 #{id} · {}", self.record_status.label()),

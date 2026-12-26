@@ -131,6 +131,22 @@ pub(crate) fn official_number_text(input: &DraftInput, placeholder: &str, gap: &
     official_number_line(input, &serial, gap)
 }
 
+/// 元数据与标签悬停里给人看的完整文号：带机关代字、年份与「号」，公函序号与
+/// 「号」之间按纸面规则留空；不套预览版的序号留白占位（标识一篇稿件是谁要用真序号）。
+/// 序号（`profile.document_number`）为空时返回空串，由调用方显示破折号或隐藏该行。
+pub(crate) fn official_number_label(input: &DraftInput) -> String {
+    let (_, _, serial) = number_display_parts(input);
+    if serial.is_empty() {
+        return String::new();
+    }
+    let gap = if number_space_before_hao(input.kind) {
+        " "
+    } else {
+        ""
+    };
+    official_number_line(input, &serial, gap)
+}
+
 /// 落款单位的纸面显示值，每行一个单位：白头件 / 红头呈批件多单位自上而下分行，
 /// 其余文种一行。行的显示按文种取全称或简称（规格 §2.5 / §3.1）；联合发文模式 1
 /// 只剩 1 个发文单位时回落右侧单列，单位取该唯一发文单位。
@@ -230,6 +246,26 @@ mod tests {
     fn number_space_matches_template_kind() {
         assert!(number_space_before_hao(TemplateKind::OfficialLetter));
         assert!(!number_space_before_hao(TemplateKind::RedHeadApproval));
+    }
+
+    #[test]
+    fn official_number_label_keeps_full_number_even_for_preview_version() {
+        let mut input = DraftInput {
+            kind: TemplateKind::OfficialLetter,
+            ..Default::default()
+        };
+        assert_eq!(official_number_label(&input), "");
+        input.profile.department_code = " 星教函 ".into();
+        input.profile.document_year = "2026".into();
+        input.profile.document_number = " 12 ".into();
+        input.profile.letter_version = LetterVersion::Preview;
+        assert_eq!(official_number_label(&input), "星教函〔2026〕12 号");
+
+        input.kind = TemplateKind::RedHeadApproval;
+        assert_eq!(official_number_label(&input), "星教函〔2026〕12号");
+
+        input.profile.document_number = "  ".into();
+        assert_eq!(official_number_label(&input), "");
     }
 
     #[test]

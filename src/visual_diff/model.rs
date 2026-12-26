@@ -174,14 +174,7 @@ impl DocumentModel {
                 ElementField::Recipient => profile.recipient.trim().to_string(),
                 ElementField::CopiesTo => profile.copies_to.trim().to_string(),
                 ElementField::DocumentNumber => {
-                    let year = profile.document_year.trim();
-                    let code = profile.department_code.trim();
-                    let number = profile.document_number.trim();
-                    if year.is_empty() && code.is_empty() && number.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{code}〔{year}〕{number}号")
-                    }
+                    crate::export::element_display::official_number_label(input)
                 }
                 ElementField::Date => input.date.trim().to_string(),
                 ElementField::SigningUnit => {
