@@ -129,10 +129,12 @@ impl PasswordSettings {
                 "接收方可用导出密码打开文件，登录本应用仍需登录密码。",
             );
             setting_row(ui, "新导出密码", Some(crate::password_policy::EXPORT_HINT), |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut *self.password)
-                        .password(!self.show)
-                        .desired_width(260.0),
+                crate::ime::exempt(
+                    ui.add(
+                        egui::TextEdit::singleline(&mut *self.password)
+                            .password(!self.show)
+                            .desired_width(260.0),
+                    ),
                 )
                 .on_hover_text(crate::password_policy::EXPORT_HINT);
                 if ui
@@ -146,11 +148,11 @@ impl PasswordSettings {
                 }
             });
             setting_row(ui, "确认密码", Some("再次输入新导出密码。"), |ui| {
-                ui.add(
+                crate::ime::exempt(ui.add(
                     egui::TextEdit::singleline(&mut *self.confirm)
                         .password(!self.show)
                         .desired_width(260.0),
-                );
+                ));
                 ui.checkbox(&mut self.show, "显示输入");
             });
             let save = setting_continuation(ui, |ui| {

@@ -224,12 +224,14 @@ pub(crate) enum KnowledgeJob {
     IndexFinished {
         ok: usize,
         failed: Vec<(String, String)>,
+        guard: crate::app::import_flow::WorkspaceGuard,
     },
     /// 检索测试的结果。
     SearchDone {
         query: String,
         kind: Option<TemplateKind>,
         result: Result<rag::RetrievalOutcome, String>,
+        guard: crate::app::import_flow::WorkspaceGuard,
     },
     /// 本地全文检索结果，携带原查询用于丢弃过期响应。
     LocalSearchDone {
@@ -919,7 +921,10 @@ impl GongwenApp {
                     self.enqueue_task_materials(auto_materials);
                 }
             }
-            KnowledgeJob::IndexFinished { ok, failed } => {
+            KnowledgeJob::IndexFinished { ok, failed, guard } => {
+                if guard.verify().is_err() {
+                    return;
+                }
                 self.knowledge_busy = false;
                 self.knowledge_index_progress = None;
                 self.knowledge_dirty = true;
@@ -932,29 +937,35 @@ impl GongwenApp {
             KnowledgeJob::SearchDone {
                 query,
                 kind,
-                result: Ok(outcome),
-            } if self.knowledge_test_query.trim() == query
-                && self.knowledge_filter_kind == kind =>
-            {
-                self.knowledge_busy = false;
-                self.knowledge_test_results = outcome.chunks;
-                // 降级说明直接摆在检索区，不再只写进服务端日志。
-                self.knowledge_search_warnings = outcome.warnings;
-            }
-            KnowledgeJob::SearchDone {
-                query,
-                kind,
-                result: Err(error),
-            } if self.knowledge_test_query.trim() == query
-                && self.knowledge_filter_kind == kind =>
-            {
-                self.knowledge_busy = false;
-                self.knowledge_test_results = Vec::new();
-                self.knowledge_search_warnings = Vec::new();
-                self.knowledge_error = Some(format!("知识库检索失败：{error}"));
-            }
-            KnowledgeJob::SearchDone { .. } => {
-                self.knowledge_busy = false;
+                result,
+                guard,
+            } => {
+                if guard.verify().is_err() {
+                    return;
+                }
+                match result {
+                    Ok(outcome)
+                        if self.knowledge_test_query.trim() == query
+                            && self.knowledge_filter_kind == kind =>
+                    {
+                        self.knowledge_busy = false;
+                        self.knowledge_test_results = outcome.chunks;
+                        // 降级说明直接摆在检索区，不再只写进服务端日志。
+                        self.knowledge_search_warnings = outcome.warnings;
+                    }
+                    Err(error)
+                        if self.knowledge_test_query.trim() == query
+                            && self.knowledge_filter_kind == kind =>
+                    {
+                        self.knowledge_busy = false;
+                        self.knowledge_test_results = Vec::new();
+                        self.knowledge_search_warnings = Vec::new();
+                        self.knowledge_error = Some(format!("知识库检索失败：{error}"));
+                    }
+                    _ => {
+                        self.knowledge_busy = false;
+                    }
+                }
             }
             KnowledgeJob::LocalSearchDone {
                 query,
@@ -1425,7 +1436,10 @@ impl GongwenApp {
         self.knowledge_index_progress = Some((0, doc_ids.len(), String::new()));
         let cfg = self.config.resolved_rag();
         let tx = self.sender.clone();
+        let import_guard = crate::app::import_flow::WorkspaceGuard::capture();
+        let worker_ctx = crate::app::import_flow::WorkerContextSnapshot::capture();
         thread::spawn(move || {
+            let _scope = worker_ctx.enter();
             let progress_tx = tx.clone();
             let (ok, failed) = knowledge::run_index_pipeline_with(
                 db_path,
@@ -1443,6 +1457,7 @@ impl GongwenApp {
             let _ = tx.send(WorkerResult::Knowledge(KnowledgeJob::IndexFinished {
                 ok,
                 failed,
+                guard: import_guard,
             }));
         });
     }
@@ -1470,13 +1485,17 @@ impl GongwenApp {
         let chat = self.config.aux_chat().unwrap_or_default();
         let kind = self.knowledge_filter_kind;
         let tx = self.sender.clone();
+        let search_guard = crate::app::import_flow::WorkspaceGuard::capture();
+        let worker_ctx = crate::app::import_flow::WorkerContextSnapshot::capture();
         thread::spawn(move || {
+            let _scope = worker_ctx.enter();
             let result = rag::retrieve(&cfg, &chat, &db_path, &query, kind)
                 .map_err(|error| format!("{error:#}"));
             let _ = tx.send(WorkerResult::Knowledge(KnowledgeJob::SearchDone {
                 query,
                 kind,
                 result,
+                guard: search_guard,
             }));
         });
     }

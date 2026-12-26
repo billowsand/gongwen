@@ -111,8 +111,9 @@ fn spawn(
 }
 
 fn rasterize(bytes: &[u8], page_no: u32) -> Result<egui::ColorImage, String> {
-    let pdf =
-        Pdf::new(bytes.to_vec()).map_err(|error| format!("PDF 文件结构无法解析：{error:?}"))?;
+    let bytes = crate::export::protection::pdf_for_use(bytes.to_vec())
+        .map_err(|error| format!("无法打开加密 PDF：{error:#}"))?;
+    let pdf = Pdf::new(bytes).map_err(|error| format!("PDF 文件结构无法解析：{error:?}"))?;
     let pages = pdf.pages();
     if pages.is_empty() {
         return Err("PDF 中没有可显示的页面".into());

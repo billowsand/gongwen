@@ -202,6 +202,8 @@ pub(super) fn matching_pages(
     query: &str,
     cancel: &AtomicBool,
 ) -> Result<Vec<usize>, String> {
+    let bytes = crate::export::protection::pdf_for_use(bytes.as_ref().clone())
+        .map_err(|error| format!("无法打开加密 PDF：{error:#}"))?;
     let pdf = Pdf::new(bytes).map_err(|error| format!("无法读取 PDF 文字：{error:?}"))?;
     let cache = InterpreterCache::new();
     let mut hits = Vec::new();

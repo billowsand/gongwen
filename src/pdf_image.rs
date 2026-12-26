@@ -24,8 +24,9 @@ pub(crate) fn clamp_page(total_pages: usize, page: u32) -> usize {
 
 /// PDF 的总页数；结构损坏或没有页面时报错。Typst 排版前用它校验 `#page=N`。
 pub(crate) fn page_count(bytes: &[u8]) -> Result<u32> {
-    let pdf = Pdf::new(bytes.to_vec())
-        .map_err(|error| anyhow::anyhow!("无法解析 PDF 插图：{error:?}"))?;
+    let bytes = crate::export::protection::pdf_for_use(bytes.to_vec())
+        .map_err(|error| anyhow::anyhow!("无法打开加密 PDF 插图：{error:#}"))?;
+    let pdf = Pdf::new(bytes).map_err(|error| anyhow::anyhow!("无法解析 PDF 插图：{error:?}"))?;
     let pages = pdf.pages().len();
     ensure!(pages > 0, "PDF 插图没有可显示的页面");
     Ok(pages as u32)
@@ -37,8 +38,9 @@ pub(crate) fn png(bytes: &[u8], page: u32) -> Result<Vec<u8>> {
 
 /// 同 [`png`]，并返回实际使用的页码（从 1 起）：越界页回落到第一页。
 pub(crate) fn png_with_page(bytes: &[u8], page: u32) -> Result<(Vec<u8>, u32)> {
-    let pdf = Pdf::new(bytes.to_vec())
-        .map_err(|error| anyhow::anyhow!("无法解析 PDF 插图：{error:?}"))?;
+    let bytes = crate::export::protection::pdf_for_use(bytes.to_vec())
+        .map_err(|error| anyhow::anyhow!("无法打开加密 PDF 插图：{error:#}"))?;
+    let pdf = Pdf::new(bytes).map_err(|error| anyhow::anyhow!("无法解析 PDF 插图：{error:?}"))?;
     let pages = pdf.pages();
     ensure!(!pages.is_empty(), "PDF 插图没有可显示的页面");
     let index = clamp_page(pages.len(), page);

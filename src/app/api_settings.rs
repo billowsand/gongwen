@@ -167,11 +167,13 @@ fn path_of(url: &str) -> &str {
 
 /// 密钥输入框：打码，提示把 Key 粘进来。
 pub(super) fn key_field(ui: &mut egui::Ui, value: &mut String) -> egui::Response {
-    ui.add(
-        egui::TextEdit::singleline(value)
-            .password(true)
-            .hint_text("把 Key 粘到这里")
-            .desired_width(260.0),
+    crate::ime::exempt(
+        ui.add(
+            egui::TextEdit::singleline(value)
+                .password(true)
+                .hint_text("把 Key 粘到这里")
+                .desired_width(260.0),
+        ),
     )
 }
 

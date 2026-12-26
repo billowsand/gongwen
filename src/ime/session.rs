@@ -91,6 +91,9 @@ pub(crate) struct Ime {
     editable_focus: bool,
     pub(super) focus_id: Option<egui::Id>,
     exempt: HashSet<egui::Id>,
+    /// 上一帧焦点控件向 egui 申报了密码用途（`IMEPurpose::Password`）。
+    /// 框架级兜底：即使漏写 `ime::exempt`，密码框也不会被当成普通正文接管。
+    purpose_password: bool,
     pub(super) anchor: Option<egui::Rect>,
     shift_alone: bool,
     shift_pressed_at: Instant,
@@ -152,6 +155,7 @@ impl Ime {
             editable_focus: false,
             focus_id: None,
             exempt: HashSet::new(),
+            purpose_password: false,
             anchor: None,
             shift_alone: false,
             shift_pressed_at: Instant::now(),
@@ -219,7 +223,7 @@ impl Ime {
         self.rows_width = None;
     }
     pub(crate) fn focus_exempt(&self) -> bool {
-        self.focus_id.is_some_and(|id| self.exempt.contains(&id))
+        self.purpose_password || self.focus_id.is_some_and(|id| self.exempt.contains(&id))
     }
     fn record_focus(&mut self, anchor: Option<egui::Rect>) {
         self.editable_focus = anchor.is_some();
@@ -436,6 +440,12 @@ impl Ime {
 
     /// 帧尾：记下光标矩形当候选窗锚点，并关掉系统输入法。要在所有控件跑完之后调用。
     pub(crate) fn end_frame(&mut self, ctx: &egui::Context) {
+        self.purpose_password = ctx.output(|output| {
+            output
+                .ime
+                .as_ref()
+                .is_some_and(|ime| ime.purpose == egui::IMEPurpose::Password)
+        });
         // 本帧控件的声明留给下一帧帧首用；不管接不接管都要取走，别越攒越多。
         self.exempt = super::exempt::take(ctx);
         if !self.active() {
@@ -1278,5 +1288,36 @@ mod tests {
         ctx.memory_mut(|m| m.request_focus(egui::Id::unique("新框")));
         ime.begin_frame(&ctx);
         assert!(ime.preedit.text.is_empty());
+    }
+
+    #[test]
+    fn password_ime_purpose_is_exempt_even_without_explicit_declare() {
+        let mut ime = ime();
+        assert!(ime.active());
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("未显式声明豁免的密码框");
+        ctx.memory_mut(|m| m.request_focus(id));
+        ime.focus_id = Some(id);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 20.0));
+        ctx.output_mut(|o| {
+            o.ime = Some(egui::output::IMEOutput {
+                purpose: egui::IMEPurpose::Password,
+                rect,
+                cursor_rect: rect,
+                should_interrupt_composition: false,
+            });
+        });
+        ime.end_frame(&ctx);
+        assert!(ime.focus_exempt(), "IMEPurpose::Password 应由框架兜底豁免");
+        ctx.input_mut(|i| i.events = vec![egui::Event::Text("a".into())]);
+        ime.begin_frame(&ctx);
+        assert!(ime.preedit.text.is_empty());
+        assert!(
+            ctx.input(|i| i
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Text(s) if s == "a"))),
+            "密码框按键必须原样留给文本框"
+        );
     }
 }

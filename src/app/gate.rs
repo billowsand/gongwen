@@ -2006,7 +2006,7 @@ fn unlock_form(ui: &mut egui::Ui, gate: &mut GateState, event: &mut Option<GateE
                     top: 0,
                     bottom: 0,
                 });
-            ui.put(field_rect, field);
+            crate::ime::exempt(ui.put(field_rect, field));
             let eye_rect = egui::Rect::from_center_size(
                 egui::pos2(field_rect.right() - 20.0, field_rect.center().y),
                 egui::vec2(30.0, 30.0),
@@ -2353,14 +2353,16 @@ fn gate_card(ui: &mut egui::Ui, gate: &mut GateState) -> Option<GateOutcome> {
 fn password_field(ui: &mut egui::Ui, id: &str, hint: &str, text: &mut String) {
     // 输入框按控件高度撑开后，TextEdit 默认按左上对齐排字（hint、密码点与光标一起贴在
     // 框的上沿，看着像整体偏上）。这里显式竖直居中，与解锁页的密码框取同一口径。
-    ui.add_sized(
-        [CARD_WIDTH, GATE_CONTROL_HEIGHT],
-        egui::TextEdit::singleline(text)
-            .id(egui::Id::unique(id))
-            .password(true)
-            .hint_text(hint)
-            .align(egui::Align2::LEFT_CENTER)
-            .margin(egui::Margin::symmetric(10, 0)),
+    crate::ime::exempt(
+        ui.add_sized(
+            [CARD_WIDTH, GATE_CONTROL_HEIGHT],
+            egui::TextEdit::singleline(text)
+                .id(egui::Id::unique(id))
+                .password(true)
+                .hint_text(hint)
+                .align(egui::Align2::LEFT_CENTER)
+                .margin(egui::Margin::symmetric(10, 0)),
+        ),
     );
 }
 

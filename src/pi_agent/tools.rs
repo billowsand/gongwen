@@ -541,24 +541,34 @@ impl ApiResultCache {
         self.dir = Some(dir);
     }
 
-    fn store(&mut self, mut result: CachedApiResult) -> String {
+    /// 存内存并尽量落盘；返回 `(result_id, 落盘失败警告)`。落盘失败不影响本轮
+    /// 内存续读，但必须如实把警告告诉上层与模型（恢复后将无法从磁盘续读）。
+    fn store(&mut self, mut result: CachedApiResult) -> (String, Option<String>) {
         if result.items.is_empty() {
-            return String::new();
+            return (String::new(), None);
         }
         result.id = format!(
             "api-{}",
             &sha256_hex(&serde_json::to_string(&result.json()).unwrap_or_default())[..16]
         );
         let id = result.id.clone();
+        let mut persist_warning = None;
         if let Some(dir) = &self.dir {
             // 落盘失败不影响本轮：内存里还能读；恢复时才需要它。
             let path = dir.join(API_CACHE_DIR);
-            if std::fs::create_dir_all(&path).is_ok() {
+            let persist_result = if std::fs::create_dir_all(&path).is_ok() {
                 let file = path.join(format!("{id}.json"));
-                let _ = crate::vault::write_path(
+                crate::vault::write_path(
                     &file,
                     &serde_json::to_vec(&result.json()).unwrap_or_default(),
-                );
+                )
+            } else {
+                Err(anyhow::anyhow!("创建接口缓存目录失败"))
+            };
+            if let Err(error) = persist_result {
+                persist_warning = Some(format!(
+                    "接口完整结果未能写入加密缓存（{error:#}），本轮内仍可 api_read 续读，但中断恢复后无法续读，需重新调用接口。"
+                ));
             }
             prune_api_cache_dir(&path);
         }
@@ -572,7 +582,7 @@ impl ApiResultCache {
             }
             self.results.pop_front();
         }
-        id
+        (id, persist_warning)
     }
 
     fn total_bytes(&self) -> usize {
@@ -1481,7 +1491,7 @@ impl PiToolContext {
         }
         // 完整条目先留在本轮结果缓存（内存 + 运行目录）：返回给模型的只是前几条 / 截短文本，
         // 长资料用 api_read 按 result_id 继续读，恢复后也能从运行目录读回。
-        let result_id = {
+        let (result_id, cache_warning) = {
             let mut cache = self
                 .api_cache
                 .lock()
@@ -1520,6 +1530,7 @@ impl PiToolContext {
             "items": results,
             "total": called.total,
             "truncated": truncated,
+            "warnings": cache_warning.into_iter().collect::<Vec<_>>(),
             "note": if truncated {
                 "返回条目或正文已截断，不能视为完整结果。用 api_read（result_id 填上面的值，item 从 0 开始）读取完整条目与全文；仍不够时再缩小查询条件。无法取得全文时说明资料不完整，不要据片段作完整统计或结论。"
             } else {

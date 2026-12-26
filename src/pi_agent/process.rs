@@ -28,7 +28,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -222,7 +222,7 @@ pub(crate) struct PiAnswer {
 #[derive(Default)]
 pub(crate) struct PiBridge {
     closed: AtomicBool,
-    tx: Mutex<Option<mpsc::SyncSender<String>>>,
+    tx: Mutex<Option<mpsc::Sender<String>>>,
     answered: AtomicU64,
     confirmed: Mutex<Vec<String>>,
     confirmed_values: Mutex<Vec<String>>,
@@ -239,7 +239,7 @@ impl std::fmt::Debug for PiBridge {
 }
 
 impl PiBridge {
-    fn install(&self, tx: mpsc::SyncSender<String>) {
+    fn install(&self, tx: mpsc::Sender<String>) {
         *self.tx.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(tx);
     }
 
@@ -347,21 +347,10 @@ impl PiBridge {
         let Some(tx) = guard.as_ref() else {
             return Err("Pi 进程已经结束，回答没有送到。".into());
         };
-        // 回答来自界面线程：队列满时不能在界面线程上阻塞等 host 读 stdin。
-        // 交给后台线程继续投递，保证“答了就是答了”，界面先返回。
-        match tx.try_send(line) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(line)) => {
-                let tx = tx.clone();
-                std::thread::spawn(move || {
-                    let _ = tx.send(line);
-                });
-                Ok(())
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                Err("Pi 进程已经结束，回答没有送到。".to_string())
-            }
-        }
+        // 无界队列 `send` 不阻塞界面线程，且所有回答共享同一 FIFO 顺序；
+        // 不像旧有界队列满了再各开线程补投那样把后一条回答插到前一条前面。
+        tx.send(line)
+            .map_err(|_| "Pi 进程已经结束，回答没有送到。".to_string())
     }
 }
 
@@ -763,7 +752,9 @@ pub(crate) fn run(
         serde_json::to_vec(&init).map_err(|error| format!("组装 Pi init 消息失败：{error}"))?;
     payload.push(b'\n');
     // stdin 也可能被不读输入的 host 堵住；写线程只持管道，主循环仍能超时并回收进程。
-    let (control_tx, control_rx) = mpsc::sync_channel(4);
+    // 单写者线程消费的无界队列：界面回答、域工具结果、取消与心跳都进同一队列，
+    // 严格按入队顺序写给 host，且队列满不会吞掉 cancel 或让工具结果乱序。
+    let (control_tx, control_rx) = mpsc::channel::<String>();
     job.bridge.install(control_tx.clone());
     job.bridge.attach(job.tools.clone(), job.record.clone());
     std::thread::spawn(move || {
@@ -797,7 +788,7 @@ pub(crate) fn run(
     let mut ping_sent: Option<Instant> = None;
     loop {
         if cancel.load(Ordering::Relaxed) && cancel_sent.is_none() {
-            let _ = control_tx.try_send("{\"type\":\"cancel\"}\n".into());
+            let _ = control_tx.send("{\"type\":\"cancel\"}\n".into());
             cancel_sent = Some(Instant::now());
         }
         if let Some(at) = cancel_sent
@@ -807,16 +798,13 @@ pub(crate) fn run(
         }
         // 心跳放在等事件之前：没有输出时也定期问一次，失联按“可接着写”失败处理。
         if ping_sent.is_none() && last_message.elapsed() > HEARTBEAT_QUIET {
-            if control_tx
-                .try_send("{\"type\":\"ping\"}\n".to_string())
-                .is_ok()
-            {
+            if control_tx.send("{\"type\":\"ping\"}\n".to_string()).is_ok() {
                 ping_sent = Some(Instant::now());
             }
         } else if let Some(sent) = ping_sent
             && sent.elapsed() > HEARTBEAT_DEAD
         {
-            let _ = control_tx.try_send("{\"type\":\"cancel\"}\n".into());
+            let _ = control_tx.send("{\"type\":\"cancel\"}\n".into());
             let mut message =
                 "Pi host 超过 60 秒没有响应（可能卡死），已停止本轮；工作区保留，可「接着写」。"
                     .to_string();
@@ -840,7 +828,7 @@ pub(crate) fn run(
             }
         }
         if waiting.is_none() && started.elapsed().saturating_sub(paused) > job.timeout {
-            let _ = control_tx.try_send("{\"type\":\"cancel\"}\n".into());
+            let _ = control_tx.send("{\"type\":\"cancel\"}\n".into());
             let mut message = format!(
                 "Pi 智能写作超时（{} 秒），未交付任何提案。",
                 job.timeout.as_secs()
@@ -916,7 +904,7 @@ pub(crate) fn run(
                 })
                 .to_string()
                     + "\n";
-                if control_tx.try_send(line).is_err() {
+                if control_tx.send(line).is_err() {
                     return Err("Pi host 不再接收工具结果，已停止。".into());
                 }
             }
@@ -1097,7 +1085,9 @@ pub(crate) fn run(
                     })
                     .to_string()
                         + "\n";
-                    let _ = control_tx.try_send(line);
+                    control_tx
+                        .send(line)
+                        .map_err(|_| "Pi host 不再接收工具结果，已停止。".to_string())?;
                     on_event(PiEvent::Tool(format!("Pi · 拒绝未知工具 {name}")));
                     continue;
                 }
@@ -1111,7 +1101,11 @@ pub(crate) fn run(
                 }));
                 let evidence_before = job.tools.evidence().len();
                 pending_tool = Some((call_id.clone(), Instant::now()));
+                // 工具子线程不会自动继承父线程的 `WORKER_KEY_HANDLE` 线程局部，
+                // 显式携带父线程快照进入，避免切槽/锁定时回退到全局句柄读错槽位。
+                let worker_ctx = crate::app::import_flow::WorkerContextSnapshot::capture();
                 std::thread::spawn(move || {
+                    let _scope = worker_ctx.enter();
                     let result = tools.call(&name, &args);
                     let _ = tx.send(ToolDone {
                         call_id,
@@ -1179,7 +1173,9 @@ pub(crate) fn run(
                         })
                         .to_string()
                             + "\n";
-                        let _ = control_tx.try_send(line);
+                        control_tx
+                            .send(line)
+                            .map_err(|_| "Pi host 不再接收工具结果，已停止。".to_string())?;
                         on_event(PiEvent::Tool(format!("Pi · 提问被拒：{error}")));
                     }
                 }
@@ -2045,7 +2041,7 @@ rl.on("line", (line) => {
     fn answers_are_persisted_before_the_host_can_see_them() {
         let temp = tempfile::tempdir().unwrap();
         let job = job(temp.path(), "ask");
-        let (tx, rx) = mpsc::sync_channel(4);
+        let (tx, rx) = mpsc::channel();
         job.bridge.install(tx);
         job.bridge.attach(job.tools.clone(), job.record.clone());
         let answers = vec![PiAnswer {
@@ -2567,6 +2563,32 @@ rl.on("line", (line) => {{
     }
 
     #[test]
+    fn bridge_answers_keep_fifo_order_beyond_old_channel_capacity() {
+        let bridge = PiBridge::default();
+        let (tx, rx) = mpsc::channel();
+        bridge.install(tx);
+        // 旧实现在 4 格队列满后会为每条消息各开一个阻塞线程补投，顺序会颠倒。
+        let answers: Vec<Vec<PiAnswer>> = (1..=12)
+            .map(|i| {
+                vec![PiAnswer {
+                    id: i,
+                    question: "想强调哪方面".into(),
+                    value: format!("第{i}条"),
+                }]
+            })
+            .collect();
+        for (i, batch) in answers.iter().enumerate() {
+            bridge
+                .answer(&format!("q{i}"), batch)
+                .expect("未消费回答也不应因队列满失败");
+        }
+        for i in 0..12 {
+            let line = rx.recv().unwrap();
+            assert!(line.contains(&format!("\"callId\":\"q{i}\"")), "{line}");
+        }
+    }
+
+    #[test]
     fn an_answer_for_a_finished_run_is_rejected() {
         let bridge = PiBridge::default();
         assert!(
@@ -2581,7 +2603,7 @@ rl.on("line", (line) => {{
                 )
                 .is_err()
         );
-        let (tx, rx) = mpsc::sync_channel(1);
+        let (tx, rx) = mpsc::channel();
         bridge.install(tx);
         bridge
             .answer(

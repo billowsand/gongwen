@@ -16,6 +16,21 @@ use std::sync::{LazyLock, RwLock};
 use std::time::Duration;
 
 static PROXY: LazyLock<RwLock<ProxyConfig>> = LazyLock::new(Default::default);
+static CLIENTS: LazyLock<RwLock<std::collections::HashMap<ClientCacheKey, Client>>> =
+    LazyLock::new(Default::default);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ClientCacheKey {
+    mode: u8,
+    url: String,
+    bypass: String,
+    loopback: bool,
+    kind: u8,
+    timeout_seconds: u64,
+}
+
+/// 缓存上限：正常只有几种超时桶；异常按接口逐个配超时时清空重建，防无限膨胀。
+const MAX_CACHED_CLIENTS: usize = 64;
 
 /// 支持的代理协议。`socks5h` 让代理端解析域名，本机 DNS 不可信时用它。
 const SCHEMES: [&str; 6] = ["http", "https", "socks4", "socks4a", "socks5", "socks5h"];
@@ -68,6 +83,8 @@ pub fn set_proxy(config: &ProxyConfig) {
         return;
     }
     *PROXY.write().unwrap_or_else(|e| e.into_inner()) = config.clone();
+    // 旧代理的连接池不再复用；释放它们，避免后台长连接一直挂到代理上。
+    CLIENTS.write().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 fn current_proxy() -> ProxyConfig {
@@ -152,10 +169,15 @@ pub fn client(target: &str, timeout_seconds: u64) -> Result<Client> {
 /// 数据接口只能访问用户配置的地址，不能把自定义鉴权头或请求体转发到重定向目标。
 #[cfg(feature = "ai-workbench")]
 pub(crate) fn api_client(target: &str, timeout_seconds: u64) -> Result<Client> {
-    let builder = Client::builder()
-        .timeout(Duration::from_secs(timeout_seconds.max(5)))
-        .redirect(reqwest::redirect::Policy::none());
-    build_with(&current_proxy(), target, builder)
+    cached_client(
+        &current_proxy(),
+        target,
+        timeout_seconds,
+        1,
+        Client::builder()
+            .timeout(Duration::from_secs(timeout_seconds.max(5)))
+            .redirect(reqwest::redirect::Policy::none()),
+    )
 }
 
 /// 流式请求的连接超时。连不上就该立刻报，不必等生成上限。
@@ -171,10 +193,15 @@ const STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(feature = "ai-workbench")]
 pub fn stream_client(target: &str, timeout_seconds: u64) -> Result<Client> {
     let total = Duration::from_secs((timeout_seconds.max(5) * 4).max(600));
-    let builder = Client::builder()
-        .connect_timeout(STREAM_CONNECT_TIMEOUT)
-        .timeout(total);
-    build_with(&current_proxy(), target, builder)
+    cached_client(
+        &current_proxy(),
+        target,
+        timeout_seconds,
+        2,
+        Client::builder()
+            .connect_timeout(STREAM_CONNECT_TIMEOUT)
+            .timeout(total),
+    )
 }
 
 pub(crate) fn client_with_proxy(
@@ -182,8 +209,51 @@ pub(crate) fn client_with_proxy(
     target: &str,
     timeout_seconds: u64,
 ) -> Result<Client> {
-    let builder = Client::builder().timeout(Duration::from_secs(timeout_seconds.max(5)));
-    build_with(config, target, builder)
+    cached_client(
+        config,
+        target,
+        timeout_seconds,
+        0,
+        Client::builder().timeout(Duration::from_secs(timeout_seconds.max(5))),
+    )
+}
+
+/// 按代理/直连对象/客户端种类/超时桶复用 `Client`：reqwest 的连接池挂在 `Client` 内部，
+/// 每次新建等于每次重起内部运行时并放弃 Keep-Alive 连接（模型探测、API 调用尤其明显）。
+fn cached_client(
+    config: &ProxyConfig,
+    target: &str,
+    timeout_seconds: u64,
+    kind: u8,
+    builder: reqwest::blocking::ClientBuilder,
+) -> Result<Client> {
+    let key = ClientCacheKey {
+        mode: match config.mode {
+            ProxyMode::Direct => 0,
+            ProxyMode::System => 1,
+            ProxyMode::Custom => 2,
+        },
+        url: config.url.clone(),
+        bypass: config.bypass.clone(),
+        loopback: is_loopback(target),
+        kind,
+        timeout_seconds: timeout_seconds.max(5),
+    };
+    if let Some(hit) = CLIENTS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(hit);
+    }
+    let client = build_with(config, target, builder)?;
+    let mut cache = CLIENTS.write().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= MAX_CACHED_CLIENTS && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, client.clone());
+    Ok(client)
 }
 
 fn build_with(
@@ -374,6 +444,25 @@ mod tests {
                 "{scheme}"
             );
         }
+    }
+
+    #[test]
+    fn clients_are_cached_per_proxy_loopback_kind_and_timeout() {
+        // 用本测试专属的代理端口作 key 标记，不清理全局表，避免与并行用例互相干扰。
+        let tag = "http://127.0.0.1:57991";
+        let proxy_cfg = custom(tag);
+        let matching = |cache: &std::collections::HashMap<ClientCacheKey, Client>| {
+            cache
+                .keys()
+                .filter(|k| k.url == tag && k.mode == 2)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let _a = client_with_proxy(&proxy_cfg, "http://127.0.0.1:11434/v1", 30).unwrap();
+        let _b = client_with_proxy(&proxy_cfg, "http://127.0.0.1:1234/v1", 30).unwrap();
+        assert_eq!(matching(&CLIENTS.read().unwrap()).len(), 1);
+        let _c = client_with_proxy(&proxy_cfg, "http://192.168.1.20:11434/v1", 30).unwrap();
+        assert_eq!(matching(&CLIENTS.read().unwrap()).len(), 2);
     }
 
     #[test]

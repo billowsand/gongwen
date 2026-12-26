@@ -622,9 +622,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pdf.pages().len(), 1);
-        let plain = pdf_for_use(encrypted).unwrap();
+        let plain = pdf_for_use(encrypted.clone()).unwrap();
         assert!(!Document::load_metadata_mem(&plain).unwrap().encrypted);
         assert_eq!(Document::load_mem(&plain).unwrap().get_pages().len(), 1);
+        // Word 插图与页数探测入口同样要先过解密层，不能因 AES-256 加密解析失败。
+        assert_eq!(crate::pdf_image::page_count(&encrypted).unwrap(), 1);
+        assert!(crate::pdf_image::png(&encrypted, 1).is_ok());
     }
 
     #[test]

@@ -41,6 +41,7 @@ pub(crate) fn inspect_pdf(path: &Path) -> Option<PdfFacts> {
     let bytes =
         crate::file_limits::read_bytes(path, crate::file_limits::MAX_PDF_BYTES, "要打印的 PDF")
             .ok()?;
+    let bytes = crate::export::protection::pdf_for_use(bytes).ok()?;
     let pdf = Pdf::new(bytes).ok()?;
     let pages = pdf.pages();
     let all_rotated = !pages.is_empty()

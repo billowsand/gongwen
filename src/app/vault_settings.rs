@@ -83,18 +83,22 @@ impl GongwenApp {
             "主密码",
             Some(crate::password_policy::LOCK_HINT),
             |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.vault_page.enable_real)
-                        .password(true)
-                        .desired_width(220.0),
+                crate::ime::exempt(
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.vault_page.enable_real)
+                            .password(true)
+                            .desired_width(220.0),
+                    ),
                 );
             },
         );
         setting_row(ui, "确认主密码", None, |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.vault_page.enable_real_confirm)
-                    .password(true)
-                    .desired_width(220.0),
+            crate::ime::exempt(
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.vault_page.enable_real_confirm)
+                        .password(true)
+                        .desired_width(220.0),
+                ),
             );
         });
         ui.add_space(4.0);
@@ -111,17 +115,21 @@ impl GongwenApp {
         );
         if self.vault_page.with_decoy {
             setting_row(ui, "第二密码", None, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.vault_page.enable_decoy)
-                        .password(true)
-                        .desired_width(220.0),
+                crate::ime::exempt(
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.vault_page.enable_decoy)
+                            .password(true)
+                            .desired_width(220.0),
+                    ),
                 );
             });
             setting_row(ui, "确认第二密码", None, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.vault_page.enable_decoy_confirm)
-                        .password(true)
-                        .desired_width(220.0),
+                crate::ime::exempt(
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.vault_page.enable_decoy_confirm)
+                            .password(true)
+                            .desired_width(220.0),
+                    ),
                 );
             });
         }
@@ -193,20 +201,24 @@ impl GongwenApp {
             "修改主密码",
             Some("立即生效；忘记密码无法恢复数据。"),
             |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.vault_page.change_real)
-                        .password(true)
-                        .hint_text("新主密码")
-                        .desired_width(200.0),
+                crate::ime::exempt(
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.vault_page.change_real)
+                            .password(true)
+                            .hint_text("新主密码")
+                            .desired_width(200.0),
+                    ),
                 );
             },
         );
         setting_row(ui, "", None, |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.vault_page.change_real_confirm)
-                    .password(true)
-                    .hint_text("再输一遍")
-                    .desired_width(200.0),
+            crate::ime::exempt(
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.vault_page.change_real_confirm)
+                        .password(true)
+                        .hint_text("再输一遍")
+                        .desired_width(200.0),
+                ),
             );
             if ui.button("修改主密码").clicked() {
                 self.vault_apply_change_real();
@@ -221,20 +233,24 @@ impl GongwenApp {
             "第二密码",
             Some("输入第二密码进入的是空白系统；这里看不出当前是否已设置。"),
             |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.vault_page.decoy_new)
-                        .password(true)
-                        .hint_text("新第二密码")
-                        .desired_width(200.0),
+                crate::ime::exempt(
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.vault_page.decoy_new)
+                            .password(true)
+                            .hint_text("新第二密码")
+                            .desired_width(200.0),
+                    ),
                 );
             },
         );
         setting_row(ui, "", None, |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.vault_page.decoy_new_confirm)
-                    .password(true)
-                    .hint_text("再输一遍")
-                    .desired_width(200.0),
+            crate::ime::exempt(
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.vault_page.decoy_new_confirm)
+                        .password(true)
+                        .hint_text("再输一遍")
+                        .desired_width(200.0),
+                ),
             );
             if ui
                 .button("设置第二密码")

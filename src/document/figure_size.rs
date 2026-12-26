@@ -120,6 +120,7 @@ pub fn probe(path: &Path, page: Option<u32>) -> Option<FigureSource> {
     // 图片/PDF 引用根本没有扩展名（`images/<uuid>`、`mermaid-cache/<hash>`）。
     let bytes = crate::memory_io::read(path).ok()?;
     if bytes.starts_with(b"%PDF-") {
+        let bytes = crate::export::protection::pdf_for_use(bytes).ok()?;
         let pdf = hayro_syntax::Pdf::new(bytes).ok()?;
         let index = page.unwrap_or(1).checked_sub(1)? as usize;
         let (width, height) = pdf.pages().get(index)?.render_dimensions();
