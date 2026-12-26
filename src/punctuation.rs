@@ -188,15 +188,21 @@ pub(crate) fn normalize_for_save(markdown: &str) -> Corrected {
 ///
 /// 只在显式保存调用；自动保存、失焦、切标签、复制全文都不调用。
 pub(crate) fn normalize_for_save_for_kind(markdown: &str, research: bool) -> Corrected {
-    normalize_impl(markdown, research, true)
+    normalize_impl(markdown, research, true, true)
 }
 
 /// 预览与导出用的同一套规范，但不做列表末尾整篇判断（那是保存的事）。
 pub(crate) fn normalize_for_preview(markdown: &str, research: bool) -> Corrected {
-    normalize_impl(markdown, research, false)
+    normalize_impl(markdown, research, false, true)
 }
 
-fn normalize_impl(markdown: &str, research: bool, list_tail: bool) -> Corrected {
+/// 导出与 PDF 预览只需要规整后的文本，不构造仅供源码/预览映射使用的
+/// 字符级 `SourceMap`。同一套规整规则，省掉一次全文 Myers diff。
+pub(crate) fn normalize_for_preview_text(markdown: &str, research: bool) -> String {
+    normalize_impl(markdown, research, false, false).text
+}
+
+fn normalize_impl(markdown: &str, research: bool, list_tail: bool, build_map: bool) -> Corrected {
     let mut changes = Vec::new();
 
     // 1. 公文引用与发文字号。两边的识别都在原文上做，互不重叠：
@@ -260,7 +266,11 @@ fn normalize_impl(markdown: &str, research: bool, list_tail: bool) -> Corrected 
     }
 
     let text = unmask_sensitive(&normalized, &protected);
-    let map = SourceMap::new(markdown, &text);
+    let map = if build_map {
+        SourceMap::new(markdown, &text)
+    } else {
+        SourceMap::identity(text.len())
+    };
     Corrected { text, changes, map }
 }
 
@@ -386,7 +396,7 @@ pub(crate) fn protected_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
 ///
 /// 这些片段的内部标点/空格不能参与中文标点规整；占位符用私用区字符，后续的
 /// 半角全角、空格、引号、列表末尾判断都不会碰它，最后原样换回。
-fn mask_sensitive(text: &str) -> (String, Vec<(String, String)>) {
+fn mask_sensitive(text: &str) -> (String, Vec<String>) {
     let ranges = sensitive_ranges(text);
     if ranges.is_empty() {
         return (text.to_string(), Vec::new());
@@ -398,17 +408,41 @@ fn mask_sensitive(text: &str) -> (String, Vec<(String, String)>) {
         output.push_str(&text[cursor..range.start]);
         let token = format!("\u{E100}{index}\u{E101}");
         output.push_str(&token);
-        protected.push((token, text[range.clone()].to_string()));
+        protected.push(text[range.clone()].to_string());
         cursor = range.end;
     }
     output.push_str(&text[cursor..]);
     (output, protected)
 }
 
-fn unmask_sensitive(text: &str, protected: &[(String, String)]) -> String {
-    let mut output = text.to_string();
-    for (token, original) in protected {
-        output = output.replace(token, original);
+fn unmask_sensitive(text: &str, protected: &[String]) -> String {
+    if protected.is_empty() {
+        return text.to_string();
+    }
+    // 占位符形如 \u{E100}序号\u{E101}。整篇只扫描一遍，按序号直接取回原文；
+    // 逐 token 对全文 replace 在保护区多时是 O(保护区数 × 全文长度)。
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(after_open) = rest.strip_prefix('\u{E100}')
+            && let Some(end) = after_open.find('\u{E101}')
+        {
+            let digits = &after_open[..end];
+            if !digits.is_empty()
+                && digits.bytes().all(|byte| byte.is_ascii_digit())
+                && let Ok(index) = digits.parse::<usize>()
+                && let Some(original) = protected.get(index)
+            {
+                output.push_str(original);
+                rest = &after_open[end + '\u{E101}'.len_utf8()..];
+                continue;
+            }
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        output.push(ch);
+        rest = &rest[ch.len_utf8()..];
     }
     output
 }
@@ -784,5 +818,38 @@ mod tests {
     fn quotes_inside_ellipsis_are_not_stripped() {
         let corrected = normalize_for_save("1. 他说“……”\n1. 末项\n");
         assert_eq!(corrected.text, "1. 他说“……”\n1. 末项。\n");
+    }
+
+    #[test]
+    fn text_only_preview_normalization_matches_the_mapped_variant() {
+        let source = "见 https://example.com/a,b 和 a@b.com，说明（API）... 3.5万元。";
+        let text = normalize_for_preview_text(source, false);
+        assert_eq!(text, normalize_for_preview(source, false).text);
+        assert!(text.contains("https://example.com/a,b"));
+        assert!(text.contains("a@b.com"));
+        assert!(text.contains("3.5万元"));
+    }
+
+    #[test]
+    fn unmasking_many_protected_fragments_keeps_order_and_every_original() {
+        let mut source = String::new();
+        for index in 0..25 {
+            source.push_str(&format!(
+                "值{index} 见 https://example.com/p{index},以及 3.{index}万元；"
+            ));
+        }
+        let corrected = normalize_for_save_for_kind(&source, false);
+        for index in 0..25 {
+            assert!(
+                corrected
+                    .text
+                    .contains(&format!("https://example.com/p{index},")),
+                "第 {index} 个网址被占位符还原弄坏了：{}",
+                corrected.text
+            );
+            assert!(corrected.text.contains(&format!("3.{index}万元")));
+        }
+        assert!(!corrected.text.contains('\u{E100}'));
+        assert!(!corrected.text.contains('\u{E101}'));
     }
 }
