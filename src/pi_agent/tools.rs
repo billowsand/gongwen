@@ -915,6 +915,37 @@ impl PiToolContext {
             .clone()
     }
 
+    /// 只取证据条数，不复制每条的全文。
+    pub(crate) fn evidence_len(&self) -> usize {
+        self.evidence
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .len()
+    }
+
+    /// 取指定序号的证据短说明，不复制整份证据台账。
+    pub(crate) fn evidence_line(&self, index: usize) -> Option<String> {
+        self.evidence
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(index)
+            .map(PiEvidence::line)
+    }
+
+    /// 事实来源当前包含多少份材料 + 事实证据。只数条数、不克隆全文，
+    /// 给逐工具结果判断“事实集合有没有新增”用。
+    pub(crate) fn fact_count(&self) -> usize {
+        self.material_facts.len()
+            + self.form_facts.len()
+            + self
+                .evidence
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .iter()
+                .filter(|item| item.fact)
+                .count()
+    }
+
     /// 可作为事实来源的全文（用户材料 + 工具实际返回的资料）。
     pub(crate) fn fact_sources(&self) -> Vec<String> {
         let mut out = self.material_facts.clone();
@@ -3578,5 +3609,22 @@ mod tests {
                 .is_err(),
             "result_id 不能当路径用"
         );
+    }
+
+    #[test]
+    fn evidence_accessors_read_counts_and_one_line_without_copying_the_ledger() {
+        let ctx = context("资料");
+        let before = ctx.evidence_len();
+        let facts_before = ctx.fact_count();
+        let full = "证".repeat(1_000);
+        let id = ctx.record("note", "标题", "来源", "摘要", &full, false);
+        assert_eq!(ctx.evidence_len(), before + 1);
+        assert_eq!(ctx.fact_count(), facts_before);
+        let line = ctx.evidence_line(before).expect("新证据应可按序号取到");
+        assert!(line.contains(&id));
+        assert!(!line.contains(&full), "短说明不应带全文");
+        ctx.record("note", "事实", "来源", "资料", "事实全文", true);
+        assert_eq!(ctx.fact_count(), facts_before + 1);
+        assert!(ctx.evidence_line(usize::MAX).is_none());
     }
 }

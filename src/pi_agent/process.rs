@@ -462,6 +462,7 @@ struct ToolDone {
     name: String,
     action: String,
     evidence_before: usize,
+    facts_before: usize,
     result: Result<serde_json::Value, String>,
 }
 
@@ -875,14 +876,16 @@ pub(crate) fn run(
                             )));
                         }
                     }
-                    let ledger = job.tools.evidence();
-                    if let Some(item) = ledger.get(done.evidence_before) {
-                        job.record.evidence(&item.line());
+                    if let Some(line) = job.tools.evidence_line(done.evidence_before) {
+                        job.record.evidence(&line);
                     }
                     // 工具实际返回的事实先落盘，再把结果交给 host：崩溃后恢复的闸门
                     // 仍认这些依据，不会因为“还没到最后交付”就丢掉。来源只是恢复辅助，
                     // 落盘失败记一行提示、继续本轮，不能因此中止已经花掉模型时间的任务。
-                    if let Err(error) = job.record.persist_sources(&job.tools.fact_sources()) {
+                    let facts_changed = job.tools.fact_count() != done.facts_before;
+                    if facts_changed
+                        && let Err(error) = job.record.persist_sources(&job.tools.fact_sources())
+                    {
                         job.record
                             .evidence(&format!("本轮事实来源暂未落盘：{error}"));
                         on_event(PiEvent::Tool(format!(
@@ -1099,7 +1102,8 @@ pub(crate) fn run(
                     action: action.clone(),
                     outcome: None,
                 }));
-                let evidence_before = job.tools.evidence().len();
+                let evidence_before = job.tools.evidence_len();
+                let facts_before = job.tools.fact_count();
                 pending_tool = Some((call_id.clone(), Instant::now()));
                 // 工具子线程不会自动继承父线程的 `WORKER_KEY_HANDLE` 线程局部，
                 // 显式携带父线程快照进入，避免切槽/锁定时回退到全局句柄读错槽位。
@@ -1112,6 +1116,7 @@ pub(crate) fn run(
                         name,
                         action,
                         evidence_before,
+                        facts_before,
                         result,
                     });
                 });
