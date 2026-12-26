@@ -722,6 +722,10 @@ impl DraftPage<'_> {
             *self.status = format!("删除旧检查点失败：{error:#}");
             return;
         }
+        if let Some(turn) = self.doc.ai_panel.turn_mut(turn_id) {
+            // seq 之后的记录已删除，缓存必须下一帧按新集合重查。
+            turn.checkpoint_cache = None;
+        }
         let Some(request) = self
             .doc
             .ai_panel
@@ -767,6 +771,7 @@ impl DraftPage<'_> {
         };
         if let Some(turn) = self.doc.ai_panel.turn_mut(turn_id) {
             turn.resumable = None;
+            turn.checkpoint_cache = None;
         }
         *self.status = if removed > 0 {
             format!("已丢弃这一轮保存的 {removed} 份检查点。")
@@ -868,12 +873,19 @@ impl DraftPage<'_> {
     /// 卡片落成失败，说明原因，不让它停在半截。
     fn reroute_turn(&mut self, turn_id: u64, request: TurnRequest) {
         let session_id = self.doc.ai_panel.session.id.clone();
-        if let Some(store) = self.store.as_deref_mut()
-            && let Err(error) = store.delete_run_checkpoints_from(&session_id, turn_id as i64)
-        {
-            self.doc
-                .ai_panel
-                .note(format!("旧流程的检查点没删掉：{error:#}"));
+        let mut deleted = false;
+        if let Some(store) = self.store.as_deref_mut() {
+            match store.delete_run_checkpoints_from(&session_id, turn_id as i64) {
+                Ok(_) => deleted = true,
+                Err(error) => {
+                    self.doc
+                        .ai_panel
+                        .note(format!("旧流程的检查点没删掉：{error:#}"));
+                }
+            }
+        }
+        if deleted && let Some(turn) = self.doc.ai_panel.turn_mut(turn_id) {
+            turn.checkpoint_cache = None;
         }
         // 整轮重来：旧前提（旧文种）的要素建议一并清掉，按新前提重出。
         if let Some(turn) = self.doc.ai_panel.turn_mut(turn_id) {

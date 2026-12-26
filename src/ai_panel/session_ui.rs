@@ -10,6 +10,13 @@ use crate::draft_page::DraftPage;
 use crate::theme;
 use eframe::egui;
 
+fn terminal_turn(state: &TurnState) -> bool {
+    matches!(
+        state,
+        TurnState::Interrupted | TurnState::Stopped | TurnState::Failed(_)
+    )
+}
+
 /// RFC3339 只留「月-日 时:分」，卡片上用。
 fn short_time(rfc3339: &str) -> String {
     let Some((_, rest)) = rfc3339.split_once('T') else {
@@ -54,19 +61,21 @@ impl DraftPage<'_> {
         let Some(store) = self.store.as_deref() else {
             return index;
         };
+        let generation = crate::manuscript::ai_checkpoints::generation();
         for turn in &self.doc.ai_panel.turns {
-            if !matches!(
-                turn.state,
-                TurnState::Interrupted | TurnState::Stopped | TurnState::Failed(_)
-            ) {
+            if !terminal_turn(&turn.state) {
                 continue;
             }
-            if let Ok(list) = store.list_run_checkpoints(&session_id, turn.id as i64) {
-                index.insert(
-                    turn.id,
-                    list.into_iter().map(|stored| stored.summary()).collect(),
-                );
-            }
+            let summaries = match &turn.checkpoint_cache {
+                Some(cache) if cache.state == turn.state && cache.generation == generation => {
+                    cache.summaries.clone()
+                }
+                _ => match store.list_run_checkpoint_summaries(&session_id, turn.id as i64) {
+                    Ok(list) => list,
+                    Err(_) => continue,
+                },
+            };
+            index.insert(turn.id, summaries);
         }
         index
     }
@@ -77,19 +86,21 @@ impl DraftPage<'_> {
     /// 每帧都查代价太大（一次 SELECT × 轮数），所以只在状态集合变化时重查。
     pub(crate) fn refresh_resumable(&mut self) {
         let session_id = self.doc.ai_panel.session.id.clone();
-        let targets: Vec<(u64, bool)> = self
+        let targets: std::collections::HashSet<u64> = self
             .doc
             .ai_panel
             .turns
             .iter()
-            .filter(|turn| {
-                matches!(
-                    turn.state,
-                    TurnState::Interrupted | TurnState::Stopped | TurnState::Failed(_)
-                )
-            })
-            .map(|turn| (turn.id, turn.resumable.is_some()))
+            .filter(|turn| terminal_turn(&turn.state))
+            .map(|turn| turn.id)
             .collect();
+        // 轮次重新跑起来（状态离开终态）后，下次回到终态要重新查检查点；
+        // 不能把旧状态下的正/负结果沿进下一次失败。
+        for turn in &mut self.doc.ai_panel.turns {
+            if !terminal_turn(&turn.state) {
+                turn.checkpoint_cache = None;
+            }
+        }
         if targets.is_empty() {
             return;
         }
@@ -97,25 +108,34 @@ impl DraftPage<'_> {
             // 没连稿件库：没有检查点，卡片保持现在的样子。
             return;
         };
-        for (turn_id, _) in targets {
-            let stored = store
-                .latest_run_checkpoint(&session_id, turn_id as i64)
-                .ok()
-                .flatten();
-            let summary = stored.map(|stored| {
-                let label = if stored.label.trim().is_empty() {
-                    format!(
-                        "第 {} 步",
-                        stored.checkpoint.at.first().copied().unwrap_or(0) + 1
-                    )
-                } else {
-                    stored.label.clone()
+        let generation = crate::manuscript::ai_checkpoints::generation();
+        for turn in &mut self.doc.ai_panel.turns {
+            if !targets.contains(&turn.id) {
+                continue;
+            }
+            let cache_current = turn
+                .checkpoint_cache
+                .as_ref()
+                .is_some_and(|cache| cache.state == turn.state && cache.generation == generation);
+            if !cache_current {
+                let Ok(summaries) =
+                    store.list_run_checkpoint_summaries(&session_id, turn.id as i64)
+                else {
+                    // 读库暂时失败保留上次的显示与缓存，下一帧再试；不把失败当“没有”。
+                    continue;
                 };
-                format!("{label} · {}", short_time(&stored.created_at))
-            });
-            if let Some(turn) = self.doc.ai_panel.turn_mut(turn_id)
-                && turn.resumable != summary
-            {
+                turn.checkpoint_cache = Some(crate::ai_panel::CheckpointSummaryCache {
+                    state: turn.state.clone(),
+                    generation,
+                    summaries,
+                });
+            }
+            let summary = turn
+                .checkpoint_cache
+                .as_ref()
+                .and_then(|cache| cache.summaries.last())
+                .map(|summary| format!("{} · {}", summary.label, short_time(&summary.when)));
+            if turn.resumable != summary {
                 turn.resumable = summary;
             }
         }

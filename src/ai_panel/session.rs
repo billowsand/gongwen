@@ -390,6 +390,7 @@ impl SavedTurn {
             run,
             // 检查点存在库里：读回后由 `refresh_resumable` 按库里最新一份填。
             resumable: None,
+            checkpoint_cache: None,
             findings: self.findings,
             field_cards: self.field_cards,
             style: self.style,

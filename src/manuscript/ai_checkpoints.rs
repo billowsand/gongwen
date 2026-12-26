@@ -34,6 +34,7 @@ use super::ManuscriptStore;
 use crate::agent::checkpoint::{Checkpoint, Reason, StepPath};
 use anyhow::{Context, Result};
 use rusqlite::params;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 单份检查点的尺寸上限（JSON 字节数）。宁可少存也不要把库撑爆。
 const MAX_BYTES: usize = 512 * 1024;
@@ -41,6 +42,14 @@ const MAX_BYTES: usize = 512 * 1024;
 const EVIDENCE_KEEP: usize = 20;
 /// 每轮保留最近几份（外加序号最小的一份）。
 const KEEP_RECENT: i64 = 5;
+
+/// 进程内检查点集合的变更代次：后台检查点落盘、界面丢弃/回退都递增。
+/// 界面用它判断按轮次缓存的摘要是否还新鲜，避免每帧读大 JSON。
+static CHECKPOINT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn generation() -> u64 {
+    CHECKPOINT_GENERATION.load(Ordering::Acquire)
+}
 
 /// 从库里读回来的一份检查点。
 #[derive(Debug, Clone)]
@@ -53,8 +62,6 @@ pub(crate) struct StoredCheckpoint {
     pub(crate) use_rag: bool,
     /// `data` 解析出的现场。
     pub(crate) checkpoint: Checkpoint,
-    /// 什么时候存的（卡片上「停在哪一步、什么时候存的」要用，第 4 期⑤）。
-    pub(crate) created_at: String,
 }
 
 fn now() -> String {
@@ -73,23 +80,28 @@ pub(crate) struct CheckpointSummary {
     pub(crate) partial: bool,
 }
 
-impl StoredCheckpoint {
-    /// 卡片上的一行（「从这里重跑」的候选）。
-    pub(crate) fn summary(&self) -> CheckpointSummary {
-        CheckpointSummary {
-            seq: self.seq,
-            label: if self.label.trim().is_empty() {
-                format!(
-                    "第 {} 步",
-                    self.checkpoint.at.first().copied().unwrap_or(0) + 1
-                )
-            } else {
-                self.label.clone()
-            },
-            when: self.created_at.clone(),
-            partial: self.checkpoint.partial,
-        }
-    }
+/// 列表/恢复按钮用的轻量摘要：只读短列，不加载 `data` 里的整块黑板。
+fn read_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<CheckpointSummary> {
+    let seq: i64 = row.get(0)?;
+    let at_path: String = row.get(1)?;
+    let label: String = row.get(2)?;
+    let partial: i64 = row.get(3)?;
+    let when: String = row.get(4)?;
+    let label = if label.trim().is_empty() {
+        let step = serde_json::from_str::<StepPath>(&at_path)
+            .ok()
+            .and_then(|at| at.first().copied())
+            .unwrap_or(0);
+        format!("第 {} 步", step.saturating_add(1))
+    } else {
+        label
+    };
+    Ok(CheckpointSummary {
+        seq,
+        label,
+        when,
+        partial: partial != 0,
+    })
 }
 
 fn reason_str(reason: Reason) -> &'static str {
@@ -167,6 +179,7 @@ impl ManuscriptStore {
             params![session_id, turn_id, KEEP_RECENT],
         )?;
         tx.commit()?;
+        CHECKPOINT_GENERATION.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 }
@@ -195,12 +208,13 @@ impl ManuscriptStore {
             skill_hash: row.get(4)?,
             use_rag: row.get::<_, i64>(5)? != 0,
             checkpoint,
-            created_at: row.get(7)?,
         })
     }
 
     const CHECKPOINT_COLUMNS: &'static str =
-        "seq, at_path, label, skill_id, skill_hash, use_rag, data, created_at";
+        "seq, at_path, label, skill_id, skill_hash, use_rag, data";
+
+    const CHECKPOINT_SUMMARY_COLUMNS: &'static str = "seq, at_path, label, partial, created_at";
 
     /// 这一轮最新的一份检查点（崩溃 / 停止 / 出错后「接着跑」用）。
     pub(crate) fn latest_run_checkpoint(
@@ -234,18 +248,39 @@ impl ManuscriptStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// 列表与恢复按钮的轻量查询：不读、不解析 `data` 列的大黑板。
+    pub(crate) fn list_run_checkpoint_summaries(
+        &self,
+        session_id: &str,
+        turn_id: i64,
+    ) -> Result<Vec<CheckpointSummary>> {
+        let sql = format!(
+            "SELECT {} FROM ai_run_checkpoints
+             WHERE session_id = ?1 AND turn_id = ?2 ORDER BY seq",
+            Self::CHECKPOINT_SUMMARY_COLUMNS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![session_id, turn_id], read_summary)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// 删掉这一轮的全部检查点（「丢弃」），返回删了几份。
     pub(crate) fn delete_run_checkpoints_from(
         &mut self,
         session_id: &str,
         turn_id: i64,
     ) -> Result<usize> {
-        self.conn
+        let removed = self
+            .conn
             .execute(
                 "DELETE FROM ai_run_checkpoints WHERE session_id = ?1 AND turn_id = ?2",
                 params![session_id, turn_id],
             )
-            .map_err(Into::into)
+            .map_err(anyhow::Error::from)?;
+        if removed > 0 {
+            CHECKPOINT_GENERATION.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(removed)
     }
 
     /// 删掉 `seq` 之后的检查点（「从这里重跑」覆盖该点之后的产物）。
@@ -255,10 +290,13 @@ impl ManuscriptStore {
         turn_id: i64,
         seq: i64,
     ) -> Result<()> {
-        self.conn.execute(
+        let removed = self.conn.execute(
             "DELETE FROM ai_run_checkpoints WHERE session_id = ?1 AND turn_id = ?2 AND seq > ?3",
             params![session_id, turn_id, seq],
         )?;
+        if removed > 0 {
+            CHECKPOINT_GENERATION.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(())
     }
 }
@@ -337,6 +375,36 @@ mod tests {
         let latest = store.latest_run_checkpoint(&session, 1).unwrap().unwrap();
         assert_eq!(latest.seq, 3);
         assert_eq!(latest.checkpoint.at, [4, 2]);
+    }
+
+    #[test]
+    fn summaries_read_only_short_columns_and_survive_corrupt_checkpoint_data() {
+        let (mut store, session, _) = fixture();
+        let mut with_label = ckpt(vec![1, 2]);
+        with_label.label = "已完成 算子 clarify".into();
+        store
+            .save_run_checkpoint(&session, 1, "skill", "hash", false, &with_label)
+            .unwrap();
+        let mut no_label = ckpt(vec![3]);
+        no_label.label.clear();
+        store
+            .save_run_checkpoint(&session, 1, "skill", "hash", false, &no_label)
+            .unwrap();
+        // 模拟大黑板 JSON 损坏：列表/恢复按钮只读摘要，不应因此连列表都读不出来。
+        store
+            .conn
+            .execute(
+                "UPDATE ai_run_checkpoints SET data = '{坏数据' WHERE seq = 2",
+                [],
+            )
+            .unwrap();
+        let summaries = store.list_run_checkpoint_summaries(&session, 1).unwrap();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].seq, 1);
+        assert_eq!(summaries[0].label, "已完成 算子 clarify");
+        assert_eq!(summaries[1].seq, 2);
+        assert_eq!(summaries[1].label, "第 4 步", "空 label 按 at 首步兜底");
+        assert!(store.list_run_checkpoints(&session, 1).is_err());
     }
 
     #[test]

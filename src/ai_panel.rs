@@ -178,6 +178,15 @@ impl TurnState {
     }
 }
 
+/// 一轮的检查点摘要查询缓存。`generation` 来自检查点存储的进程内变更代次，
+/// 后台线程落检查点后也会失效，不能只按轮次状态缓存。
+#[derive(Debug)]
+pub(crate) struct CheckpointSummaryCache {
+    pub(crate) state: TurnState,
+    pub(crate) generation: u64,
+    pub(crate) summaries: Vec<crate::manuscript::ai_checkpoints::CheckpointSummary>,
+}
+
 /// 任务流里的一轮。
 #[derive(Debug)]
 pub(crate) struct AiTurn {
@@ -231,6 +240,8 @@ pub(crate) struct AiTurn {
     /// 读回会话与每次落盘后由 `session::refresh_resumable` 按库里最新检查点填；
     /// `None` 表示没有检查点，卡片保持现在的样子，不假装能续。
     pub(crate) resumable: Option<String>,
+    /// 检查点摘要查询缓存；状态或检查点存储代次变化即重新查询。
+    pub(crate) checkpoint_cache: Option<CheckpointSummaryCache>,
     /// 审核类技能的问题清单。
     pub(crate) findings: Vec<crate::agent::board::Finding>,
     /// 要素建议卡（`docs/element-fill-design.md` 3.3）：动笔前要素抽取的建议，
@@ -399,6 +410,7 @@ impl AiPanel {
             research: None,
             run: None,
             resumable: None,
+            checkpoint_cache: None,
             findings: Vec::new(),
             field_cards: Vec::new(),
             style: None,
@@ -436,6 +448,7 @@ impl AiPanel {
         turn.run = None;
         turn.research = None;
         turn.resumable = None;
+        turn.checkpoint_cache = None;
         turn.findings.clear();
         turn.field_cards.clear();
         turn.style = None;
