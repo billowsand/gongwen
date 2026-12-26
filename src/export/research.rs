@@ -487,7 +487,7 @@ impl ResearchSourceBundle {
             .map(|(path, bytes)| (root.join(path), bytes.clone()))
             .collect();
         files.insert(path.clone(), Arc::new(document.into_bytes()));
-        let source = crate::memory_io::MemoryFiles::new(files, crate::pdf_image::png);
+        let source = crate::memory_io::MemoryFiles::new(files);
         Ok(Self {
             root,
             markdown: path,
@@ -573,13 +573,10 @@ mod tests {
         let path = dir.path().join("source.md");
         fs::write(&path, "# 磁盘报告\n\n正文。\n").unwrap();
         let memory = |title: &str| {
-            crate::memory_io::MemoryFiles::new(
-                HashMap::from([(
-                    path.clone(),
-                    Arc::new(format!("# {title}\n\n正文。\n").into_bytes()),
-                )]),
-                crate::pdf_image::png,
-            )
+            crate::memory_io::MemoryFiles::new(HashMap::from([(
+                path.clone(),
+                Arc::new(format!("# {title}\n\n正文。\n").into_bytes()),
+            )]))
         };
         let outer = memory("外层");
         let inner = memory("内层");
@@ -611,13 +608,10 @@ mod tests {
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     let path = PathBuf::from("same-virtual-name/report.md");
-                    let files = crate::memory_io::MemoryFiles::new(
-                        HashMap::from([(
-                            path.clone(),
-                            Arc::new(format!("# {title}\n\n正文。\n").into_bytes()),
-                        )]),
-                        crate::pdf_image::png,
-                    );
+                    let files = crate::memory_io::MemoryFiles::new(HashMap::from([(
+                        path.clone(),
+                        Arc::new(format!("# {title}\n\n正文。\n").into_bytes()),
+                    )]));
                     files.run(|| {
                         barrier.wait();
                         let json = serde_json::to_string(

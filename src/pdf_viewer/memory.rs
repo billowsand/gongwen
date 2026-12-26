@@ -114,16 +114,13 @@ mod tests {
         // 页码 0 或越界都回落到第一页，不让一个笔误让 Word 导出失败。
         assert_eq!(crate::pdf_image::png_with_page(&pdf, 0).unwrap().1, 1);
         assert_eq!(crate::pdf_image::png_with_page(&pdf, 2).unwrap().1, 1);
-        let files = crate::memory_io::MemoryFiles::new(
-            std::collections::HashMap::from([
-                (
-                    input.clone(),
-                    Arc::new(b"# Report\n\n## Body\n\n![PDF](images/scan.pdf#page=1)\n".to_vec()),
-                ),
-                (root.join("images/scan.pdf"), Arc::new(pdf)),
-            ]),
-            crate::pdf_image::png,
-        );
+        let files = crate::memory_io::MemoryFiles::new(std::collections::HashMap::from([
+            (
+                input.clone(),
+                Arc::new(b"# Report\n\n## Body\n\n![PDF](images/scan.pdf#page=1)\n".to_vec()),
+            ),
+            (root.join("images/scan.pdf"), Arc::new(pdf)),
+        ]));
         let output = dir.path().join("report.docx");
         files
             .run(|| {

@@ -4,12 +4,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-type PdfRenderer = fn(&[u8], u32) -> anyhow::Result<Vec<u8>>;
-
 #[derive(Clone)]
 pub struct MemoryFiles {
     files: Arc<HashMap<PathBuf, Arc<Vec<u8>>>>,
-    pdf_renderer: PdfRenderer,
 }
 
 thread_local! {
@@ -17,10 +14,9 @@ thread_local! {
 }
 
 impl MemoryFiles {
-    pub fn new(files: HashMap<PathBuf, Arc<Vec<u8>>>, pdf_renderer: PdfRenderer) -> Self {
+    pub fn new(files: HashMap<PathBuf, Arc<Vec<u8>>>) -> Self {
         Self {
             files: Arc::new(files),
-            pdf_renderer,
         }
     }
 
@@ -66,18 +62,6 @@ pub(crate) fn is_file(path: &Path) -> bool {
 
 pub(crate) fn active() -> bool {
     INPUT.with(|input| input.borrow().is_some())
-}
-
-pub(crate) fn rasterize_pdf(path: &Path, page: u32) -> Option<anyhow::Result<Vec<u8>>> {
-    // 先复制句柄、释放 RefCell 借用，再调用宿主，允许宿主嵌套运行转换。
-    let input = INPUT.with(|input| input.borrow().clone())?;
-    Some(
-        input
-            .files
-            .get(&PathBuf::from(path.to_string_lossy().replace('\\', "/")))
-            .ok_or_else(|| anyhow::anyhow!("内存输入中没有 PDF 资源"))
-            .and_then(|bytes| (input.pdf_renderer)(bytes, page)),
-    )
 }
 
 // 输出捕获与输入作用域独立：嵌套和 panic 都恢复先前状态，业务内容不经过临时文件。
