@@ -62,10 +62,21 @@ pub(crate) fn research_citations(
     markdown: &str,
     bib: &str,
 ) -> std::sync::Arc<Vec<crate::export::crossref::CitedKey>> {
+    let bib_hash = crate::export::bibliography::content_hash(bib);
+    research_citations_hashed(ctx, markdown, bib, bib_hash)
+}
+
+/// 调用方已经从同一个文献库取到内容哈希时复用，避免为缓存键再哈希整份 `.bib`。
+pub(crate) fn research_citations_hashed(
+    ctx: &egui::Context,
+    markdown: &str,
+    bib: &str,
+    bib_hash: u64,
+) -> std::sync::Arc<Vec<crate::export::crossref::CitedKey>> {
     memo::memo(
         ctx,
         "research-citations",
-        memo::key((markdown, bib)),
+        memo::key((markdown, bib_hash)),
         || research::citations(markdown, bib),
     )
 }

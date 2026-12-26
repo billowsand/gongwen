@@ -71,6 +71,8 @@ fn draw_research(
     // 的标题编号与导出一样读取用户设置，序号表的分组编号也跟设置。
     // 解析只取决于正文与编号样式；定号后的块还取决于文献库与模板，各自缓存。
     let bib = &input.research.bibliography_content;
+    // 整份 `.bib` 只哈希一次，下面解析键、引用键与参考文献块键都复用它。
+    let (library, bib_hash) = export::bibliography::library_with_hash(bib);
     let raw_parse = crate::preview::memo::memo(
         ui.ctx(),
         "research-parse-raw",
@@ -80,7 +82,7 @@ fn draw_research(
     let located = crate::preview::memo::memo(
         ui.ctx(),
         "research-parse",
-        crate::preview::memo::key((markdown, numbering, bib, official)),
+        crate::preview::memo::key((markdown, numbering, bib_hash, official)),
         || {
             let mut blocks = (*raw_parse).clone();
             let marks = crate::preview::research::marks::collect_marks_for(
@@ -107,17 +109,10 @@ fn draw_research(
     let cull = Cull::new(ui, &metrics, "research");
     // 参考文献表：PDF 里接在参考文献区段的标题下面，没有这个区段就排在全文末尾
     // （mdx `typst_research` 的 `close_reference` / `finish`）。正文没引文献就不排。
-    let library = export::bibliography::library(&input.research.bibliography_content);
-    let cited = crate::preview::research_citations(ui.ctx(), markdown, bib);
+    let cited = crate::preview::research_citations_hashed(ui.ctx(), markdown, bib, bib_hash);
     let mut bib = BibPlacement::default();
-    let bib_key = |titled: bool| {
-        crate::preview::memo::key((
-            "research-bib",
-            titled,
-            &*cited,
-            &input.research.bibliography_content,
-        ))
-    };
+    let bib_key =
+        |titled: bool| crate::preview::memo::key(("research-bib", titled, &*cited, bib_hash));
     sheet(ui, &metrics, |ui| {
         if official {
             draw_official_front(ui, &metrics, input, markdown);
