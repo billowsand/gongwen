@@ -11,7 +11,7 @@ use crate::app::widgets::{SelectOption, single_select};
 use crate::export::pipeline::policy::Sensitivity;
 use crate::manuscript::ManuscriptStore;
 use crate::manuscript::ledger::{
-    self, DuplicateGroup, GapGroup, IssueEntry, IssueFilter, NewIssue,
+    self, DuplicateGroup, GapGroup, IssueEntry, IssueFilter, NewIssue, scheme_order, unit_pool_key,
 };
 use crate::modal::{self, Dismiss};
 use crate::models::{SecurityLevel, VocabularyCategory, VocabularyEntry};
@@ -20,7 +20,7 @@ use crate::theme;
 use crate::units::{UnitDisplay, identity};
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 pub(crate) type ManualIssue = NewIssue;
 
@@ -718,90 +718,14 @@ impl IssueLedgerState {
     /// 重算单位归一缓存、重号/断号与池清单。台账页不直接用 SQL 里的 raw 单位分组：
     /// 同一单位在自动行里是 `@unit:` 引用、在旧手工行里可能是名称，归一后才是同一个池。
     fn recompute(&mut self, vocabulary: &[VocabularyEntry]) {
-        self.unit_keys.clear();
-        for entry in &self.entries {
-            self.unit_keys
-                .entry(entry.unit.clone())
-                .or_insert_with(|| unit_pool_key(vocabulary, &entry.unit));
-        }
+        self.unit_keys = ledger::pool_unit_keys(&self.entries, vocabulary);
         self.rebuild_problems();
         self.rebuild_pools(vocabulary);
     }
 
     fn rebuild_problems(&mut self) {
-        let mut grouped: HashMap<(String, String, String), Vec<usize>> = HashMap::new();
-        for (index, entry) in self.entries.iter().enumerate() {
-            grouped
-                .entry((
-                    self.pool_unit_of(&entry.unit),
-                    entry.scheme.clone(),
-                    entry.year.clone(),
-                ))
-                .or_default()
-                .push(index);
-        }
-        let mut duplicates = Vec::new();
-        let mut gaps = Vec::new();
-        for ((unit, scheme, year), indices) in grouped {
-            let mut counts: BTreeMap<u32, (usize, Vec<String>)> = BTreeMap::new();
-            let mut present = BTreeSet::new();
-            let mut max = 0;
-            for index in indices {
-                let entry = &self.entries[index];
-                let Ok(value) = entry.serial.trim().parse::<u32>() else {
-                    continue;
-                };
-                // 废号仍然占着这个序号：它让断号清单闭嘴，但不参与重号统计。
-                present.insert(value);
-                max = max.max(value);
-                if entry.status != "void" {
-                    let slot = counts.entry(value).or_default();
-                    slot.0 += 1;
-                    slot.1.push(entry.title.clone());
-                }
-            }
-            for (serial, (count, titles)) in counts {
-                if count > 1 {
-                    duplicates.push(DuplicateGroup {
-                        unit: unit.clone(),
-                        scheme: scheme.clone(),
-                        year: year.clone(),
-                        serial: serial.to_string(),
-                        count,
-                        titles: titles.join(" | "),
-                    });
-                }
-            }
-            let missing: Vec<u32> = (1..=max).filter(|value| !present.contains(value)).collect();
-            if !missing.is_empty() {
-                gaps.push(GapGroup {
-                    unit: unit.clone(),
-                    scheme: scheme.clone(),
-                    year: year.clone(),
-                    missing,
-                });
-            }
-        }
-        duplicates.sort_by(|left, right| {
-            right
-                .year
-                .cmp(&left.year)
-                .then_with(|| scheme_order(&left.scheme).cmp(&scheme_order(&right.scheme)))
-                .then_with(|| left.unit.cmp(&right.unit))
-                .then_with(|| {
-                    left.serial
-                        .parse::<u32>()
-                        .unwrap_or(0)
-                        .cmp(&right.serial.parse::<u32>().unwrap_or(0))
-                })
-        });
-        gaps.sort_by(|left, right| {
-            right
-                .year
-                .cmp(&left.year)
-                .then_with(|| scheme_order(&left.scheme).cmp(&scheme_order(&right.scheme)))
-                .then_with(|| left.unit.cmp(&right.unit))
-        });
+        let (duplicates, gaps) =
+            ledger::compute_issue_problems(&self.entries, |unit| self.pool_unit_of(unit));
         self.duplicates = duplicates;
         self.gaps = gaps;
     }
@@ -1704,12 +1628,6 @@ impl IssueLedgerState {
     }
 }
 
-fn unit_pool_key(vocabulary: &[VocabularyEntry], unit: &str) -> String {
-    identity::resolve(vocabulary, VocabularyCategory::Unit, unit)
-        .map(|entry| entry.key())
-        .unwrap_or_else(|| unit.trim().to_string())
-}
-
 fn scheme_label(scheme: NumberingScheme) -> &'static str {
     match scheme {
         NumberingScheme::Letter => "公函",
@@ -1723,15 +1641,6 @@ fn scheme_short(scheme: NumberingScheme) -> &'static str {
         NumberingScheme::Letter => "公函",
         NumberingScheme::Approval => "呈批",
         NumberingScheme::Minutes => "纪要",
-    }
-}
-
-fn scheme_order(scheme: &str) -> u8 {
-    match scheme {
-        "letter" => 0,
-        "approval" => 1,
-        "minutes" => 2,
-        _ => 3,
     }
 }
 

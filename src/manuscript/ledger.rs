@@ -5,11 +5,13 @@
 //! 代字只影响显示；重号与断号按池计算，不把同一单位的纪要拆成两个池。
 
 use super::{ManuscriptStore, kind_to_str};
-use crate::models::DraftInput;
+use crate::models::{DraftInput, VocabularyCategory, VocabularyEntry};
 use crate::platform::doc::{DocNumber, NumberingScheme};
 use crate::time_util::Local;
+use crate::units::identity;
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS issue_register (
@@ -165,6 +167,134 @@ pub(crate) struct GapGroup {
     pub scheme: String,
     pub year: String,
     pub missing: Vec<u32>,
+}
+
+/// 每组保留的缺号预览个数：界面只画前 20 个数字按钮、并用 `len() > 20` 画「…」，
+/// 21 个在显示上与全量完全等价，又能防止极端大序号撑出百万级向量。
+const MAX_MISSING_PER_GROUP: usize = 21;
+
+/// 台账池的单位归一：能解析到词库单位词条就用词条身份键，否则用去首尾空白的原名。
+/// 同一单位的 `@unit:` 引用与手填名称因此落进同一个池，不因写法不同被拆池。
+pub(crate) fn unit_pool_key(vocabulary: &[VocabularyEntry], unit: &str) -> String {
+    identity::resolve(vocabulary, VocabularyCategory::Unit, unit)
+        .map(|entry| entry.key())
+        .unwrap_or_else(|| unit.trim().to_string())
+}
+
+/// 原始单位写法 → 归一池单位键的缓存表，避免每帧对每行重复解析词库。
+pub(crate) fn pool_unit_keys(
+    entries: &[IssueEntry],
+    vocabulary: &[VocabularyEntry],
+) -> HashMap<String, String> {
+    let mut keys = HashMap::new();
+    for entry in entries {
+        keys.entry(entry.unit.clone())
+            .or_insert_with(|| unit_pool_key(vocabulary, &entry.unit));
+    }
+    keys
+}
+
+pub(crate) fn scheme_order(scheme: &str) -> u8 {
+    match scheme {
+        "letter" => 0,
+        "approval" => 1,
+        "minutes" => 2,
+        _ => 3,
+    }
+}
+
+/// 按池计算重号与断号（单一实现，供界面直接使用与测试复用）：
+/// - 池键 = 归一后的单位 + 编号方案 + 年度（不由 SQL 按原始 `unit` 分组）；
+/// - 序号去空白解析为 `u32`，所以 `"01"` 与 `"1"` 算同一个号，非数字序号不计号；
+/// - 废号仍占序号（不报断号），但不计入重号；
+/// - 缺号按已排序序号之间的间隙扫描并截到 [`MAX_MISSING_PER_GROUP`]，时间与内存
+///   只与条目数和上限相关，不与最大手填序号挂钩。
+pub(crate) fn compute_issue_problems(
+    entries: &[IssueEntry],
+    pool_unit: impl Fn(&str) -> String,
+) -> (Vec<DuplicateGroup>, Vec<GapGroup>) {
+    let mut grouped: BTreeMap<(String, String, String), Vec<usize>> = BTreeMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        grouped
+            .entry((
+                pool_unit(&entry.unit),
+                entry.scheme.clone(),
+                entry.year.clone(),
+            ))
+            .or_default()
+            .push(index);
+    }
+    let mut duplicates = Vec::new();
+    let mut gaps = Vec::new();
+    for ((unit, scheme, year), indices) in grouped {
+        let mut counts: BTreeMap<u32, (usize, Vec<String>)> = BTreeMap::new();
+        let mut present = BTreeSet::new();
+        for index in indices {
+            let entry = &entries[index];
+            let Ok(value) = entry.serial.trim().parse::<u32>() else {
+                continue;
+            };
+            present.insert(value);
+            if entry.status != "void" {
+                let slot = counts.entry(value).or_default();
+                slot.0 += 1;
+                slot.1.push(entry.title.clone());
+            }
+        }
+        for (serial, (count, titles)) in counts {
+            if count > 1 {
+                duplicates.push(DuplicateGroup {
+                    unit: unit.clone(),
+                    scheme: scheme.clone(),
+                    year: year.clone(),
+                    serial: serial.to_string(),
+                    count,
+                    titles: titles.join(" | "),
+                });
+            }
+        }
+        let mut missing = Vec::new();
+        let mut next = 1u32;
+        for value in present.iter().copied() {
+            if missing.len() >= MAX_MISSING_PER_GROUP {
+                break;
+            }
+            while next < value && missing.len() < MAX_MISSING_PER_GROUP {
+                missing.push(next);
+                next += 1;
+            }
+            next = next.max(value.saturating_add(1));
+        }
+        if !missing.is_empty() {
+            gaps.push(GapGroup {
+                unit: unit.clone(),
+                scheme: scheme.clone(),
+                year: year.clone(),
+                missing,
+            });
+        }
+    }
+    duplicates.sort_by(|left, right| {
+        right
+            .year
+            .cmp(&left.year)
+            .then_with(|| scheme_order(&left.scheme).cmp(&scheme_order(&right.scheme)))
+            .then_with(|| left.unit.cmp(&right.unit))
+            .then_with(|| {
+                left.serial
+                    .parse::<u32>()
+                    .unwrap_or(0)
+                    .cmp(&right.serial.parse::<u32>().unwrap_or(0))
+            })
+    });
+    gaps.sort_by(|left, right| {
+        right
+            .year
+            .cmp(&left.year)
+            .then_with(|| scheme_order(&left.scheme).cmp(&scheme_order(&right.scheme)))
+            .then_with(|| left.unit.cmp(&right.unit))
+    });
+    (duplicates, gaps)
 }
 
 impl ManuscriptStore {
@@ -435,90 +565,6 @@ impl ManuscriptStore {
         )?;
         Ok(())
     }
-
-    #[cfg(test)]
-    pub(crate) fn duplicate_issue_groups(&self) -> Result<Vec<DuplicateGroup>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT unit, scheme, year, serial, COUNT(*) AS n, GROUP_CONCAT(title, ' | ')
-             FROM issue_register
-             WHERE status != 'void'
-             GROUP BY unit, scheme, year, serial
-             HAVING n > 1
-             ORDER BY year DESC, unit, scheme, CAST(serial AS INTEGER)",
-        )?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(DuplicateGroup {
-                    unit: row.get(0)?,
-                    scheme: row.get(1)?,
-                    year: row.get(2)?,
-                    serial: row.get(3)?,
-                    count: row.get::<_, i64>(4)? as usize,
-                    titles: row.get(5)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn issue_gap_groups(&self) -> Result<Vec<GapGroup>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT unit, scheme, year, serial
-             FROM issue_register
-             WHERE serial GLOB '[0-9]*'
-             ORDER BY unit, scheme, year, CAST(serial AS INTEGER)",
-        )?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut groups: Vec<GapGroup> = Vec::new();
-        for (unit, scheme, year, serial) in rows {
-            let Ok(value) = serial.parse::<u32>() else {
-                continue;
-            };
-            if let Some(group) = groups.last_mut()
-                && group.unit == unit
-                && group.scheme == scheme
-                && group.year == year
-            {
-                group.missing.push(value);
-            } else {
-                groups.push(GapGroup {
-                    unit,
-                    scheme,
-                    year,
-                    missing: vec![value],
-                });
-            }
-        }
-        // 每组已按序号排序；把“已有”换成“缺号”。上限 100，避免空号列表撑爆界面。
-        for group in &mut groups {
-            let mut present = std::mem::take(&mut group.missing);
-            present.sort_unstable();
-            present.dedup();
-            let mut missing = Vec::new();
-            let mut cursor = 1u32;
-            for value in present {
-                while cursor < value && missing.len() < 100 {
-                    missing.push(cursor);
-                    cursor += 1;
-                }
-                cursor = cursor.max(value + 1);
-            }
-            group.missing = missing;
-        }
-        // 没有缺号的池不出现在“断号”清单里：界面上的组数就是真正有缺号的池数。
-        groups.retain(|group| !group.missing.is_empty());
-        Ok(groups)
-    }
 }
 
 /// 写入/更新一篇稿件的自动台账行；没有文号时删掉旧行。
@@ -747,10 +793,10 @@ mod tests {
                 )
                 .unwrap();
         }
-        let duplicates = store.duplicate_issue_groups().unwrap();
+        let entries = store.list_issue_entries(&IssueFilter::default()).unwrap();
+        let (duplicates, gaps) = compute_issue_problems(&entries, |unit| unit.to_string());
         assert_eq!(duplicates.len(), 1);
         assert_eq!(duplicates[0].serial, "1");
-        let gaps = store.issue_gap_groups().unwrap();
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].missing, [2]);
     }
@@ -823,7 +869,9 @@ mod tests {
             .unwrap();
         assert_eq!(entry.title, "新标题");
         assert_eq!(entry.status_label(), "废号");
-        assert!(store.issue_gap_groups().unwrap().is_empty());
+        let entries = store.list_issue_entries(&IssueFilter::default()).unwrap();
+        let (_, gaps) = compute_issue_problems(&entries, |unit| unit.to_string());
+        assert!(gaps.is_empty());
     }
 
     #[test]
@@ -848,5 +896,60 @@ mod tests {
             )
             .unwrap();
         assert_eq!(pool.len(), 2);
+    }
+
+    fn pool_entry(id: i64, unit: &str, serial: &str, status: &str) -> IssueEntry {
+        IssueEntry {
+            id,
+            manuscript_id: None,
+            unit: unit.into(),
+            scheme: "letter".into(),
+            code: "某函".into(),
+            year: "2026".into(),
+            serial: serial.into(),
+            title: format!("件{id}"),
+            kind: "OfficialLetter".into(),
+            doc_date: String::new(),
+            security: String::new(),
+            status: status.into(),
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn problem_groups_unify_unit_pool_keys_and_u32_serials() {
+        let entries = vec![
+            pool_entry(1, "@unit:1", "01", "used"),
+            pool_entry(2, "甲单位", " 1 ", "reserved"),
+            pool_entry(3, "甲单位", "3", "void"),
+            pool_entry(4, "甲单位", "非数字", "used"),
+        ];
+        let keys: HashMap<_, _> = entries
+            .iter()
+            .map(|entry| (entry.unit.clone(), "pool:甲".to_string()))
+            .collect();
+        let (dups, gaps) = compute_issue_problems(&entries, |unit| keys[unit].clone());
+        assert_eq!(dups.len(), 1);
+        assert_eq!(dups[0].serial, "1");
+        assert_eq!(dups[0].count, 2);
+        assert_eq!(dups[0].titles, "件1 | 件2");
+        // 3 是废号仍占号，非数字不占号；故只缺 2。
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].missing, [2]);
+        assert_eq!(gaps[0].unit, "pool:甲");
+        assert_eq!(unit_pool_key(&[], " 甲单位 "), "甲单位");
+    }
+
+    #[test]
+    fn gap_preview_is_capped_and_handles_max_u32_serial_without_hanging() {
+        let entries = vec![
+            pool_entry(1, "甲单位", "4000000000", "used"),
+            pool_entry(2, "甲单位", "4294967295", "used"),
+        ];
+        let (dups, gaps) = compute_issue_problems(&entries, |unit| unit.to_string());
+        assert!(dups.is_empty());
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].missing.len(), MAX_MISSING_PER_GROUP);
+        assert_eq!(&gaps[0].missing[..4], &[1, 2, 3, 4]);
     }
 }
