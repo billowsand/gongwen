@@ -576,18 +576,32 @@ pub(crate) fn import(files: &[PathBuf]) -> Result<Vec<ImportedImage>> {
 
 /// 把内存里的图片字节入库，返回逻辑引用，顺序与输入一致。
 /// 供文档导入与富文本粘贴用：Word 等文档里内嵌的图片由转换器取出，没有现成文件。
-/// 任一张写失败时本批已写入的引用全部删掉。
+/// 优先整批单事务写入资源库；文件降级路径任一张写失败时把本批已写入的全部删掉。
 pub(crate) fn import_bytes(items: &[(String, Vec<u8>)]) -> Result<Vec<String>> {
     if items.is_empty() {
         return Ok(Vec::new());
     }
-    let mut refs = Vec::new();
-    let mut created: Vec<String> = Vec::new();
+    let batch: Vec<(String, String, &[u8])> = items
+        .iter()
+        .map(|(name, bytes)| {
+            (
+                format!("{IMAGE_DIR}/{}", uuid::Uuid::new_v4().simple()),
+                sanitize_original_name(name),
+                bytes.as_slice(),
+            )
+        })
+        .collect();
+    if resources::put_batch(&batch)? {
+        return Ok(batch.into_iter().map(|(logical, _, _)| logical).collect());
+    }
+    // 资源库不可用（如未初始化的测试）：沿用逐张文件写法并在失败时回滚已写文件。
+    let mut refs = Vec::with_capacity(batch.len());
+    let mut created: Vec<String> = Vec::with_capacity(batch.len());
     let result = (|| -> Result<()> {
-        for (name, bytes) in items {
-            let logical = store_import(name, bytes)?;
+        for (logical, original_name, bytes) in &batch {
+            store_at(logical, original_name, bytes)?;
             created.push(logical.clone());
-            refs.push(logical);
+            refs.push(logical.clone());
         }
         Ok(())
     })();

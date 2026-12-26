@@ -23,27 +23,23 @@ use crate::storage;
 use crate::theme;
 use crate::vocabulary_xlsx;
 use anyhow::Context;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-/// 文档导入任务的代次与发起时工作区快照（`src/app.rs` 不加字段，侧车按 app 地址存放并每次对齐队列）。
+/// 文档导入任务的代次与发起时工作区快照。
 struct DocumentImportActiveTask {
     id: u64,
     guard: WorkspaceGuard,
 }
 
+/// 文档导入队列的工作区 guard 账本，作为 `GongwenApp` 普通字段持有。
 #[derive(Default)]
-struct DocumentImportBook {
+pub(crate) struct DocumentImportBook {
     entries: VecDeque<(PathBuf, WorkspaceGuard)>,
     active: Option<DocumentImportActiveTask>,
     next_task_id: u64,
-}
-
-thread_local! {
-    static DOCUMENT_IMPORT_BOOKS: std::cell::RefCell<HashMap<usize, DocumentImportBook>> =
-        std::cell::RefCell::new(HashMap::new());
 }
 
 /// 导出源在打开统一导出会话时冻结：后续改筛选/勾选不影响这一次导出。
@@ -574,44 +570,36 @@ impl GongwenApp {
         self.pump_document_imports(ctx);
     }
 
-    /// 只借用侧车表，不做对齐（供已经同步过、且一次闭包内同时改两边队列的操作用）。
+    /// 只借用账本，不做对齐（供已经同步过、且一次闭包内同时改两边队列的操作用）。
     fn with_document_import_book_raw<R>(
         &mut self,
         f: impl FnOnce(&mut DocumentImportBook) -> R,
     ) -> R {
-        let key = std::ptr::from_mut(self) as usize;
-        DOCUMENT_IMPORT_BOOKS.with(|books| {
-            let mut books = books.borrow_mut();
-            f(books.entry(key).or_default())
-        })
+        f(&mut self.document_import_book)
     }
 
-    /// 按当前 `pending_document_imports` 对齐侧车前缀：切槽/外部直接清空队列后旧项不留 guard，
-    /// 缺失尾部补当前 guard；同测试线程复用内存地址时也不会把上个 app 的旧 active 带过来。
+    /// 按当前 `pending_document_imports` 对齐账本前缀：切槽/外部直接清空队列后旧项不留 guard，
+    /// 缺失尾部补当前 guard。
     fn sync_document_import_book(&mut self) {
         let busy = self.document_import_busy;
-        let key = std::ptr::from_mut(self) as usize;
-        DOCUMENT_IMPORT_BOOKS.with(|books| {
-            let mut books = books.borrow_mut();
-            let book = books.entry(key).or_default();
-            let common = book
-                .entries
-                .iter()
-                .zip(self.pending_document_imports.iter())
-                .take_while(|((queued, _), path)| queued.as_path() == path.as_path())
-                .count();
-            book.entries.truncate(common);
-            while book.entries.len() < self.pending_document_imports.len() {
-                let index = book.entries.len();
-                book.entries.push_back((
-                    self.pending_document_imports[index].clone(),
-                    WorkspaceGuard::capture(),
-                ));
-            }
-            if !busy {
-                book.active = None;
-            }
-        });
+        let book = &mut self.document_import_book;
+        let common = book
+            .entries
+            .iter()
+            .zip(self.pending_document_imports.iter())
+            .take_while(|((queued, _), path)| queued.as_path() == path.as_path())
+            .count();
+        book.entries.truncate(common);
+        while book.entries.len() < self.pending_document_imports.len() {
+            let index = book.entries.len();
+            book.entries.push_back((
+                self.pending_document_imports[index].clone(),
+                WorkspaceGuard::capture(),
+            ));
+        }
+        if !busy {
+            book.active = None;
+        }
     }
 
     /// 队列项与入队时的工作区 guard 一起入队，保证切槽后旧工作区项能被精确识别并丢弃。
@@ -760,6 +748,8 @@ impl GongwenApp {
                 let worker_path_for_done = worker_path.clone();
                 let ctx_for_done = ctx_for_task.clone();
                 let ctx_for_stale = ctx_for_task.clone();
+                let ctx_for_phase1_stale = ctx_for_task.clone();
+                let ctx_for_phase1_abort = ctx_for_task.clone();
                 let ctx_for_abort = ctx_for_task.clone();
                 let guard_for_done = item_guard.clone();
                 // 后台只产两阶段纯内存计划，主线程过 WorkspaceGuard 后才入库图片并开新稿。
@@ -775,18 +765,76 @@ impl GongwenApp {
                                 app.on_document_import_task_stale(task_id, &ctx_for_done);
                                 return;
                             }
-                            if app.end_document_import_task_if_owner(task_id) {
+                            // 图片入库放到后台 worker 执行，期间保持本代次任务占用避免队列重入。
+                            let owner = app.document_import_busy
+                                && app.with_document_import_book_raw(|book| {
+                                    book.active
+                                        .as_ref()
+                                        .is_some_and(|active| active.id == task_id)
+                                });
+                            if !owner {
                                 app.prune_stale_document_imports();
-                                let imported = plan.commit();
-                                app.finish_document_import(
-                                    &ctx_for_done,
-                                    &worker_path_for_done,
-                                    Ok(imported),
-                                );
-                            } else {
-                                // 非当前占用者的迟到结果：直接丢弃纯内存计划，不 commit 图片、不改正文。
-                                app.prune_stale_document_imports();
+                                return;
                             }
+                            let path_for_commit = worker_path_for_done.clone();
+                            let ctx_spawn = ctx_for_done.clone();
+                            let ctx_ok = ctx_for_done.clone();
+                            let ctx_err = ctx_for_done.clone();
+                            let ctx_stale2 = ctx_for_stale.clone();
+                            app.status = format!(
+                                "正在导入 {} 的内嵌图片…",
+                                doc_import::file_label(&path_for_commit)
+                            );
+                            app.spawn_guarded_task_with_abort(
+                                &ctx_spawn,
+                                move || Ok::<_, String>(plan.commit()),
+                                move |app, result| match result {
+                                    Ok(imported) => {
+                                        if app.end_document_import_task_if_owner(task_id) {
+                                            app.prune_stale_document_imports();
+                                            app.finish_document_import(
+                                                &ctx_ok,
+                                                &path_for_commit,
+                                                Ok(imported),
+                                            );
+                                        } else {
+                                            // 已失去占用：回滚本批新建图片别名，不建稿。
+                                            crate::images::discard_refs(&imported.created_images);
+                                            app.prune_stale_document_imports();
+                                            app.reclaim_stale_document_import_busy();
+                                            if !app.document_import_busy {
+                                                app.pump_document_imports(&ctx_ok);
+                                            }
+                                        }
+                                    }
+                                    Err(error) => {
+                                        app.end_document_import_task_if_owner(task_id);
+                                        app.prune_stale_document_imports();
+                                        app.reclaim_stale_document_import_busy();
+                                        app.finish_document_import(
+                                            &ctx_err,
+                                            &path_for_commit,
+                                            Err(error),
+                                        );
+                                    }
+                                },
+                                move |app, unadopted| {
+                                    if let Ok(imported) = unadopted {
+                                        crate::images::discard_refs(&imported.created_images);
+                                    }
+                                    app.on_document_import_task_stale(task_id, &ctx_stale2);
+                                },
+                                move |app| {
+                                    if app.end_document_import_task_if_owner(task_id) {
+                                        app.status =
+                                            "文档图片入库后台任务异常中断，请重试。".into();
+                                    }
+                                    app.prune_stale_document_imports();
+                                    if !app.document_import_busy {
+                                        app.pump_document_imports(&ctx_for_abort);
+                                    }
+                                },
+                            );
                         }
                         Err(error) => {
                             if app.end_document_import_task_if_owner(task_id) {
@@ -799,7 +847,7 @@ impl GongwenApp {
                         }
                     },
                     move |app, _unadopted| {
-                        app.on_document_import_task_stale(task_id, &ctx_for_stale);
+                        app.on_document_import_task_stale(task_id, &ctx_for_phase1_stale);
                     },
                     move |app| {
                         if app.end_document_import_task_if_owner(task_id) {
@@ -807,7 +855,7 @@ impl GongwenApp {
                         }
                         app.prune_stale_document_imports();
                         if !app.document_import_busy {
-                            app.pump_document_imports(&ctx_for_abort);
+                            app.pump_document_imports(&ctx_for_phase1_abort);
                         }
                     },
                 );
@@ -2371,35 +2419,34 @@ mod document_drop_tests {
     }
 
     #[test]
-    fn document_import_sidecar_does_not_leak_when_app_address_is_reused() {
-        let mut fresh = fixture();
+    fn document_import_books_are_isolated_per_app_instance() {
+        let mut first = fixture();
+        let mut second = fixture();
         let wrong_guard = wrong_slot_guard(&WorkspaceGuard::capture());
-        // 直接把同一个地址槽塞满上一个 app 的残留 entries 与 active，再让 fresh 做对齐。
-        let key = std::ptr::from_mut(&mut fresh) as usize;
-        DOCUMENT_IMPORT_BOOKS.with(|books| {
-            books.borrow_mut().insert(
-                key,
-                DocumentImportBook {
-                    entries: VecDeque::from([(
-                        PathBuf::from("上个实例残留.md"),
-                        wrong_guard.clone(),
-                    )]),
-                    active: Some(DocumentImportActiveTask {
-                        id: 77,
-                        guard: wrong_guard,
-                    }),
-                    next_task_id: 77,
-                },
-            );
-        });
-        fresh.sync_document_import_book();
-        fresh.prune_stale_document_imports();
+        first.document_import_busy = true;
+        first.document_import_book = DocumentImportBook {
+            entries: VecDeque::from([(PathBuf::from("第一个实例.md"), wrong_guard.clone())]),
+            active: Some(DocumentImportActiveTask {
+                id: 77,
+                guard: wrong_guard,
+            }),
+            next_task_id: 77,
+        };
+        second
+            .pending_document_imports
+            .push_back(PathBuf::from("第二个实例.md"));
+        second.prune_stale_document_imports();
+
         let (entries, active_present) =
-            fresh.with_document_import_book_raw(|book| (book.entries.len(), book.active.is_some()));
-        assert_eq!(entries, 0);
-        assert!(!active_present);
-        assert!(!fresh.document_import_busy);
-        assert!(fresh.pending_document_imports.is_empty());
+            first.with_document_import_book_raw(|book| (book.entries.len(), book.active.is_some()));
+        assert_eq!(entries, 1);
+        assert!(active_present);
+        assert_eq!(
+            second.pending_document_imports.as_slices().0,
+            &[PathBuf::from("第二个实例.md")]
+        );
+        assert!(second.document_import_book.entries.len() == 1);
+        assert!(second.document_import_book.active.is_none());
     }
 
     #[test]

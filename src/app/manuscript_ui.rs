@@ -19,7 +19,7 @@ pub(crate) use dialogs::{
 };
 pub(crate) use disposal::DisposalDialog;
 pub(crate) use import::{import_preview_form, pending_merge_form};
-pub(crate) use sync_io::purge_plaintext_caches;
+pub(crate) use sync_io::{DocumentImportBook, purge_plaintext_caches};
 
 /// 稿件列表上的操作在遍历表格时不能直接改 `self`，先记下来循环结束后再执行。
 pub(crate) enum ManuscriptAction {

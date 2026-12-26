@@ -469,6 +469,40 @@ pub(crate) fn put(
     })
 }
 
+/// 整批写入资源库：所有条目包在同一个 `BEGIN IMMEDIATE` 事务里，任一条失败整体回滚，
+/// 避免逐张提交造成 N 次 fsync 和半批残留。资源库未初始化（如测试）返回 `Ok(false)`。
+pub(crate) fn put_batch(items: &[(String, String, &[u8])]) -> Result<bool> {
+    if items.is_empty() {
+        return Ok(true);
+    }
+    #[cfg(not(test))]
+    let (expected_dir, expected_slot) = {
+        let Ok(config_dir) = crate::storage::config_dir() else {
+            return Ok(false);
+        };
+        (config_dir, crate::storage::current_slot())
+    };
+    with_write_global(|slot| {
+        let Some(global) = slot.as_ref() else {
+            return Ok(false);
+        };
+        #[cfg(not(test))]
+        if global.config_dir != expected_dir || global.slot != expected_slot {
+            return Ok(false);
+        }
+        crate::platform::db::with_immediate_transaction::<_, anyhow::Error>(
+            &global.conn,
+            |conn| {
+                for (logical, original_name, bytes) in items {
+                    put_with(conn, logical, original_name, None, bytes)?;
+                }
+                Ok(())
+            },
+        )?;
+        Ok(true)
+    })
+}
+
 /// 把 WAL 里的已提交内容并回主库文件。
 ///
 /// 迁移旧图片时先入库、确认落盘、再删原文件：WAL 模式下仅提交还不够，
@@ -662,5 +696,34 @@ mod tests {
         close();
         assert!(!available());
         assert!(!put("images/w2", "图2.png", None, png).unwrap());
+    }
+
+    #[test]
+    fn put_batch_is_all_or_nothing_and_commits_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("batch.db");
+        init_at(&db_path).unwrap();
+        let png = b"\x89PNG\r\n\x1a\nbatch";
+        let good = vec![
+            ("images/b1".to_string(), "b1.png".to_string(), &png[..]),
+            ("images/b2".to_string(), "b2.png".to_string(), &png[..]),
+        ];
+        assert!(put_batch(&good).unwrap());
+        assert!(get("images/b1").unwrap().is_some());
+        assert!(get("images/b2").unwrap().is_some());
+        // 第二条格式非法时整个事务回滚，第一条已存在的新引用也不能残留。
+        let bad = vec![
+            ("images/b3".to_string(), "b3.png".to_string(), &png[..]),
+            (
+                "images/b4".to_string(),
+                "bad.bin".to_string(),
+                &b"not an image"[..],
+            ),
+        ];
+        assert!(put_batch(&bad).is_err());
+        assert!(get("images/b3").unwrap().is_none());
+        assert!(get("images/b4").unwrap().is_none());
+        close();
+        assert!(!put_batch(&good).unwrap());
     }
 }

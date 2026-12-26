@@ -630,7 +630,12 @@ fn is_toc_paragraph(block: &Block) -> bool {
     let Some(Inline::Link { content, target }) = first else {
         return false;
     };
-    if !is_toc_anchor_target(target) || inlines_plain_text(content).trim().is_empty() {
+    let label = inlines_plain_text(content);
+    // 首链接文字必须含非页码字符：避免把正文里孤零零的编号交叉引用 `[3](#_Toc3)` 误删成目录。
+    if !is_toc_anchor_target(target)
+        || label.trim().is_empty()
+        || !label.chars().any(|ch| !is_toc_page_char(ch))
+    {
         return false;
     }
     for inline in iter {
@@ -727,8 +732,24 @@ fn clean_inlines(inlines: Vec<Inline>, images_to_alt: bool) -> Vec<Inline> {
                 style.code = false;
                 out.push(Inline::Text { text, style });
             }
-            Inline::Link { content, .. } => {
-                out.extend(clean_inlines(content, images_to_alt));
+            Inline::Link { content, target } => {
+                let cleaned = clean_inlines(content, images_to_alt);
+                // 链接文字被清理成空白（或原本就是空链接）时回退保留 URL，避免空链接直接消失。
+                if inlines_plain_text(&cleaned).trim().is_empty() {
+                    let url = match &target {
+                        LinkTarget::External(url) | LinkTarget::Relative(url)
+                            if !url.trim().is_empty() =>
+                        {
+                            Some(url.trim().to_string())
+                        }
+                        _ => None,
+                    };
+                    if let Some(url) = url {
+                        out.push(Inline::plain(url));
+                        continue;
+                    }
+                }
+                out.extend(cleaned);
             }
             Inline::Anchor(_) => {}
             Inline::Image { alt, source: _ } if images_to_alt => {
@@ -1081,6 +1102,16 @@ mod tests {
                     Inline::plain("的具体规定。"),
                 ]),
                 Block::Paragraph(vec![Inline::plain("普通正文段落。")]),
+                // 纯编号交叉引用：首链接 label 全是页码字符，不应被当目录删掉。
+                Block::Paragraph(vec![toc_link("_Toc101", "3")]),
+                Block::Paragraph(vec![
+                    Inline::Link {
+                        content: vec![Inline::plain("12")],
+                        target: LinkTarget::Anchor("_Toc101".into()),
+                    },
+                    Inline::plain(" "),
+                    Inline::plain("15"),
+                ]),
             ],
             ..Document::default()
         };
@@ -1094,9 +1125,48 @@ mod tests {
             assert!(rendered.contains("规定了总则的适用范围。"), "{rendered}");
             assert!(rendered.contains("详见第二章的具体规定。"), "{rendered}");
             assert!(rendered.contains("普通正文段落。"), "{rendered}");
+            assert!(rendered.contains("3"), "纯编号交叉引用被误删：{rendered}");
+            assert!(
+                rendered.contains("12 15"),
+                "纯数字首链接+页码尾正文未被误删：{rendered}"
+            );
         }
         // 确保原 doc 的目录确实包含会被压平的链接（防测试夹具写错空转）。
         doc.blocks.clear();
+    }
+
+    #[test]
+    fn clean_model_keeps_url_when_link_label_is_empty() {
+        let mut doc = Document {
+            blocks: vec![
+                Block::Paragraph(vec![Inline::Link {
+                    content: Vec::new(),
+                    target: LinkTarget::External("https://example.com/a".into()),
+                }]),
+                Block::Paragraph(vec![Inline::Link {
+                    // 唯一文字被删除线剥掉后为空，同样回退到 URL。
+                    content: vec![Inline::Text {
+                        text: "已废止".into(),
+                        style: anydoc::model::Style {
+                            strike: true,
+                            ..Default::default()
+                        },
+                    }],
+                    target: LinkTarget::Relative("附件/细则.pdf".into()),
+                }]),
+                Block::Paragraph(vec![Inline::Link {
+                    // 书签锚点没有可见 URL，不外显锚点 id。
+                    content: Vec::new(),
+                    target: LinkTarget::Anchor("bm1".into()),
+                }]),
+            ],
+            ..Document::default()
+        };
+        clean_model(&mut doc, true);
+        let rendered = anydoc::document_to_markdown(&doc);
+        assert!(rendered.contains("https://example.com/a"), "{rendered}");
+        assert!(rendered.contains("附件/细则.pdf"), "{rendered}");
+        assert!(!rendered.contains("bm1"), "{rendered}");
     }
 
     #[test]

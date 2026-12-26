@@ -680,6 +680,18 @@ impl GongwenApp {
         }
     }
 
+    /// 从 QuickRisk 队列补位：只有当前没有活跃密码框、且密码队列也为空时才补，
+    /// 保证排在 QuickRisk 后面进来的密码请求不会被后续 QuickRisk 插队。
+    fn refill_export_quick_risk_slot(&mut self) {
+        if self.export_quick_risk.is_none()
+            && self.inbound_password.is_none()
+            && self.inbound_password_queue.is_empty()
+            && self.export_session.is_none()
+        {
+            self.export_quick_risk = self.export_quick_risk_queue.pop_front();
+        }
+    }
+
     fn export_quick_risk_window(&mut self, ctx: &egui::Context) {
         // 导出向导或其它密码模态打开时让步：不叠画也不消费状态，当前项保留原地等待。
         if self.export_session.is_some()
@@ -688,14 +700,13 @@ impl GongwenApp {
         {
             return;
         }
-        if self.export_quick_risk.is_none() {
-            self.export_quick_risk = self.export_quick_risk_queue.pop_front();
-        }
+        self.refill_export_quick_risk_slot();
         let Some(pending) = self.export_quick_risk.as_ref() else {
             return;
         };
         if pending.scope.verify().is_err() {
-            self.export_quick_risk = self.export_quick_risk_queue.pop_front();
+            self.export_quick_risk = None;
+            self.refill_export_quick_risk_slot();
             self.status = "加密状态已变化，本次操作已取消。".into();
             return;
         }
@@ -724,7 +735,7 @@ impl GongwenApp {
         if cancel || response.dismissed {
             self.export_quick_risk = None;
             self.status = "已取消操作。".into();
-            self.export_quick_risk = self.export_quick_risk_queue.pop_front();
+            self.refill_export_quick_risk_slot();
             return;
         }
         if ok && let Some(pending) = self.export_quick_risk.take() {
@@ -733,12 +744,7 @@ impl GongwenApp {
             } else {
                 (pending.action)(self);
             }
-            if self.export_quick_risk.is_none()
-                && self.inbound_password.is_none()
-                && !self.other_modal_password_open()
-            {
-                self.export_quick_risk = self.export_quick_risk_queue.pop_front();
-            }
+            self.refill_export_quick_risk_slot();
         }
     }
 
@@ -2577,6 +2583,45 @@ mod tests {
         assert_eq!(app.status, "pw:pw-a");
         assert!(app.inbound_password.is_none());
         assert!(app.inbound_password_queue.is_empty());
+    }
+
+    #[test]
+    fn quick_risk_refill_does_not_overtake_queued_passwords() {
+        let (_dir, _reset) = plain_workspace();
+        let mut app = crate::app::management_samples::fixture();
+        app.open_export_risk_confirm("风险甲", RiskFlags::CLIPBOARD, |_app| {});
+        app.request_inbound_password("密码一", "请输入密码", "pw", |_app, _pw| {});
+        app.open_export_risk_confirm("风险乙", RiskFlags::CLIPBOARD, |app| {
+            app.status = "risk-b-done".into();
+        });
+        assert_eq!(app.inbound_password_queue.len(), 1);
+        assert_eq!(app.export_quick_risk_queue.len(), 1);
+
+        // 取消当前风险甲：补位必须先让密码队列里的密码一上位，不能先弹风险乙。
+        app.export_quick_risk = None;
+        {
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_windows_ui(ui.ctx()),
+                &mut app,
+            );
+            harness.run_steps(2);
+            assert!(harness.query_by_label("请输入密码").is_some());
+            assert!(harness.query_by_label("风险乙").is_none());
+            drop(harness);
+            assert!(app.inbound_password.is_some());
+            assert!(app.export_quick_risk.is_none());
+            assert_eq!(app.export_quick_risk_queue.len(), 1);
+
+            let mut harness = harness_ui_state(
+                |ui: &mut egui::Ui, app: &mut &mut GongwenApp| app.export_windows_ui(ui.ctx()),
+                &mut app,
+            );
+            harness.get_by_label("确认").click();
+            harness.run_steps(3);
+            assert!(harness.query_by_label("风险乙").is_some());
+            drop(harness);
+            assert!(app.inbound_password.is_none());
+        }
     }
 
     #[test]

@@ -153,6 +153,7 @@ pub(crate) fn fixture() -> GongwenApp {
         pending_package_staging: Default::default(),
         package_staging_busy: false,
         pending_document_imports: Default::default(),
+        document_import_book: Default::default(),
         document_import_busy: false,
         import_preparation: None,
         import_auto_probe: None,

@@ -851,6 +851,16 @@ fn find_unescaped_char(chars: &[char], from: usize, target: char) -> Option<usiz
 /// - `---` / `***` / `___` 分隔线整行删；
 /// - 保留 `<!-- [...] -->` 标记行与 mermaid 围栏。
 pub(crate) fn strip_converter_noise(text: &str) -> String {
+    strip_converter_noise_inner(text, false)
+}
+
+/// 知识库口径：代码块是资料原文的一部分，保留围栏及块内原始内容，其余噪音规则与起草页一致。
+#[cfg(any(test, feature = "ai-workbench"))]
+pub(crate) fn strip_converter_noise_preserving_code_fences(text: &str) -> String {
+    strip_converter_noise_inner(text, true)
+}
+
+fn strip_converter_noise_inner(text: &str, preserve_code_fences: bool) -> String {
     let text = unify_newlines(text);
     let lines: Vec<&str> = text.split('\n').collect();
     let (definitions, dropped) = collect_footnotes(&lines);
@@ -862,13 +872,13 @@ pub(crate) fn strip_converter_noise(text: &str) -> String {
         let trimmed = line.trim_start();
         if let Some((marker, mermaid)) = fence {
             if trimmed.starts_with(marker) {
-                if mermaid {
+                if mermaid || preserve_code_fences {
                     out.push(line.to_string());
                 }
                 fence = None;
                 continue;
             }
-            if mermaid {
+            if mermaid || preserve_code_fences {
                 out.push(line.to_string());
             } else {
                 // 非 mermaid 围栏：围栏行删掉，内容当普通段落保留。
@@ -882,7 +892,7 @@ pub(crate) fn strip_converter_noise(text: &str) -> String {
                 .split_whitespace()
                 .next()
                 .is_some_and(|word| word.eq_ignore_ascii_case("mermaid"));
-            if mermaid {
+            if mermaid || preserve_code_fences {
                 out.push(line.to_string());
             }
             fence = Some((marker, mermaid));
@@ -1593,6 +1603,22 @@ pub(crate) fn tidy(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 代码围栏_知识库保留而正文清洗剥壳() {
+        let input = "前文\n\n```python\nx = [1](https://a)\n---\n## 不是标题\n\n\ny = 2\n```\n\n---\n\n后文 [链接](https://b)";
+        let kept = strip_converter_noise_preserving_code_fences(input);
+        assert!(
+            kept.contains("```python\nx = [1](https://a)\n---\n## 不是标题\n\n\ny = 2\n```"),
+            "{kept}"
+        );
+        assert!(!kept.contains("\n---\n\n后文"), "{kept}");
+        assert!(!kept.contains("https://b"), "{kept}");
+
+        let stripped = strip_converter_noise(input);
+        assert!(!stripped.contains("```"), "{stripped}");
+        assert!(stripped.contains("x = [1](https://a)"), "{stripped}");
+    }
 
     #[test]
     fn 空格_删汉字与数字之间的空格() {

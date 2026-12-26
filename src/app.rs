@@ -355,6 +355,7 @@ pub struct GongwenApp {
     /// 拖进窗口或从菜单选中的文档：按「从文件新建文档」在后台逐个转换，
     /// 每个打开为新的稿件标签。
     pending_document_imports: VecDeque<PathBuf>,
+    pub(crate) document_import_book: manuscript_ui::DocumentImportBook,
     document_import_busy: bool,
     import_preparation: Option<manuscript_ui::ImportPreparation>,
     /// 弹口令框前先自动尝试已保存导出密码的后台探测。
@@ -993,6 +994,7 @@ impl GongwenApp {
             pending_package_staging: VecDeque::new(),
             package_staging_busy: false,
             pending_document_imports: VecDeque::new(),
+            document_import_book: Default::default(),
             document_import_busy: false,
             import_preparation: None,
             import_auto_probe: None,

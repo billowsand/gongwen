@@ -1350,9 +1350,11 @@ impl GongwenApp {
                     return; // 取消或失败提示已由导入会话写入状态栏。
                 };
                 let path_for_work = path.clone();
-                let ctx_for_done = task_ctx.clone();
                 let ctx_for_stale = task_ctx.clone();
-                // 后台 worker 只做纯内存准备，不写图片库；主线程守卫通过且目标稿仍在才 commit。
+                let path_for_commit_status = path.clone();
+                let ctx_for_commit_done = task_ctx.clone();
+                let ctx_for_commit_stale = task_ctx.clone();
+                // 后台 worker 只做纯内存准备；图片入库放到第二阶段后台 worker，主线程只插入成品。
                 app.spawn_guarded_task(
                     &task_ctx,
                     move || {
@@ -1364,16 +1366,46 @@ impl GongwenApp {
                         .map_err(|error| format!("{error:#}"))
                     },
                     move |app, plan| match (app.doc_index_of_key(key), plan) {
-                        (Some(index), Ok(plan)) => {
-                            let imported = plan.commit();
-                            let active_now =
-                                app.tabs.get(app.active_tab) == Some(&TabRef::Doc(key));
-                            app.draft_page_at(index).finish_background_doc_insert(
-                                &ctx_for_done,
-                                active_now,
-                                &anchor,
-                                &path,
-                                imported,
+                        (Some(_), Ok(plan)) => {
+                            let ctx_for_commit_spawn = ctx_for_commit_done.clone();
+                            app.spawn_guarded_task_with_abort(
+                                &ctx_for_commit_spawn,
+                                move || Ok::<_, String>(plan.commit()),
+                                move |app, result| match result {
+                                    Ok(imported) => match app.doc_index_of_key(key) {
+                                        Some(index) => {
+                                            let active_now =
+                                                app.tabs.get(app.active_tab) == Some(&TabRef::Doc(key));
+                                            app.draft_page_at(index).finish_background_doc_insert(
+                                                &ctx_for_commit_done,
+                                                active_now,
+                                                &anchor,
+                                                &path,
+                                                imported,
+                                            );
+                                        }
+                                        None => {
+                                            crate::images::discard_refs(&imported.created_images);
+                                            app.status = format!(
+                                                "已从 {} 导入的文档未插入（目标稿件标签已关闭），图片已回滚。",
+                                                crate::doc_import::file_label(&path)
+                                            );
+                                        }
+                                    },
+                                    Err(error) => {
+                                        app.status = format!("导入文档图片入库失败：{error}");
+                                    }
+                                },
+                                move |app, unadopted| {
+                                    if let Ok(imported) = unadopted {
+                                        crate::images::discard_refs(&imported.created_images);
+                                    }
+                                    app.status = "工作区已锁定或切换，已取消文档插入。".into();
+                                    ctx_for_commit_stale.request_repaint();
+                                },
+                                move |app| {
+                                    app.status = "导入文档图片入库任务异常中断，请重试。".into();
+                                },
                             );
                         }
                         (Some(_), Err(error)) => {
@@ -1382,7 +1414,7 @@ impl GongwenApp {
                         (None, _) => {
                             app.status = format!(
                                 "已从 {} 导入的文档未插入（目标稿件标签已关闭），图片未入库。",
-                                crate::doc_import::file_label(&path)
+                                crate::doc_import::file_label(&path_for_commit_status)
                             );
                         }
                     },

@@ -280,7 +280,9 @@ pub(crate) fn to_knowledge_markdown_with_bytes(path: &Path, bytes: &[u8]) -> Res
         .with_context(|| format!("解析 {} 失败", file_label(path)))?;
     embedded::clean_model(&mut document, true);
     let rendered = anydoc::document_to_markdown(&document);
-    let cleaned = clean::normalize_spaces(&clean::strip_converter_noise(&rendered));
+    let cleaned = clean::normalize_spaces(&clean::strip_converter_noise_preserving_code_fences(
+        &rendered,
+    ));
     let markdown = finish(path, &cleaned)?;
     Ok(promote_headings(&markdown))
 }
@@ -332,8 +334,8 @@ pub(crate) fn to_draft_markdown_with_bytes(
 }
 
 /// 后台 worker 产出的两阶段导入计划：第一阶段只做模型解析、图片格式转换与文本清洗结构还原，
-/// **不碰图片资源库**；主线程确认工作区未切换、目标标签仍在且可写后调 [`Self::commit`]，
-/// 才在界面线程把图片写库并换成真实引用。
+/// **不碰图片资源库**；主线程确认工作区未切换、目标标签仍在后派后台 worker 调 [`Self::commit`]，
+/// 整批单事务把图片写库并换成真实引用，回主线程再做最终落稿与撤销记录。
 pub(crate) struct DraftImportPlan {
     kind: DraftImportPlanKind,
     is_pdf: bool,
