@@ -6,7 +6,6 @@
 use super::TurnState;
 use super::ui::{CardAction, proposal_actions};
 use crate::app::GongwenApp;
-use crate::diff::{ContentSnapshot, manuscript_diff};
 use crate::diff_view::{DiffViewConfig, HunkExclude, manuscript_diff_ui};
 use crate::draft_page::DraftPage;
 use eframe::egui;
@@ -378,27 +377,17 @@ impl DraftPage<'_> {
         let Some(proposal) = self.doc.ai_proposal.as_mut() else {
             return false;
         };
-        let old = ContentSnapshot::new(
-            self.doc.draft.clone(),
-            proposal.before.clone(),
-            String::new(),
-        );
-        let new = ContentSnapshot::new(
-            self.doc.draft.clone(),
-            proposal.result.markdown.clone(),
-            String::new(),
-        );
-        let report = manuscript_diff(&old, &new);
-        let hunks = crate::draft_page::diff_hunks::hunks(&report.body, &proposal.result.markdown);
+        proposal.ensure_compare_cache(&self.doc.draft, &self.config.vocabulary);
+        let cache = proposal.diff_cache.as_ref().expect("提案对照缓存已就绪");
         let toggled = manuscript_diff_ui(
             ui,
-            &report,
+            &cache.report,
             &mut proposal.view,
             &DiffViewConfig {
                 old_label: "当前正文",
                 new_label: "AI 工作稿",
                 exclude: Some(HunkExclude {
-                    hunks: &hunks,
+                    hunks: &cache.hunks,
                     excluded: &proposal.excluded,
                 }),
             },

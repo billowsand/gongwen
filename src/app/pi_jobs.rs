@@ -960,6 +960,7 @@ mod pi_job_tests {
 
     fn proposal(before: &str) -> crate::draft_page::AiProposal {
         crate::draft_page::AiProposal {
+            diff_cache: None,
             before: before.into(),
             result: crate::models::GeneratedDraft {
                 markdown: "# 通知\n\n候选。\n".into(),

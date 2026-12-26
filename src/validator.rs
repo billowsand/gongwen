@@ -457,7 +457,10 @@ pub(crate) fn validate_issues(
     }
 
     // 只查「某办函[2026]012号」这种文号写法；裸的年份列表或研究引用不算。
-    let square_year = Regex::new(r"[\p{Han}]{0,8}\[[12]\d{3}\]\s*\d+\s*号").expect("valid regex");
+    static SQUARE_YEAR: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"[\p{Han}]{0,8}\[[12]\d{3}\]\s*\d+\s*号").expect("valid regex")
+    });
+    let square_year = &*SQUARE_YEAR;
     if let Some(found) = square_year.find(text) {
         warnings.advise(format!(
             "疑似使用方括号文号年份“{}”，应核对并改为六角括号〔〕",
@@ -472,8 +475,11 @@ pub(crate) fn validate_issues(
         input.kind,
         TemplateKind::PhoneRecord | TemplateKind::ResearchReport
     ) {
-        let relative_date = Regex::new(r"今天|明天|后天|大后天|(?:本周|下周)[一二三四五六日天]")
-            .expect("valid regex");
+        static RELATIVE_DATE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(r"今天|明天|后天|大后天|(?:本周|下周)[一二三四五六日天]")
+                .expect("valid regex")
+        });
+        let relative_date = &*RELATIVE_DATE;
         if let Some(found) = relative_date.find(&own_body) {
             warnings.advise(format!(
                 "正文含相对日期“{}”，请核对材料的基准日期；日程或期限宜明确为具体日期，不宜直接按导出当天换算",
@@ -484,8 +490,11 @@ pub(crate) fn validate_issues(
 
     validate_date_weekdays(text, &mut warnings);
 
-    let mixed_time = Regex::new(r"(?:上午|下午|晚上)\s*(?:1[3-9]|2[0-3])(?:(?::|：)\d{2}|时)")
-        .expect("valid regex");
+    static MIXED_TIME: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?:上午|下午|晚上)\s*(?:1[3-9]|2[0-3])(?:(?::|：)\d{2}|时)")
+            .expect("valid regex")
+    });
+    let mixed_time = &*MIXED_TIME;
     if let Some(found) = mixed_time.find(text) {
         warnings.advise(format!(
             "时间“{}”混用了时段词和24小时制，建议直接写24小时制时间",
@@ -1164,7 +1173,10 @@ fn validate_meeting_agenda_format(text: &str, warnings: &mut IssueList) {
             warnings.must("会议议程模板要求字段按“标题—时间地点—参加人员—研讨内容”顺序排列，且不得插入其他段落");
         }
 
-        let item_pattern = Regex::new(r"^(?P<number>\d+)\. (?P<body>.+)$").expect("valid regex");
+        static ITEM_PATTERN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(r"^(?P<number>\d+)\. (?P<body>.+)$").expect("valid regex")
+        });
+        let item_pattern = &*ITEM_PATTERN;
         let item_lines = lines.iter().skip(*content + 1).copied().collect::<Vec<_>>();
         if item_lines.is_empty() {
             warnings.must("会议议程模板要求“研讨内容”下至少有一项议程");
@@ -1216,10 +1228,13 @@ fn validate_meeting_agenda_format(text: &str, warnings: &mut IssueList) {
 }
 
 fn validate_date_weekdays(text: &str, warnings: &mut IssueList) {
-    let pattern = Regex::new(
-        r"(?P<year>20\d{2})年(?P<month>\d{1,2})月(?P<day>\d{1,2})日\s*[（(]星期(?P<weekday>[一二三四五六日天])[）)]",
-    )
-    .expect("valid regex");
+    static WEEKDAY_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(
+            r"(?P<year>20\d{2})年(?P<month>\d{1,2})月(?P<day>\d{1,2})日\s*[（(]星期(?P<weekday>[一二三四五六日天])[）)]",
+        )
+        .expect("valid regex")
+    });
+    let pattern = &*WEEKDAY_RE;
     for captures in pattern.captures_iter(text) {
         let year = captures["year"].parse::<i32>().ok();
         let month = captures["month"].parse::<u32>().ok();

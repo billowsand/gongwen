@@ -394,3 +394,53 @@ mod tests {
         }
     }
 }
+
+/// 按排除的变更块序号从 `new_text` 还原回 `old` 的写法（从后往前还原，行号不串）。
+/// 与逐块调用 [`revert`] 的写法完全等价，但复用已算好的 `hunks`，不重复跑 `body_diff`。
+#[cfg(any(test, feature = "ai-workbench"))]
+pub(crate) fn merge_excluding(
+    old: &str,
+    new_text: &str,
+    hunks: &[Hunk],
+    excluded: &std::collections::BTreeSet<usize>,
+) -> String {
+    let mut text = new_text.to_string();
+    if excluded.is_empty() {
+        return text;
+    }
+    for &index in excluded.iter().rev() {
+        if let Some(hunk) = hunks.get(index) {
+            text = revert(hunk, old, &text).0;
+        }
+    }
+    text
+}
+
+#[cfg(test)]
+mod merge_excluding_tests {
+    use super::{hunks, merge_excluding, revert};
+    use crate::diff::body_diff;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn merge_excluding_matches_stepwise_revert() {
+        let old = "甲\n\n乙\n\n丙\n\n丁";
+        let new_text = "甲\n\n乙改\n\n丙\n\n丁改\n\n戊";
+        let h = hunks(&body_diff(old, new_text), new_text);
+        for excluded in [
+            BTreeSet::new(),
+            BTreeSet::from([0]),
+            BTreeSet::from([1]),
+            BTreeSet::from([0, 1, 2, 99]),
+        ] {
+            let merged = merge_excluding(old, new_text, &h, &excluded);
+            let mut stepwise = new_text.to_string();
+            for &index in excluded.iter().rev() {
+                if let Some(hunk) = h.get(index) {
+                    stepwise = revert(hunk, old, &stepwise).0;
+                }
+            }
+            assert_eq!(merged, stepwise);
+        }
+    }
+}

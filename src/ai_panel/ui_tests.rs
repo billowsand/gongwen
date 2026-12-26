@@ -860,6 +860,7 @@ fn research_answers_are_written_in_by_a_background_job_and_fall_back_when_the_mo
     let panel = &mut harness.doc.ai_panel;
     let id = panel.push_turn("起草".into(), "写个通知".into(), vec![], None);
     harness.doc.ai_proposal = Some(AiProposal {
+        diff_cache: None,
         before: String::new(),
         result: GeneratedDraft {
             markdown: raw.clone(),
@@ -1287,6 +1288,7 @@ fn result_card_offers_adoption_and_accepting_writes_the_body() {
         .ai_panel
         .append("# 关于冬季防火的通知", "", true);
     harness.doc.ai_proposal = Some(AiProposal {
+        diff_cache: None,
         before: String::new(),
         result: GeneratedDraft {
             markdown: "# 关于冬季防火的通知\n".into(),
@@ -1345,6 +1347,7 @@ fn unconfirmed_fact_changes_block_acceptance() {
         .ai_panel
         .push_turn("润色".into(), "改年份".into(), vec![], None);
     harness.doc.ai_proposal = Some(AiProposal {
+        diff_cache: None,
         before: before.clone(),
         result: GeneratedDraft {
             markdown: after.clone(),
@@ -1399,6 +1402,7 @@ fn body_edited_after_proposal_blocks_acceptance() {
         .ai_panel
         .push_turn("润色".into(), "润色".into(), vec![], None);
     harness.doc.ai_proposal = Some(AiProposal {
+        diff_cache: None,
         before,
         result: GeneratedDraft {
             markdown: "# 标题\n\n润色后的原文。\n".into(),
@@ -1451,6 +1455,7 @@ fn accepting_with_exclusions_merges_and_recomputes_warnings() {
         .ai_panel
         .push_turn("润色".into(), "润色".into(), vec![], None);
     harness.doc.ai_proposal = Some(AiProposal {
+        diff_cache: None,
         before: before.into(),
         result: GeneratedDraft {
             markdown: proposal_text.clone(),
@@ -1530,6 +1535,7 @@ fn excluding_the_fact_hunk_lifts_the_confirmation_gate() {
         .ai_panel
         .push_turn("润色".into(), "改日期".into(), vec![], None);
     harness.doc.ai_proposal = Some(AiProposal {
+        diff_cache: None,
         before: before.into(),
         result: GeneratedDraft {
             markdown: after.into(),
@@ -1590,6 +1596,7 @@ fn a_confirmation_given_before_restoring_a_hunk_does_not_cover_its_facts() {
         .ai_panel
         .push_turn("润色".into(), "改日期和经费".into(), vec![], None);
     harness.doc.ai_proposal = Some(AiProposal {
+        diff_cache: None,
         before: before.into(),
         result: GeneratedDraft {
             markdown: after.into(),
@@ -1637,6 +1644,7 @@ fn excluding_every_hunk_blocks_acceptance() {
         .ai_panel
         .push_turn("润色".into(), "润色".into(), vec![], None);
     harness.doc.ai_proposal = Some(AiProposal {
+        diff_cache: None,
         before: before.into(),
         result: GeneratedDraft {
             markdown: "# 通知\n\n改过的原文。\n".into(),
@@ -1683,6 +1691,7 @@ fn reinstalling_a_proposal_clears_exclusions() {
         .ai_panel
         .push_turn("润色".into(), "润色".into(), vec![], None);
     harness.doc.ai_proposal = Some(AiProposal {
+        diff_cache: None,
         before: "# 标题\n\n原文。\n".into(),
         result: GeneratedDraft {
             markdown: "# 标题\n\n改过的原文。\n".into(),
@@ -1737,6 +1746,7 @@ fn the_result_card_records_how_many_hunks_were_excluded() {
         .ai_panel
         .push_turn("润色".into(), "润色".into(), vec![], None);
     harness.doc.ai_proposal = Some(AiProposal {
+        diff_cache: None,
         before: before.into(),
         result: GeneratedDraft {
             markdown: "第一段改。\n\n中间不变。\n\n第三段改。".into(),
@@ -2737,6 +2747,7 @@ fn a_generalized_gap_can_be_reverted_into_a_question() {
     let panel = &mut harness.doc.ai_panel;
     let id = panel.push_turn("起草".into(), "写个通知".into(), vec![], None);
     harness.doc.ai_proposal = Some(AiProposal {
+        diff_cache: None,
         before: String::new(),
         result: GeneratedDraft {
             markdown: raw.clone(),
@@ -2805,6 +2816,7 @@ fn question_samples() {
     let panel = &mut harness.doc.ai_panel;
     let id = panel.push_turn("研究式起草".into(), "写个函".into(), vec![], None);
     harness.doc.ai_proposal = Some(AiProposal {
+        diff_cache: None,
         before: String::new(),
         result: GeneratedDraft {
             markdown: raw.clone(),
@@ -3374,6 +3386,7 @@ fn saying_commit_to_body_shows_the_confirm_card_instead_of_asking_the_model() {
         .ai_panel
         .push_turn("润色".into(), "润色".into(), vec![], None);
     harness.doc.ai_proposal = Some(AiProposal {
+        diff_cache: None,
         before: before.clone(),
         result: GeneratedDraft {
             markdown: "# 标题\n\n润色后的原文。\n".into(),

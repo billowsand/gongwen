@@ -107,9 +107,11 @@ pub fn parse(content: &str) -> (Metadata, String) {
 
 /// 把常见年月写法统一为“YYYY 年 M 月”；无法识别时保留原文。
 pub fn normalize_date(raw: &str) -> String {
-    if let Ok(re) = regex::Regex::new(r"^(\d{4})\s*[-/.年]\s*(\d{1,2})\s*月?$")
-        && let Some(caps) = re.captures(raw.trim())
-    {
+    static DATE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = DATE_RE.get_or_init(|| {
+        regex::Regex::new(r"^(\d{4})\s*[-/.年]\s*(\d{1,2})\s*月?$").expect("年月正则必须合法")
+    });
+    if let Some(caps) = re.captures(raw.trim()) {
         let month: u32 = caps[2].parse().unwrap_or(0);
         return format!("{} 年 {} 月", &caps[1], month);
     }

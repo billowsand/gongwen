@@ -70,8 +70,8 @@ pub(crate) struct DraftDiffState {
     pub(crate) editor_cursor_line: Option<usize>,
 }
 
-/// 审校区的查找/替换条。匹配范围每帧按当前正文重新计算，避免编辑或替换后保存
-/// 已经过期的字节位置。
+/// 审校区的查找/替换条。匹配结果按（正文哈希+长度、查询、大小写、正则）缓存，
+/// 编辑或改查询后自动失效，避免每帧在查找条与编辑器里各跑一次正则编译与全文匹配。
 #[derive(Default)]
 pub(crate) struct MarkdownFindState {
     pub(crate) open: bool,
@@ -84,6 +84,55 @@ pub(crate) struct MarkdownFindState {
     /// 上次替用户选中命中时的（序号、查询、大小写、正则）。只在它变了才重新选中，
     /// 否则每帧都把光标拽回命中处，用户在别处点击、输入都会被抢回去。
     pub(crate) synced: Option<(usize, String, bool, bool)>,
+    match_cache: std::cell::RefCell<Option<FindMatchCache>>,
+}
+
+struct FindMatchCache {
+    text_hash: u64,
+    text_len: usize,
+    query: String,
+    case_sensitive: bool,
+    regex: bool,
+    matches: std::sync::Arc<Vec<Range<usize>>>,
+    error: Option<String>,
+}
+
+impl MarkdownFindState {
+    /// 当前查询下的非重叠匹配与正则编译错误；输入未变时复用同一份 `Arc`。
+    pub(crate) fn matches(
+        &self,
+        text: &str,
+    ) -> (std::sync::Arc<Vec<Range<usize>>>, Option<String>) {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        let text_hash = hasher.finish();
+        let mut slot = self.match_cache.borrow_mut();
+        if let Some(cached) = slot.as_ref()
+            && cached.text_hash == text_hash
+            && cached.text_len == text.len()
+            && cached.query == self.query
+            && cached.case_sensitive == self.case_sensitive
+            && cached.regex == self.regex
+        {
+            return (std::sync::Arc::clone(&cached.matches), cached.error.clone());
+        }
+        let (matches, error) =
+            match markdown_matches_mode(text, &self.query, self.case_sensitive, self.regex) {
+                Ok(found) => (std::sync::Arc::new(found), None),
+                Err(error) => (std::sync::Arc::new(Vec::new()), Some(error)),
+            };
+        *slot = Some(FindMatchCache {
+            text_hash,
+            text_len: text.len(),
+            query: self.query.clone(),
+            case_sensitive: self.case_sensitive,
+            regex: self.regex,
+            matches: std::sync::Arc::clone(&matches),
+            error: error.clone(),
+        });
+        (matches, error)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -259,14 +308,7 @@ impl DraftPage<'_> {
             return;
         }
 
-        let match_result = markdown_matches_mode(
-            &self.doc.generated_markdown,
-            &self.doc.markdown_find.query,
-            self.doc.markdown_find.case_sensitive,
-            self.doc.markdown_find.regex,
-        );
-        let regex_error = match_result.as_ref().err().cloned();
-        let matches = match_result.unwrap_or_default();
+        let (matches, regex_error) = self.doc.markdown_find.matches(&self.doc.generated_markdown);
         if matches.is_empty() {
             self.doc.markdown_find.current = 0;
         } else {
@@ -405,18 +447,12 @@ impl DraftPage<'_> {
         }
         if query_changed {
             self.doc.markdown_find.current = 0;
-            let refreshed = markdown_matches_mode(
-                &self.doc.generated_markdown,
-                &self.doc.markdown_find.query,
-                self.doc.markdown_find.case_sensitive,
-                self.doc.markdown_find.regex,
-            )
-            .unwrap_or_default();
+            let (refreshed, _) = self.doc.markdown_find.matches(&self.doc.generated_markdown);
             self.select_find_match(refreshed.first().cloned());
             return;
         }
         if let Some(action) = action {
-            self.run_find_action(ui.ctx(), action, matches);
+            self.run_find_action(ui.ctx(), action, matches.as_ref().clone());
         }
     }
 
@@ -572,5 +608,38 @@ impl DraftPage<'_> {
             self.doc.markdown_find.regex,
             range,
         )
+    }
+}
+
+#[cfg(test)]
+mod find_cache_tests {
+    use super::MarkdownFindState;
+    use std::sync::Arc;
+
+    #[test]
+    fn find_matches_reuse_arc_until_input_changes() {
+        let mut state = MarkdownFindState {
+            query: "重点".to_string(),
+            ..Default::default()
+        };
+        let text = "重点一，普通段落；重点二。";
+        let (first, err1) = state.matches(text);
+        let (second, err2) = state.matches(text);
+        assert!(err1.is_none() && err2.is_none());
+        assert_eq!(first.len(), 2);
+        assert!(Arc::ptr_eq(&first, &second), "未改输入应命中缓存");
+
+        state.query = "普通".into();
+        let (third, _) = state.matches(text);
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert_eq!(third.len(), 1);
+
+        state.case_sensitive = true;
+        state.regex = true;
+        state.query = "[".into();
+        let (bad, err_bad) = state.matches(text);
+        assert!(bad.is_empty() && err_bad.is_some());
+        let (bad_again, _) = state.matches(text);
+        assert!(Arc::ptr_eq(&bad, &bad_again), "正则错误也走缓存");
     }
 }

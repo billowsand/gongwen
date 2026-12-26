@@ -267,7 +267,7 @@ fn merged_requirement(rows: &[Vec<String>], spans: &[TableSpan], column_index: u
     requirement
 }
 
-fn numeric_patterns() -> &'static [Regex] {
+pub(crate) fn numeric_patterns() -> &'static [Regex] {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
         [

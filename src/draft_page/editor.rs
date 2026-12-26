@@ -12,7 +12,7 @@ use crate::draft_page::references::CitationIndex;
 use crate::draft_page::selection::{SelectionRequest, store_editor_range};
 use crate::draft_page::{
     DraftPage, PreviewMode, PreviewScroll, continue_ordered_list, editor_cursor, editor_selection,
-    jump_to_source, markdown_matches_mode, select_source_range,
+    jump_to_source, select_source_range,
 };
 use crate::export;
 use crate::models::{EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN, EditorFontScheme};
@@ -1100,15 +1100,12 @@ impl DraftPage<'_> {
             })
             .flatten();
         let search_matches = if self.doc.markdown_find.open {
-            markdown_matches_mode(
-                &self.doc.generated_markdown,
-                &self.doc.markdown_find.query,
-                self.doc.markdown_find.case_sensitive,
-                self.doc.markdown_find.regex,
-            )
-            .unwrap_or_default()
+            self.doc
+                .markdown_find
+                .matches(&self.doc.generated_markdown)
+                .0
         } else {
-            Vec::new()
+            std::sync::Arc::new(Vec::new())
         };
         let show_line_numbers = self.config.show_editor_line_numbers;
         let editor_font_size = self
@@ -1165,7 +1162,7 @@ impl DraftPage<'_> {
                 width,
                 editor_font_size,
                 anchor.as_ref(),
-                &search_matches,
+                search_matches.as_slice(),
                 &editor_fonts,
                 research,
             );

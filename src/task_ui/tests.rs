@@ -1478,3 +1478,52 @@ fn task_assistant_history_over_limit_does_not_promise_all() {
         "展开后也应说明只列最近 100 条"
     );
 }
+
+#[test]
+fn legacy_owner_binding_and_field_search_are_cached_until_inputs_change() {
+    let mut store = Store::open(":memory:").unwrap();
+    let legacy = saved(&mut store, "旧负责人任务", |t| {
+        t.owner_id = Some(7);
+        t.owner_name = "张宁".into();
+        t.owner_identity = String::new();
+        t.next_step = "报送实施方案".into();
+    });
+    assert!(store.list(false).unwrap()[0].owner_identity.is_empty());
+    let mut entries = vec![crate::models::VocabularyEntry {
+        id: 7,
+        canonical: "张宁".into(),
+        category: crate::models::VocabularyCategory::Person,
+        ..Default::default()
+    }];
+    crate::units::identity::assign(&mut entries);
+
+    let mut cache = cache::Cache::default();
+    cache.ensure_owners_bound(&mut store, &entries).unwrap();
+    assert_eq!(cache.owner_bind_calls, 1);
+    let bound = store
+        .list(false)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == legacy.id)
+        .unwrap();
+    assert_eq!(bound.owner_identity, entries[0].identity);
+
+    cache.ensure_owners_bound(&mut store, &entries).unwrap();
+    cache.ensure_owners_bound(&mut store, &entries).unwrap();
+    assert_eq!(cache.owner_bind_calls, 1, "数据与人员未变时不重复跑绑定");
+
+    entries.push(crate::models::VocabularyEntry {
+        id: 8,
+        canonical: "李华".into(),
+        category: crate::models::VocabularyCategory::Person,
+        ..Default::default()
+    });
+    crate::units::identity::assign(&mut entries);
+    cache.ensure_owners_bound(&mut store, &entries).unwrap();
+    assert_eq!(cache.owner_bind_calls, 2, "人员映射变了要重新尝试绑定");
+
+    cache.refresh(&store).unwrap();
+    let tasks = cache.tasks.clone();
+    assert!(cache.field_hits(&tasks, "报送实施").contains(&legacy.id));
+    assert!(cache.field_hits(&tasks, "不存在的词XYZ").is_empty());
+}

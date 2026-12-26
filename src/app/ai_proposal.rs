@@ -5,7 +5,7 @@
 //! 只留下这一部分。
 
 use crate::app::GongwenApp;
-use crate::diff::{ContentSnapshot, DiffBlock, ManuscriptDiff, manuscript_diff};
+use crate::diff::{DiffBlock, ManuscriptDiff};
 use crate::diff_view::{DiffViewConfig, HunkExclude, manuscript_diff_ui};
 use crate::draft_page::DraftSession;
 use crate::theme;
@@ -70,36 +70,20 @@ impl GongwenApp {
         let mut accept = false;
         let mut discard = false;
         let mut toggled = None;
-        let old = ContentSnapshot::new(
-            self.docs[index].draft.clone(),
-            proposal.before.clone(),
-            String::new(),
-        );
-        let new = ContentSnapshot::new(
-            self.docs[index].draft.clone(),
-            proposal.result.markdown.clone(),
-            String::new(),
-        );
-        let report = manuscript_diff(&old, &new);
-        let hunks = crate::draft_page::diff_hunks::hunks(&report.body, &proposal.result.markdown);
-        // 事实表跟排除联动：按当前合并结果现算，被排除的块带来的变化不再显示、
-        // 不再要求确认。每帧现算——diff 本来就每帧重算，这一步同量级。
-        let merged = merged_markdown(
-            &proposal.before,
-            &proposal.result.markdown,
-            &proposal.excluded,
-        );
-        let facts = if proposal.excluded.is_empty() {
-            proposal.fact_changes.clone()
-        } else {
-            crate::ai_guard::compare_key_facts(&proposal.before, &merged, &self.config.vocabulary)
-        };
+        // 事实表跟排除联动：被排除的块带来的变化不再显示、不再要求确认。
+        // diff / 变更块 / 排除合并 / 事实表统一走提案缓存，未改输入时跨帧复用。
+        proposal.ensure_compare_cache(&self.docs[index].draft, &self.config.vocabulary);
+        let cache = proposal.diff_cache.as_ref().expect("提案对照缓存已就绪");
+        let report = &cache.report;
+        let hunks = &cache.hunks;
+        let facts = &cache.facts;
+        let merged = &cache.merged;
         // 勾选「我已逐项核对」之后清单变了（排除或恢复了改动），勾选作废，按新清单重新核对。
-        if proposal.fact_changes_confirmed && proposal.confirmed_facts != facts {
+        if proposal.fact_changes_confirmed && &proposal.confirmed_facts != facts {
             proposal.fact_changes_confirmed = false;
         }
         if let Some(text) = proposal.locate.take()
-            && let Some(index) = change_containing(&report, &proposal.result.markdown, &text)
+            && let Some(index) = change_containing(report, &proposal.result.markdown, &text)
         {
             proposal.view.set_focus(index, true);
         }
@@ -152,7 +136,7 @@ impl GongwenApp {
                                 ui.strong("变化");
                                 ui.strong("内容");
                                 ui.end_row();
-                                for change in &facts {
+                                for change in facts {
                                     ui.label(change.kind.label());
                                     ui.colored_label(
                                         if change.change == crate::ai_guard::FactChangeKind::Added {
@@ -174,13 +158,13 @@ impl GongwenApp {
                         {
                             proposal.fact_changes_confirmed = checked;
                             proposal.confirmed_facts =
-                                if checked { facts.clone() } else { Vec::new() };
+                                if checked { facts.to_vec() } else { Vec::new() };
                         }
                     });
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let nothing_to_accept = merged == proposal.before;
+                    let nothing_to_accept = merged == &proposal.before;
                     let can_accept =
                         (facts.is_empty() || proposal.fact_changes_confirmed) && !nothing_to_accept;
                     let label = if proposal.excluded.is_empty() {
@@ -216,13 +200,13 @@ impl GongwenApp {
                 ui.separator();
                 toggled = manuscript_diff_ui(
                     ui,
-                    &report,
+                    report,
                     &mut proposal.view,
                     &DiffViewConfig {
                         old_label: "当前审校稿",
                         new_label: "AI 修改提案",
                         exclude: Some(HunkExclude {
-                            hunks: &hunks,
+                            hunks,
                             excluded: &proposal.excluded,
                         }),
                     },
@@ -285,6 +269,7 @@ impl GongwenApp {
             turn.stream_suffix.clear();
         }
         doc.ai_proposal = Some(crate::draft_page::AiProposal {
+            diff_cache: None,
             before,
             result,
             label,
@@ -406,18 +391,9 @@ impl GongwenApp {
 /// 还原回 `before` 的写法，其余保留提案。只复用 `diff_hunks::hunks` / `revert`，不另写
 /// 合并算法；从后往前还原，前面块的行号不受后面块的还原影响（版本变更第 ③ 期的不变式）。
 fn merged_markdown(before: &str, proposal: &str, excluded: &BTreeSet<usize>) -> String {
-    let mut text = proposal.to_string();
-    if excluded.is_empty() {
-        return text;
-    }
     let hunks =
         crate::draft_page::diff_hunks::hunks(&crate::diff::body_diff(before, proposal), proposal);
-    for &index in excluded.iter().rev() {
-        if let Some(hunk) = hunks.get(index) {
-            text = crate::draft_page::diff_hunks::revert(hunk, before, &text).0;
-        }
-    }
-    text
+    crate::draft_page::diff_hunks::merge_excluding(before, proposal, &hunks, excluded)
 }
 
 /// 用户的勾选覆盖得了这份事实变化没有：勾了，且勾选时核对的清单包含其中每一项。
@@ -503,6 +479,55 @@ mod tests {
     }
 
     #[test]
+    fn proposal_compare_cache_reuses_report_until_proposal_changes() {
+        let draft = crate::models::DraftInput::default();
+        let vocab: Vec<crate::models::VocabularyEntry> = Vec::new();
+        let mut proposal = crate::draft_page::AiProposal {
+            diff_cache: None,
+            before: BEFORE.into(),
+            result: crate::models::GeneratedDraft {
+                markdown: PROPOSAL.into(),
+                title: String::new(),
+                warnings: Vec::new(),
+                proof_warnings: Vec::new(),
+                proof_measured: false,
+                files: Vec::new(),
+            },
+            label: "起草".into(),
+            fact_changes: Vec::new(),
+            fact_changes_confirmed: false,
+            confirmed_facts: Vec::new(),
+            excluded: Default::default(),
+            view: Default::default(),
+            open: true,
+            locate: None,
+        };
+        proposal.ensure_compare_cache(&draft, &vocab);
+        let report_ptr = &proposal.diff_cache.as_ref().unwrap().report as *const _;
+        assert_eq!(proposal.diff_cache.as_ref().unwrap().merged, PROPOSAL);
+
+        proposal.excluded = excluded(&[0]);
+        proposal.ensure_compare_cache(&draft, &vocab);
+        let cache = proposal.diff_cache.as_ref().unwrap();
+        assert_eq!(
+            &cache.report as *const _, report_ptr,
+            "只改排除集不应重算正文 diff"
+        );
+        assert_eq!(
+            cache.merged,
+            merged_markdown(BEFORE, PROPOSAL, &excluded(&[0]))
+        );
+
+        proposal.result.markdown = format!("{PROPOSAL}\n\n新增一段。");
+        proposal.ensure_compare_cache(&draft, &vocab);
+        let cache = proposal.diff_cache.as_ref().unwrap();
+        assert!(
+            cache.merged.contains("新增一段。"),
+            "提案正文变了必须重算合并结果"
+        );
+    }
+
+    #[test]
     fn pi_follow_up_starts_from_the_unaccepted_candidate_but_keeps_the_real_body() {
         let config = crate::models::AppConfig::default();
         let mut doc = crate::draft_page::DraftSession::blank(1, &config);
@@ -511,6 +536,7 @@ mod tests {
         doc.generated_markdown = before.into();
         assert_eq!(pi_base(&doc), before, "没有提案时以正式正文为基准");
         doc.ai_proposal = Some(crate::draft_page::AiProposal {
+            diff_cache: None,
             before: before.into(),
             result: crate::models::GeneratedDraft {
                 markdown: proposal.into(),

@@ -19,6 +19,10 @@ pub(super) struct Cache {
     #[cfg(feature = "ai-workbench")]
     pub auto: bool,
     hits: Option<(String, HashSet<String>)>,
+    field_hits: Option<(String, HashSet<String>)>,
+    owner_bind_key: Option<((u64, u64), u64)>,
+    #[cfg(test)]
+    pub owner_bind_calls: usize,
     history: Option<(String, Vec<HistoryEntry>, usize)>,
 }
 
@@ -31,6 +35,7 @@ impl Cache {
         }
         self.key = Some(key);
         self.hits = None;
+        self.field_hits = None;
         self.history = None;
         let mut errors = Vec::new();
         match store.list(true) {
@@ -61,6 +66,58 @@ impl Cache {
         } else {
             Err(errors.join("；"))
         }
+    }
+
+    /// 迁移旧负责人身份：只在库数据代号或人员身份映射变化时再跑，不每帧扫全词库和任务表。
+    pub fn ensure_owners_bound(
+        &mut self,
+        store: &mut Store,
+        vocabulary: &[crate::models::VocabularyEntry],
+    ) -> anyhow::Result<()> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for entry in vocabulary.iter().filter(|e| {
+            e.category == crate::models::VocabularyCategory::Person && !e.identity.is_empty()
+        }) {
+            (&entry.id, &entry.canonical).hash(&mut hasher);
+        }
+        let people_hash = hasher.finish();
+        let before = store.data_key();
+        if self.owner_bind_key == Some((before, people_hash)) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        {
+            self.owner_bind_calls += 1;
+        }
+        store.bind_legacy_owners(vocabulary)?;
+        self.owner_bind_key = Some((store.data_key(), people_hash));
+        Ok(())
+    }
+
+    /// 任务自身六个字段（名称/下一步/负责人/进展/风险/分类）命中关键词的任务 ID 集；
+    /// 与材料来源 `hits` 一样随 `refresh` 的数据代号失效，查询词不变不重做小写化。
+    pub fn field_hits(&mut self, tasks: &[Task], query: &str) -> &HashSet<String> {
+        if self.field_hits.as_ref().is_none_or(|(q, _)| q != query) {
+            let found = tasks
+                .iter()
+                .filter(|t| {
+                    [
+                        &t.name,
+                        &t.next_step,
+                        &t.owner_name,
+                        &t.progress,
+                        &t.risks,
+                        &t.category,
+                    ]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(query))
+                })
+                .map(|t| t.id.clone())
+                .collect();
+            self.field_hits = Some((query.to_owned(), found));
+        }
+        &self.field_hits.as_ref().expect("刚写入").1
     }
 
     /// 材料来源或历史说明命中关键词的任务；关键词或数据变了才重查。

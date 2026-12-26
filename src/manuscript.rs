@@ -15,7 +15,7 @@ use crate::platform::doc::parse_doc_date_iso;
 use crate::time_util::Local;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -406,10 +406,23 @@ pub(crate) struct CitationSourceRow {
     pub version_content_markdown: Option<String>,
 }
 
+/// 不可变版本与版本列表的查询缓存（配合 `total_changes` 失效）。
+#[derive(Default)]
+struct VersionCaches {
+    records: std::cell::RefCell<HashMap<(i64, i64), std::sync::Arc<VersionRecord>>>,
+    config_records: std::cell::RefCell<HashMap<i64, std::sync::Arc<AppConfig>>>,
+    /// 首元素记录构建时的 `total_changes()`，连接有任何写入即失效重查。
+    lists: std::cell::RefCell<(u64, HashMap<i64, Vec<VersionRow>>)>,
+    config_lists: std::cell::RefCell<Option<(u64, Vec<ConfigVersionRow>)>>,
+}
+
 pub struct ManuscriptStore {
     conn: Connection,
     /// 磁盘库路径；内存库为 `None`，需要另开连接的后台检索据此决定能否并行。
     source_path: Option<std::path::PathBuf>,
+    /// `manuscript_versions` / `config_versions` 只追加新版本号（全库无 UPDATE / DELETE），
+    /// 缓存免去版本对照页每帧重读 SQL 并反序列化 JSON；上限满时整体清空重建。
+    version_caches: VersionCaches,
 }
 
 impl ManuscriptStore {
@@ -425,6 +438,7 @@ impl ManuscriptStore {
         let mut store = Self {
             conn,
             source_path: (path != Path::new(":memory:")).then(|| path.to_path_buf()),
+            version_caches: VersionCaches::default(),
         };
         store.migrate()?;
         Ok(store)
@@ -467,6 +481,7 @@ impl ManuscriptStore {
         Ok(Self {
             conn,
             source_path: Some(path.to_path_buf()),
+            version_caches: VersionCaches::default(),
         })
     }
 
@@ -1556,6 +1571,16 @@ impl ManuscriptStore {
 
     /// 列出一篇稿件的版本历史（升序，最新在最后）。
     pub fn list_manuscript_versions(&mut self, manuscript_id: i64) -> Result<Vec<VersionRow>> {
+        let changes = self.conn.total_changes();
+        {
+            let mut cache = self.version_caches.lists.borrow_mut();
+            if cache.0 != changes {
+                cache.0 = changes;
+                cache.1.clear();
+            } else if let Some(rows) = cache.1.get(&manuscript_id) {
+                return Ok(rows.clone());
+            }
+        }
         let mut stmt = self.conn.prepare(
             "SELECT version_number, name, comment, title, doc_number, doc_date, created_at
              FROM manuscript_versions WHERE manuscript_id=?1 ORDER BY version_number ASC",
@@ -1579,6 +1604,11 @@ impl ManuscriptStore {
         if let Some(last) = out.last_mut() {
             last.is_latest = true;
         }
+        let mut cache = self.version_caches.lists.borrow_mut();
+        if cache.1.len() >= 32 {
+            cache.1.clear();
+        }
+        cache.1.insert(manuscript_id, out.clone());
         Ok(out)
     }
 
@@ -1588,6 +1618,14 @@ impl ManuscriptStore {
         manuscript_id: i64,
         version_number: i64,
     ) -> Result<Option<VersionRecord>> {
+        if let Some(record) = self
+            .version_caches
+            .records
+            .borrow()
+            .get(&(manuscript_id, version_number))
+        {
+            return Ok(Some(record.as_ref().clone()));
+        }
         let data = self
             .conn
             .query_row(
@@ -1612,7 +1650,7 @@ impl ManuscriptStore {
             return Ok(None);
         };
         let snapshot = serde_json::from_str(&snapshot_json).context("版本快照数据损坏")?;
-        Ok(Some(VersionRecord {
+        let record = VersionRecord {
             version_number,
             name,
             comment,
@@ -1620,7 +1658,16 @@ impl ManuscriptStore {
             content_markdown: content,
             notes,
             created_at,
-        }))
+        };
+        let mut cache = self.version_caches.records.borrow_mut();
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(
+            (manuscript_id, version_number),
+            std::sync::Arc::new(record.clone()),
+        );
+        Ok(Some(record))
     }
 
     /// 读取活稿行的快照与正文（轻量，不带 PDF 附件），供起草页判断"有没有未提交修改"
@@ -1793,6 +1840,12 @@ impl ManuscriptStore {
 
     /// 列出配置版本历史（升序，最新在最后）。
     pub fn list_config_versions(&mut self) -> Result<Vec<ConfigVersionRow>> {
+        let changes = self.conn.total_changes();
+        if let Some((cached_changes, rows)) = self.version_caches.config_lists.borrow().as_ref()
+            && *cached_changes == changes
+        {
+            return Ok(rows.clone());
+        }
         let mut stmt = self.conn.prepare(
             "SELECT version_number, name, comment, created_at FROM config_versions ORDER BY version_number ASC",
         )?;
@@ -1812,11 +1865,20 @@ impl ManuscriptStore {
         if let Some(last) = out.last_mut() {
             last.is_latest = true;
         }
+        *self.version_caches.config_lists.borrow_mut() = Some((changes, out.clone()));
         Ok(out)
     }
 
     /// 读取配置某一版本，反序列化为 AppConfig（应用回滚用）。
     pub fn get_config_version(&mut self, version_number: i64) -> Result<Option<AppConfig>> {
+        if let Some(config) = self
+            .version_caches
+            .config_records
+            .borrow()
+            .get(&version_number)
+        {
+            return Ok(Some(config.as_ref().clone()));
+        }
         let json: Option<String> = self
             .conn
             .query_row(
@@ -1826,11 +1888,44 @@ impl ManuscriptStore {
             )
             .optional()?;
         match json {
-            Some(json) => Ok(Some(
-                serde_json::from_str(&json).context("配置版本数据损坏")?,
-            )),
+            Some(json) => {
+                let config: AppConfig = serde_json::from_str(&json).context("配置版本数据损坏")?;
+                let mut cache = self.version_caches.config_records.borrow_mut();
+                if cache.len() >= 64 {
+                    cache.clear();
+                }
+                cache.insert(version_number, std::sync::Arc::new(config.clone()));
+                Ok(Some(config))
+            }
             None => Ok(None),
         }
+    }
+
+    /// 批量只读正文（风格样稿哈希比对用）：一次连接查完，不反序列化 `snapshot_json`。
+    #[cfg(feature = "ai-workbench")]
+    pub(crate) fn content_markdowns(&self, ids: &[i64]) -> Result<HashMap<i64, String>> {
+        let unique: Vec<i64> = ids
+            .iter()
+            .copied()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let mut out = HashMap::with_capacity(unique.len());
+        for chunk in unique.chunks(400) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT id, content_markdown FROM manuscripts WHERE id IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, text) = row?;
+                out.insert(id, text);
+            }
+        }
+        Ok(out)
     }
 
     /// 最新配置版本的 (config_json, version_number)。
@@ -2481,6 +2576,124 @@ mod tests {
             .unwrap();
         assert_eq!(id, 1);
         assert!(store.source_ids().unwrap().contains(&42));
+    }
+
+    #[test]
+    fn version_caches_refresh_lists_after_commits() {
+        let mut store = mem_store();
+        let id = store
+            .create(&new_manuscript(TemplateKind::OfficialLetter, "# 甲"), None)
+            .unwrap();
+        store
+            .commit_manuscript_version(id, "v1", "", &DraftInput::default(), "# 甲\n\n一版", "")
+            .unwrap();
+        let v1 = store.get_manuscript_version(id, 1).unwrap().unwrap();
+        let v1_again = store.get_manuscript_version(id, 1).unwrap().unwrap();
+        assert_eq!(v1.content_markdown, "# 甲\n\n一版");
+        assert_eq!(v1_again.content_markdown, v1.content_markdown);
+        assert_eq!(store.list_manuscript_versions(id).unwrap().len(), 1);
+
+        store
+            .commit_manuscript_version(id, "v2", "", &DraftInput::default(), "# 甲\n\n二版", "")
+            .unwrap();
+        assert_eq!(
+            store.list_manuscript_versions(id).unwrap().len(),
+            2,
+            "提交新版本后列表缓存必须立即失效"
+        );
+        assert_eq!(
+            store
+                .get_manuscript_version(id, 2)
+                .unwrap()
+                .unwrap()
+                .content_markdown,
+            "# 甲\n\n二版"
+        );
+
+        store
+            .commit_config_version("c1", "", &AppConfig::default())
+            .unwrap();
+        assert_eq!(store.list_config_versions().unwrap().len(), 1);
+        let c1 = store.get_config_version(1).unwrap().unwrap();
+        let c1_again = store.get_config_version(1).unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_string(&c1).unwrap(),
+            serde_json::to_string(&c1_again).unwrap()
+        );
+        store
+            .commit_config_version(
+                "c2",
+                "",
+                &AppConfig {
+                    editor_font_size: 18.0,
+                    ..AppConfig::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(store.list_config_versions().unwrap().len(), 2);
+        assert_eq!(
+            store
+                .get_config_version(2)
+                .unwrap()
+                .unwrap()
+                .editor_font_size,
+            18.0
+        );
+    }
+
+    #[cfg(feature = "ai-workbench")]
+    #[test]
+    fn content_markdowns_batch_reads_only_requested_bodies() {
+        let mut store = mem_store();
+        let a = store
+            .create(
+                &new_manuscript(TemplateKind::OfficialLetter, "# 甲\n\n正文甲"),
+                None,
+            )
+            .unwrap();
+        let b = store
+            .create(&new_manuscript(TemplateKind::OfficialLetter, "# 乙"), None)
+            .unwrap();
+        let map = store.content_markdowns(&[a, a, b, 999_999]).unwrap();
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get(&a).map(String::as_str), Some("# 甲\n\n正文甲"));
+        assert_eq!(map.get(&b).map(String::as_str), Some("# 乙"));
+        assert!(store.content_markdowns(&[]).unwrap().is_empty());
+    }
+
+    /// 缓存正确性的前提：版本表只按新版本号追加，绝不原地改行或删行。
+    /// 若日后确需更新/删除版本行，必须同步让 `version_records` 缓存失效并改本测试。
+    #[test]
+    fn version_tables_stay_append_only() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![root.join("manuscript.rs")];
+        if let Ok(entries) = std::fs::read_dir(root.join("manuscript")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        let forbidden = [
+            ["UPDATE manuscript", "_versions"].concat(),
+            ["UPDATE config", "_versions"].concat(),
+            ["DELETE FROM manuscript", "_versions"].concat(),
+            ["DELETE FROM config", "_versions"].concat(),
+            ["INSERT OR REPLACE INTO manuscript", "_versions"].concat(),
+            ["INSERT OR REPLACE INTO config", "_versions"].concat(),
+        ];
+        for file in files {
+            let source = std::fs::read_to_string(&file).unwrap();
+            for needle in &forbidden {
+                assert!(
+                    !source.contains(needle.as_str()),
+                    "{} 出现 {}，会破坏 ManuscriptStore 不可变版本缓存",
+                    file.display(),
+                    needle
+                );
+            }
+        }
     }
 
     #[test]

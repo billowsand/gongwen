@@ -26,6 +26,11 @@ pub(super) fn show(
             }
         }
     };
+    let field_hits = if query.is_empty() {
+        None
+    } else {
+        Some(state.cache.field_hits(&data.tasks, &query).clone())
+    };
     let mut rows = data
         .tasks
         .iter()
@@ -40,16 +45,7 @@ pub(super) fn show(
                 && (state.category.is_empty() || state.category == t.category)
                 && (state.owner_filter.is_empty() || state.owner_filter == t.owner_name)
                 && (query.is_empty()
-                    || [
-                        &t.name,
-                        &t.next_step,
-                        &t.owner_name,
-                        &t.progress,
-                        &t.risks,
-                        &t.category,
-                    ]
-                    .iter()
-                    .any(|s| s.to_lowercase().contains(&query))
+                    || field_hits.as_ref().is_some_and(|h| h.contains(&t.id))
                     || hits.as_ref().is_some_and(|h| h.contains(&t.id)))
         })
         .collect::<Vec<_>>();

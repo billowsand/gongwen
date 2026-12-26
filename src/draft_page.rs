@@ -74,7 +74,7 @@ pub(crate) use diff_editor::{replace_with_undo, replace_with_undo_for_key};
 pub(crate) use editor::{PreviewAnchor, editor_id};
 pub(crate) use find::{
     DraftDiffState, FileAction, LoadedVersion, MarkdownFindState, blank_line_padding,
-    jump_to_source, markdown_matches_mode, select_source_range,
+    jump_to_source, select_source_range,
 };
 pub(crate) use form::FormSectionState;
 pub(crate) use markdown::{
@@ -95,7 +95,7 @@ pub(crate) use tasks::reviewed_draft;
 pub(crate) use timeline::VersionTimelineState;
 // test-only names: only compiled in test builds (kept for the root test modules)
 #[cfg(test)]
-pub(crate) use find::{expanded_replacement, markdown_matches};
+pub(crate) use find::{expanded_replacement, markdown_matches, markdown_matches_mode};
 #[cfg(test)]
 pub(crate) use form::{
     FormSection, check_form, document_number_row, field_error, layout_thumbnail,
@@ -427,6 +427,85 @@ pub(crate) struct AiProposal {
     pub(crate) open: bool,
     /// 侧栏里点了缺口所在句：下一帧在审阅窗里把这句所在的改动滚进视野。
     pub(crate) locate: Option<String>,
+    /// 对照 diff / 变更块 / 排除合并与事实清单缓存：提案未变时审阅窗与侧栏对照共用，免每帧重算。
+    pub(crate) diff_cache: Option<AiProposalDiffCache>,
+}
+
+#[cfg(feature = "ai-workbench")]
+pub(crate) struct AiProposalDiffCache {
+    before: String,
+    result_md: String,
+    pub(crate) report: crate::diff::ManuscriptDiff,
+    pub(crate) hunks: Vec<diff_hunks::Hunk>,
+    excluded: BTreeSet<usize>,
+    pub(crate) merged: String,
+    vocab_key: u64,
+    pub(crate) facts: Vec<crate::ai_guard::FactChange>,
+}
+
+#[cfg(feature = "ai-workbench")]
+impl AiProposal {
+    /// 确保对照缓存与当前提案正文、排除集及词库一致；内容未变时不重算 diff 或事实表。
+    pub(crate) fn ensure_compare_cache(
+        &mut self,
+        draft: &crate::models::DraftInput,
+        vocabulary: &[crate::models::VocabularyEntry],
+    ) {
+        let report_dirty = self.diff_cache.as_ref().is_none_or(|cache| {
+            cache.before != self.before || cache.result_md != self.result.markdown
+        });
+        if report_dirty {
+            let old = crate::diff::ContentSnapshot::new(
+                draft.clone(),
+                self.before.clone(),
+                String::new(),
+            );
+            let new = crate::diff::ContentSnapshot::new(
+                draft.clone(),
+                self.result.markdown.clone(),
+                String::new(),
+            );
+            let report = crate::diff::manuscript_diff(&old, &new);
+            let hunks = diff_hunks::hunks(&report.body, &self.result.markdown);
+            self.diff_cache = Some(AiProposalDiffCache {
+                before: self.before.clone(),
+                result_md: self.result.markdown.clone(),
+                report,
+                hunks,
+                excluded: self.excluded.clone(),
+                merged: String::new(),
+                vocab_key: u64::MAX,
+                facts: Vec::new(),
+            });
+        }
+        let vocab_key = if self.excluded.is_empty() {
+            0
+        } else {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            for entry in vocabulary {
+                (&entry.id, &entry.canonical, &entry.identity).hash(&mut hasher);
+            }
+            hasher.finish()
+        };
+        let cache = self.diff_cache.as_mut().expect("刚填充或原本已存在");
+        if report_dirty || cache.excluded != self.excluded || cache.vocab_key != vocab_key {
+            let merged = diff_hunks::merge_excluding(
+                &self.before,
+                &self.result.markdown,
+                &cache.hunks,
+                &self.excluded,
+            );
+            cache.facts = if self.excluded.is_empty() {
+                self.fact_changes.clone()
+            } else {
+                crate::ai_guard::compare_key_facts(&self.before, &merged, vocabulary)
+            };
+            cache.merged = merged;
+            cache.excluded = self.excluded.clone();
+            cache.vocab_key = vocab_key;
+        }
+    }
 }
 
 /// 文号行取号卡的数据。只缓存当前池，单位/年度/方案一变就重新查。

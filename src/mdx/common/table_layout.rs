@@ -97,20 +97,9 @@ fn is_numeric_content(s: &str) -> bool {
     }
 
     let cleaned = s.replace(|c: char| c.is_whitespace(), "").replace('\\', "");
-    let patterns = [
-        r"^-?\d+\.?\d*$",
-        r"^-?\d+\.?\d*%$",
-        r"^-?\d+\.?\d*[万亿千百]+$",
-        r"^\d+[/-]\d+[/-]?\d*$",
-        r"^\d+:\d+:?\d*$",
-        r"^[\d,]+.?\d*$",
-    ];
-
-    patterns.iter().any(|pattern| {
-        regex::Regex::new(pattern)
-            .map(|re| re.is_match(&cleaned))
-            .unwrap_or(false)
-    })
+    crate::export::table::numeric_patterns()
+        .iter()
+        .any(|re| re.is_match(&cleaned))
 }
 
 fn has_sentence_punctuation(s: &str) -> bool {

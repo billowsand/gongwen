@@ -284,8 +284,12 @@ pub(crate) fn empty_font_set_for_test() -> FontSet {
     }
 }
 
+/// Typst 标准库（stdlib 模块树）在进程内只建一次并共享引用：每次排版重建
+/// `Library::default()` 既慢又会重复计算模块树哈希。模板不自定义库，各 World 共用。
+static LIBRARY: LazyLock<LazyHash<Library>> = LazyLock::new(|| LazyHash::new(Library::default()));
+
 struct GongwenWorld {
-    library: LazyHash<Library>,
+    library: &'static LazyHash<Library>,
     book: LazyHash<FontBook>,
     fonts: Vec<Font>,
     main: FileId,
@@ -327,7 +331,7 @@ impl GongwenWorld {
         let main = file_id(template.main_path());
         let data_id = file_id(DATA_PATH);
         Self {
-            library: LazyHash::new(Library::default()),
+            library: &*LIBRARY,
             book: LazyHash::new(FontBook::from_fonts(&set.fonts)),
             fonts: set.fonts.clone(),
             main,
@@ -373,7 +377,7 @@ fn is_image_resource(rel: &str) -> bool {
 
 impl World for GongwenWorld {
     fn library(&self) -> &LazyHash<Library> {
-        &self.library
+        self.library
     }
 
     fn book(&self) -> &LazyHash<FontBook> {
@@ -714,6 +718,29 @@ fn proof_report(document: &PagedDocument) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worlds_share_process_library_singleton() {
+        let set = empty_font_set_for_test();
+        let a = GongwenWorld::with_template(
+            &set,
+            "{}".into(),
+            Path::new("."),
+            Template::Official,
+            &HashMap::new(),
+            false,
+        );
+        let b = GongwenWorld::with_template(
+            &set,
+            "{}".into(),
+            Path::new("."),
+            Template::Official,
+            &HashMap::new(),
+            false,
+        );
+        assert!(std::ptr::eq(a.library, b.library));
+        assert!(std::ptr::eq(a.library(), b.library()));
+    }
 
     /// 旧磁盘图片（迁移前的文件写法）在加密工作区里是密文：World 读取 `images/`
     /// 资源时经图片资源层透明解密；库里有对象时同一入口直接读库。

@@ -166,14 +166,41 @@ fn read_sample(source: RefSource, id: i64) -> anyhow::Result<Option<Sample>> {
 
 /// 各档案的样稿有没有改过。
 fn stale_map(book: &StyleBook) -> BTreeMap<String, Vec<String>> {
+    // 库内样稿一次只读连接批量取正文算哈希，避免逐样稿重开读写库、跑迁移并读完整 snapshot_json；
+    // 读不到时不算过期（与原逐条容错口径一致）。
+    let manuscript_ids: Vec<i64> = book
+        .styles
+        .iter()
+        .flat_map(|profile| profile.sources.iter())
+        .filter(|source| source.source == RefSource::Manuscript)
+        .map(|source| source.id)
+        .collect();
+    let manuscript_hashes: std::collections::HashMap<i64, String> =
+        crate::storage::manuscript_db_path()
+            .ok()
+            .and_then(|path| {
+                crate::manuscript::ManuscriptStore::open_readonly_for_search(&path).ok()
+            })
+            .and_then(|store| store.content_markdowns(&manuscript_ids).ok())
+            .map(|texts| {
+                texts
+                    .into_iter()
+                    .map(|(id, text)| (id, style::content_hash(&text)))
+                    .collect()
+            })
+            .unwrap_or_default();
     book.styles
         .iter()
         .map(|profile| {
             let changed = style::stale_sources(profile, &|source| {
-                read_sample(source.source, source.id)
-                    .ok()
-                    .flatten()
-                    .map(|sample| style::content_hash(&sample.text))
+                if source.source == RefSource::Manuscript {
+                    manuscript_hashes.get(&source.id).cloned()
+                } else {
+                    read_sample(source.source, source.id)
+                        .ok()
+                        .flatten()
+                        .map(|sample| style::content_hash(&sample.text))
+                }
             });
             (profile.id.clone(), changed)
         })

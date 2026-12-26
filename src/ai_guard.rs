@@ -115,24 +115,9 @@ fn extract_facts(
         });
     }
 
-    collect_matches(
-        markdown,
-        r"(?:[12]\d{3}年(?:1[0-2]|0?[1-9])月(?:3[01]|[12]\d|0?[1-9])日(?:（星期[一二三四五六日天]）)?|(?:1[0-2]|0?[1-9])月(?:3[01]|[12]\d|0?[1-9])日|(?:[01]?\d|2[0-3])[:：][0-5]\d)",
-        FactKind::DateTime,
-        &mut out,
-    );
-    collect_matches(
-        markdown,
-        r"(?:\d+(?:\.\d+)?%|\d+(?:\.\d+)?(?:万|亿)?(?:元|人|户|家|个|项|件|份|次|场|名|套|公里|千米|平方米|亩|吨|天|日|月|年)|[12]\d{3})",
-        FactKind::Number,
-        &mut out,
-    );
-    collect_matches(
-        markdown,
-        r"《[^》\r\n]{2,80}》",
-        FactKind::Document,
-        &mut out,
-    );
+    collect_matches(markdown, DATETIME_RE, FactKind::DateTime, &mut out);
+    collect_matches(markdown, NUMBER_RE, FactKind::Number, &mut out);
+    collect_matches(markdown, DOCUMENT_RE, FactKind::Document, &mut out);
 
     // 词库外单位也要尽量看住。只认常见机构后缀，且避开跨标点的长串。
     // 贪婪匹配会吞掉前面的普通汉字，见 [`compare_key_facts_precise`] 的说明——
@@ -209,8 +194,24 @@ fn collect_heuristic_units(text: &str, out: &mut BTreeSet<FactToken>) {
     }
 }
 
-fn collect_matches(text: &str, pattern: &str, kind: FactKind, out: &mut BTreeSet<FactToken>) {
-    let regex = Regex::new(pattern).expect("关键事实正则必须有效");
+const DATETIME_RE: &str = r"(?:[12]\d{3}年(?:1[0-2]|0?[1-9])月(?:3[01]|[12]\d|0?[1-9])日(?:（星期[一二三四五六日天]）)?|(?:1[0-2]|0?[1-9])月(?:3[01]|[12]\d|0?[1-9])日|(?:[01]?\d|2[0-3])[:：][0-5]\d)";
+const NUMBER_RE: &str = r"(?:\d+(?:\.\d+)?%|\d+(?:\.\d+)?(?:万|亿)?(?:元|人|户|家|个|项|件|份|次|场|名|套|公里|千米|平方米|亩|吨|天|日|月|年)|[12]\d{3})";
+const DOCUMENT_RE: &str = r"《[^》\r\n]{2,80}》";
+
+fn collect_matches(
+    text: &str,
+    pattern: &'static str,
+    kind: FactKind,
+    out: &mut BTreeSet<FactToken>,
+) {
+    static REGEXES: std::sync::LazyLock<std::collections::HashMap<&'static str, Regex>> =
+        std::sync::LazyLock::new(|| {
+            [DATETIME_RE, NUMBER_RE, DOCUMENT_RE]
+                .into_iter()
+                .map(|pattern| (pattern, Regex::new(pattern).expect("关键事实正则必须有效")))
+                .collect()
+        });
+    let regex = REGEXES.get(pattern).expect("关键事实正则必须已预编译");
     for hit in regex.find_iter(text) {
         out.insert(FactToken {
             kind,
