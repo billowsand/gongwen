@@ -16,14 +16,22 @@ fn form_check_agrees_with_validator_on_an_empty_draft() {
             kind,
             ..Default::default()
         };
-        draft.profile.security_level.clear();
+        if kind.is_research() {
+            draft.research.security.clear();
+        } else {
+            draft.profile.security_level.clear();
+        }
         let check = check_form(&draft);
         let missing: usize = FormSection::ALL
             .iter()
             .map(|section| check.progress[section.index()].missing())
             .sum();
         assert!(
-            check.errors.contains_key("security_level"),
+            check.errors.contains_key(if kind.is_research() {
+                "research_security"
+            } else {
+                "security_level"
+            }),
             "{kind:?}：密级是所有文种的必填项"
         );
         // 审校报的“缺少某某单位/领导”都属于要素，表单必须已经标出来。
@@ -65,6 +73,43 @@ fn form_check_clears_once_required_letter_elements_are_filled() {
             section.label(),
             check.errors
         );
+    }
+}
+
+#[test]
+fn form_check_matches_shared_required_table_and_ignores_research_profile_security() {
+    for kind in TemplateKind::ALL {
+        let draft = DraftInput {
+            kind,
+            ..Default::default()
+        };
+        let check = check_form(&draft);
+        let items = crate::element_required::required_elements(&draft);
+        let expected_errors: std::collections::BTreeMap<_, _> = items
+            .iter()
+            .filter(|item| !item.filled)
+            .map(|item| (item.id, item.form_message.to_string()))
+            .collect();
+        assert_eq!(
+            check.errors, expected_errors,
+            "{kind:?} 表单报错与共享表不一致"
+        );
+    }
+
+    let mut research = DraftInput {
+        kind: TemplateKind::ResearchReport,
+        title_hint: "研究报告".into(),
+        ..Default::default()
+    };
+    research.profile.security_level.clear();
+    research.research.security = "公开".into();
+    research.research.file_type = "研究类".into();
+    research.research.institution = "某信息中心".into();
+    research.research.date = "2026年12月".into();
+    let check = check_form(&research);
+    assert!(check.errors.is_empty());
+    for section in FormSection::ALL {
+        assert_eq!(check.progress[section.index()].missing(), 0);
     }
 }
 

@@ -511,78 +511,26 @@ pub(crate) fn validate_issues(
         ));
     }
 
+    for item in crate::element_required::required_elements(input) {
+        if item.filled {
+            continue;
+        }
+        if item.hard {
+            warnings.must(item.issue_message);
+        } else {
+            warnings.advise(item.issue_message);
+        }
+    }
+
     match input.kind {
-        TemplateKind::OfficialLetter => {
-            if input.profile.recipient.trim().is_empty() {
-                warnings.must("公函缺少主送单位");
-            }
-            let issuing_value = if input.profile.joint_issuance_mode == JointIssuanceMode::Mode1 {
-                &input.profile.joint_issuing_units
-            } else {
-                &input.profile.issuing_unit
-            };
-            if issuing_value.trim().is_empty() {
-                warnings.must("公函缺少发文单位");
-            }
-            if input.profile.joint_issuance_mode == JointIssuanceMode::Mode1 {
-                let issuing_units = split_units(&input.profile.joint_issuing_units);
-                if issuing_units.len() < 2 {
-                    warnings.must("联合发文模式1至少需要选择两个发文单位");
-                }
-                if !issuing_units
-                    .iter()
-                    .any(|unit| unit == input.profile.main_issuing_unit.trim())
-                {
-                    warnings.must("联合发文模式1必须从发文单位中明确一个主发文单位");
-                }
-            }
-        }
-        TemplateKind::PhoneNotice => {
-            if input.profile.recipient.trim().is_empty() {
-                warnings.must("电话通知缺少主送单位");
-            }
-            if input.profile.issuing_unit.trim().is_empty() {
-                warnings.must("电话通知缺少发文单位");
-            }
-        }
-        TemplateKind::PhoneRecord => {
-            for (value, label) in [
-                (&input.phone_record.institution, "本单位名称"),
-                (&input.phone_record.caller_unit, "来电单位"),
-                (&input.phone_record.caller_person, "谈话人"),
-                (&input.phone_record.call_time, "通话时间"),
-            ] {
-                if value.trim().is_empty() {
-                    warnings.must(format!("电话记录单缺少{label}"));
-                }
-            }
-        }
-        TemplateKind::PlainDocument => {}
+        TemplateKind::OfficialLetter
+        | TemplateKind::PhoneNotice
+        | TemplateKind::PhoneRecord
+        | TemplateKind::PlainDocument => {}
         TemplateKind::MeetingAgenda => {
             validate_meeting_agenda_format(text, &mut warnings);
-            if input.meeting_time.trim().is_empty() {
-                warnings.advise("会议时间未单独填写：请确认生成结果确已从素材中正确提取");
-            }
-            if input.profile.meeting_location.trim().is_empty() {
-                warnings.advise("会议地点未单独填写：请确认生成结果确已从素材中正确提取");
-            }
-            if input.attendees.trim().is_empty() {
-                warnings.advise("参加人员未单独填写：请确认生成结果确已从素材中正确归纳");
-            }
         }
         TemplateKind::MeetingMinutes => {
-            if input.profile.issuing_unit.trim().is_empty() {
-                warnings.must("会议纪要缺少发文单位");
-            }
-            if input.attendees.trim().is_empty() {
-                warnings.must("会议纪要缺少出席人员");
-            }
-            if input.minutes_printing_unit().is_empty() {
-                warnings.must("会议纪要缺少印发机关");
-            }
-            if input.date.trim().is_empty() {
-                warnings.must("会议纪要缺少印发日期");
-            }
             if input.kind.spec().list_policy == ListPolicy::ForbiddenInBody
                 && body_has_markdown_list(text)
             {
@@ -590,12 +538,6 @@ pub(crate) fn validate_issues(
             }
         }
         TemplateKind::WhitePaper => {
-            if input.profile.reporting_leaders.trim().is_empty() {
-                warnings.must("白头件缺少呈报领导");
-            }
-            if input.profile.signing_unit.trim().is_empty() {
-                warnings.must("白头件缺少落款单位");
-            }
             // 呈批件可能是请示，也可能是报告。只有标题自称「请示」才要求请示
             // 结语；自称报告或文种不明时不强加（见审核报告 P1）。
             let kind = declared_kind(text);
@@ -615,19 +557,7 @@ pub(crate) fn validate_issues(
             }
         }
         TemplateKind::RedHeadApproval => {
-            if input.profile.issuing_unit.trim().is_empty() {
-                warnings.must("红头呈批件缺少发文单位");
-            }
-            if input.profile.reporting_leaders.trim().is_empty() {
-                warnings.must("红头呈批件缺少呈报领导");
-            }
-            if input.profile.signing_unit.trim().is_empty() {
-                warnings.must("红头呈批件缺少落款单位");
-            }
             let responsible = crate::models::joint_responsible_entries(&input.profile);
-            if responsible.is_empty() {
-                warnings.must("红头呈批件至少需要一条承办单位、联系人和电话");
-            }
             if responsible.len() > crate::models::RED_APPROVAL_MAX_RESPONSIBLE {
                 warnings.must(format!(
                     "红头呈批件承办信息最多 {} 条，当前 {} 条，首页承办区会挤占批示框和正文",
