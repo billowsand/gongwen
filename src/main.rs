@@ -22,6 +22,7 @@ mod ai_services;
 #[cfg(feature = "ai-workbench")]
 mod api_workbench;
 mod app;
+mod biometric;
 mod cn_num;
 mod content_hash;
 mod crash_log;

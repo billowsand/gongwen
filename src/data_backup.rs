@@ -984,6 +984,9 @@ fn is_excluded(rel: &Path) -> bool {
         return false;
     };
     name == UNSEEN_CRASH_MARKER
+        // 指纹解锁凭据绑定本机与当前 Windows 账户（DPAPI），换机恢复无意义，且它是
+        // DPAPI 封装而非 GWA2 密文；恢复备份后也会主动清除并要求重新开启。
+        || name == slot_catalog::VAULT_BIO_FILE_NAME
         // 操作系统自己的元数据（访达/Finder、AppleDouble、Windows 缩略图）：
         // 用户没有放进去过，也不可能「完成加密」，不能让它把整份备份拒掉。
         || matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini")

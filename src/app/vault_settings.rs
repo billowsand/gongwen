@@ -43,8 +43,19 @@ pub(crate) struct VaultPageState {
     /// 停用 / 清除第二密码的行内二次确认。
     disable_confirm: bool,
     clear_decoy_confirm: bool,
+    /// 指纹解锁开启表单（当前仅 Windows 展示）与后台任务。
+    bio_password: String,
+    bio_confirm_no_decoy: bool,
+    bio_task: Option<BioEnrollTask>,
+    /// 刚开启成功：给「立即锁定体验」一键直达按钮，免掉用户去菜单找锁定的步骤。
+    bio_just_enabled: bool,
     /// 操作结果：一句话提示（成功或失败文案都走这里，失败另标红）。
     notice: Option<(String, bool)>,
+}
+
+/// 设置页「开启指纹解锁」的后台任务：主密码 Argon2id 派生与 DPAPI 封装都在 worker 线程。
+struct BioEnrollTask {
+    rx: std::sync::mpsc::Receiver<Result<String, String>>,
 }
 
 /// 闲置自动锁定的候选项（分钟；0 = 永不）。
@@ -192,6 +203,10 @@ impl GongwenApp {
                     });
             },
         );
+        if crate::biometric::platform_supported() {
+            ui.add_space(10.0);
+            self.vault_biometric_ui(ui);
+        }
         ui.add_space(10.0);
         ui.separator();
         ui.add_space(6.0);
@@ -447,6 +462,8 @@ impl GongwenApp {
             return;
         }
         let password = page.decoy_new.clone();
+        let had_bio = crate::biometric::is_enrolled();
+        page.bio_just_enabled = false;
         // 第二密码总是配一把全新 DEK——等于重置第二密码系统。先设置成功再擦
         // 旧诱饵数据：密码校验失败或写盘失败时不能毁掉原有诱饵系统。
         match Vault::load()
@@ -457,7 +474,15 @@ impl GongwenApp {
                 let page = &mut self.vault_page;
                 page.decoy_new.clear();
                 page.decoy_new_confirm.clear();
-                page.notice = Some(("第二密码已设置。".into(), true));
+                page.notice = Some((
+                    if had_bio {
+                        "第二密码已设置；指纹解锁已自动关闭。"
+                    } else {
+                        "第二密码已设置。"
+                    }
+                    .into(),
+                    true,
+                ));
             }
             Err(error) => self.fail_vault(format!("{error:#}")),
         }
@@ -493,5 +518,162 @@ impl GongwenApp {
             }
             Err(error) => self.fail_vault(format!("{error:#}")),
         }
+    }
+
+    /// 「指纹解锁」行（仅 Windows 调用）：已开启可关闭；未开启时用主密码 + 未设第二密码确认开启。
+    fn vault_biometric_ui(&mut self, ui: &mut egui::Ui) {
+        self.poll_bio_enroll(ui);
+        if self.vault_page.bio_task.is_some() {
+            setting_row(ui, "指纹解锁", None, |ui| {
+                ui.spinner();
+                ui.label("正在验证主密码并生成指纹凭据…");
+            });
+            ui.add_space(10.0);
+            return;
+        }
+        if crate::biometric::is_enrolled() {
+            setting_row(
+                ui,
+                "指纹解锁",
+                Some(
+                    "已开启并默认优先：启动与锁定会自动弹一次指纹验证；取消后可直接输密码。改主密码不影响；设置第二密码会自动关闭。",
+                ),
+                |ui| {
+                    if ui
+                        .button("立即锁定体验")
+                        .on_hover_text("立即保存并锁定工作区，随即弹出指纹验证")
+                        .clicked()
+                    {
+                        self.vault_page.bio_just_enabled = false;
+                        self.request_lock();
+                    }
+                    if ui.button("关闭指纹解锁").clicked() {
+                        crate::biometric::clear_binding();
+                        self.vault_page.bio_just_enabled = false;
+                        self.notice_vault("指纹解锁已关闭，锁屏将只使用访问密码。".into());
+                    }
+                },
+            );
+            ui.add_space(10.0);
+            return;
+        }
+        if crate::vault::disable_marker_present() {
+            setting_row(
+                ui,
+                "指纹解锁",
+                Some("已申请停用密码保护，请先完成或取消停用后再设置指纹解锁。"),
+                |_ui| {},
+            );
+            ui.add_space(10.0);
+            return;
+        }
+        setting_row(
+            ui,
+            "指纹解锁",
+            Some(
+                "用笔记本指纹通过 Windows Hello 解锁，不用每次输入长密码。仅限未设置第二密码时开启。",
+            ),
+            |ui| {
+                crate::ime::exempt(
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.vault_page.bio_password)
+                            .password(true)
+                            .hint_text("输入当前主密码确认")
+                            .desired_width(220.0),
+                    ),
+                );
+            },
+        );
+        setting_row(ui, "", None, |ui| {
+            ui.checkbox(
+                &mut self.vault_page.bio_confirm_no_decoy,
+                "确认未设置第二密码",
+            )
+            .on_hover_text(
+                "指纹解锁只绑定主密码系统；若设过第二密码，请先点下方「清除第二密码」。",
+            );
+            let ready =
+                self.vault_page.bio_confirm_no_decoy && !self.vault_page.bio_password.is_empty();
+            if ui
+                .add_enabled(ready, egui::Button::new("开启指纹解锁"))
+                .on_hover_text(
+                    "由本机 Windows 账户保护凭据；开启后锁定优先弹指纹。若之后设置第二密码会自动关闭。",
+                )
+                .clicked()
+            {
+                let ctx = ui.ctx().clone();
+                self.vault_apply_enable_biometric(&ctx);
+            }
+        });
+        setting_note(
+            ui,
+            "安全提示：凭据由本机 DPAPI 绑定当前 Windows 账户，换机或拷走配置目录解不开；他人能使用你的 Windows 会话时，安全边界等同于 Windows 登录。",
+        );
+        ui.add_space(10.0);
+    }
+
+    fn poll_bio_enroll(&mut self, ui: &mut egui::Ui) {
+        let Some(task) = self.vault_page.bio_task.as_ref() else {
+            return;
+        };
+        match task.rx.try_recv() {
+            Ok(Ok(message)) => {
+                self.vault_page.bio_task = None;
+                self.vault_page.bio_confirm_no_decoy = false;
+                self.vault_page.bio_just_enabled = true;
+                self.notice_vault(message);
+            }
+            Ok(Err(error)) => {
+                self.vault_page.bio_task = None;
+                self.vault_page.bio_just_enabled = false;
+                self.fail_vault(error);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(200));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.vault_page.bio_task = None;
+                self.fail_vault("指纹解锁设置任务异常中断，请重试");
+            }
+        }
+    }
+
+    fn vault_apply_enable_biometric(&mut self, ctx: &egui::Context) {
+        let page = &mut self.vault_page;
+        if page.bio_task.is_some() {
+            return;
+        }
+        if !page.bio_confirm_no_decoy {
+            page.notice = Some(("请先勾选确认当前没有设置第二密码。".into(), false));
+            return;
+        }
+        if page.bio_password.is_empty() {
+            page.notice = Some(("请输入当前主密码以开启指纹解锁。".into(), false));
+            return;
+        }
+        let password = std::mem::take(&mut self.vault_page.bio_password);
+        let dir = match storage::config_dir() {
+            Ok(dir) => dir,
+            Err(error) => {
+                self.fail_vault(format!("无法确定配置目录：{error:#}"));
+                return;
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            // 先确认系统 Windows Hello 真能用再写凭据：否则每次锁屏自动弹必失败的验证框。
+            let result = if !crate::biometric::hello_available() {
+                Err("未检测到可用的 Windows Hello。请先在 Windows「设置 → 账户 → 登录选项」中录入指纹并设置 PIN，再回来开启。".to_string())
+            } else {
+                crate::biometric::enroll_in_dir(&dir, &password).map(|()| {
+                    "指纹解锁已开启：启动与锁定将优先弹出指纹验证，访问密码始终可用。".to_string()
+                })
+            };
+            let _ = tx.send(result);
+            wake.request_repaint();
+        });
+        self.vault_page.bio_task = Some(BioEnrollTask { rx });
     }
 }

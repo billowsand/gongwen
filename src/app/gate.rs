@@ -109,6 +109,13 @@ struct UnlockState {
     rx: std::sync::mpsc::Receiver<Result<Option<crate::vault::Unlocked>, String>>,
     veiled: bool,
     recover_environment: bool,
+    /// 本次解锁来自指纹（Windows Hello + DPAPI）：错误不判为锁文件损坏，
+    /// 也不允许触发停用解密或环境策略恢复。
+    biometric: bool,
+    /// 本次验证开始时间：指纹解锁给 2 分钟超时兜底，避免用户不处理系统弹窗时锁屏永久转圈。
+    started_at: Instant,
+    /// 指纹验证的主动取消句柄：用户点「改用访问密码」、按 Esc 或超时时关掉系统弹窗。
+    cancel: Option<crate::biometric::BioCancelToken>,
     environment_block: Option<String>,
     environment_block_auto_clear: bool,
 }
@@ -266,6 +273,7 @@ fn other_slot_has_encrypted_data(slot: DataSlot) -> bool {
 /// 锁屏这一次交互要外壳做的事。
 enum GateOutcome {
     Unlock(String),
+    Biometric,
     RecoverEnvironment(String),
     Setup { real: String, decoy: Option<String> },
     SkipSetup,
@@ -306,6 +314,30 @@ pub(crate) struct AppShell {
     trusted_devices: BTreeSet<crate::environment::DeviceIdentity>,
     environment_violation: Option<crate::environment::Violation>,
     environment_lock: Option<EnvironmentLock>,
+    /// 本进程主窗口 HWND（非 Windows 为 0）：指纹弹窗挂到它名下，保证在界面上方且弹窗获焦。
+    app_hwnd: usize,
+    /// 下一次自动发起指纹验证的时间点（每次锁定周期最多一次；取消后绝不在本周期重弹）。
+    auto_biometric_at: Option<Instant>,
+}
+
+/// 从 eframe 窗口句柄里取出本进程 Win32 HWND（仅用于给系统弹窗指定属主，不做跨进程操作）。
+fn main_window_hwnd(cc: &eframe::CreationContext<'_>) -> usize {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        cc.window_handle()
+            .ok()
+            .and_then(|handle| match handle.as_raw() {
+                RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as usize),
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cc;
+        0
+    }
 }
 
 impl AppShell {
@@ -348,6 +380,8 @@ impl AppShell {
         // 崩溃/强杀留下的明文不该等下次解锁才消失。
         crate::app::manuscript_ui::purge_plaintext_caches();
 
+        let app_hwnd = main_window_hwnd(cc);
+
         let startup = StartupBundle {
             startup_imports: Some(startup_imports),
             instance,
@@ -386,6 +420,8 @@ impl AppShell {
             trusted_devices: BTreeSet::new(),
             environment_violation: None,
             environment_lock: None,
+            app_hwnd,
+            auto_biometric_at: None,
         };
         shell.boot_from_disk(&cc.egui_ctx)
     }
@@ -410,6 +446,8 @@ impl AppShell {
                 self.compact_gate(ctx);
                 self.compact_startup = true;
                 self.phase = ShellPhase::Gate(GateState::unlock());
+                // 优先默认指纹：窗口尺寸/位置调整好后再弹系统指纹框，不用用户多点一次。
+                self.schedule_auto_biometric(Duration::from_millis(300));
             }
             Probe::Broken(_) => {
                 self.phase = ShellPhase::Gate(GateState::broken());
@@ -427,6 +465,9 @@ impl AppShell {
     /// 备份恢复把整个配置目录换掉之后：先按新磁盘重新 probe，再决定闸门形态。
     /// 固定回「输密码」在恢复到无锁备份时会永远提示密码不正确。
     fn gate_after_restore(&mut self, ctx: &egui::Context) {
+        // 备份恢复可能换了锁与 DEK：旧的指纹凭据绑定作废（全量备份也不携带它）。
+        crate::biometric::clear_binding();
+        self.auto_biometric_at = None;
         match Vault::probe() {
             Probe::Locked => {
                 self.phase = ShellPhase::Gate(GateState::unlock());
@@ -469,6 +510,8 @@ impl AppShell {
             trusted_devices: BTreeSet::new(),
             environment_violation: None,
             environment_lock: None,
+            app_hwnd: 0,
+            auto_biometric_at: None,
         }
     }
 
@@ -831,6 +874,8 @@ impl AppShell {
 
     /// 密码派生与锁文件验证放后台；主线程继续处理 Wayland 事件。
     fn begin_unlock(&mut self, ctx: &egui::Context, password: String, recover_environment: bool) {
+        // 用户已选择密码路径：取消本周期尚未触发的自动指纹弹窗，避免抢焦。
+        self.auto_biometric_at = None;
         let (veiled, environment_block, environment_block_auto_clear) = match &self.phase {
             ShellPhase::Gate(gate) => (
                 gate.veiled,
@@ -858,9 +903,115 @@ impl AppShell {
             rx,
             veiled,
             recover_environment,
+            biometric: false,
+            started_at: Instant::now(),
+            cancel: None,
             environment_block,
             environment_block_auto_clear,
         });
+    }
+
+    /// 指纹解锁：先把主窗口恢复并置前，再在后台线程弹挂在本窗口名下的 Windows Hello；
+    /// 验证通过后再解 DPAPI 凭据取 DEK，主线程只接收 DEK 结果并复用 `finish_unlock` 收口
+    /// （不接触密码，也不恢复环境策略）。
+    fn begin_biometric_unlock(&mut self, ctx: &egui::Context) {
+        self.auto_biometric_at = None;
+        let (veiled, environment_block, environment_block_auto_clear) = match &self.phase {
+            ShellPhase::Gate(gate) => (
+                gate.veiled,
+                gate.environment_block.clone(),
+                gate.environment_block_auto_clear,
+            ),
+            _ => (false, None, false),
+        };
+        // 先置前主窗口再弹系统框：弹窗是主窗口的属主对话框，主窗口不在前台时系统弹窗可能落到别的应用后面。
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+            egui::UserAttentionType::Informational,
+        ));
+        crate::biometric::bring_window_front(self.app_hwnd);
+
+        let hwnd = self.app_hwnd;
+        let dir = storage::config_dir();
+        let cancel = crate::biometric::BioCancelToken::default();
+        let worker_cancel = cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            let result = dir
+                .map_err(|error| format!("无法确定配置目录：{error:#}"))
+                .and_then(|dir| crate::biometric::unlock_for_window(&dir, hwnd, worker_cancel));
+            let mapped = result.map(|opt| {
+                opt.map(|dek| crate::vault::Unlocked {
+                    slot: DataSlot::Real,
+                    dek,
+                })
+            });
+            let _ = tx.send(mapped);
+            wake.request_repaint();
+        });
+        self.phase = ShellPhase::Unlocking(UnlockState {
+            rx,
+            veiled,
+            recover_environment: false,
+            biometric: true,
+            started_at: Instant::now(),
+            cancel: Some(cancel),
+            environment_block,
+            environment_block_auto_clear,
+        });
+    }
+
+    /// 到点自动发起一次指纹验证；若用户已开始输密码或锁屏状态已变化则放弃本次（不自动重排）。
+    fn poll_auto_biometric(&mut self, ctx: &egui::Context) {
+        let Some(due) = self.auto_biometric_at else {
+            return;
+        };
+        let eligible = matches!(&self.phase, ShellPhase::Gate(gate)
+            if fingerprint_entry_visible(gate)
+                && gate.working.is_none()
+                && gate.password.is_empty());
+        if !eligible {
+            self.auto_biometric_at = None;
+        } else {
+            let now = Instant::now();
+            if now >= due {
+                self.begin_biometric_unlock(ctx);
+            } else {
+                ctx.request_repaint_after(due.saturating_duration_since(now));
+            }
+        }
+    }
+
+    /// 开启过指纹后，把「本次进入锁屏自动弹一次指纹」排上日程；到点时若用户已经在输密码、
+    /// 出现环境阻断或停用申请，就自动放弃本次自动弹窗。
+    fn schedule_auto_biometric(&mut self, delay: Duration) {
+        if crate::biometric::platform_supported() && crate::biometric::is_enrolled() {
+            self.auto_biometric_at = Some(Instant::now() + delay);
+        } else {
+            self.auto_biometric_at = None;
+        }
+    }
+
+    /// 中途放弃指纹验证（改用密码、Esc 或超时）：关掉系统指纹弹窗、丢弃后台结果通道，
+    /// 回到干净的密码表单并把焦点交给密码框。
+    fn abort_biometric_to_password(&mut self, notice: Option<String>) {
+        let ShellPhase::Unlocking(state) = &self.phase else {
+            return;
+        };
+        if !state.biometric {
+            return;
+        }
+        if let Some(token) = &state.cancel {
+            token.cancel();
+        }
+        let mut gate = GateState::unlock();
+        gate.veiled = state.veiled;
+        gate.environment_block = state.environment_block.clone();
+        gate.environment_block_auto_clear = state.environment_block_auto_clear;
+        gate.notice = notice;
+        self.phase = ShellPhase::Gate(gate);
     }
 
     /// 起一个闸门后台任务：数据密钥进句柄，搬运在线程里跑，锁屏显示进度。
@@ -977,6 +1128,25 @@ impl AppShell {
             GateOutcome::Unlock(password) => {
                 self.begin_unlock(ctx, password, false);
             }
+            GateOutcome::Biometric => {
+                let can_start = match &self.phase {
+                    ShellPhase::Gate(gate) => {
+                        gate.mode == GateMode::Unlock
+                            && gate.working.is_none()
+                            && gate.environment_block.is_none()
+                    }
+                    _ => false,
+                };
+                if can_start
+                    && Vault::probe() == Probe::Locked
+                    && !crate::vault::disable_marker_present()
+                    && crate::biometric::is_enrolled()
+                {
+                    self.begin_biometric_unlock(ctx);
+                } else if let ShellPhase::Gate(gate) = &mut self.phase {
+                    gate.notice = Some("指纹解锁当前不可用，请输入访问密码。".into());
+                }
+            }
             GateOutcome::RecoverEnvironment(password) => self.begin_unlock(ctx, password, true),
             GateOutcome::Setup { real, decoy } => {
                 // 全新目录里还没有 config.json。迁移只密封已存在的文件，若不在
@@ -1047,6 +1217,7 @@ impl AppShell {
         result: Result<Option<crate::vault::Unlocked>, String>,
     ) {
         let veiled = matches!(&self.phase, ShellPhase::Unlocking(state) if state.veiled);
+        let biometric = matches!(&self.phase, ShellPhase::Unlocking(state) if state.biometric);
         let mut gate = GateState::unlock();
         gate.veiled = veiled;
         if let ShellPhase::Unlocking(state) = &self.phase {
@@ -1075,6 +1246,16 @@ impl AppShell {
                             }
                         }
                     }
+                    self.phase = ShellPhase::Gate(gate);
+                    return;
+                }
+                // 指纹只能做正常进入：申请停用解密在途时即便持有正确 DEK 也要求密码确认，
+                // 防止按一下手指就把整库解密成明文并删除锁。
+                if biometric
+                    && (crate::vault::disable_marker_present()
+                        || crate::vault::disable_pending(&unlocked.dek))
+                {
+                    gate.notice = Some("当前有密码保护变更待完成，请使用访问密码解锁。".into());
                     self.phase = ShellPhase::Gate(gate);
                     return;
                 }
@@ -1110,7 +1291,15 @@ impl AppShell {
                 self.begin_work(ctx, kind, unlocked.slot, *unlocked.dek, title);
                 return;
             }
+            Ok(None) if biometric => {
+                gate.error = None;
+                gate.notice = Some("指纹验证已取消，可重试或输入密码。".into());
+            }
             Ok(None) => gate.error = Some("密码不正确".into()),
+            Err(error) if biometric => {
+                // 指纹硬件 / DPAPI 不可用不是锁文件损坏，不能把人踢进「锁设置损坏」页。
+                gate.error = Some(error);
+            }
             Err(_) => {
                 // 探测之后文件变损坏（极少见）：不许猜着解锁。
                 gate = GateState::broken();
@@ -1200,6 +1389,8 @@ impl AppShell {
         if let ShellPhase::Gate(gate) = &mut self.phase {
             gate.veiled = true;
         }
+        // 手动/闲置锁定后优先默认指纹（本周期只自动弹这一次，取消后回密码框）。
+        self.schedule_auto_biometric(Duration::from_millis(150));
     }
 
     /// 锁屏与解锁等待期也要跟随系统明暗。
@@ -1225,13 +1416,17 @@ impl AppShell {
     fn compact_gate(&self, ctx: &egui::Context) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+        // 开启指纹时多留一行提示的空间，取消指纹后密码框与提示都能在窗口内完整显示。
+        let tall = crate::biometric::is_enrolled();
+        let (w, h) = if tall { (380.0, 292.0) } else { (380.0, 250.0) };
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
-            340.0, 220.0,
+            340.0,
+            if tall { 270.0 } else { 220.0 },
         )));
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(380.0, 250.0)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
         if let Some(rect) = self.saved_workspace_rect {
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
-                rect.center() - egui::vec2(190.0, 125.0),
+                rect.center() - egui::vec2(w * 0.5, h * 0.5),
             ));
         }
     }
@@ -1261,6 +1456,7 @@ impl AppShell {
         if self.environment_lock_frame(&ctx) {
             return;
         }
+        self.poll_auto_biometric(&ctx);
         if matches!(self.phase, ShellPhase::Gate(_) | ShellPhase::Unlocking(_)) {
             self.sync_gate_theme(&ctx);
             if theme::current().label == theme::omarchy::LABEL
@@ -1322,6 +1518,8 @@ impl AppShell {
                 result: Result<(), String>,
             },
             Unlocked(Result<Option<crate::vault::Unlocked>, String>),
+            BiometricTimeout,
+            BiometricCancel,
             Lock,
             /// 刚启用密码保护：丢弃工作区并把磁盘上的明文数据迁成密文。
             EnableEncrypt,
@@ -1335,25 +1533,43 @@ impl AppShell {
                 None => None,
             },
             ShellPhase::Unlocking(state) => {
-                ui.centered_and_justified(|ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add(egui::Spinner::new().size(24.0));
-                        ui.add_space(12.0);
-                        ui.label(
-                            egui::RichText::new("正在验证密码…")
-                                .size(theme::font_sizes::HEADING)
-                                .strong()
-                                .color(theme::text()),
-                        );
-                        ui.add_space(2.0);
-                        ui.label(
-                            egui::RichText::new("请稍候，不要关闭应用。")
-                                .size(theme::font_sizes::SMALL)
-                                .color(theme::text_muted()),
-                        );
+                let mut cancel_clicked = false;
+                if state.biometric {
+                    let time = ctx.input(|input| input.time);
+                    cancel_clicked = biometric_unlock_card(ui, state, time);
+                    ctx.request_repaint_after(Duration::from_millis(33));
+                } else {
+                    ui.centered_and_justified(|ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add(egui::Spinner::new().size(24.0));
+                            ui.add_space(12.0);
+                            ui.label(
+                                egui::RichText::new("正在验证密码…")
+                                    .size(theme::font_sizes::HEADING)
+                                    .strong()
+                                    .color(theme::text()),
+                            );
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new("请稍候，不要关闭应用。")
+                                    .size(theme::font_sizes::SMALL)
+                                    .color(theme::text_muted()),
+                            );
+                        });
                     });
-                });
-                state.rx.try_recv().ok().map(After::Unlocked)
+                }
+                let cancel_esc =
+                    state.biometric && ctx.input(|input| input.key_pressed(egui::Key::Escape));
+                if let Ok(result) = state.rx.try_recv() {
+                    Some(After::Unlocked(result))
+                } else if cancel_clicked || cancel_esc {
+                    Some(After::BiometricCancel)
+                } else if state.biometric && state.started_at.elapsed() >= Duration::from_secs(120)
+                {
+                    Some(After::BiometricTimeout)
+                } else {
+                    None
+                }
             }
             ShellPhase::Ready(app) => {
                 let fading = self
@@ -1434,6 +1650,10 @@ impl AppShell {
             Some(After::EnableEncrypt) => self.begin_enable_encrypt(&ctx),
             Some(After::Outcome(outcome)) => self.apply_outcome(&ctx, outcome),
             Some(After::Unlocked(result)) => self.finish_unlock(&ctx, result),
+            Some(After::BiometricCancel) => self.abort_biometric_to_password(None),
+            Some(After::BiometricTimeout) => {
+                self.abort_biometric_to_password(Some("指纹验证超时，请重试或输入密码。".into()));
+            }
             Some(After::WorkDone { kind, slot, result }) => {
                 self.finish_work(&ctx, kind, slot, result)
             }
@@ -1456,6 +1676,125 @@ impl AppShell {
         if matches!(self.phase, ShellPhase::Gate(_) | ShellPhase::Unlocking(_)) {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
+    }
+}
+
+/// 指纹验证等待卡片：画应用原生的指纹图标与呼吸/涟漪动画，提示语与系统弹窗一致。
+/// 大窗口下系统弹窗居中覆盖本窗口正中，因此图标与文案放在弹窗上方、
+/// 「改用访问密码」按钮放在弹窗下方，保证弹窗再盖过来也互不遮挡。
+/// 返回 true 表示用户点击了「改用访问密码」。
+fn biometric_unlock_card(ui: &mut egui::Ui, state: &UnlockState, time: f64) -> bool {
+    let available = ui.available_rect_before_wrap();
+    if state.veiled {
+        backdrop::paint(ui.painter(), available, 1.0);
+    }
+    let mut cancel = false;
+    let draw_cancel = |ui: &mut egui::Ui, rect: egui::Rect| -> bool {
+        let mut clicked = false;
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::centered_and_justified(
+                    egui::Direction::LeftToRight,
+                )),
+            |ui| {
+                if ui
+                    .add_sized(
+                        [210.0, 38.0],
+                        egui::Button::new(
+                            egui::RichText::new("改用访问密码（Esc）").color(theme::text()),
+                        )
+                        .fill(theme::surface())
+                        .stroke(egui::Stroke::new(1.0, theme::border()))
+                        .corner_radius(theme::chrome_radius(6)),
+                    )
+                    .on_hover_text("关闭系统指纹弹窗，改用访问密码解锁")
+                    .clicked()
+                {
+                    clicked = true;
+                }
+            },
+        );
+        clicked
+    };
+
+    if available.height() >= 540.0 {
+        let center = available.center();
+        fingerprint_badge(ui.painter(), egui::pos2(center.x, center.y - 212.0), time);
+        ui.painter().text(
+            egui::pos2(center.x, center.y - 152.0),
+            egui::Align2::CENTER_CENTER,
+            "验证指纹以解锁公文助手",
+            egui::FontId::proportional(theme::font_sizes::HEADING),
+            theme::text(),
+        );
+        cancel = draw_cancel(
+            ui,
+            egui::Rect::from_center_size(
+                egui::pos2(center.x, center.y + 192.0),
+                egui::vec2(240.0, 38.0),
+            ),
+        );
+    } else {
+        // 紧凑启动窗口：系统弹窗几乎盖住整个小窗，用户主要跟系统弹窗交互，这里给简明确认提示。
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(available)
+                .layout(egui::Layout::top_down(egui::Align::Center)),
+            |ui| {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("等待指纹验证…（Esc 取消）")
+                        .size(theme::font_sizes::SMALL)
+                        .color(theme::text_muted()),
+                );
+            },
+        );
+    }
+    cancel
+}
+
+/// 纯矢量绘制的指纹徽标：同心弧线脊纹 + 主题色呼吸明暗 + 外圈涟漪，不用外部图片资源。
+fn fingerprint_badge(painter: &egui::Painter, center: egui::Pos2, time: f64) {
+    // 两圈错峰扩散的涟漪。
+    for offset in [0.0, 0.5] {
+        let phase = ((time * 0.55 + offset) % 1.0) as f32;
+        let radius = 36.0 + phase * 26.0;
+        let color = theme::accent().gamma_multiply((1.0 - phase) * 0.32);
+        painter.circle_stroke(center, radius, egui::Stroke::new(1.6, color));
+    }
+    painter.circle_filled(center, 36.0, theme::surface());
+    painter.circle_stroke(
+        center,
+        36.0,
+        egui::Stroke::new(1.0, theme::accent().gamma_multiply(0.6)),
+    );
+
+    // 五条拱形脊纹，亮度随波次起伏模拟扫描感。
+    for i in 0..5u32 {
+        let s = i as f32;
+        let rx = 6.5 + s * 4.4;
+        let ry = 8.0 + s * 5.0;
+        let cy = center.y + 3.0;
+        let tail_y = cy + 6.0 + s * 1.8;
+        let t0 = 0.14;
+        let t1 = 0.86;
+        let sin0 = (std::f32::consts::PI * t0).sin();
+        let end_x = (std::f32::consts::PI * t0).cos() * rx;
+        let mut pts = Vec::with_capacity(22);
+        pts.push(egui::pos2(center.x - end_x, tail_y));
+        for k in 0..=20 {
+            let t = t0 + (t1 - t0) * (k as f32 / 20.0);
+            let angle = t * std::f32::consts::PI;
+            let x = center.x - rx * angle.cos();
+            let y = cy - ry * angle.sin() + ry * sin0 * 0.35;
+            pts.push(egui::pos2(x, y));
+        }
+        pts.push(egui::pos2(center.x + end_x, tail_y));
+        let wave = ((time * 3.0 - s as f64 * 0.7).sin() * 0.5 + 0.5) as f32;
+        let alpha = 0.45 + 0.55 * wave;
+        let stroke = egui::Stroke::new(2.2, theme::accent().gamma_multiply(alpha));
+        painter.add(egui::Shape::line(pts, stroke));
     }
 }
 
@@ -1966,6 +2305,18 @@ fn gate_ui(ui: &mut egui::Ui, gate: &mut GateState) -> Option<GateEvent> {
 
 /// Compact startup unlock form. Runtime lock uses it over themed abstract layout masses;
 /// no screenshot pixels or readable workspace content are retained.
+/// 锁屏是否展示「使用指纹解锁」按钮：仅在已开启绑定、处于正常密码解锁模式、
+/// 无环境锁阻断、无停用标记在途时展示。指纹硬件/绑定细节由后台任务处理。
+fn fingerprint_entry_visible(gate: &GateState) -> bool {
+    gate.mode == GateMode::Unlock
+        && gate.environment_block.is_none()
+        && !gate.lock_lost
+        && !gate.cleared
+        && !crate::vault::disable_marker_present()
+        && crate::biometric::platform_supported()
+        && crate::biometric::is_enrolled()
+}
+
 fn unlock_form(ui: &mut egui::Ui, gate: &mut GateState, event: &mut Option<GateEvent>) {
     if !gate.focused {
         gate.focused = true;
@@ -1973,13 +2324,18 @@ fn unlock_form(ui: &mut egui::Ui, gate: &mut GateState, event: &mut Option<GateE
     }
     let available = ui.available_rect_before_wrap();
     let width = (available.width() - 48.0).clamp(180.0, 304.0);
-    let height = if gate.environment_block.is_some() {
+    let show_fingerprint = fingerprint_entry_visible(gate);
+    let base_height = if gate.environment_block.is_some() {
         280.0
     } else if crate::vault::disable_marker_present() {
         212.0
     } else {
         154.0
     };
+    // 给底部错误/提示预留高度，保证卡片整体居中、文字不被挤出窗口底部。
+    let message_height = if gate.error.is_some() { 42.0 } else { 0.0 }
+        + if gate.notice.is_some() { 22.0 } else { 0.0 };
+    let height = base_height + if show_fingerprint { 58.0 } else { 0.0 } + message_height;
     let form = egui::Rect::from_center_size(available.center(), egui::vec2(width, height));
     ui.scope_builder(
         egui::UiBuilder::new()
@@ -2031,10 +2387,15 @@ fn unlock_form(ui: &mut egui::Ui, gate: &mut GateState, event: &mut Option<GateE
             {
                 gate.show_password = !gate.show_password;
             }
-            if ui.input(|input| input.key_pressed(egui::Key::Enter)) && !gate.password.is_empty() {
-                *event = Some(GateEvent::Submit(GateOutcome::Unlock(
-                    gate.password.clone(),
-                )));
+            if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                if !gate.password.is_empty() {
+                    *event = Some(GateEvent::Submit(GateOutcome::Unlock(
+                        gate.password.clone(),
+                    )));
+                } else if show_fingerprint {
+                    // 密码框为空时按 Enter 直接重试指纹（显式用户动作，不会形成自动循环）。
+                    *event = Some(GateEvent::Submit(GateOutcome::Biometric));
+                }
             }
             ui.add_space(10.0);
             let clicked = theme::accent_scope(ui, |ui| {
@@ -2054,6 +2415,23 @@ fn unlock_form(ui: &mut egui::Ui, gate: &mut GateState, event: &mut Option<GateE
                 *event = Some(GateEvent::Submit(GateOutcome::Unlock(
                     gate.password.clone(),
                 )));
+            }
+            if show_fingerprint {
+                ui.add_space(6.0);
+                let fingerprint_clicked = ui
+                    .add_sized(
+                        [width, 38.0],
+                        egui::Button::new(
+                            egui::RichText::new("使用指纹解锁").color(theme::accent()),
+                        )
+                        .stroke(egui::Stroke::new(1.2, theme::accent()))
+                        .corner_radius(theme::chrome_radius(6)),
+                    )
+                    .on_hover_text("弹出 Windows Hello 验证指纹（密码框为空时按 Enter 也可）")
+                    .clicked();
+                if fingerprint_clicked {
+                    *event = Some(GateEvent::Submit(GateOutcome::Biometric));
+                }
             }
             ui.add_space(4.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3431,6 +3809,188 @@ mod lifecycle_tests {
             assert!(gate.veiled);
             assert!(gate.password.is_empty());
             assert_eq!(gate.error.as_deref(), Some("密码不正确"));
+        });
+    }
+
+    fn set_biometric_phase(shell: &mut AppShell) {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        shell.phase = ShellPhase::Unlocking(UnlockState {
+            rx,
+            veiled: false,
+            recover_environment: false,
+            biometric: true,
+            started_at: Instant::now(),
+            cancel: Some(crate::biometric::BioCancelToken::default()),
+            environment_block: None,
+            environment_block_auto_clear: false,
+        });
+    }
+
+    #[test]
+    fn biometric_error_keeps_unlock_gate_and_cancel_is_neutral_notice() {
+        isolated(|| {
+            storage::set_current_slot(DataSlot::Real);
+            Vault::create("Test#Valid2026Lock", None, false).unwrap();
+            let ctx = egui::Context::default();
+            let mut shell = AppShell::gate(GateState::unlock(), None);
+
+            set_biometric_phase(&mut shell);
+            shell.finish_unlock(&ctx, Err("模拟指纹硬件暂不可用".into()));
+            let ShellPhase::Gate(gate) = &shell.phase else {
+                panic!("指纹硬件错误不能把锁屏改成损坏页或进工作区")
+            };
+            assert_eq!(gate.mode, GateMode::Unlock);
+            assert_eq!(gate.error.as_deref(), Some("模拟指纹硬件暂不可用"));
+            assert!(crate::vault::key_handle().is_none());
+            assert!(
+                !fingerprint_entry_visible(gate),
+                "未开启绑定时不能显示指纹按钮"
+            );
+
+            set_biometric_phase(&mut shell);
+            shell.finish_unlock(&ctx, Ok(None));
+            let ShellPhase::Gate(gate) = &shell.phase else {
+                panic!("取消指纹应保持锁屏")
+            };
+            assert!(gate.error.is_none());
+            assert!(gate.notice.is_some(), "取消指纹给中性提示而不是密码错误");
+
+            // 未开启绑定直接提交指纹事件也不启动解锁。
+            shell.apply_outcome(&ctx, GateOutcome::Biometric);
+            assert!(matches!(shell.phase, ShellPhase::Gate(_)));
+        });
+    }
+
+    #[test]
+    fn biometric_unlock_cannot_complete_disable_request() {
+        isolated(|| {
+            storage::set_current_slot(DataSlot::Real);
+            let (_, unlocked) = Vault::create("Test#Valid2026Lock", None, false).unwrap();
+            let unlocked = unlocked.unwrap();
+            crate::vault::set_key_handle_for_slot(*unlocked.dek, true, DataSlot::Real);
+            crate::vault::request_disable().unwrap();
+            crate::vault::clear_key_handle();
+            assert!(crate::vault::disable_marker_present());
+
+            let mut gate = GateState::unlock();
+            assert!(
+                !fingerprint_entry_visible(&gate),
+                "申请停用期间锁屏不出指纹入口"
+            );
+            gate.veiled = false;
+            let ctx = egui::Context::default();
+            let mut shell = AppShell::gate(gate, None);
+            set_biometric_phase(&mut shell);
+            shell.finish_unlock(&ctx, Ok(Some(unlocked)));
+
+            assert!(
+                matches!(&shell.phase, ShellPhase::Gate(g) if g.notice.is_some() && g.error.is_none()),
+                "停用标记在途时指纹不能替用户确认解密停用"
+            );
+            assert!(crate::vault::key_handle().is_none());
+            assert_eq!(Vault::probe(), Probe::Locked, "锁文件必须原样保留");
+            crate::vault::cancel_disable();
+        });
+    }
+
+    #[test]
+    fn biometric_manual_abort_cancels_token_and_restores_password_gate() {
+        isolated(|| {
+            storage::set_current_slot(DataSlot::Real);
+            Vault::create("Test#Valid2026Lock", None, false).unwrap();
+            let token = crate::biometric::BioCancelToken::default();
+            let mut shell = AppShell::gate(GateState::unlock(), None);
+            if let ShellPhase::Gate(gate) = &mut shell.phase {
+                gate.veiled = true;
+                gate.password = "已输入的旧密码".into();
+            }
+            shell.phase = ShellPhase::Unlocking(UnlockState {
+                rx: std::sync::mpsc::channel().1,
+                veiled: true,
+                recover_environment: false,
+                biometric: true,
+                started_at: Instant::now(),
+                cancel: Some(token.clone()),
+                environment_block: None,
+                environment_block_auto_clear: false,
+            });
+
+            shell.abort_biometric_to_password(None);
+            assert!(token.is_cancelled(), "放弃指纹必须同步取消系统弹窗");
+            let ShellPhase::Gate(gate) = &shell.phase else {
+                panic!("改用密码后应回到密码锁屏")
+            };
+            assert!(gate.veiled, "运行时锁定的遮蔽层必须保留");
+            assert!(gate.password.is_empty(), "回密码页不带入半成品密码");
+            assert!(gate.notice.is_none());
+            assert!(!gate.focused, "密码框在下一帧应重新获得焦点");
+        });
+    }
+
+    #[test]
+    fn biometric_unlock_card_renders_without_overlap_at_both_sizes() {
+        theme::set_current(crate::models::ThemeName::default());
+        for size in [egui::vec2(1280.0, 566.0), egui::vec2(380.0, 258.0)] {
+            let ctx = egui::Context::default();
+            theme::configure_fonts(&ctx, &FontConfig::default());
+            theme::configure_style(&ctx);
+            let (_tx, rx) = std::sync::mpsc::channel();
+            let state = UnlockState {
+                rx,
+                veiled: true,
+                recover_environment: false,
+                biometric: true,
+                started_at: Instant::now(),
+                cancel: None,
+                environment_block: None,
+                environment_block_auto_clear: false,
+            };
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            for _ in 0..2 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            assert!(!biometric_unlock_card(ui, &state, 1.2));
+                        });
+                    },
+                );
+                output.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn pending_auto_biometric_is_dropped_once_user_starts_typing_password() {
+        isolated(|| {
+            storage::set_current_slot(DataSlot::Real);
+            Vault::create("Test#Valid2026Lock", None, false).unwrap();
+            // 造一个尺寸合法的凭据占位文件，使 is_enrolled() 为真，验证自动排程与用户输入的互斥。
+            let dir = storage::config_dir().unwrap();
+            std::fs::write(dir.join("vault.dat.bio"), vec![0u8; 120]).unwrap();
+
+            let mut shell = AppShell::gate(GateState::unlock(), None);
+            shell.schedule_auto_biometric(Duration::from_millis(10));
+            assert!(
+                shell.auto_biometric_at.is_some(),
+                "开启绑定后应排上自动指纹"
+            );
+            // 还没输密码且没到时间：保留排程、不弹框。
+            shell.poll_auto_biometric(&egui::Context::default());
+            assert!(matches!(shell.phase, ShellPhase::Gate(_)));
+            assert!(shell.auto_biometric_at.is_some());
+
+            // 用户在到点前开始输密码：自动排程被撤掉，不会突然弹框抢焦。
+            if let ShellPhase::Gate(gate) = &mut shell.phase {
+                gate.password.push('a');
+            }
+            std::thread::sleep(Duration::from_millis(15));
+            shell.poll_auto_biometric(&egui::Context::default());
+            assert!(shell.auto_biometric_at.is_none());
+            assert!(matches!(shell.phase, ShellPhase::Gate(_)));
         });
     }
 

@@ -158,8 +158,12 @@ raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101.0", features = [
+    "Foundation",
+    "Security_Credentials_UI",
+    "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_WinRT",
     "Win32_Storage_Imapi",
     "Win32_Storage_IscsiDisc",
     "Win32_System_Com",
@@ -193,6 +197,7 @@ windows-sys = { version = "0.101", features = [
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_Security",
+    "Win32_Security_Cryptography",
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

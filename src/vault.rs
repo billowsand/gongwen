@@ -328,6 +328,8 @@ impl Vault {
         };
         let vault = Self { data };
         vault.save()?;
+        // 新建锁（含重置与停用后写「暂不设置」）一律不继承旧的指纹解锁绑定。
+        crate::biometric::clear_binding();
         Ok((vault, unlocked))
     }
 
@@ -344,8 +346,12 @@ impl Vault {
 
     /// 加载已有锁。调用前先 `probe()`；文件缺失或损坏时返回 Err。
     pub(crate) fn load() -> Result<Self> {
-        let path = Self::path()?;
-        let raw = std::fs::read_to_string(&path).context("锁文件不存在")?;
+        Self::load_at(&Self::path()?)
+    }
+
+    /// 从指定锁文件路径加载：供指纹开启的后台 worker 使用（不依赖线程局部测试目录覆盖）。
+    pub(crate) fn load_at(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path).context("锁文件不存在")?;
         let data: VaultData = serde_json::from_str(&raw).context("锁文件损坏")?;
         if data.v != FORMAT_V && data.v != LEGACY_V {
             bail!("锁文件版本不识别");
@@ -431,6 +437,10 @@ impl Vault {
         };
         self.data.slots[index] = new_slot;
         self.save()?;
+        if slot == DataSlot::Decoy {
+            // 产品口径：只有未设置第二密码时指纹解锁才生效，设置第二密码即自动关闭指纹解锁。
+            crate::biometric::clear_binding();
+        }
         Ok(Unlocked {
             slot,
             dek: Zeroizing::new(dek),
@@ -446,13 +456,14 @@ impl Vault {
         Ok(())
     }
 
-    /// 删除锁文件（停用完成与「锁设置损坏」清除共用）。只删这一份，
-    /// 配置目录里其它任何文件都不碰。
+    /// 删除锁文件（停用完成与「锁设置损坏」清除共用）与本机指纹解锁凭据。
+    /// 除这两份锁自身的文件外，配置目录里其它任何数据文件都不碰。
     pub(crate) fn reset_file() -> Result<()> {
         let path = Self::path()?;
         if path.exists() {
             std::fs::remove_file(&path).context("删除锁文件失败")?;
         }
+        crate::biometric::clear_binding();
         Ok(())
     }
 }

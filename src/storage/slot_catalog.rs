@@ -17,6 +17,9 @@ use std::path::Path;
 
 pub(crate) const DB_FILE_NAME: &str = "manuscripts.db";
 pub(crate) const VAULT_FILE_NAME: &str = "vault.dat";
+/// 指纹解锁的本机凭据文件：与 `vault.dat` 一样是全局单文件（只绑真实槽 DEK），
+/// 不走槽位前缀、不进 `SLOT_CATALOG`（它不是 GWA2 密封文件），不进全量备份。
+pub(crate) const VAULT_BIO_FILE_NAME: &str = "vault.dat.bio";
 pub(crate) const CONFIG_FILE_NAME: &str = "config.json";
 pub(crate) const LOGS_DIR_NAME: &str = "logs";
 pub(crate) const API_DIR_NAME: &str = "apis";
