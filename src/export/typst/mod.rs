@@ -249,7 +249,7 @@ fn materialize_diagrams(base_dir: &Path, markdown: &str) -> Result<String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare(
+pub(crate) fn prepare(
     input: &DraftInput,
     markdown: &str,
     display: &UnitDisplay,

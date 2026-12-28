@@ -53,7 +53,7 @@ pub(crate) struct RuleSpec {
     pub export_risk: bool,
 }
 
-/// 49 个规则目录（含 `MD-FENCE-UNCLOSED`），按 `rule_id` 字典序排列。
+/// 47 个规则目录（含 `MD-FENCE-UNCLOSED`），按 `rule_id` 字典序排列。
 pub(crate) const RULE_CATALOG: &[RuleSpec] = &[
     // 议程「三、研讨内容：」之后混入非编号段落
     RuleSpec {
@@ -239,18 +239,6 @@ pub(crate) const RULE_CATALOG: &[RuleSpec] = &[
     RuleSpec {
         rule_id: "MD-LINK",
         level: CheckLevel::Warn,
-        export_risk: false,
-    },
-    // 呈批件使用列表
-    RuleSpec {
-        rule_id: "MD-LIST-APPROVAL",
-        level: CheckLevel::Error,
-        export_risk: false,
-    },
-    // 会议纪要正文使用列表
-    RuleSpec {
-        rule_id: "MD-LIST-MINUTES",
-        level: CheckLevel::Error,
         export_risk: false,
     },
     // 标题手写编号（中文数字、点号、`1. ` 等）
@@ -843,7 +831,6 @@ pub(crate) fn check_markdown(text: &str, kind: TemplateKind) -> Vec<MarkdownIssu
             );
         }
 
-        let list_item = parse_list_item(line).is_some();
         if !in_attachment && p.element_line.is_match(line) {
             report.error(
                 number,
@@ -855,28 +842,12 @@ pub(crate) fn check_markdown(text: &str, kind: TemplateKind) -> Vec<MarkdownIssu
             has_attachment_summary = Some(number);
         }
 
-        if approval && !in_attachment && list_item {
+        if minutes && !in_attachment && p.minutes_line.is_match(line) {
             report.error(
                 number,
-                "MD-LIST-APPROVAL",
-                "呈批件不得使用列表，段内枚举写成“一是……；二是……。”",
+                "MD-MINUTES-LINE",
+                "出席、列席、请假名单与分送、印发版记由程序按表单排，不写进正文",
             );
-        }
-        if minutes && !in_attachment {
-            if list_item {
-                report.error(
-                    number,
-                    "MD-LIST-MINUTES",
-                    "会议纪要不用列表，段内枚举写成“一是……。二是……。”",
-                );
-            }
-            if p.minutes_line.is_match(line) {
-                report.error(
-                    number,
-                    "MD-MINUTES-LINE",
-                    "出席、列席、请假名单与分送、印发版记由程序按表单排，不写进正文",
-                );
-            }
         }
         if !research && p.formula.is_match(line) {
             report.warn(
@@ -1330,8 +1301,8 @@ mod tests {
     }
 
     #[test]
-    fn markdown_check_rule_catalog_is_49_unique_and_sorted() {
-        assert_eq!(RULE_CATALOG.len(), 49);
+    fn markdown_check_rule_catalog_is_47_unique_and_sorted() {
+        assert_eq!(RULE_CATALOG.len(), 47);
         let mut seen = BTreeSet::new();
         for pair in RULE_CATALOG.windows(2) {
             assert!(
@@ -1456,7 +1427,7 @@ mod tests {
         assert_eq!(
             covered,
             catalog_ids,
-            "golden 语料未覆盖全部 49 个规则；未命中：{:?}",
+            "golden 语料未覆盖全部 47 个规则；未命中：{:?}",
             catalog_ids.difference(&covered).collect::<Vec<_>>()
         );
     }

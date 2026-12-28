@@ -85,10 +85,12 @@ fn sub_items_make_their_parent_a_heading() {
 fn word_auto_numbering_labels_map_to_levels() {
     let raw = "- 1、 总体要求\n\n正文。\n\n- （1） 指导思想\n\n正文。\n\n\
                1\\. 排查隐患\n\n- （1） 制度建设\n- （2） 台账管理";
+    // `1.排查隐患` 下紧跟纯干条 `（1）`（中间没有正文段）按多级列表统一：
+    // 一级 `1. ` 独立编号、二级缩进子项成文时走段内编号。
     assert_eq!(
         clean(raw),
         "## 总体要求\n\n正文。\n\n### 指导思想\n\n正文。\n\n\
-         #### 排查隐患\n\n1. 制度建设\n2. 台账管理"
+         1. 排查隐患\n  1. 制度建设\n  2. 台账管理"
     );
 }
 
@@ -426,5 +428,286 @@ fn ribbon_restructure_keeps_title_and_layout() {
     assert_eq!(
         restructure(raw, &Options::restructure_only()),
         "关于做好防汛工作的通知\n\n## 总体要求\n\n一是加强领导；二是强化督导。"
+    );
+}
+
+// ---------------------------------------------------------------- 多级统一与段内编号
+
+use crate::export::{MarkdownBlock, parse_markdown};
+
+fn clean_keep_all(markdown: &str) -> String {
+    restructure(markdown, &Options::restructure_only())
+}
+
+fn ordered_items(markdown: &str) -> Vec<(usize, String)> {
+    parse_markdown(markdown)
+        .into_iter()
+        .filter_map(|block| match block {
+            MarkdownBlock::OrderedListItem { number, text } => Some((number, text)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn independent_and_inline_multilevel_converge_to_identical_markdown() {
+    let independent = "具体安排如下：\n\n（1）动员部署：\n①制定方案；\n②宣传发动。\n（2）全面实施：\n①集中攻坚；\n②验收总结。";
+    let inline =
+        "具体安排如下：（1）动员部署：①制定方案；②宣传发动。（2）全面实施：①集中攻坚；②验收总结。";
+    let expected_md = "具体安排如下：\n\n\
+                       1. 动员部署：\n  1. 制定方案；\n  2. 宣传发动。\n\
+                       2. 全面实施：\n  1. 集中攻坚；\n  2. 验收总结。";
+    assert_eq!(clean(independent), expected_md);
+    assert_eq!(clean(inline), expected_md);
+    // 段内多级与独立多级成文解析完全一致：一级独立列表项，二级 ①② 接在父项里。
+    for source in [independent, inline] {
+        let blocks = parse_markdown(&clean(source));
+        assert!(
+            blocks
+                .iter()
+                .any(|b| matches!(b, MarkdownBlock::Paragraph(p) if p == "具体安排如下：")),
+            "{blocks:#?}"
+        );
+        let items = ordered_items(&clean(source));
+        assert_eq!(items.len(), 2, "{items:#?}");
+        assert_eq!(items[0].0, 1);
+        assert!(
+            items[0].1.contains("①制定方案；②宣传发动"),
+            "{}",
+            items[0].1
+        );
+        assert!(
+            items[1].1.contains("①集中攻坚；②验收总结"),
+            "{}",
+            items[1].1
+        );
+    }
+}
+
+#[test]
+fn independent_multilevel_combinations_pair_shallowest_two_levels() {
+    // `1.` + `（1）`
+    let a = "1.制定方案\n（1）明确分工\n（2）落实责任\n2.宣传发动\n（1）集中宣讲";
+    assert_eq!(
+        clean_keep_all(a),
+        "1. 制定方案\n  1. 明确分工\n  2. 落实责任\n2. 宣传发动\n  1. 集中宣讲"
+    );
+    // `1.` + `①`
+    let b = "1.制定方案\n①明确分工\n②落实责任\n2.宣传发动";
+    assert_eq!(
+        clean_keep_all(b),
+        "1. 制定方案\n  1. 明确分工\n  2. 落实责任\n2. 宣传发动"
+    );
+    // `（1）` + `①`：父项原本就是列表级编号时不再硬升标题，二级接成段内 ①②。
+    let c = "（1）制定方案\n①明确分工\n②落实责任\n（2）宣传发动";
+    let cleaned = clean_keep_all(c);
+    assert_eq!(
+        cleaned,
+        "1. 制定方案\n  1. 明确分工\n  2. 落实责任\n2. 宣传发动"
+    );
+    let items = ordered_items(&cleaned);
+    assert_eq!(items.len(), 2);
+    assert!(items[0].1.contains("①明确分工②落实责任"), "{}", items[0].1);
+
+    // 跳号的原文序号由程序按 1 起连续重编。
+    assert_eq!(clean_keep_all("2.甲\n\n3.乙"), "1. 甲\n2. 乙");
+    // 单级 `①` 独立段落仍是独立列表。
+    let solo_circled = clean_keep_all("检查内容包括：\n\n①制度建设；\n\n②台账管理。");
+    assert_eq!(
+        solo_circled,
+        "检查内容包括：\n\n1. 制度建设；\n2. 台账管理。"
+    );
+    assert_eq!(ordered_items(&solo_circled).len(), 2);
+}
+
+#[test]
+fn multilevel_third_tier_folds_into_child_without_losing_text() {
+    let raw = "1.父项\n（1）子项\n①小点一；\n②小点二。";
+    let cleaned = clean_keep_all(raw);
+    let lines: Vec<&str> = cleaned.lines().collect();
+    assert_eq!(lines.len(), 2, "{cleaned}");
+    assert_eq!(lines[0], "1. 父项");
+    assert!(lines[1].starts_with("  1. "), "{lines:#?}");
+    assert!(
+        lines[1].contains("子项") && lines[1].contains("①小点一") && lines[1].contains("小点二"),
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn inline_multilevel_without_parent_lead_does_not_make_empty_shell() {
+    let raw = "安排：（1）①制定方案；②宣传发动。（2）组织实施：①集中办公；②每日调度。";
+    let cleaned = clean_keep_all(raw);
+    let items = ordered_items(&cleaned);
+    assert_eq!(items.len(), 2, "{cleaned}\n{items:#?}");
+    // 第一个父项没有引子：不产空壳父项，原圈号字样保留在该父项文字里。
+    assert!(
+        items[0].1.contains("①制定方案") && items[0].1.contains("②宣传发动"),
+        "{}",
+        items[0].1
+    );
+    assert!(
+        items[1].1.contains("①集中办公") && items[1].1.contains("②每日调度"),
+        "{}",
+        items[1].1
+    );
+}
+
+#[test]
+fn inline_single_level_follows_plan_a_for_lead_and_standalone() {
+    // 有引子：引子下一行直接接列表（不空行），成文合并成一个带 ①②③ 的自然段。
+    let with_lead = "具体要求如下：①制定方案，明确分工；②落实责任，限时办结。";
+    let cleaned = clean(with_lead);
+    assert_eq!(
+        cleaned,
+        "具体要求如下：\n1. 制定方案，明确分工；\n2. 落实责任，限时办结。"
+    );
+    let blocks = parse_markdown(&cleaned);
+    assert_eq!(blocks.len(), 1, "{blocks:#?}");
+    let MarkdownBlock::Paragraph(text) = &blocks[0] else {
+        panic!("expected merged paragraph, got {blocks:#?}");
+    };
+    assert!(
+        text.contains("具体要求如下：") && text.contains("①制定方案") && text.contains("②落实责任"),
+        "{text}"
+    );
+
+    // 段首直接起编号（无引子）：独立列表，前后空行，不并进上一段。
+    let standalone = "上一段已经收尾。\n\n①制定方案；②落实责任。";
+    let cleaned = clean(standalone);
+    assert_eq!(cleaned, "上一段已经收尾。\n\n1. 制定方案；\n2. 落实责任。");
+    let items = ordered_items(&cleaned);
+    assert_eq!(items.len(), 2, "{items:#?}");
+
+    // 括号数字与 `1)`：半角、全角、混用、全角数字都认成同一族。
+    for (raw, lead) in [
+        ("要求：(1)制定方案；(2)落实责任。", true),
+        ("要求：（１）制定方案；（２）落实责任。", true),
+        ("要求：(1）制定方案；（2)落实责任。", true),
+        ("要求：1)制定方案；2）落实责任。", true),
+        ("①制定方案；②落实责任。", false),
+    ] {
+        let cleaned = clean_keep_all(raw);
+        if lead {
+            assert!(
+                cleaned.starts_with("要求：\n1. 制定方案；\n2. 落实责任。"),
+                "{raw} -> {cleaned}"
+            );
+        } else {
+            assert_eq!(cleaned, "1. 制定方案；\n2. 落实责任。");
+        }
+    }
+    // 不从 1 起但严格连号（②③④）也认。
+    assert_eq!(
+        clean_keep_all("要求：②甲；③乙；④丙。"),
+        "要求：\n1. 甲；\n2. 乙；\n3. 丙。"
+    );
+}
+
+#[test]
+fn inline_number_anti_false_positives_leave_text_untouched() {
+    let cases = [
+        "详见（1）执行，第（2）项不再适用。",
+        "按照（1）的口径填报，公式（2）同理。",
+        "只有（1）这一处编号出现在段中间，别处没有。",
+        "今年任务重：①牵头抓总。",
+        "年份标注为（2024），另一处写（2025）。",
+        "进展如下：①甲已落实，③乙仍在推进。",
+        "进展如下：（1）甲已完成；（3）丙未完成；（4）丁未启动。",
+        "进展如下：（1）甲；（2）乙；（4）丙。",
+        "顺序如下：2)甲先写，1）乙后写。",
+        "运行 `①甲；②乙` 与 `（1）甲；（2）乙` 命令。",
+        "代入 $（1）+（2）$ 与 $（1）-（2）$ 计算。",
+        "[参见](https://example.com/a?x=（1）&y=（2）)说明。",
+        "附件：（1）物资清单 （2）责任分工",
+        "```\n①甲；②乙。\n```",
+        "| ①甲 | ②乙 |\n| --- | --- |",
+    ];
+    for raw in cases {
+        assert_eq!(clean_keep_all(raw), raw, "不应拆的写法被拆了：{raw}");
+    }
+}
+
+#[test]
+fn inline_bold_survives_in_lists_and_heading_bodies_with_balanced_delims() {
+    let list_raw = "（1）制定方案，**突出实战**、明确时限。\n（2）加强督导，**压实责任**。";
+    let cleaned = clean_keep_all(list_raw);
+    assert!(
+        cleaned.contains("1. 制定方案，**突出实战**、明确时限。"),
+        "{cleaned}"
+    );
+    assert!(cleaned.contains("2. 加强督导，**压实责任**。"), "{cleaned}");
+
+    let heading = "一、总体要求\n\n（一）加强领导。各单位要**压实责任**。";
+    let cleaned = clean(heading);
+    assert!(cleaned.contains("**压实责任**"), "{cleaned}");
+
+    // 加粗记号包住编号本身：剥编号后不能留下孤 `**`。
+    let bold_marker = "**（1）加粗正文**后续说明。\n（2）普通项。";
+    let cleaned = clean_keep_all(bold_marker);
+    for line in cleaned.lines() {
+        assert_eq!(line.matches("**").count() % 2, 0, "孤 ** 定界符：{line}");
+    }
+    assert!(cleaned.contains("**加粗正文**"), "{cleaned}");
+}
+
+#[test]
+fn import_paste_and_clean_options_share_inline_and_multilevel_rules() {
+    let raw = "具体安排如下：（1）动员部署：①制定方案；②宣传发动。（2）全面实施：①集中攻坚；②验收总结。\n\n\
+               总体要求如下：①统一思想；②压实责任。";
+    let a = restructure(raw, &Options::import(true, false));
+    let b = restructure(raw, &Options::paste(false, false, false));
+    let c = restructure(raw, &Options::restructure_only());
+    assert_eq!(a, b);
+    assert_eq!(b, c);
+}
+
+#[test]
+fn indented_same_marker_subitems_render_inline_with_lead() {
+    let source = "我们很好：\n1. 不同的任务。\n  1. 田径。\n2. 很好的人生。";
+    let rendered = "我们很好：1.不同的任务。①田径。2.很好的人生。";
+    for raw in [
+        "我们很好：\n1. 不同的任务。\n\t2. 田径。\n2. 很好的人生。",
+        "我们很好：\n1. 不同的任务。\n    2. 田径。\n2. 很好的人生。",
+        "我们很好：\n1. 不同的任务。\n  2. 田径。\n2. 很好的人生。",
+    ] {
+        for options in [
+            Options::import(true, false),
+            Options::restructure_only(),
+            Options::paste(true, true, false),
+        ] {
+            let cleaned = restructure(raw, &options);
+            assert_eq!(cleaned, source, "options mismatch on:\n{raw}");
+            let blocks = parse_markdown(&cleaned);
+            assert_eq!(
+                blocks,
+                vec![MarkdownBlock::Paragraph(rendered.to_string())],
+                "{cleaned}"
+            );
+        }
+    }
+
+    // 引子与列表之间原本空了一行：保持独立列表，不并进引子段。
+    let spaced = restructure(
+        "我们很好：\n\n1. 不同的任务。\n\t2. 田径。\n2. 很好的人生。",
+        &Options::restructure_only(),
+    );
+    assert!(spaced.starts_with("我们很好：\n\n1. "), "{spaced}");
+}
+
+#[test]
+fn indented_same_marker_subitems_support_multiple_children_and_bold() {
+    let raw = "措施如下：\n1. **加强领导**。\n\t1. 成立专班；\n\t2. 制定方案。\n2. 督导检查。\n\t3. 定期通报。";
+    let source = "措施如下：\n1. **加强领导**。\n  1. 成立专班；\n  2. 制定方案。\n2. 督导检查。\n  1. 定期通报。";
+    let rendered = "措施如下：1.**加强领导**。①成立专班；②制定方案。2.督导检查。①定期通报。";
+    assert_eq!(clean_keep_all(raw), source);
+    let blocks = parse_markdown(&clean_keep_all(raw));
+    assert_eq!(blocks, vec![MarkdownBlock::Paragraph(rendered.to_string())]);
+
+    // 不同编号族的多级（`1.` 下挂 `（1）`）不受这条规则影响，仍是独立列表+段内子项。
+    let diff_tier = "1. 制定方案\n（1）明确分工\n（2）落实责任\n2. 宣传发动";
+    assert_eq!(
+        clean_keep_all(diff_tier),
+        "1. 制定方案\n  1. 明确分工\n  2. 落实责任\n2. 宣传发动"
     );
 }

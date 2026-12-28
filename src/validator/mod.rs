@@ -1,7 +1,7 @@
 use crate::export::{self, MarkdownBlock, MarkdownSection};
 use crate::models::{
-    DraftInput, JointIssuanceMode, ListPolicy, ReviewNote, SecurityLevel, SecurityRules,
-    TemplateKind, VocabularyCategory, VocabularyEntry, split_units,
+    DraftInput, JointIssuanceMode, ReviewNote, SecurityLevel, SecurityRules, TemplateKind,
+    VocabularyCategory, VocabularyEntry, split_units,
 };
 use crate::platform::check::{Check, CheckLevel as PlatformCheckLevel};
 use crate::time_util::{Datelike, NaiveDate, Weekday};
@@ -291,13 +291,7 @@ pub(crate) fn validate_issues(
         TemplateKind::MeetingAgenda => {
             validate_meeting_agenda_format(text, &mut warnings);
         }
-        TemplateKind::MeetingMinutes => {
-            if input.kind.spec().list_policy == ListPolicy::ForbiddenInBody
-                && body_has_markdown_list(text)
-            {
-                warnings.advise("会议纪要正文不宜使用 Markdown 列表（含项目符号与编号列表），应改为“一是、二是……”");
-            }
-        }
+        TemplateKind::MeetingMinutes => {}
         TemplateKind::WhitePaper => {
             // 呈批件可能是请示，也可能是报告。只有标题自称「请示」才要求请示
             // 结语；自称报告或文种不明时不强加（见审核报告 P1）。
@@ -310,11 +304,6 @@ pub(crate) fn validate_issues(
                         "请确认白头件的行文方向：向上请示的结语为“妥否，请指示。”（报告不必加）",
                     );
                 }
-            }
-            if input.kind.spec().list_policy == ListPolicy::ForbiddenInBody
-                && body_has_markdown_list(text)
-            {
-                warnings.advise("白头件正文不宜使用 Markdown 列表（含项目符号与编号列表），应改为“一是、二是……”");
             }
         }
         TemplateKind::RedHeadApproval => {
@@ -333,11 +322,6 @@ pub(crate) fn validate_issues(
                 } else if kind.is_none() {
                     warnings.advise("请确认红头呈批件的行文方向：向上请示的结语为“妥否，请指示。”（报告不必加）");
                 }
-            }
-            if input.kind.spec().list_policy == ListPolicy::ForbiddenInBody
-                && body_has_markdown_list(text)
-            {
-                warnings.advise("红头呈批件正文不宜使用 Markdown 列表（含项目符号与编号列表），应改为“一是、二是……”");
             }
         }
         TemplateKind::ResearchReport => {}
@@ -373,27 +357,6 @@ pub fn mustfix_issues(
 
 /// 正文区段是否出现 Markdown 列表项（`- `、`* ` 或 `1. `）。附件区段允许列表；
 /// 代码围栏与表格行不算列表，遇到 `<!-- [正文] -->` 切回正文区段。
-fn body_has_markdown_list(text: &str) -> bool {
-    let mut in_body = true;
-    let mut fence = crate::markdown_syntax::FenceTracker::new();
-    for line in text.lines() {
-        if fence.feed(line) {
-            continue;
-        }
-        if let Some(section) = export::parse_section_marker(line) {
-            in_body = section == MarkdownSection::Body;
-            continue;
-        }
-        if !in_body || export::is_table_row(line) {
-            continue;
-        }
-        if export::parse_list_item(line.trim_start()).is_some() {
-            return true;
-        }
-    }
-    false
-}
-
 /// 正文标题末尾自称的法定文种。呈批模板只是版式，不能替代实际文种；用它区分
 /// 「向上请示」与「报告」，避免拿模板硬推（见 docs/proofread-rule-audit.md）。
 fn declared_kind(text: &str) -> Option<&'static str> {

@@ -159,8 +159,34 @@ struct DeclProps {
 }
 
 /// The semantic subset of a declaration block.
+fn is_heiti_css_family(value: &str) -> Option<bool> {
+    let mut saw_family = false;
+    for family in value.split(',') {
+        let name = family
+            .trim()
+            .trim_matches(['\'', '"'])
+            .trim()
+            .trim_start_matches('@');
+        if name.is_empty() {
+            continue;
+        }
+        saw_family = true;
+        if name == "黑体"
+            || name.eq_ignore_ascii_case("simhei")
+            || name.eq_ignore_ascii_case("黑体_gb2312")
+        {
+            return Some(true);
+        }
+    }
+    saw_family.then_some(false)
+}
+
 fn parse_declarations(body: &str) -> DeclProps {
     let mut out = DeclProps::default();
+    // 中文字体在东瀛办公套件 HTML 里常写 mso-fareast-font-family；它与 font-family
+    // 分开记录、最后合并，不受声明先后顺序影响。
+    let mut fareast_heiti = (None, None);
+    let mut font_heiti = (None, None);
     for decl in body.split(';') {
         let Some((name, value)) = decl.split_once(':') else {
             continue;
@@ -176,6 +202,7 @@ fn parse_declarations(body: &str) -> DeclProps {
             value.truncate(pos);
             value.truncate(value.trim_end().len());
         }
+        // font-family / mso-fareast 已在下方循环里按 important 分别暂存（important 变量在此之前已判定）。
         let props = if important { &mut out.important } else { &mut out.normal };
         match name.as_str() {
             "font-weight" => {
@@ -195,12 +222,22 @@ fn parse_declarations(body: &str) -> DeclProps {
                     props.delta.strike = Some(false);
                 }
             }
+            "font-family" => {
+                let slot = if important { &mut font_heiti.1 } else { &mut font_heiti.0 };
+                *slot = is_heiti_css_family(&value);
+            }
+            "mso-fareast-font-family" => {
+                let slot = if important { &mut fareast_heiti.1 } else { &mut fareast_heiti.0 };
+                *slot = is_heiti_css_family(&value);
+            }
             "display" => {
                 props.hidden = Some(value == "none");
             }
             _ => {}
         }
     }
+    out.normal.delta.heiti = fareast_heiti.0.or(font_heiti.0);
+    out.important.delta.heiti = fareast_heiti.1.or(font_heiti.1);
     out
 }
 

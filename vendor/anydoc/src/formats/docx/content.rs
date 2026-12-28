@@ -2,7 +2,7 @@
 
 use crate::error::ConvertError;
 use crate::formats::docx::numbering::{Counters, Numbering};
-use crate::formats::docx::styles::{Styles, on_off, rpr_delta};
+use crate::formats::docx::styles::{HeitiSlots, Styles, on_off, rpr_delta};
 use crate::model::{
     Block, Cell, GridBuilder, ImageSource, Inline, LinkTarget, Style, TableKind, inlines_are_empty,
 };
@@ -282,7 +282,8 @@ fn parse_paragraph(p: &Element, ctx: &Ctx) -> Result<(ParaKind, Vec<Piece>), Con
         },
     };
 
-    let mut walker = InlineWalker::new(ctx, paragraph_level);
+    let para_fonts = ctx.styles.paragraph_fonts(pstyle_id, ppr)?;
+    let mut walker = InlineWalker::new(ctx, paragraph_level, para_fonts);
     walker.walk(p)?;
     Ok((kind, walker.finish()))
 }
@@ -349,14 +350,22 @@ fn resolve_numbering(
 struct InlineWalker<'a, 'b, 'e> {
     ctx: &'e Ctx<'a, 'b>,
     base: Style,
+    para_fonts: HeitiSlots,
     pieces: Vec<Piece>,
     current: Vec<Inline>,
     fields: Vec<FieldFrame>,
 }
 
 impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
-    fn new(ctx: &'e Ctx<'a, 'b>, base: Style) -> Self {
-        InlineWalker { ctx, base, pieces: Vec::new(), current: Vec::new(), fields: Vec::new() }
+    fn new(ctx: &'e Ctx<'a, 'b>, base: Style, para_fonts: HeitiSlots) -> Self {
+        InlineWalker {
+            ctx,
+            base,
+            para_fonts,
+            pieces: Vec::new(),
+            current: Vec::new(),
+            fields: Vec::new(),
+        }
     }
 
     fn push(&mut self, inline: Inline) {
@@ -406,7 +415,7 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
                 "r" => self.walk_run(child)?,
                 "hyperlink" => {
                     let target = self.hyperlink_link_target(child);
-                    let mut inner = InlineWalker::new(self.ctx, self.base);
+                    let mut inner = InlineWalker::new(self.ctx, self.base, self.para_fonts);
                     inner.walk(child)?;
                     let (content, attachments) = split_pieces(inner.finish());
                     if let Some(target) = target {
@@ -422,7 +431,7 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
                 }
                 "fldSimple" => {
                     let instr = child.attr(ns::W, "instr").unwrap_or("").to_string();
-                    let mut inner = InlineWalker::new(self.ctx, self.base);
+                    let mut inner = InlineWalker::new(self.ctx, self.base, self.para_fonts);
                     inner.walk(child)?;
                     let (content, attachments) = split_pieces(inner.finish());
                     self.push_field_result(&instr, content);
@@ -468,7 +477,8 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
     }
 
     fn walk_run(&mut self, run: &Element) -> Result<(), ConvertError> {
-        let style = match run.find(ns::W, "rPr") {
+        let rpr = run.find(ns::W, "rPr");
+        let mut style = match rpr {
             Some(rpr) => {
                 // Character-style chain: another toggle layer over the
                 // paragraph-level value. Direct formatting is absolute.
@@ -482,6 +492,19 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
             }
             None => self.base,
         };
+        // gongwen patch (补丁八): 黑体字体按 run > 字符样式 > 段落逐槽位继承识别。
+        let run_fonts = rpr
+            .and_then(|r| r.find(ns::W, "rFonts"))
+            .map(HeitiSlots::from_rfonts)
+            .unwrap_or_default();
+        let char_fonts = match rpr
+            .and_then(|r| r.find(ns::W, "rStyle"))
+            .and_then(|e| e.attr(ns::W, "val"))
+        {
+            Some(id) => self.ctx.styles.char_style_fonts(id)?,
+            None => HeitiSlots::default(),
+        };
+        style.heiti = self.para_fonts.overlay(char_fonts).overlay(run_fonts).is_heiti();
         self.walk_run_content(run, style)
     }
 

@@ -1276,3 +1276,24 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod tight_inline_tests {
+    use super::*;
+
+    #[test]
+    fn tight_nested_inline_paragraph_serializes_as_one_line_not_flat_list() {
+        use crate::visual_diff::compare::diff_documents;
+        use crate::visual_diff::model::DocumentModel;
+        let old_md = "我们很好：\n1. 不同的任务。\n  1. 田径。\n2. 很好的人生。";
+        let new_md = "我们很好：\n1. 不同的任务。\n  1. 篮球。\n2. 很好的人生。";
+        let overlay = diff_documents(
+            &DocumentModel::from_markdown(old_md),
+            &DocumentModel::from_markdown(new_md),
+        );
+        let marked = to_marked_markdown(&overlay);
+        assert_eq!(marked.lines().count(), 1, "{marked}");
+        assert!(marked.starts_with("我们很好：1.不同的任务。"), "{marked}");
+        assert!(!marked.contains("\n1. "), "{marked}");
+    }
+}

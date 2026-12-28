@@ -359,7 +359,7 @@
 - 手写编号判定与 `markdown_syntax::manual_number` 等价（`manual_number_kind(text) -> "number" | "digit_space" | None`）：索引 `7`（`DOTTED_MANUAL_NUMBER`，`^\d+(?:\.\d+)+[.．]?\s*`）单独匹配并排除小数/百分号/千分比与 `DECIMAL_TAILS` 单位开头（判为 `"number"`）；索引 `9`（`PLAIN_SPACE_NUMBER`，`^\d{1,3}\s+`）判为 `"digit_space"`；其余合并正则 `MANUAL_NUMBER`（排除索引 7、9）判为 `"number"`。自检手写编号行按 `manual_number_kind(content) == "digit_space"` 区分 `MD-MANUAL-NUMBER-DIGIT` 与 `MD-MANUAL-NUMBER`。
 - 最终自检 `selftest()` 为 **48 条**（39 条 + 补齐全部 `rule_id` 覆盖与 `MD-FENCE-UNCLOSED` 用例），输出 `自查 48/48 条通过。`。
 
-最终 `RULE_IDS`（48 个，含 `MD-FENCE-UNCLOSED`）：
+现行 `RULE_IDS`（47 个；Wave 1 时 48 个，2026-12-28 起白头件、红头呈批件与会议纪要正文允许 Markdown 列表，`MD-LIST-APPROVAL` 与 `MD-LIST-MINUTES` 退役）：
 
 - `MD-AGENDA-EXTRA`
 - `MD-AGENDA-HEADING`
@@ -392,8 +392,6 @@
 - `MD-IMAGE-LINE`
 - `MD-LEADING-SPACE`
 - `MD-LINK`
-- `MD-LIST-APPROVAL`
-- `MD-LIST-MINUTES`
 - `MD-MANUAL-NUMBER`
 - `MD-MANUAL-NUMBER-DIGIT`
 - `MD-MINUTES-LINE`

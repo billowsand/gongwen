@@ -172,11 +172,6 @@
     "text": "# 关于××××的请示\n\n正文。\n\n- 第一项\n",
     "expect": [
       {
-        "rule_id": "MD-LIST-APPROVAL",
-        "level": "ERROR",
-        "line": 5
-      },
-      {
         "rule_id": "MD-REQUEST-CLOSING",
         "level": "WARN",
         "line": 0
@@ -271,18 +266,7 @@
     "name": "selftest-22",
     "kind": "meeting-minutes",
     "text": "<!-- [正文] -->\n\n会议要求：\n\n1. 压实责任；\n2. 强化督导。\n",
-    "expect": [
-      {
-        "rule_id": "MD-LIST-MINUTES",
-        "level": "ERROR",
-        "line": 5
-      },
-      {
-        "rule_id": "MD-LIST-MINUTES",
-        "level": "ERROR",
-        "line": 6
-      }
-    ],
+    "expect": [],
     "forbid_rule_ids": [],
     "exact": true
   },
@@ -312,13 +296,7 @@
     "name": "selftest-25",
     "kind": "meeting-minutes",
     "text": "# 会议纪要\n\n<!-- [附件] -->\n\n# 任务清单\n\n- 附件清单\n\n<!-- [正文] -->\n\n会议认为，基础扎实。\n\n- 正文列表\n",
-    "expect": [
-      {
-        "rule_id": "MD-LIST-MINUTES",
-        "level": "ERROR",
-        "line": 13
-      }
-    ],
+    "expect": [],
     "forbid_rule_ids": [],
     "exact": true
   },
@@ -416,13 +394,7 @@
     "name": "selftest-rule-id-04",
     "kind": "meeting-minutes",
     "text": "<!-- [正文] -->\n\n会议要求：\n\n- 压实责任\n",
-    "expect": [
-      {
-        "rule_id": "MD-LIST-MINUTES",
-        "level": "ERROR",
-        "line": 5
-      }
-    ],
+    "expect": [],
     "forbid_rule_ids": [],
     "exact": true
   },
@@ -430,13 +402,7 @@
     "name": "selftest-rule-id-05",
     "kind": "meeting-minutes",
     "text": "<!-- [正文] -->\n\n会议要求：\n\n-\t压实责任\n",
-    "expect": [
-      {
-        "rule_id": "MD-LIST-MINUTES",
-        "level": "ERROR",
-        "line": 5
-      }
-    ],
+    "expect": [],
     "forbid_rule_ids": [],
     "exact": true
   },
@@ -445,11 +411,6 @@
     "kind": "white-paper",
     "text": "# 请示\n\n1. 第一项\n",
     "expect": [
-      {
-        "rule_id": "MD-LIST-APPROVAL",
-        "level": "ERROR",
-        "line": 3
-      },
       {
         "rule_id": "MD-REQUEST-CLOSING",
         "level": "WARN",
@@ -553,13 +514,7 @@
     "name": "minutes-body-list-tab",
     "kind": "meeting-minutes",
     "text": "<!-- [正文] -->\n\n会议要求：\n\n-\t压实责任\n",
-    "expect": [
-      {
-        "rule_id": "MD-LIST-MINUTES",
-        "level": "ERROR",
-        "line": 5
-      }
-    ],
+    "expect": [],
     "forbid_rule_ids": [],
     "exact": true
   },
@@ -567,13 +522,7 @@
     "name": "minutes-body-list-fullwidth-space",
     "kind": "meeting-minutes",
     "text": "<!-- [正文] -->\n\n会议要求：\n\n-　压实责任\n",
-    "expect": [
-      {
-        "rule_id": "MD-LIST-MINUTES",
-        "level": "ERROR",
-        "line": 5
-      }
-    ],
+    "expect": [],
     "forbid_rule_ids": [],
     "exact": true
   },
@@ -583,8 +532,7 @@
     "text": "# 纪要\n\n<!-- [附件] -->\n\n# 任务清单\n\n- 清单甲\n- 清单乙\n\n<!-- [正文] -->\n\n会议认为，可行。\n",
     "expect": [],
     "forbid_rule_ids": [
-      "MD-H1-DUPLICATE",
-      "MD-LIST-MINUTES"
+      "MD-H1-DUPLICATE"
     ],
     "exact": true
   },
@@ -1208,9 +1156,7 @@
         "line": 3
       }
     ],
-    "forbid_rule_ids": [
-      "MD-LIST-APPROVAL"
-    ],
+    "forbid_rule_ids": [],
     "exact": true
   },
   {
@@ -1327,13 +1273,7 @@
     "name": "approval-list-and-closing",
     "kind": "red-head-approval",
     "text": "# 关于××的呈批\n\n1. 第一项\n",
-    "expect": [
-      {
-        "rule_id": "MD-LIST-APPROVAL",
-        "level": "ERROR",
-        "line": 3
-      }
-    ],
+    "expect": [],
     "forbid_rule_ids": [
       "MD-REQUEST-CLOSING"
     ],

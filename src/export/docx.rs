@@ -279,7 +279,9 @@ pub fn write_docx_with_numbering(
         return write_meeting_agenda_docx(path, input, markdown, fonts, numbering, elements);
     }
 
-    let (blocks, block_lines) = parse_markdown_with_lines_with_numbering(markdown, numbering);
+    let (blocks, block_lines, prefixes) =
+        crate::export::parse_markdown_with_lines_and_prefixes(markdown, numbering);
+    let block_numbers = |index: usize| prefixes.get(index).map_or(&[][..], Vec::as_slice);
     // 图表题注与全文流水编号：与预览、Typst 共用同一份分配结果。
     let captions = crate::export::caption::official_captions(&blocks);
     let markdown_title = blocks.iter().find_map(|b| match b {
@@ -632,6 +634,27 @@ pub fn write_docx_with_numbering(
                             {
                                 doc.add_paragraph(minutes::body_paragraph(text, bold))
                             }
+                            MarkdownBlock::Paragraph(text)
+                                if !text.trim().is_empty()
+                                    && !text.contains("<div")
+                                    && !text.contains("</div")
+                                    && !captions.caption_paragraphs.contains(&index) =>
+                            {
+                                doc.add_paragraph(paragraphs::numbered_body_paragraph(
+                                    text,
+                                    bold,
+                                    block_numbers(index),
+                                ))
+                            }
+                            MarkdownBlock::OrderedListItem { number, text } => {
+                                doc.add_paragraph(paragraphs::ordered_list_paragraph(
+                                    *number,
+                                    text,
+                                    numbering.list2,
+                                    bold,
+                                    block_numbers(index),
+                                ))
+                            }
                             _ => add_official_content_block(
                                 doc,
                                 block,
@@ -680,17 +703,22 @@ pub fn write_docx_with_numbering(
                     {
                         continue;
                     }
-                    doc = doc.add_paragraph(body_paragraph(text, bold));
+                    doc = doc.add_paragraph(paragraphs::numbered_body_paragraph(
+                        text,
+                        bold,
+                        block_numbers(index),
+                    ));
                 }
                 MarkdownBlock::Aligned { align, text } => {
                     doc = doc.add_paragraph(aligned_paragraph(*align, text, bold));
                 }
                 MarkdownBlock::OrderedListItem { number, text } => {
-                    doc = doc.add_paragraph(ordered_list_paragraph(
+                    doc = doc.add_paragraph(paragraphs::ordered_list_paragraph(
                         *number,
                         text,
                         numbering.list2,
                         bold,
+                        block_numbers(index),
                     ));
                 }
                 MarkdownBlock::Table {
@@ -868,6 +896,27 @@ pub fn write_docx_with_numbering(
                 MarkdownBlock::Title(text) => {
                     counters = [0; 4];
                     doc = doc.add_paragraph(attachment_document_title_paragraph(text, landscape));
+                }
+                MarkdownBlock::Paragraph(text)
+                    if !text.trim().is_empty()
+                        && !text.contains("<div")
+                        && !text.contains("</div")
+                        && !captions.caption_paragraphs.contains(&index) =>
+                {
+                    doc = doc.add_paragraph(paragraphs::numbered_body_paragraph(
+                        text,
+                        bold,
+                        block_numbers(index),
+                    ));
+                }
+                MarkdownBlock::OrderedListItem { number, text } => {
+                    doc = doc.add_paragraph(paragraphs::ordered_list_paragraph(
+                        *number,
+                        text,
+                        numbering.list2,
+                        bold,
+                        block_numbers(index),
+                    ));
                 }
                 _ => {
                     doc = add_official_content_block(

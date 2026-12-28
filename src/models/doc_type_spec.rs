@@ -9,12 +9,11 @@ use super::template::{MAX_LETTER_RESPONSIBLE_ROWS, RED_APPROVAL_MAX_RESPONSIBLE,
 use std::str::FromStr;
 
 /// 正文区段对 Markdown 列表（`- ` / `1. `）的口径；各文种的附件区段均允许列表。
+/// 白头件、红头呈批件与会议纪要正文同样允许列表（2026-12-28 用户确认）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ListPolicy {
     /// 正文与附件区段均可使用列表。
     Allowed,
-    /// 正文区段禁用列表（段内枚举写「一是、二是……」），附件区段放行。
-    ForbiddenInBody,
     /// 会议议程三节骨架：仅「三、研讨内容：」之后用 `1. ` 列议程事项。
     AgendaItems,
 }
@@ -55,7 +54,6 @@ pub(crate) struct DocTypeSpec {
     pub supports_landscape: bool,
     pub supports_leader_reading: bool,
     pub supports_attachments: bool,
-    pub supports_lists: bool,
     pub uses_letter_version: bool,
     pub max_responsible_entries: Option<usize>,
     pub list_policy: ListPolicy,
@@ -100,7 +98,6 @@ static SPECS: [DocTypeSpec; 9] = [
         supports_landscape: false,
         supports_leader_reading: false,
         supports_attachments: true,
-        supports_lists: true,
         uses_letter_version: true,
         max_responsible_entries: Some(MAX_LETTER_RESPONSIBLE_ROWS),
         list_policy: ListPolicy::Allowed,
@@ -120,7 +117,6 @@ static SPECS: [DocTypeSpec; 9] = [
         supports_landscape: false,
         supports_leader_reading: false,
         supports_attachments: true,
-        supports_lists: true,
         uses_letter_version: true,
         max_responsible_entries: None,
         list_policy: ListPolicy::Allowed,
@@ -140,7 +136,6 @@ static SPECS: [DocTypeSpec; 9] = [
         supports_landscape: false,
         supports_leader_reading: false,
         supports_attachments: true,
-        supports_lists: true,
         uses_letter_version: false,
         max_responsible_entries: None,
         list_policy: ListPolicy::Allowed,
@@ -160,7 +155,6 @@ static SPECS: [DocTypeSpec; 9] = [
         supports_landscape: true,
         supports_leader_reading: true,
         supports_attachments: true,
-        supports_lists: true,
         uses_letter_version: false,
         max_responsible_entries: None,
         list_policy: ListPolicy::Allowed,
@@ -180,7 +174,6 @@ static SPECS: [DocTypeSpec; 9] = [
         supports_landscape: false,
         supports_leader_reading: false,
         supports_attachments: true,
-        supports_lists: false,
         uses_letter_version: true,
         max_responsible_entries: None,
         list_policy: ListPolicy::AgendaItems,
@@ -200,10 +193,9 @@ static SPECS: [DocTypeSpec; 9] = [
         supports_landscape: false,
         supports_leader_reading: false,
         supports_attachments: true,
-        supports_lists: false,
         uses_letter_version: true,
         max_responsible_entries: None,
-        list_policy: ListPolicy::ForbiddenInBody,
+        list_policy: ListPolicy::Allowed,
         form_fields: form(true, false, true, false, false, false, true),
     },
     // WhitePaper
@@ -220,10 +212,9 @@ static SPECS: [DocTypeSpec; 9] = [
         supports_landscape: false,
         supports_leader_reading: false,
         supports_attachments: true,
-        supports_lists: false,
         uses_letter_version: true,
         max_responsible_entries: None,
-        list_policy: ListPolicy::ForbiddenInBody,
+        list_policy: ListPolicy::Allowed,
         form_fields: form(false, false, false, true, true, false, false),
     },
     // RedHeadApproval
@@ -240,10 +231,9 @@ static SPECS: [DocTypeSpec; 9] = [
         supports_landscape: false,
         supports_leader_reading: false,
         supports_attachments: true,
-        supports_lists: false,
         uses_letter_version: true,
         max_responsible_entries: Some(RED_APPROVAL_MAX_RESPONSIBLE),
-        list_policy: ListPolicy::ForbiddenInBody,
+        list_policy: ListPolicy::Allowed,
         form_fields: form(true, false, false, true, true, true, false),
     },
     // ResearchReport
@@ -260,13 +250,18 @@ static SPECS: [DocTypeSpec; 9] = [
         supports_landscape: false,
         supports_leader_reading: false,
         supports_attachments: false,
-        supports_lists: true,
         uses_letter_version: false,
         max_responsible_entries: None,
         list_policy: ListPolicy::Allowed,
         form_fields: NO_FORM,
     },
 ];
+
+impl DocTypeSpec {
+    pub(crate) const fn supports_lists(&self) -> bool {
+        matches!(self.list_policy, ListPolicy::Allowed)
+    }
+}
 
 impl TemplateKind {
     pub(crate) fn spec(self) -> &'static DocTypeSpec {
@@ -345,8 +340,11 @@ mod tests {
             assert_eq!(kind.supports_landscape(), spec.supports_landscape);
             assert_eq!(kind.supports_leader_reading(), spec.supports_leader_reading);
             assert_eq!(kind.supports_attachments(), spec.supports_attachments);
-            assert_eq!(kind.supports_lists(), spec.supports_lists);
-            assert_eq!(spec.supports_lists, spec.list_policy == ListPolicy::Allowed);
+            assert_eq!(kind.supports_lists(), spec.supports_lists());
+            assert_eq!(
+                spec.supports_lists(),
+                spec.list_policy == ListPolicy::Allowed
+            );
             assert_eq!(kind.uses_letter_version(), spec.uses_letter_version);
             assert_eq!(kind.max_responsible_entries(), spec.max_responsible_entries);
         }

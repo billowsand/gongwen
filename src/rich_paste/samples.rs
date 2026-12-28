@@ -127,9 +127,9 @@ fn web_headings_shift_under_the_draft_section() {
     assert!(!markdown.contains("\n# "), "{markdown}");
 }
 
-/// 白头件里粘贴列表：列表项转成各自独立的普通段落，不自动补「一是二是」。
+/// 白头件里粘贴列表：白头件正文允许 Markdown 列表（2026-12-28 确认），列表保留。
 #[test]
-fn whitepaper_paste_turns_lists_into_paragraphs() {
+fn whitepaper_paste_keeps_lists() {
     let markdown = convert(
         &Source::Html {
             html: read_sample("whitepaper-list.html"),
@@ -144,7 +144,7 @@ fn whitepaper_paste_turns_lists_into_paragraphs() {
     )
     .expect("白头件内容应能转换")
     .markdown;
-    assert!(!markdown.contains("- "), "{markdown}");
+    assert!(markdown.contains("- "), "{markdown}");
     assert!(markdown.contains("第一项工作：完善制度"), "{markdown}");
     assert!(markdown.contains("每月通报一次进展"), "{markdown}");
     assert!(markdown.contains("第三项工作：严格问责"), "{markdown}");

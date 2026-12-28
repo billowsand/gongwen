@@ -10,6 +10,8 @@ pub struct StyleDelta {
     pub italic: Option<bool>,
     pub strike: Option<bool>,
     pub code: Option<bool>,
+    /// 显式是否黑体类字体（`None` 继承；公文内嵌黑体强调按粗体排）。
+    pub heiti: Option<bool>,
 }
 
 impl StyleDelta {
@@ -21,6 +23,7 @@ impl StyleDelta {
             italic: child.italic.or(self.italic),
             strike: child.strike.or(self.strike),
             code: child.code.or(self.code),
+            heiti: child.heiti.or(self.heiti),
         }
     }
 
@@ -30,6 +33,7 @@ impl StyleDelta {
             italic: self.italic.unwrap_or(base.italic),
             strike: self.strike.unwrap_or(base.strike),
             code: self.code.unwrap_or(base.code),
+            heiti: self.heiti.unwrap_or(base.heiti),
         }
     }
 

@@ -7,8 +7,8 @@
 //! - 列表前空一行（独立列表，逐项成段编「1.」）；
 //! - 项与项之间不空行；
 //! - 只分两级：第一级顶格 `- `，子项缩进两格 `  - `，第三级及更深的并进第二级；
-//! - 白头件、红头呈批件不收列表（`validator` 会报「正文不宜使用项目符号」），
-//!   列表项改成各自独立的普通段落，**不**自动补写「一是……二是……」。
+//! - 白头件、红头呈批件与会议纪要正文同样收列表（2026-12-28 起与公函一致）；
+//!   只有会议议程的三节骨架把列表拉平成连续 `1. ` 议程项。
 //!
 //! 只动 `- ` 开头的行：`1. ` 是 `structure` 自己排出来的列表（已经紧凑），也可能是
 //! 它认别的编号用的写法，不能碰。
@@ -91,16 +91,6 @@ fn push_list(out: &mut Vec<String>, items: &[(usize, String)], kind: TemplateKin
     if out.last().is_some_and(|line| !line.trim().is_empty()) {
         out.push(String::new());
     }
-    if kind.is_approval() {
-        // 白头件、红头呈批件不收列表：每项各自成段，子项也拉平成段。
-        for (index, (_, content)) in items.iter().enumerate() {
-            if index > 0 {
-                out.push(String::new());
-            }
-            out.push(content.clone());
-        }
-        return;
-    }
     if kind == TemplateKind::MeetingAgenda {
         // 会议议程的研讨内容只认「1. 事项」：从 1 起连续编号、每项一行、不分级
         // （`validator` 会报项目符号与断号）。子项拉平进同一组。
@@ -148,11 +138,11 @@ mod tests {
     }
 
     #[test]
-    fn approval_documents_get_paragraphs_instead_of_lists() {
+    fn approval_documents_keep_lists_like_other_kinds() {
         let raw = "- 第一项工作\n\n  - 子项\n\n- 第二项工作\n";
         assert_eq!(
             shape(raw, TemplateKind::WhitePaper),
-            "第一项工作\n\n子项\n\n第二项工作\n"
+            raw.replace("\n\n", "\n")
         );
     }
 

@@ -599,6 +599,9 @@ impl Metrics {
 // \WhitePaperHeader，会议议程走 \MeetingAgendaHeader，普通公文走 \PlainDocumentHeader。
 
 #[cfg(test)]
+mod render_matrix_tests;
+
+#[cfg(test)]
 mod tests {
     use super::layout::{is_no_line_end, is_no_line_start};
     use super::*;

@@ -261,6 +261,16 @@ fn skip_after_marker(text: &str, end: usize) -> usize {
     end
 }
 
+/// 圈号数值：`①`–`⑳` 为 1–20，`㉑`–`㉟` 为 21–35，`㊱`–`㊿` 为 36–50；其余字符不认。
+pub(super) fn circled_value(ch: char) -> Option<u32> {
+    match ch as u32 {
+        0x2460..=0x2473 => Some(ch as u32 - 0x2460 + 1),
+        0x3251..=0x325F => Some(ch as u32 - 0x3251 + 21),
+        0x32B1..=0x32BF => Some(ch as u32 - 0x32B1 + 36),
+        _ => None,
+    }
+}
+
 /// 认段首编号。`from_list` 表示编号来自 Word 自动编号：汉字计数的「一、」会被
 /// 转成「1、」，所以这时 `N、` 算一级标题。`numbering` 是整段文字定下来的编号方案。
 pub(super) fn parse_prefix(text: &str, from_list: bool, numbering: Numbering) -> Option<Prefix> {
@@ -287,7 +297,7 @@ pub(super) fn parse_prefix(text: &str, from_list: bool, numbering: Numbering) ->
             Regex::new(&format!(r"^[（(]({digits})[）)]\s*")),
             // 「1)」：公文常见，Word 自动编号也常转成这个形状。
             Regex::new(&format!(r"^({digits})[)）]\s*")),
-            Regex::new(r"^([①-⑳])\s*"),
+            Regex::new(r"^([①-⑳㉑-㉟㊱-㊿])\s*"),
         ]
         .map(|re| re.expect("valid numbering pattern"))
     });
@@ -371,7 +381,7 @@ pub(super) fn parse_prefix(text: &str, from_list: bool, numbering: Numbering) ->
         let ch = caps[1].chars().next()?;
         Prefix {
             level: 5,
-            number: ch as u32 - '①' as u32 + 1,
+            number: circled_value(ch)?,
             len: caps[0].len(),
             ambiguous: false,
             dotted: None,

@@ -1878,6 +1878,230 @@ mod tests {
 
     /// 起草页导入要把手打编号与 Word 自动编号都还原成公文结构。自动编号走
     /// numbering.xml：汉字计数的「一、」anydoc 会转成 `- 1、 `，这里现造一份核对。
+    /// 造一份带 styles.xml 的最小 docx 落盘，供字体 / 样式继承测试用。
+    fn write_minimal_docx(dir: &std::path::Path, styles_inner: &str, body: &str) -> PathBuf {
+        use std::io::Write as _;
+        const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+        const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let document = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="{W}"><w:body>{body}</w:body></w:document>"#
+        );
+        let styles = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="{W}">{styles_inner}</w:styles>"#
+        );
+        let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>"#;
+        let root_rels = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+        );
+        let doc_rels = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{R}/styles" Target="styles.xml"/></Relationships>"#
+        );
+        let path = dir.join("黑体测试.docx");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).expect("创建 docx"));
+        for (name, content) in [
+            ("[Content_Types].xml", content_types),
+            ("_rels/.rels", root_rels.as_str()),
+            ("word/_rels/document.xml.rels", doc_rels.as_str()),
+            ("word/document.xml", document.as_str()),
+            ("word/styles.xml", styles.as_str()),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .expect("写入部件");
+            zip.write_all(content.as_bytes()).expect("写部件内容");
+        }
+        zip.finish().expect("收尾 zip");
+        path
+    }
+
+    #[test]
+    fn heiti_font_runs_become_bold_and_fangsong_override_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = r#"
+<w:p><w:pPr><w:pStyle w:val="BodyText"/></w:pPr>
+<w:r><w:t>各地要</w:t></w:r>
+<w:r><w:rPr><w:rFonts w:eastAsia="黑体" w:ascii="SimHei"/></w:rPr><w:t>压实责任</w:t></w:r>
+<w:r><w:t>，并</w:t></w:r>
+<w:r><w:rPr><w:rFonts w:eastAsia="仿宋_GB2312"/></w:rPr><w:t>及时报告</w:t></w:r>
+<w:r><w:t>。</w:t></w:r></w:p>
+<w:p><w:pPr><w:pStyle w:val="HeiStyle"/></w:pPr>
+<w:r><w:t>整段继承黑体</w:t></w:r>
+<w:r><w:rPr><w:rFonts w:eastAsia="仿宋"/></w:rPr><w:t>但本句仿宋</w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:rStyle w:val="HeiChar"/></w:rPr><w:t>字符样式黑体</w:t></w:r>
+
+"#;
+        let styles = r#"
+<w:style w:type="paragraph" w:styleId="BodyText"><w:rPr><w:rFonts w:eastAsia="仿宋"/></w:rPr></w:style>
+<w:style w:type="paragraph" w:styleId="HeiStyle"><w:rPr><w:rFonts w:eastAsia="黑体"/></w:rPr></w:style>
+<w:style w:type="character" w:styleId="HeiChar"><w:rPr><w:rFonts w:eastAsia="黑体"/></w:rPr></w:style>
+"#;
+        let path = write_minimal_docx(dir.path(), styles, body);
+        let raw = to_markdown_with_bytes(&path, &std::fs::read(&path).unwrap()).unwrap();
+        assert!(raw.contains("各地要**压实责任**，并及时报告。"), "{raw}");
+        assert!(
+            raw.contains("**整段继承黑体**但本句仿宋"),
+            "段落样式黑体应加粗、内层仿宋恢复正文：{raw}"
+        );
+        assert!(
+            raw.contains("**字符样式黑体**"),
+            "字符样式黑体应加粗：{raw}"
+        );
+
+        let draft =
+            to_draft_markdown_with_bytes(&path, &std::fs::read(&path).unwrap(), false).unwrap();
+        assert!(
+            draft.markdown.contains("**压实责任**"),
+            "{markdown}",
+            markdown = draft.markdown
+        );
+    }
+
+    #[test]
+    fn inline_numbering_in_docx_imports_as_expected_lists() {
+        use crate::export::{MarkdownBlock, parse_markdown};
+        let dir = tempfile::tempdir().unwrap();
+        let body = r#"
+<w:p><w:r><w:t>具体要求如下：①压实责任；②明确分工。</w:t></w:r></w:p>
+<w:p><w:r><w:t>具体安排如下：（1）动员部署：①制定方案；②宣传发动。（2）全面实施：①集中攻坚；②验收总结。</w:t></w:r></w:p>
+"#;
+        let path = write_minimal_docx(dir.path(), "", body);
+        let draft =
+            to_draft_markdown_with_bytes(&path, &std::fs::read(&path).unwrap(), false).unwrap();
+        let blocks = parse_markdown(&draft.markdown);
+        // 方案 A：引子 + 紧贴列表合成一个带 ①② 的自然段。
+        let paragraphs: Vec<&String> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                MarkdownBlock::Paragraph(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            paragraphs
+                .iter()
+                .any(|p| p.contains("具体要求如下：①压实责任；②明确分工")),
+            "{}\n{blocks:#?}",
+            draft.markdown
+        );
+        // 段内多级：一级独立列表项 2 条，二级 ①② 收进父项。
+        let items: Vec<&String> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                MarkdownBlock::OrderedListItem { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(items.len(), 2, "{}\n{blocks:#?}", draft.markdown);
+        assert!(
+            items[0].contains("①制定方案") && items[0].contains("②宣传发动"),
+            "{}",
+            items[0]
+        );
+        assert!(
+            items[1].contains("①集中攻坚") && items[1].contains("②验收总结"),
+            "{}",
+            items[1]
+        );
+    }
+
+    #[test]
+    fn word_auto_numbered_multilevel_dry_list_unifies_parent_child() {
+        use std::io::Write as _;
+        const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+        const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let numbered = |level: u8, text: &str| {
+            format!(
+                r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#
+            )
+        };
+        let body = [
+            numbered(0, "制定方案"),
+            numbered(1, "明确分工"),
+            numbered(1, "落实责任"),
+            numbered(0, "宣传发动"),
+            numbered(1, "集中宣讲"),
+        ]
+        .concat();
+        let document = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="{W}"><w:body>{body}</w:body></w:document>"#
+        );
+        let numbering = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:numbering xmlns:w="{W}"><w:abstractNum w:abstractNumId="0">
+<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>
+<w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="（%2）"/></w:lvl>
+</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#
+        );
+        let document_rels = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{R}/numbering" Target="numbering.xml"/></Relationships>"#
+        );
+        let parts = [
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+            ),
+            ("word/_rels/document.xml.rels", document_rels.as_str()),
+            ("word/document.xml", document.as_str()),
+            ("word/numbering.xml", numbering.as_str()),
+        ];
+        let dir = tempfile::tempdir().expect("临时目录");
+        let path = dir.path().join("多级列表.docx");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).expect("创建 docx"));
+        for (name, content) in parts {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .expect("写入 docx 部件");
+            zip.write_all(content.as_bytes()).expect("写入 docx 部件");
+        }
+        zip.finish().expect("收尾 docx");
+        let raw = to_markdown(&path).unwrap();
+        let draft = to_draft_markdown(&path, false).unwrap();
+        let items: Vec<String> = crate::export::parse_markdown(&draft.markdown)
+            .into_iter()
+            .filter_map(|b| match b {
+                crate::export::MarkdownBlock::OrderedListItem { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            items.len(),
+            2,
+            "raw:\n{raw}\ndraft:\n{}\nitems:{items:#?}",
+            draft.markdown
+        );
+        assert!(
+            items[0].contains("①明确分工") && items[0].contains("②落实责任"),
+            "{}",
+            items[0]
+        );
+        assert!(items[1].contains("①集中宣讲"), "{}", items[1]);
+    }
+
+    #[test]
+    fn heiti_in_list_item_survives_structure_restructure() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = r#"
+<w:p><w:r><w:t>具体措施如下：</w:t></w:r></w:p>
+<w:p><w:r><w:t>（1）制定方案，</w:t></w:r><w:r><w:rPr><w:rFonts w:eastAsia="黑体"/></w:rPr><w:t>突出实战</w:t></w:r><w:r><w:t>，明确时限。</w:t></w:r></w:p>
+<w:p><w:r><w:t>（2）加强督导，落实责任。</w:t></w:r></w:p>
+"#;
+        let path = write_minimal_docx(dir.path(), "", body);
+        let draft =
+            to_draft_markdown_with_bytes(&path, &std::fs::read(&path).unwrap(), false).unwrap();
+        assert!(
+            draft.markdown.contains("**突出实战**"),
+            "列表项里的黑体应保留为加粗：
+{}",
+            draft.markdown
+        );
+    }
+
     #[test]
     fn draft_import_restores_official_document_structure() {
         use std::io::Write as _;

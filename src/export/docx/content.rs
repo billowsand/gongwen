@@ -230,7 +230,13 @@ pub(crate) fn add_official_content_block(
             doc = doc.add_paragraph(aligned_paragraph(*align, text, bold));
         }
         MarkdownBlock::OrderedListItem { number, text } => {
-            doc = doc.add_paragraph(ordered_list_paragraph(*number, text, numbering.list2, bold));
+            doc = doc.add_paragraph(ordered_list_paragraph(
+                *number,
+                text,
+                numbering.list2,
+                bold,
+                &[],
+            ));
         }
         MarkdownBlock::Table {
             rows,

@@ -95,11 +95,46 @@ fn indented_group_without_a_parent_stays_standalone() {
 }
 
 #[test]
-fn inline_list_after_a_paragraph_flattens_indentation() {
-    let blocks = parse_markdown("要求如下：\n1. 甲；\n   1. 子；\n1. 乙");
+fn inline_list_after_a_paragraph_without_children_uses_circled_numbers() {
+    let blocks = parse_markdown("要求如下：\n1. 甲；\n2. 乙");
     assert_eq!(
         blocks,
-        vec![MarkdownBlock::Paragraph("要求如下：①甲；②子；③乙".into())]
+        vec![MarkdownBlock::Paragraph("要求如下：①甲；②乙".into())]
+    );
+}
+
+#[test]
+fn tight_list_with_indented_children_keeps_two_levels_in_one_paragraph() {
+    // 子项源码写的序号（2.）不重排进圈号序列：子项一律从 ① 起编，父项保留 `1.` 字样且编号后不空。
+    let blocks = parse_markdown("我们很好：\n1. 不同的任务。\n\t2. 田径。\n2. 很好的人生。");
+    assert_eq!(
+        blocks,
+        vec![MarkdownBlock::Paragraph(
+            "我们很好：1.不同的任务。①田径。2.很好的人生。".into()
+        )]
+    );
+    // 父项序号从组首起连续（首项写几就从几起），子项各从 ① 起。
+    let blocks = parse_markdown(
+        "我们很好：\n1. 目前的科学体系包括。\n  1. 很多工作都很重要。\n3. 天下大的问题还有。",
+    );
+    assert_eq!(
+        blocks,
+        vec![MarkdownBlock::Paragraph(
+            "我们很好：1.目前的科学体系包括。①很多工作都很重要。2.天下大的问题还有。".into()
+        )]
+    );
+    // 段内列表编号样式配置只影响子项圈号，不影响父项 `list2` 样式。
+    let numbering = NumberingConfig {
+        list1: crate::models::ListNumbering::FullParen,
+        ..Default::default()
+    };
+    let blocks =
+        parse_markdown_with_numbering("我们很好：\n1. 甲\n  2. 子一\n  3. 子二\n2. 乙", &numbering);
+    assert_eq!(
+        blocks,
+        vec![MarkdownBlock::Paragraph(
+            "我们很好：1.甲（1）子一（2）子二2.乙".into()
+        )]
     );
 }
 
@@ -145,19 +180,19 @@ fn nested_punctuation_normalization_keeps_the_colon_and_follows_the_parent_style
 
 #[test]
 fn source_punctuation_follows_the_nested_rule() {
-    let source = "1. 主要任务：\n    1. 甲；\n    1. 乙\n2. 保障措施；\n3. 要求\n\n正文：\n1. 引出：\n   1. 子";
+    let source = "1. 主要任务：\n    1. 甲；\n    1. 乙\n2. 保障措施；\n3. 要求\n\n正文：\n1. 引出：\n   1. 子\n   1. 子二\n2. 乙项";
     assert_eq!(
         normalize_ordered_list_punctuation(source),
-        "1. 主要任务：\n    1. 甲；\n    1. 乙；\n2. 保障措施；\n3. 要求。\n\n正文：\n1. 引出。\n   1. 子。"
+        "1. 主要任务：\n    1. 甲；\n    1. 乙；\n2. 保障措施；\n3. 要求。\n\n正文：\n1. 引出：\n   1. 子。\n   1. 子二。\n2. 乙项。"
     );
 }
 
 #[test]
 fn source_renumbering_numbers_children_per_parent() {
-    let source = "1. 甲\n    1. 子\n    1. 子\n1. 乙\n    5. 子\n    1. 子\n1. 丙\r\n\n正文：\n1. 段内\n   1. 拉平";
+    let source = "1. 甲\n    1. 子\n    1. 子\n1. 乙\n    5. 子\n    1. 子\n1. 丙\r\n\n正文：\n1. 段内\n   1. 拉平\n1. 段内二";
     assert_eq!(
         renumber_ordered_groups(source),
-        "1. 甲\n    1. 子\n    2. 子\n2. 乙\n    5. 子\n    6. 子\n3. 丙\r\n\n正文：\n1. 段内\n   2. 拉平"
+        "1. 甲\n    1. 子\n    2. 子\n2. 乙\n    5. 子\n    6. 子\n3. 丙\r\n\n正文：\n1. 段内\n   1. 拉平\n2. 段内二"
     );
 }
 
@@ -176,4 +211,35 @@ fn list_item_number_ranges_put_the_own_number_first() {
         vec![0..2, 7..8, 10..11]
     );
     assert_eq!(list_item_number_ranges(2, &[]), vec![0..2]);
+}
+
+#[test]
+fn tight_nested_labels_with_paren_style_use_body_font_not_paren_kai() {
+    let numbering = NumberingConfig {
+        list2: crate::models::ListNumbering::FullParen,
+        ..Default::default()
+    };
+    let located = parse_markdown_located_with_numbering(
+        "我们很好：\n1. 不同的任务。\n  2. 田径。\n2. 很好的人生。",
+        &numbering,
+    );
+    assert_eq!(located.len(), 1);
+    assert!(located[0].inline_nested_numbers);
+    let text = match &located[0].block {
+        MarkdownBlock::Paragraph(text) => text.as_str(),
+        other => panic!("expected paragraph, got {other:?}"),
+    };
+    assert_eq!(text, "我们很好：（1）不同的任务。①田径。（2）很好的人生。");
+    assert_eq!(labels(&located[0]), ["（1）", "①", "（2）"]);
+    // 不标编号范围时，（1）会被当成行内括号（套楷体四号、比正文小一号）；标了则保持正文字面。
+    assert!(
+        crate::export::numbered_inline_segments(text, &[])
+            .iter()
+            .any(|piece| piece.segment.parenthesized)
+    );
+    assert!(
+        crate::export::numbered_inline_segments(text, &located[0].generated_prefixes)
+            .iter()
+            .all(|piece| !piece.segment.parenthesized)
+    );
 }

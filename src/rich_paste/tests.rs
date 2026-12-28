@@ -176,6 +176,25 @@ fn government_page_indentation_and_bold_titles() {
     assert!(!markdown.contains('\u{a0}'), "{markdown}");
 }
 
+#[test]
+fn heiti_font_family_in_html_becomes_bold_in_body_and_lists() {
+    let html = r#"<p>工作要求：<span style="font-family:黑体">压实责任</span>，抓好落实。</p>
+        <p><span style='font-family:"Times New Roman";mso-fareast-font-family:黑体;font-weight:normal'>中文黑体</span>与<span style='font-family:SimHei;font-weight:normal'>西文SimHei</span>，以及<span style='font-family:仿宋_GB2312'>普通仿宋</span>。</p>
+        <p>（1）制定方案，<span style='font-family:黑体'>明确分工</span>。</p>"#;
+    let md = markdown_of(html);
+    assert!(md.contains("**压实责任**"), "{md}");
+    assert!(
+        md.contains("**中文黑体**"),
+        "mso-fareast-font-family 黑体应优先于 Times New Roman：{md}"
+    );
+    assert!(md.contains("**西文SimHei**"), "{md}");
+    assert!(!md.contains("**普通仿宋**"), "{md}");
+    assert!(
+        md.contains("**明确分工**"),
+        "列表项内的 HTML 黑体加粗应保留：{md}"
+    );
+}
+
 /// 5. 引用块：研究报告保留，其余文种拆成普通段落。
 #[test]
 fn blockquotes_are_kept_for_research_only() {
@@ -693,4 +712,74 @@ fn ten_images_paste_timing_is_measured() {
     assert_eq!(outcome.stats.images.imported, 10);
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&pictures);
+}
+
+/// 粘贴链路与导入共用段内编号、多级统一与加粗规则（确认口径第 4 条）。
+#[test]
+fn paste_shares_inline_multilevel_and_bold_rules() {
+    use crate::export::{MarkdownBlock, parse_markdown};
+    // 段内多级：一级 `1. ` 独立项、二级缩进子项，子项内黑体加粗保留。
+    let multi = markdown_of(
+        "<p>具体安排如下：（1）动员部署：①制定方案，<span style='font-family:黑体'>突出重点</span>；②宣传发动。（2）全面实施：①集中攻坚；②验收总结。</p>",
+    );
+    assert!(multi.contains("**突出重点**"), "{multi}");
+    assert!(multi.contains("  1. "), "{multi}");
+    let blocks = parse_markdown(&multi);
+    let items: Vec<&String> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            MarkdownBlock::OrderedListItem { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(items.len(), 2, "{multi}\n{blocks:#?}");
+    assert!(
+        items[0].contains("①制定方案") && items[0].contains("**突出重点**"),
+        "{}",
+        items[0]
+    );
+
+    // 方案 A：有引子的段内圈号紧贴引子，成文合并成一个带圈号的自然段。
+    let tight = markdown_of("<p>具体要求如下：①压实责任；②明确分工。</p>");
+    let blocks = parse_markdown(&tight);
+    assert_eq!(blocks.len(), 1, "{tight}\n{blocks:#?}");
+    assert!(
+        matches!(&blocks[0], MarkdownBlock::Paragraph(p) if p.contains("具体要求如下：①压实责任") && p.contains("②明确分工")),
+        "{blocks:#?}"
+    );
+
+    // 原本独立成段的多级 `（1）`/`①` 同样统一成一级独立 + 二级段内。
+    let indep =
+        markdown_of("<p>（1）制定方案</p><p>①明确分工</p><p>②落实责任</p><p>（2）宣传发动</p>");
+    let items: Vec<String> = parse_markdown(&indep)
+        .into_iter()
+        .filter_map(|b| match b {
+            MarkdownBlock::OrderedListItem { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(items.len(), 2, "{indep}");
+    assert!(
+        items[0].contains("①明确分工") && items[0].contains("②落实责任"),
+        "{indep}"
+    );
+}
+
+/// 同一编号层级靠 tab / 空格缩进表达的子项，粘贴时与紧贴引子合成一行序号文字。
+#[test]
+fn paste_indented_same_marker_subitems_merge_into_one_paragraph() {
+    use crate::export::{MarkdownBlock, parse_markdown};
+    let md = convert(
+        &Source::Plain("我们很好：\n1. 不同的任务。\n\t2. 田径。\n2. 很好的人生。".to_string()),
+        &notice(),
+    )
+    .expect("纯文本粘贴应成功")
+    .markdown;
+    let source = "我们很好：\n1. 不同的任务。\n  1. 田径。\n2. 很好的人生。";
+    let expected = "我们很好：1.不同的任务。①田径。2.很好的人生。";
+    assert_eq!(md.trim(), source, "{md}");
+    assert_eq!(
+        parse_markdown(&md),
+        vec![MarkdownBlock::Paragraph(expected.to_string())]
+    );
 }

@@ -5,7 +5,8 @@
 
 use crate::export::docx::{FOOTER_SIZE, body_font, body_size, leader_bold, paren_size};
 use crate::export::{
-    RedlineKind, inline_segments, line_is_parenthesized_only, plain_text, redline_chunks,
+    RedlineKind, inline_segments, line_is_parenthesized_only, numbered_inline_segments, plain_text,
+    redline_chunks,
 };
 use crate::models::split_period_digits;
 use crate::visual_diff::elements::FieldMark;
@@ -42,51 +43,68 @@ pub(crate) fn body_run(text: impl Into<String>) -> Run {
 ///
 /// 领导阅件勾了加粗：每个 run 一律合成加粗，行内加粗不再另换专用粗体字面。
 pub(crate) fn body_runs(text: &str, bold: BoldFont<'_>) -> Vec<Run> {
-    body_runs_with(text, bold, false)
+    numbered_body_runs(text, bold, &[])
+}
+
+/// 带段内编号范围的行内正文：编号（如括号式编号「（1）」）不套括号楷体，
+/// 与 PDF、预览保持同一字面与字号。
+pub(crate) fn numbered_body_runs(
+    text: &str,
+    bold: BoldFont<'_>,
+    numbers: &[std::ops::Range<usize>],
+) -> Vec<Run> {
+    body_runs_with(text, bold, numbers, false)
 }
 
 /// 独立成段的正文行：整行只有括号内容时括号字号随正文、不缩小；
 /// 其余情况与 [`body_runs`] 相同（行内括号四号）。
 pub(crate) fn body_line_runs(text: &str, bold: BoldFont<'_>) -> Vec<Run> {
-    body_runs_with(text, bold, line_is_parenthesized_only(text))
+    numbered_line_body_runs(text, bold, &[])
 }
 
-fn body_runs_with(text: &str, bold: BoldFont<'_>, standalone_parens: bool) -> Vec<Run> {
+/// 带段内编号范围的独立成段正文行。
+pub(crate) fn numbered_line_body_runs(
+    text: &str,
+    bold: BoldFont<'_>,
+    numbers: &[std::ops::Range<usize>],
+) -> Vec<Run> {
+    body_runs_with(text, bold, numbers, line_is_parenthesized_only(text))
+}
+
+fn body_runs_with(
+    text: &str,
+    bold: BoldFont<'_>,
+    numbers: &[std::ops::Range<usize>],
+    standalone_parens: bool,
+) -> Vec<Run> {
     let all_bold = leader_bold();
     let bold = if all_bold { None } else { bold };
-    // 先按花脸稿哨兵切块。没有哨兵时只有一块 `Same`，与从前完全一致。
-    let chunks = redline_chunks(text);
     let mut runs = Vec::new();
-    for chunk in chunks {
-        let segments = inline_segments(&chunk.text);
-        if segments.is_empty() {
-            continue;
-        }
-        for segment in segments {
-            let is_paren = segment.parenthesized;
-            let mut run = if is_paren || (segment.kai && !segment.bold) {
-                Run::new()
-                    .add_text(segment.text)
-                    .fonts(chinese_fonts("楷体_GB2312"))
-                    .size(if is_paren && !standalone_parens {
-                        paren_size()
-                    } else {
-                        body_size()
-                    })
-            } else {
-                body_run(segment.text)
-            };
-            if segment.bold || all_bold {
-                // 括号内加粗仍保持楷体：不换专用粗体字面，只让 Word 在原字面上加粗。
-                if is_paren {
-                    run = run.bold();
+    for piece in numbered_inline_segments(text, numbers) {
+        let segment = piece.segment;
+        let is_paren = segment.parenthesized;
+        let mut run = if is_paren || (segment.kai && !segment.bold) {
+            Run::new()
+                .add_text(segment.text)
+                .fonts(chinese_fonts("楷体_GB2312"))
+                .size(if is_paren && !standalone_parens {
+                    paren_size()
                 } else {
-                    run = apply_bold(run, bold);
-                }
+                    body_size()
+                })
+        } else {
+            body_run(segment.text)
+        };
+        if segment.bold || all_bold {
+            // 括号内加粗仍保持楷体：不换专用粗体字面，只让 Word 在原字面上加粗。
+            if is_paren {
+                run = run.bold();
+            } else {
+                run = apply_bold(run, bold);
             }
-            run = apply_redline(run, chunk.kind);
-            runs.push(run);
         }
+        run = apply_redline(run, piece.kind);
+        runs.push(run);
     }
     if runs.is_empty() {
         return vec![body_run("")];

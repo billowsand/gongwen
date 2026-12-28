@@ -8,9 +8,12 @@
 //! - `一、` → `##`，`（一）` → `###`：取编号后第一句（遇 `。` 截止）或冒号前的短语
 //!   作标题，其余留作正文，紧贴标题下一行写——选了紧缩风格时程序会再把两者接排
 //!   回「（一）加强领导。各单位……」的样子，没选就各自成段。
-//! - `1.` / `（1）`：同级连续的一组编号按版式定性。有项后面还挂着正文段或下级编号，
-//!   或者每项都是「短标题。长正文」的接排写法，就是标题（`####` / `#####`）；
-//!   否则是干条，转成列表 `1. `。`①` 一律当列表。
+//! - `1.` / `（1）`：同级连续的一组编号按版式定性。有项后面还挂着正文段，或者每项都是
+//!   「短标题。长正文」的接排写法，就是标题（`####` / `#####`）；否则是干条，转成列表
+//!   `1. `。多级列表统一成「一级独立编号、二级段内编号」：一级写 `1. `，二级缩进两格写
+//!   `  1. `（成文时自动按圈号并进父项）；`①` 一律当列表。
+//! - 段内出现的圈数字（①–⑳、㉑–㊿）、括号数字（`（1）`/`(1)`）与 `1)`，成组严格连号且
+//!   句读边界时拆成列表：有引子的单级拆成紧贴引子（不空行）的列表，成文并入引子段走圈号段内编号；无引子或段内多级拆成独立列表。
 //! - 原本就是 Markdown 标题、但文字带编号的（Word 标题样式），按编号重排层级。
 //! - 开头没有 `# ` 时，把像公文标题的段落（「关于……」或以文种结尾）升成 `# `，
 //!   两行、三行折开的标题先接起来，后面的「（征求意见稿）」括注并进标题。
@@ -30,10 +33,12 @@ use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
+mod inline_list;
 mod numbering;
 
 pub(crate) use numbering::{Scheme, marker_level, marker_scheme};
 
+use inline_list::PlainIndex;
 use numbering::{Numbering, parse_prefix};
 
 /// 句号前的标题最多这么多字；再长就是段首带编号的正文段。
@@ -214,11 +219,13 @@ pub(crate) fn restructure_with_report(markdown: &str, options: &Options) -> (Str
     if options.inline_enumeration {
         split_inline_enumerations(&mut blocks);
     }
+    inline_list::split_inline_lists(&mut blocks);
     if options.bold_unnumbered {
         bold_unnumbered_titles(&mut blocks);
     }
     bold_article_labels(&mut blocks);
-    let roles = classify(&blocks);
+    let mut roles = classify(&blocks);
+    inline_list::tighten_indented_child_lists(&mut blocks, &mut roles);
     let report = report_number_jumps(&blocks);
     (render(&blocks, &roles), report)
 }
@@ -236,6 +243,12 @@ enum Block {
     Attachment(String),
     /// 表格、代码、公式、图片、注释、普通列表等，原样输出。
     Raw(Vec<String>),
+    /// 段内编号拆出来的列表组（行已排成 `1. ` / `  1. `，不参与标题定性）。
+    ListUnit {
+        lines: Vec<String>,
+        /// 紧贴前一个段落单元（中间不空行）：用于「引子 + 段内列表」与引子段合并。
+        tight_prev: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -254,7 +267,7 @@ struct Item {
     dotted: Option<Vec<u32>>,
     /// 原文各行，既不当标题也不当列表时原样输出。
     source: Vec<String>,
-    /// 去掉编号与加粗记号后的文字，按原行分开。
+    /// 去掉编号后的文字（保留句内加粗 `**`），按原行分开。
     rest: Vec<String>,
     /// 拆出来的标题与正文；拆不出来为 `None`。
     split: Option<Split>,
@@ -263,6 +276,10 @@ struct Item {
     /// Word 自动编号的「（N）」：汉字计数也被转成阿拉伯数字，分不清是 `（一）`
     /// 还是 `（1）`，要看上下文。
     ambiguous: bool,
+    /// 首行在原文里的缩进列数（空格 1、制表符 4），供同级编号里缩进的子项判父子。
+    indent: usize,
+    /// 该编号段第一行在原文里紧贴上一段文字、中间没有空行。
+    follows_tight: bool,
 }
 
 #[derive(Debug)]
@@ -304,6 +321,9 @@ struct Parser {
     para: Vec<String>,
     /// 当前段落来自 Word 自动编号列表（`- 1、 内容`）。
     para_from_list: bool,
+    para_indent: usize,
+    para_follows_tight: bool,
+    last_line_nonempty: bool,
     raw: Vec<String>,
     /// 正在代码块或公式块里，记着收尾记号。
     fence: Option<&'static str>,
@@ -323,10 +343,13 @@ impl Parser {
             return;
         }
         if trimmed.is_empty() {
+            self.last_line_nonempty = false;
             self.flush_para();
             self.flush_raw();
             return;
         }
+        let line_follows_tight = self.last_line_nonempty;
+        self.last_line_nonempty = true;
         if let Some(close) = fence_open(trimmed) {
             self.flush_para();
             self.flush_raw();
@@ -349,6 +372,8 @@ impl Parser {
                 self.flush_raw();
                 self.para.push(strip_hard_break(content).to_string());
                 self.para_from_list = true;
+                self.para_indent = indent_columns(line);
+                self.para_follows_tight = false;
                 self.flush_para();
             } else {
                 self.raw.push(line.to_string());
@@ -368,6 +393,10 @@ impl Parser {
         {
             self.flush_para();
         }
+        if self.para.is_empty() {
+            self.para_indent = indent_columns(line);
+            self.para_follows_tight = line_follows_tight;
+        }
         self.para.push(piece);
         if lines_are_paragraphs {
             self.flush_para();
@@ -376,12 +405,20 @@ impl Parser {
 
     fn flush_para(&mut self) {
         if self.para.is_empty() {
+            self.para_follows_tight = false;
             return;
         }
         let lines = std::mem::take(&mut self.para);
         let from_list = std::mem::take(&mut self.para_from_list);
-        self.blocks
-            .push(paragraph_block(lines, from_list, self.numbering));
+        let indent = std::mem::take(&mut self.para_indent);
+        let follows_tight = std::mem::take(&mut self.para_follows_tight);
+        self.blocks.push(paragraph_block(
+            lines,
+            from_list,
+            self.numbering,
+            indent,
+            follows_tight,
+        ));
     }
 
     fn flush_raw(&mut self) {
@@ -434,6 +471,8 @@ fn heading_block(level: usize, text: &str, source: &str, numbering: Numbering) -
         }),
         styled: true,
         ambiguous: prefix.ambiguous,
+        indent: 0,
+        follows_tight: false,
     })
 }
 
@@ -493,31 +532,55 @@ pub(super) fn strip_bold(text: &str) -> String {
     }
 }
 
+/// 首行缩进列数（空格记 1，制表符记 4）。
+fn indent_columns(line: &str) -> usize {
+    let mut columns = 0;
+    for ch in line.chars() {
+        match ch {
+            ' ' => columns += 1,
+            '\t' => columns += 4,
+            _ => break,
+        }
+    }
+    columns
+}
+
 /// 段落收尾：段首认得出编号就成编号段，否则是普通段落。
-fn paragraph_block(lines: Vec<String>, from_list: bool, numbering: Numbering) -> Block {
+fn paragraph_block(
+    lines: Vec<String>,
+    from_list: bool,
+    numbering: Numbering,
+    indent: usize,
+    follows_tight: bool,
+) -> Block {
     let first = &lines[0];
-    // 段首加粗的一截（`**一、总体要求。**各单位……`）就是作者标出来的标题。
-    let (bold, after_bold) = leading_bold(first);
-    let plain_first = match bold {
-        Some(inner) => format!("{inner}{after_bold}"),
-        None => strip_bold(first),
-    };
+    let index = PlainIndex::new(first);
+    let plain_first = index.plain.clone();
     let Some(prefix) = parse_prefix(&plain_first, from_list, numbering) else {
         return Block::Para(lines);
     };
-    // 「（一）、加强领导」这种编号后多打一个顿号的，顿号不算标题内容。
-    let mut rest = vec![strip_leading_punct(&plain_first[prefix.len..]).to_string()];
-    rest.extend(lines[1..].iter().map(|line| strip_bold(line)));
+    // 「（一）、加强领导」这种编号后多打一个顿号的，顿号不算标题内容；
+    // 剥编号与多余顿号时按纯文本坐标切原文，保留句内加粗 `**`。
+    let after_marker = &plain_first[prefix.len..];
+    let skip_in_rest = after_marker.len() - strip_leading_punct(after_marker).len();
+    let first_rest = index.slice(first, prefix.len + skip_in_rest, plain_first.len());
+    let mut rest = vec![first_rest];
+    rest.extend(lines[1..].iter().map(|line| line.trim().to_string()));
+    let (bold, after_bold) = leading_bold(first);
+    // 段首加粗的一截（`**一、总体要求。**各单位……`）就是作者标出来的标题。
     let bold_title = bold
-        .filter(|inner| inner.len() > prefix.len)
-        .map(|inner| {
-            let title = inner[prefix.len..]
+        .and_then(|inner| {
+            let inner_plain = strip_bold(inner);
+            if inner_plain.len() <= prefix.len || !inner_plain.is_char_boundary(prefix.len) {
+                return None;
+            }
+            let title = inner_plain[prefix.len..]
                 .trim()
                 .trim_end_matches(['。', '：', ':', '．', '.'])
                 .trim();
-            (title.to_string(), after_bold.trim().to_string())
+            (!title.is_empty()).then(|| title.to_string())
         })
-        .filter(|(title, _)| !title.is_empty());
+        .map(|title| (title, after_bold.trim().to_string()));
     let split = split_title(bold_title, &rest);
     Block::Item(Item {
         level: prefix.level,
@@ -529,6 +592,8 @@ fn paragraph_block(lines: Vec<String>, from_list: bool, numbering: Numbering) ->
         split,
         styled: false,
         ambiguous: prefix.ambiguous,
+        indent,
+        follows_tight,
     })
 }
 
@@ -560,22 +625,25 @@ fn split_title(bold: Option<(String, String)>, rest: &[String]) -> Option<Split>
     {
         return Some(make_split(title, &after, &rest[1..]));
     }
+    let first_index = PlainIndex::new(&rest[0]);
+    let plain_first = first_index.plain.as_str();
     // 标题与正文之间是软回车。
-    if rest.len() > 1 && is_title_line(&rest[0]) {
-        return Some(make_split(rest[0].clone(), "", &rest[1..]));
+    if rest.len() > 1 && is_title_line(plain_first) {
+        return Some(make_split(plain_first.to_string(), "", &rest[1..]));
     }
-    let first = &rest[0];
-    if let Some((index, mark)) = first_top_level_stop(first) {
-        let title = first[..index].trim();
-        let after = &first[index + mark.len_utf8()..];
+    if let Some((index, mark)) = first_top_level_stop(plain_first) {
+        let title = plain_first[..index].trim();
+        let after = first_index.slice(&rest[0], index + mark.len_utf8(), plain_first.len());
         let ok = if matches!(mark, '：' | ':') {
             chars(title) <= LABEL_MAX && !title.contains(['，', ',', '；', ';'])
         } else {
             chars(title) <= TITLE_MAX
         };
-        return (ok && !title.is_empty()).then(|| make_split(title.to_string(), after, &rest[1..]));
+        return (ok && !title.is_empty())
+            .then(|| make_split(title.to_string(), &after, &rest[1..]));
     }
-    (rest.len() == 1 && is_title_line(first)).then(|| make_split(first.clone(), "", &[]))
+    (rest.len() == 1 && is_title_line(plain_first))
+        .then(|| make_split(plain_first.to_string(), "", &[]))
 }
 
 fn make_split(title: String, after: &str, others: &[String]) -> Split {
@@ -668,7 +736,9 @@ fn promote_title(blocks: &mut Vec<Block>) {
                 index += 1;
                 continue;
             }
-            Block::Item(_) | Block::Attachment(_) | Block::Heading(..) => return,
+            Block::Item(_) | Block::Attachment(_) | Block::Heading(..) | Block::ListUnit { .. } => {
+                return;
+            }
         };
         if text.trim().is_empty() {
             index += 1;
@@ -1556,7 +1626,7 @@ fn classify(blocks: &[Block]) -> Vec<Role> {
                     _ => {}
                 }
             }
-            Block::Heading(..) | Block::Attachment(_) => open = [None; 8],
+            Block::Heading(..) | Block::Attachment(_) | Block::ListUnit { .. } => open = [None; 8],
             _ => {}
         }
     }
@@ -1570,7 +1640,67 @@ fn classify(blocks: &[Block]) -> Vec<Role> {
             roles[index] = role;
         }
     }
+    unify_multilevel_lists(blocks, &mut roles);
     roles
+}
+
+/// 纯多级列表（`1.`/`（1）`/`①` 混在一段连续编号项里、组内与末项后都不夹正文段，
+/// 且没有接排长正文）统一按列表排：一级独立编号、二级段内编号。夹了正文段的
+/// 仍按分节标题处理（见 [`group_is_heading`]）。
+fn unify_multilevel_lists(blocks: &[Block], roles: &mut [Role]) {
+    fn is_list_tier_item(blocks: &[Block], roles: &[Role], index: usize) -> bool {
+        matches!(
+            &blocks[index],
+            Block::Item(item)
+                if (3..=6).contains(&item.level)
+                    && !item.styled
+                    && roles[index] != Role::Literal
+        )
+    }
+    let mut index = 0usize;
+    while index < blocks.len() {
+        if !is_list_tier_item(blocks, roles, index) {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < blocks.len() && is_list_tier_item(blocks, roles, index) {
+            index += 1;
+        }
+        let end = index;
+        if matches!(blocks.get(end), Some(Block::Para(_) | Block::Raw(_))) {
+            continue;
+        }
+        let levels: Vec<u8> = (start..end)
+            .filter_map(|i| match &blocks[i] {
+                Block::Item(item) => Some(item.level),
+                _ => None,
+            })
+            .collect();
+        let Some(min_level) = levels.iter().min().copied() else {
+            continue;
+        };
+        if !levels.iter().any(|&level| level > min_level) {
+            continue;
+        }
+        let has_long_run_in = (start..end).any(|i| match &blocks[i] {
+            Block::Item(item) => item.split.as_ref().is_some_and(|s| {
+                s.run_in
+                    && s.body
+                        .iter()
+                        .map(|line| chars(&strip_bold(line)))
+                        .sum::<usize>()
+                        >= RUN_IN_BODY_MIN
+            }),
+            _ => false,
+        });
+        if has_long_run_in {
+            continue;
+        }
+        for role in &mut roles[start..end] {
+            *role = Role::List;
+        }
+    }
 }
 
 /// 一组同级的 `1.` / `（1）`：是标题还是干条。
@@ -1605,7 +1735,12 @@ fn group_is_heading(blocks: &[Block], group: &[usize]) -> bool {
         item.split.as_ref().is_some_and(|split| {
             split.run_in
                 && chars(&split.title) <= RUN_IN_TITLE_MAX
-                && split.body.iter().map(|line| chars(line)).sum::<usize>() >= RUN_IN_BODY_MIN
+                && split
+                    .body
+                    .iter()
+                    .map(|line| chars(&strip_bold(line)))
+                    .sum::<usize>()
+                    >= RUN_IN_BODY_MIN
         })
     })
 }
@@ -1664,47 +1799,113 @@ fn render(blocks: &[Block], roles: &[Role]) -> String {
     let heading_levels = heading_level_map(blocks, roles);
     // 每个单元之间空一行；同一组列表项挤在一个单元里，中间不能空行。
     let mut units: Vec<String> = Vec::new();
-    let mut previous_list: Option<u8> = None;
-    for (block, &role) in blocks.iter().zip(roles) {
-        let mut list_level = None;
+    let mut index = 0usize;
+    while index < blocks.len() {
+        let block = &blocks[index];
+        if is_list_item_block(block, &roles[index], &heading_levels) {
+            let mut run = Vec::new();
+            while index < blocks.len()
+                && is_list_item_block(&blocks[index], &roles[index], &heading_levels)
+            {
+                if let Block::Item(item) = &blocks[index] {
+                    run.push(item);
+                }
+                index += 1;
+            }
+            units.push(render_list_run(&run));
+            continue;
+        }
         let unit = match block {
             // 折行的段落接回一行：中文之间不补空格，西文词间补一个空格。
             Block::Para(lines) => join_pieces(lines),
             Block::Raw(lines) => lines.join("\n"),
             Block::Heading(level, text) => format!("{} {text}", "#".repeat(*level)),
             Block::Attachment(title) => format!("<!-- [附件] -->\n\n# {title}"),
-            Block::Item(item) => {
-                let level = heading_levels.get(&item.level).copied().unwrap_or(2);
-                match (role, &item.split) {
-                    // 字母编号是第六层：压不到 `#####` 以内就当列表，不能排出
-                    // `######`——公文助手的 Markdown 只认到五级标题。
-                    (Role::Heading, Some(split)) if level <= 5 => {
-                        let hashes = "#".repeat(level as usize);
-                        let body = join_pieces(&split.body);
-                        if body.is_empty() {
-                            format!("{hashes} {}", split.title)
-                        } else {
-                            format!("{hashes} {}\n{body}", split.title)
-                        }
-                    }
-                    (Role::Heading, _) | (Role::List, _) => {
-                        list_level = Some(item.level);
-                        format!("{}. {}", item.number.max(1), join_pieces(&item.rest))
-                    }
-                    _ => item.source.join("\n"),
+            Block::ListUnit { lines, tight_prev } => {
+                let body = lines.join("\n");
+                if *tight_prev && !units.is_empty() {
+                    let last = units.last_mut().expect("checked non-empty");
+                    last.push('\n');
+                    last.push_str(&body);
+                } else {
+                    units.push(body);
                 }
+                index += 1;
+                continue;
             }
+            Block::Item(item) => match (&roles[index], &item.split) {
+                (Role::Heading, Some(split)) => {
+                    let level = heading_levels.get(&item.level).copied().unwrap_or(2);
+                    let hashes = "#".repeat(level as usize);
+                    let body = join_pieces(&split.body);
+                    if body.is_empty() {
+                        format!("{hashes} {}", split.title)
+                    } else {
+                        format!("{hashes} {}\n{body}", split.title)
+                    }
+                }
+                _ => item.source.join("\n"),
+            },
         };
-        match units.last_mut() {
-            Some(last) if list_level.is_some() && list_level == previous_list => {
-                last.push('\n');
-                last.push_str(&unit);
-            }
-            _ => units.push(unit),
-        }
-        previous_list = list_level;
+        units.push(unit);
+        index += 1;
     }
     units.join("\n\n")
+}
+
+/// 是不是按列表排版的编号段（`Role::List`，以及压不到 `#####` 以内而降为列表的标题）。
+fn is_list_item_block(block: &Block, role: &Role, heading_levels: &BTreeMap<u8, u8>) -> bool {
+    let Block::Item(item) = block else {
+        return false;
+    };
+    let level = heading_levels.get(&item.level).copied().unwrap_or(2);
+    match role {
+        Role::List => true,
+        Role::Heading => !(item.split.is_some() && level <= 5),
+        Role::Literal => false,
+    }
+}
+
+/// 一段连续的列表项排成一组 Markdown 有序列表：最浅层作一级 `1. `（独立编号），
+/// 下一深层作缩进两格的子项（成文时作为段内编号 ①②③ 接在父项后面）。第三层及
+/// 更深的编号折进上一条子项文字，保留原编号字样、不另起第三级列表。
+fn render_list_run(run: &[&Item]) -> String {
+    let root_level = run.iter().map(|item| item.level).min().unwrap_or(3);
+    let base_indent = run.first().map_or(0, |item| item.indent);
+    let mut lines: Vec<String> = Vec::new();
+    let mut parent_no = 0usize;
+    let mut child_no = 0usize;
+    let mut child_level: Option<u8> = None;
+    let mut last_child: Option<usize> = None;
+    for item in run {
+        let text = join_pieces(&item.rest);
+        let indented_sibling = item.level == root_level && item.indent >= base_indent + 2;
+        if parent_no == 0 || (item.level <= root_level && !indented_sibling) {
+            parent_no += 1;
+            child_no = 0;
+            child_level = None;
+            last_child = None;
+            lines.push(format!("{parent_no}. {text}"));
+            continue;
+        }
+        let tier = *child_level.get_or_insert(item.level);
+        if item.level > tier
+            && let Some(last_index) = last_child
+        {
+            let sep = if ends_with_punctuation(&lines[last_index]) {
+                ""
+            } else {
+                "，"
+            };
+            let marker = item.marker.trim();
+            lines[last_index].push_str(&format!("{sep}{marker}{text}"));
+            continue;
+        }
+        child_no += 1;
+        lines.push(format!("  {child_no}. {text}"));
+        last_child = Some(lines.len() - 1);
+    }
+    lines.join("\n")
 }
 
 /// 把全篇实际用到的编号层级压紧成连续的 `##`…`#####`：样式按从浅到深排，

@@ -132,15 +132,24 @@ impl DocumentModel {
                 // 序列化后由导出器按设置重新生成（编号顺移因此不标注）。
                 // generated_prefixes 是**可见字符**范围，原文里还夹着 `**`
                 // 等行内标记，所以要经逐字映射换算成原文字节范围再剥。
-                let raw = raw_text_of(&located.block)
-                    .map(|text| strip_visible_ranges(text, &located.generated_prefixes));
+                // 段内父子连排的自然段保留完整文字比对、整段序列化：它的父项序号
+                // 与圈号若拆成平铺 `1. ` 列表行，重解析会丢掉父子结构。
+                let raw = raw_text_of(&located.block).map(|text| {
+                    if located.inline_nested_numbers {
+                        text.to_string()
+                    } else {
+                        strip_visible_ranges(text, &located.generated_prefixes)
+                    }
+                });
                 // 各项起点：剥掉编号后的纯文本字符偏移（序列化拆行用）。
                 // 编号本身不含行内标记，逐个扣掉前面各编号的长度即可。
                 let mut inline_items = Vec::new();
                 let mut stripped_before = 0usize;
-                for range in &located.generated_prefixes {
-                    inline_items.push(range.start - stripped_before);
-                    stripped_before += range.end - range.start;
+                if !located.inline_nested_numbers {
+                    for range in &located.generated_prefixes {
+                        inline_items.push(range.start - stripped_before);
+                        stripped_before += range.end - range.start;
+                    }
                 }
                 // 比较一律在行内标记剥离后的可见文字上进行（`**` 加粗这类
                 // 格式改动因此不产生标注）。
@@ -268,6 +277,7 @@ fn quote_pieces(markdown: &str, located: LocatedBlock) -> Vec<LocatedBlock> {
         range,
         source_segments: Vec::new(),
         generated_prefixes: Vec::new(),
+        inline_nested_numbers: false,
     };
     let mut pieces = Vec::with_capacity(lines.len() + 1);
     if boxed.is_some() {

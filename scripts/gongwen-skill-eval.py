@@ -304,7 +304,6 @@ MODE_LABELS = {
     "agenda-skeleton": "会议议程骨架被改",
     "table-columns": "表格列数不一致",
     "table-separator": "表格缺少合格分隔行（整表会按正文印出）",
-    "list-in-approval": "呈批件 / 会议纪要用了列表",
     "relative-date": "相对日期",
     "research-marker-anchor": "研究报告标记/锚点/引用错",
     "extra-explanation": "输出夹带解释/清单",
@@ -390,8 +389,6 @@ RULE_ID_TO_MODE = {
     "MD-IMAGE-LINE": "other",
     "MD-LEADING-SPACE": "other",
     "MD-LINK": "other",
-    "MD-LIST-APPROVAL": "list-in-approval",
-    "MD-LIST-MINUTES": "list-in-approval",
     "MD-MANUAL-NUMBER": "manual-numbering",
     "MD-MANUAL-NUMBER-DIGIT": "number-space-title",
     "MD-MINUTES-LINE": "header-footer-elements",
@@ -440,8 +437,6 @@ def _classify_check_message_legacy(message: str) -> str:
         return "agenda-skeleton"
     if "表格" in message or "分隔行" in message or "格，多于表头" in message:
         return "table-columns"
-    if "呈批件不得使用列表" in message or "会议纪要不用列表" in message:
-        return "list-in-approval"
     if "相对日期" in message:
         return "relative-date"
     if "锚点" in message or "交叉引用" in message or "脚注" in message:
@@ -522,13 +517,6 @@ def classify_text(kind: str, clean: str, raw: str, case: dict) -> list[tuple[str
 
     body_nonblank = _body_nonblank(nonblank)
 
-    # 呈批件正文列表（附件区段允许列表）
-    if kind in {"white-paper", "red-head-approval"}:
-        for number, line in body_nonblank:
-            if LIST_ITEM_RE.match(line):
-                found.append(("list-in-approval", f"第{number}行：{line[:50]}"))
-                break
-
     # 手写编号：本该用 # 的地方写成了段落编号（会议议程的“一、”是唯一例外）
     if kind != "meeting-agenda":
         in_attachment = False
@@ -607,15 +595,11 @@ def classify_text(kind: str, clean: str, raw: str, case: dict) -> list[tuple[str
         if missing:
             found.append(("research-marker-anchor", "缺少区段标记：" + "、".join(missing)))
 
-    # 会议纪要：名单与版记由程序排，正文不用列表（附件区段不受此限）
+    # 会议纪要：名单与版记由程序排（附件区段不受此限）
     if kind == "meeting-minutes":
         for number, line in body_nonblank:
             if re.match(r"^(?:出席|列席|请假|分送)[：:]", line) or line.endswith("印发"):
                 found.append(("header-footer-elements", f"第{number}行：{line[:50]}"))
-                break
-        for number, line in body_nonblank:
-            if LIST_ITEM_RE.match(line):
-                found.append(("list-in-approval", f"第{number}行：{line[:50]}"))
                 break
 
     # 议程骨架（正文层面兜底）

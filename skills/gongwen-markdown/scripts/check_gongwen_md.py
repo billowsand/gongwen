@@ -173,8 +173,6 @@ RULE_IDS = frozenset({
     "MD-IMAGE-LINE",
     "MD-LEADING-SPACE",
     "MD-LINK",
-    "MD-LIST-APPROVAL",
-    "MD-LIST-MINUTES",
     "MD-MANUAL-NUMBER",
     "MD-MANUAL-NUMBER-DIGIT",
     "MD-MINUTES-LINE",
@@ -519,11 +517,7 @@ def check(text: str, kind: str) -> Report:
         if re.match(r"^附件[：:]\s*(?:1|一)", line):
             has_attachment_summary = number
 
-        if kind in {"white-paper", "red-head-approval"} and not in_attachment and LIST_ITEM.match(line):
-            report.error(number, "MD-LIST-APPROVAL", "呈批件不得使用列表，段内枚举写成“一是……；二是……。”")
         if minutes and not in_attachment:
-            if LIST_ITEM.match(line):
-                report.error(number, "MD-LIST-MINUTES", "会议纪要不用列表，段内枚举写成“一是……。二是……。”")
             if MINUTES_LINE.match(line):
                 report.error(number, "MD-MINUTES-LINE", "出席、列席、请假名单与分送、印发版记由程序按表单排，不写进正文")
         if not research and re.search(r"\$[^$\s][^$]*\$", line):
@@ -782,7 +776,7 @@ def selftest() -> int:
         (
             "white-paper",
             "# 关于××××的请示\n\n正文。\n\n- 第一项\n",
-            "不得使用列表",
+            None,
         ),
         (
             "white-paper",
@@ -817,7 +811,7 @@ def selftest() -> int:
         (
             "meeting-minutes",
             "<!-- [正文] -->\n\n会议要求：\n\n1. 压实责任；\n2. 强化督导。\n",
-            "会议纪要不用列表",
+            None,
         ),
         (
             "research-report",
@@ -832,7 +826,7 @@ def selftest() -> int:
         (
             "meeting-minutes",
             "# 会议纪要\n\n<!-- [附件] -->\n\n# 任务清单\n\n- 附件清单\n\n<!-- [正文] -->\n\n会议认为，基础扎实。\n\n- 正文列表\n",
-            "会议纪要不用列表",
+            None,
         ),
         (
             "official-letter",
@@ -889,9 +883,8 @@ def selftest() -> int:
         ("official-letter", "# 函\n\n## 1 事项\n", "ERROR", "MD-MANUAL-NUMBER-DIGIT"),
         ("official-letter", "# 函\n\n## 一、事项\n", "ERROR", "MD-MANUAL-NUMBER"),
         ("official-letter", "# 函\n\n## 3.2个百分点\n", None, None),
-        ("meeting-minutes", "<!-- [正文] -->\n\n会议要求：\n\n- 压实责任\n", "ERROR", "MD-LIST-MINUTES"),
-        ("meeting-minutes", "<!-- [正文] -->\n\n会议要求：\n\n-\t压实责任\n", "ERROR", "MD-LIST-MINUTES"),
-        ("white-paper", "# 请示\n\n1. 第一项\n", "ERROR", "MD-LIST-APPROVAL"),
+        ("meeting-minutes", "<!-- [正文] -->\n\n会议要求：\n\n- 压实责任\n", None, None),
+        ("white-paper", "# 请示\n\n1. 第一项\n", None, None),
         ("official-letter", "# 函\n\n甲 | 乙\n--- | ---\n1 | 2 | 3\n", "ERROR", "MD-TABLE-COLUMNS"),
         ("meeting-agenda", "# 会\n\n一、时间地点：×\n", "ERROR", "MD-AGENDA-ROW-MISSING"),
         ("official-letter", "# 函\n\n```mermaid\nflowchart LR\n```\n", None, None),

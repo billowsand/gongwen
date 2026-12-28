@@ -26,7 +26,11 @@ pub(crate) enum Norm<'a> {
 /// from the source inlines; text is owned only where runs actually merge.
 /// Untargeted anchors drop out here: they render as nothing, so leaving them
 /// in would part runs that belong together.
-pub(crate) fn normalize<'a>(inlines: &'a [Inline], rc: &Ctx) -> Vec<Norm<'a>> {
+pub(crate) fn normalize<'a>(
+    inlines: &'a [Inline],
+    ctx: InlineContext,
+    rc: &Ctx,
+) -> Vec<Norm<'a>> {
     let mut out: Vec<Norm<'a>> = Vec::new();
     for inline in inlines {
         match inline {
@@ -34,7 +38,14 @@ pub(crate) fn normalize<'a>(inlines: &'a [Inline], rc: &Ctx) -> Vec<Norm<'a>> {
                 if text.is_empty() {
                     continue;
                 }
-                let style = if text.trim().is_empty() { Style::PLAIN } else { *style };
+                let mut style = if text.trim().is_empty() { Style::PLAIN } else { *style };
+                // 黑体强调只在非标题正文与列表里转成 **；标题有自己的版式，不叠粗体。
+                if style.heiti {
+                    if ctx != InlineContext::Heading {
+                        style.bold = true;
+                    }
+                    style.heiti = false;
+                }
                 if let Some(Norm::Text { text: prev, style: prev_style }) = out.last_mut()
                     && *prev_style == style
                 {
@@ -65,7 +76,7 @@ pub(crate) fn normalize<'a>(inlines: &'a [Inline], rc: &Ctx) -> Vec<Norm<'a>> {
                 if target.is_empty() {
                     // No usable destination: keep the content as plain inlines.
                     if !inlines_are_empty(content) {
-                        out.extend(normalize(content, rc));
+                        out.extend(normalize(content, ctx, rc));
                     }
                     continue;
                 }
@@ -89,8 +100,8 @@ pub(crate) fn render_inlines(inlines: &[Inline], ctx: InlineContext, rc: &Ctx) -
 }
 
 fn render_inlines_mode(inlines: &[Inline], ctx: InlineContext, in_label: bool, rc: &Ctx) -> String {
-    let runs = normalize(inlines, rc);
-    let suffix = delims_ahead(&runs, rc);
+    let runs = normalize(inlines, ctx, rc);
+    let suffix = delims_ahead(&runs, ctx, rc);
     let mut out = String::new();
     for (idx, run) in runs.iter().enumerate() {
         match run {
@@ -213,18 +224,18 @@ fn render_image(
 /// pair with any of them across the run seam, hard breaks included.
 /// The delimiters each suffix of `runs` emits, indexed by where the suffix
 /// starts, so one reverse pass answers every run's lookahead.
-fn delims_ahead(runs: &[Norm], rc: &Ctx) -> Vec<Delims> {
+fn delims_ahead(runs: &[Norm], ctx: InlineContext, rc: &Ctx) -> Vec<Delims> {
     let mut suffix = vec![Delims::default(); runs.len() + 1];
     for idx in (0..runs.len()).rev() {
         let mut delims = suffix[idx + 1];
-        delims.union(delims_of(&runs[idx], rc));
+        delims.union(delims_of(&runs[idx], ctx, rc));
         suffix[idx] = delims;
     }
     suffix
 }
 
 /// What one run contributes to a later run's pairing partners.
-fn delims_of(run: &Norm, rc: &Ctx) -> Delims {
+fn delims_of(run: &Norm, ctx: InlineContext, rc: &Ctx) -> Delims {
     let mut delims = Delims::default();
     match run {
         Norm::Text { style, .. } if style.code => delims.insert('`'),
@@ -252,8 +263,8 @@ fn delims_of(run: &Norm, rc: &Ctx) -> Delims {
             // An unresolved target degrades to its rendered content
             // (see render_link), which emits like any sibling runs.
             LinkTarget::Anchor(id) if rc.anchors.fragment(id).is_none() => {
-                for run in &normalize(content, rc) {
-                    delims.union(delims_of(run, rc));
+                for run in &normalize(content, ctx, rc) {
+                    delims.union(delims_of(run, ctx, rc));
                 }
             }
             // Emphasis cannot cross a link boundary, but a code span

@@ -215,6 +215,7 @@ fn prune_inlines(inlines: Vec<Inline>, research: bool, keep_images: bool) -> Vec
                 let style = Style {
                     bold: style.bold,
                     italic: style.italic,
+                    heiti: style.heiti,
                     ..Style::PLAIN
                 };
                 if !text.is_empty() {

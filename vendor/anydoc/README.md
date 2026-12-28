@@ -1,11 +1,10 @@
 # vendor/anydoc
 
-文档转 Markdown 库 `anydoc` 的一份副本，带七处补丁，经根 `Cargo.toml` 的
+文档转 Markdown 库 `anydoc` 的一份副本，带八处补丁，经根 `Cargo.toml` 的
 `[patch.crates-io]` 接入。导入代码见 `src/doc_import.rs` 与 `src/doc_import/embedded.rs`，
 剪贴板粘贴见 `src/rich_paste/`。
 
-前三个补丁只公开入口、不改上游行为；补丁四～七（2026-12-25 导入质量第一期起）修正
-公文导入中已证实的上游内容丢失/预算缺陷，升级上游版本时需按清单逐处核对重打。
+前三个补丁只公开入口、不改上游行为；补丁四～八修正公文导入中已证实的上游内容丢失/预算缺陷与黑体强调丢失，升级上游版本时需按清单逐处核对重打。
 
 ## 来源
 
@@ -162,12 +161,47 @@ src/lib.rs                    pub mod html：PasteAssets 与 PasteCtx::image_sou
 src/package/archive.rs        Package.index、normalize_entry_name、part/has_part 与缓存键
 ```
 
+## 补丁八：黑体字体识别为正文内联加粗（`heiti`）
+
+公文里的黑体强调通常只设字体（`<w:rFonts w:eastAsia="黑体"/>`），**不勾粗体（无 `<w:b/>`）**，
+上游 `Style` 没有字体族字段，转换后强调完全丢失。
+
+改法：
+- `src/model/style.rs`：`Style` 新增 `heiti: bool`（默认 `false`）；`StyleDelta` 同步新增
+  `heiti: Option<bool>`，`apply` 按显式值覆盖基值。
+- `src/formats/docx/styles.rs` / `content.rs`：新增 `HeitiSlots`（`eastAsia` / `ascii` / `hAnsi`
+  三槽位分别就近覆盖，`eastAsia` 优先）与 `Styles::paragraph_fonts` / `char_style_fonts`；
+  `InlineWalker` 按「直接 run `rPr/rFonts` > 字符样式链 > 段落直接 `pPr/rPr` > 段落样式链 >
+  `docDefaults`」算每个 run 是否黑体（字体名认 `黑体`、`SimHei`、`黑体_GB2312`，忽略大小写与
+  `@` 前缀；段落显式改回仿宋等非黑体即不再算黑体）。
+- `src/render/markdown/inline.rs`：`normalize` 在非标题上下文（正文段落、列表、表格）把
+  `heiti` 折叠进 `bold` 并清零 `heiti`（相邻黑体与粗体 run 因此自然合并成一个 `**…**`）；
+  `InlineContext::Heading` 直接丢掉 `heiti`，标题不额外加粗。
+- `src/shared/html.rs`（HTML 富文本粘贴同源生效）：CSS `font-family` 与
+  `mso-fareast-font-family` 识别黑体家族（`mso-fareast` 优先于西文 `font-family`），结果写进
+  `delta.heiti`；`<span style="font-family:黑体;font-weight:normal">` 同样按黑体强调输出 `**`。
+
+改动处：
+
+```text
+src/model/style.rs                  Style.heiti
+src/shared/delta.rs                 StyleDelta.heiti / merge / apply
+src/shared/html.rs                  CSS font-family、mso-fareast-font-family → delta.heiti
+src/formats/docx/styles.rs          HeitiSlots、is_heiti_font_name、paragraph_fonts、char_style_fonts
+src/formats/docx/content.rs         paragraph_fonts 传入 InlineWalker（含 hyperlink/fldSimple 子 walker）
+src/render/markdown/inline.rs       normalize 按 InlineContext 折叠 heiti → bold
+src/formats/ppt/mod.rs              Style 字面量补 heiti: false
+src/formats/pptx/cascade.rs         StyleDelta 字面量补 heiti: None
+src/formats/odf/styles.rs           StyleDelta 字面量补 heiti: None
+src/render/markdown/tests.rs        测试常量 Style 字面量改用 ..Style::PLAIN
+```
+
 ## 升级
 
 1. 把新版本的 `anydoc` 源码替换进来（`src/`、`LICENSE`、`Cargo.toml`，保留本 README，
    照旧删掉 `[[example]]` 一节）；
-2. 按上面七份清单重新打补丁（渲染函数、HTML 入口、图片回调与 src 去重、表格空尾列、
-   ruby 底字、OLE 预览图、ZIP 条目名归一；`to_blocks` / `Stylesheet` / `HtmlCtx` 的
+2. 按上面八份清单重新打补丁（渲染函数、HTML 入口、图片回调与 src 去重、表格空尾列、
+   ruby 底字、OLE 预览图、ZIP 条目名归一、黑体 `heiti` 识别与折叠；`to_blocks` / `Stylesheet` / `HtmlCtx` 的
    签名可能变，先看 `src/shared/html.rs`；若上游已合入对应 issue 的等价修复，核对测试
    行为一致后即可不再叠加对应补丁）；
 3. 跑 `cargo test --locked doc_import`：`draft_import_stores_embedded_word_images` 核对

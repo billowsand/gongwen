@@ -630,4 +630,44 @@ mod tests {
             assert_eq!(converted.split('\n').count(), markdown.split('\n').count());
         }
     }
+
+    /// 清洗与导入、粘贴保持同一套多级统一与段内编号规则（确认口径第 4 条）。
+    #[test]
+    fn 清洗把段内与多级编号整理成合规列表且不弄乱缩进和紧贴关系() {
+        let inline_tight = normalize_structure("具体要求如下：①压实责任；②明确分工。", false);
+        assert!(
+            inline_tight.contains("具体要求如下：\n1. 压实责任；\n2. 明确分工。"),
+            "{inline_tight}"
+        );
+        let multi = normalize_structure(
+            "1.制定方案\n（1）明确分工\n（2）落实责任\n2.宣传发动",
+            false,
+        );
+        assert!(
+            multi.contains("1. 制定方案\n  1. 明确分工\n  2. 落实责任\n2. 宣传发动"),
+            "{multi}"
+        );
+        let user_case = normalize_structure(
+            "我们很好：\n1. 不同的任务。\n\t2. 田径。\n2. 很好的人生。",
+            false,
+        );
+        assert_eq!(
+            user_case.trim_end(),
+            "我们很好：\n1. 不同的任务。\n  1. 田径。\n2. 很好的人生。",
+            "{user_case}"
+        );
+        assert_eq!(
+            crate::export::parse_markdown(user_case.trim_end()),
+            vec![crate::export::MarkdownBlock::Paragraph(
+                "我们很好：1.不同的任务。①田径。2.很好的人生。".to_string()
+            )]
+        );
+        // 清洗结果再过一遍编号语法检查不应有列表规则报错。
+        for line in multi.lines() {
+            assert!(
+                !line.starts_with("（1）") && !line.starts_with("①"),
+                "残留手打编号：{line}"
+            );
+        }
+    }
 }

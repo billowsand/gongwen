@@ -128,7 +128,7 @@ Markdown 标准的正文变成合规的正文」，所以按钮只有规范方�
 `src/models/doc_type_spec.rs`（`kind.spec()`），文号整行/函号尾/密级行与「指人专办」后缀统一在
 `src/export/element_display.rs` 与 `src/export/minutes.rs`。要素校验软硬级别由 `src/validator.rs`
 的 `IssueLevel` 显式给出（禁止再用中文子串猜软硬）；Markdown 行级语法检查在 `src/markdown_check.rs`
-（48 个稳定 `rule_id`，`RULE_CATALOG` 是唯一规则目录）。`check_gongwen_md.py` 内联
+（47 个稳定 `rule_id`，`RULE_CATALOG` 是唯一规则目录）。`check_gongwen_md.py` 内联
 `BEGIN/END GENERATED RULES` 块由 Rust 规则生成（不要手改块内内容），修改后跑默认漂移测试并显式跑
 `markdown_check_python_diff -- --ignored` 差分；技能评测失败归类优先按 `rule_id`（
 `gongwen-skill-eval.py` 的 `RULE_ID_TO_MODE` 须与 `RULE_IDS` 同步）。判据改动全程保持纯 Rust 默认路径，

@@ -453,14 +453,6 @@ fn fenced_examples_do_not_satisfy_or_trigger_research_structure_checks() {
             .any(|w| w.contains("每份附录前各写一个") || w.contains("研究报告正文缺少")),
         "{ok:?}"
     );
-
-    assert!(!body_has_markdown_list("~~~\n- 围栏列表\n~~~\n正文。"));
-    assert!(body_has_markdown_list(
-        "<!-- [正文] -->\n```\n<!-- [附件] -->\n```\n- 正文列表\n"
-    ));
-    assert!(body_has_markdown_list(
-        "````\n```\n- 仍在外层围栏内\n```\n````\n- 正文列表\n"
-    ));
 }
 
 fn research_input() -> DraftInput {
@@ -1333,12 +1325,7 @@ fn mustfix_issues_keep_missing_facts_but_drop_style_advice() {
 }
 
 #[test]
-fn restricted_kinds_flag_body_lists_but_allow_attachment_lists() {
-    let list_warning = |warnings: &[String]| {
-        warnings
-            .iter()
-            .any(|w| w.contains("正文不宜使用 Markdown 列表"))
-    };
+fn minutes_and_approval_kinds_allow_lists_everywhere() {
     for kind in [
         TemplateKind::MeetingMinutes,
         TemplateKind::WhitePaper,
@@ -1349,28 +1336,16 @@ fn restricted_kinds_flag_body_lists_but_allow_attachment_lists() {
             profile: crate::models::TemplateProfile::for_kind(kind),
             ..Default::default()
         };
-        for item in ["1. 压实责任", "- 压实责任", "* 压实责任"] {
-            let body = format!("# 标题\n\n{item}\n");
+        for body in [
+            "# 标题\n\n1. 压实责任\n2. 强化督导\n",
+            "# 标题\n\n- 压实责任\n- 强化督导\n",
+        ] {
+            let warnings = validate(&input, body, &[], &rules());
             assert!(
-                list_warning(&validate(&input, &body, &[], &rules())),
-                "{kind:?} 正文列表应报警告：{item}"
+                !warnings.iter().any(|w| w.contains("列表")),
+                "{kind:?} 正文列表不应再产生列表提醒：{warnings:?}"
             );
         }
-
-        // 附件区段允许列表；围栏与表格里的行不误报。
-        let attachment_only = "# 标题\n\n正文。\n\n<!-- [附件] -->\n\n# 清单\n\n- 附件项\n1. 附件项\n\n```\n- 代码示例\n1. 代码示例\n```\n\n| 列 |\n| --- |\n";
-        assert!(
-            !list_warning(&validate(&input, attachment_only, &[], &rules())),
-            "{kind:?} 附件区段列表不应报警告"
-        );
-
-        // 再回到正文区段后仍要查。
-        let resumed =
-            "# 标题\n\n<!-- [附件] -->\n\n# 清单\n\n- 附件项\n\n<!-- [正文] -->\n\n1. 正文项\n";
-        assert!(
-            list_warning(&validate(&input, resumed, &[], &rules())),
-            "{kind:?} 切回正文后的列表应报警告"
-        );
     }
 }
 

@@ -36,21 +36,70 @@ impl Toggles {
             italic: base.italic ^ self.italic,
             strike: base.strike ^ self.strike,
             code: base.code,
+            heiti: base.heiti,
         }
     }
+}
+
+/// Effective per-slot Heiti flag (`None` = unspecified on this layer, inherit).
+/// `Some(true)` = Heiti font; `Some(false)` = an explicit non-Heiti font that
+/// blocks inheritance for that slot. OOXML `w:rFonts` slots stay independent.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeitiSlots {
+    pub east_asia: Option<bool>,
+    pub ascii: Option<bool>,
+    pub hansi: Option<bool>,
+}
+
+impl HeitiSlots {
+    pub(crate) fn from_rfonts(rfonts: &Element) -> Self {
+        Self {
+            east_asia: rfonts.attr(ns::W, "eastAsia").map(is_heiti_font_name),
+            ascii: rfonts.attr(ns::W, "ascii").map(is_heiti_font_name),
+            hansi: rfonts.attr(ns::W, "hAnsi").map(is_heiti_font_name),
+        }
+    }
+
+    /// `inner` (closer to the run) overrides `self` per slot where specified.
+    pub(crate) fn overlay(self, inner: Self) -> Self {
+        Self {
+            east_asia: inner.east_asia.or(self.east_asia),
+            ascii: inner.ascii.or(self.ascii),
+            hansi: inner.hansi.or(self.hansi),
+        }
+    }
+
+    /// Chinese text uses `eastAsia` when specified, else `ascii` / `hAnsi`.
+    pub fn is_heiti(self) -> bool {
+        self.east_asia.or(self.ascii).or(self.hansi).unwrap_or(false)
+    }
+}
+
+fn is_heiti_font_name(raw: &str) -> bool {
+    let name = raw.trim().trim_start_matches('@').trim();
+    name.eq_ignore_ascii_case("simhei")
+        || name == "黑体"
+        || name == "黑体_GB2312"
+        || name == "黑体gb2312"
+        || name.eq_ignore_ascii_case("黑体_gb2312")
 }
 
 pub struct Styles<'a> {
     chains: StyleChains<'a, Element>,
     /// docDefaults as absolute values (the base the toggles flip over).
     pub doc_defaults: Style,
+    doc_default_fonts: HeitiSlots,
 }
 
 impl<'a> Styles<'a> {
     pub fn parse_opt(root: Option<&'a Element>) -> Styles<'a> {
         match root {
             Some(root) => Styles::parse(root),
-            None => Styles { chains: StyleChains::default(), doc_defaults: Style::PLAIN },
+            None => Styles {
+                chains: StyleChains::default(),
+                doc_defaults: Style::PLAIN,
+                doc_default_fonts: HeitiSlots::default(),
+            },
         }
     }
 
@@ -62,13 +111,59 @@ impl<'a> Styles<'a> {
                 chains.insert(id, style, parent);
             }
         }
-        let doc_defaults = root
+        let default_rpr = root
             .find(ns::W, "docDefaults")
             .and_then(|d| d.find(ns::W, "rPrDefault"))
-            .and_then(|d| d.find(ns::W, "rPr"))
-            .map(|rpr| rpr_delta(rpr).resolve())
-            .unwrap_or(Style::PLAIN);
-        Styles { chains, doc_defaults }
+            .and_then(|d| d.find(ns::W, "rPr"));
+        let doc_defaults = default_rpr.map(|rpr| rpr_delta(rpr).resolve()).unwrap_or(Style::PLAIN);
+        let doc_default_fonts = default_rpr
+            .and_then(|rpr| rpr.find(ns::W, "rFonts"))
+            .map(HeitiSlots::from_rfonts)
+            .unwrap_or_default();
+        Styles { chains, doc_defaults, doc_default_fonts }
+    }
+
+    /// Collect a style chain's `w:rFonts` from root to child (base first, so the
+    /// child overlays its parent).
+    fn chain_fonts_root_to_child(&self, id: &str) -> Result<Vec<&'a Element>, ConvertError> {
+        let mut child_to_root = Vec::new();
+        self.chains.walk::<()>(id, |style| {
+            if let Some(rfonts) = style.find(ns::W, "rPr").and_then(|r| r.find(ns::W, "rFonts")) {
+                child_to_root.push(rfonts);
+            }
+            None
+        })?;
+        child_to_root.reverse();
+        Ok(child_to_root)
+    }
+
+    /// Font slots inherited by a paragraph: docDefaults < paragraph style chain
+    /// < paragraph direct `pPr/rPr`.
+    pub fn paragraph_fonts(
+        &self,
+        pstyle_id: Option<&str>,
+        ppr: Option<&Element>,
+    ) -> Result<HeitiSlots, ConvertError> {
+        let mut fonts = self.doc_default_fonts;
+        if let Some(id) = pstyle_id {
+            for rfonts in self.chain_fonts_root_to_child(id)? {
+                fonts = fonts.overlay(HeitiSlots::from_rfonts(rfonts));
+            }
+        }
+        if let Some(rfonts) = ppr.and_then(|pr| pr.find(ns::W, "rPr")).and_then(|r| r.find(ns::W, "rFonts")) {
+            fonts = fonts.overlay(HeitiSlots::from_rfonts(rfonts));
+        }
+        Ok(fonts)
+    }
+
+    /// Character-style `w:rFonts` overlay (only what the character style chain
+    /// specifies; unset slots inherit from the paragraph/run).
+    pub fn char_style_fonts(&self, rstyle_id: &str) -> Result<HeitiSlots, ConvertError> {
+        let mut fonts = HeitiSlots::default();
+        for rfonts in self.chain_fonts_root_to_child(rstyle_id)? {
+            fonts = fonts.overlay(HeitiSlots::from_rfonts(rfonts));
+        }
+        Ok(fonts)
     }
 
     /// The parity of `true` toggle specifications along a style's `basedOn`
@@ -184,6 +279,7 @@ pub fn rpr_delta(rpr: &Element) -> StyleDelta {
             None
         },
         code: None,
+        heiti: None,
     }
 }
 

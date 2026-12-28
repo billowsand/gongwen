@@ -152,6 +152,7 @@ pub(crate) fn flatten_quotes(blocks: Vec<LocatedBlock>) -> Vec<LocatedBlock> {
             range: source,
             source_segments,
             generated_prefixes,
+            inline_nested_numbers: false,
         }
     };
     let mut out = Vec::with_capacity(blocks.len());
@@ -183,6 +184,7 @@ pub(crate) fn flatten_quotes(blocks: Vec<LocatedBlock>) -> Vec<LocatedBlock> {
                     range: line.source.clone(),
                     source_segments: Vec::new(),
                     generated_prefixes: Vec::new(),
+                    inline_nested_numbers: false,
                 });
             } else {
                 number = 0;
@@ -302,6 +304,10 @@ pub(crate) struct LocatedBlock {
     /// 生成的版式，不是正文：视觉 diff 比较与序列化时都要剥掉，由导出器按
     /// 设置重新生成（见 `visual_diff`）。
     pub(crate) generated_prefixes: Vec<std::ops::Range<usize>>,
+    /// 段内父子连排的自然段（紧贴正文的列表带缩进子项时并进上一段生成）：
+    /// `generated_prefixes` 里同时含父项 `list2` 序号与子项圈号，供字体渲染
+    /// 排除括号楷体；`visual_diff` 不把它们当平铺段内列表剥号、拆行。
+    pub(crate) inline_nested_numbers: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -572,13 +578,15 @@ fn parse_located(
     let mut blocks: Vec<LocatedBlock> = Vec::new();
     let mut paragraph: Vec<ParagraphPart> = Vec::new();
     let mut paragraph_range = 0..0;
+    let mut paragraph_inline_nested = false;
     let mut in_html_block = false;
     // 最近一个序号表标记所在的行号。留给紧邻的表格用，中间隔了非空行就作废
     // （判定在表格分支里按行区间做，这里不需要另行清理）。
     let mut numbered_table_line: Option<usize> = None;
     let flush = |paragraph: &mut Vec<ParagraphPart>,
                  range: &mut std::ops::Range<usize>,
-                 blocks: &mut Vec<LocatedBlock>| {
+                 blocks: &mut Vec<LocatedBlock>,
+                 inline_nested: &mut bool| {
         if !paragraph.is_empty() {
             let (text, source_segments, generated_prefixes) = mapped_paragraph(paragraph);
             blocks.push(LocatedBlock {
@@ -586,6 +594,7 @@ fn parse_located(
                 range: range.clone(),
                 source_segments,
                 generated_prefixes,
+                inline_nested_numbers: std::mem::take(inline_nested),
             });
             paragraph.clear();
         }
@@ -603,6 +612,7 @@ fn parse_located(
                 range: span,
                 source_segments: Vec::new(),
                 generated_prefixes: Vec::new(),
+                inline_nested_numbers: false,
             });
             if line.starts_with("</div") {
                 in_html_block = false;
@@ -611,7 +621,12 @@ fn parse_located(
             continue;
         }
         if line.is_empty() {
-            flush(&mut paragraph, &mut paragraph_range, &mut blocks);
+            flush(
+                &mut paragraph,
+                &mut paragraph_range,
+                &mut blocks,
+                &mut paragraph_inline_nested,
+            );
         } else if code_fences
             && let Some(lang) = code_fence_open(line)
             // 与 Mermaid 一样，没写结束围栏（正在输入）时不认，免得吞掉后文。
@@ -619,7 +634,12 @@ fn parse_located(
                 .iter()
                 .position(|next| crate::mermaid::is_close(&next.text))
         {
-            flush(&mut paragraph, &mut paragraph_range, &mut blocks);
+            flush(
+                &mut paragraph,
+                &mut paragraph_range,
+                &mut blocks,
+                &mut paragraph_inline_nested,
+            );
             let close = index + 1 + close;
             // 取原文：研究报告的行已换过 `{@id}` 之类的行内标记，代码里要原样。
             let text = lines[index + 1..close]
@@ -635,6 +655,7 @@ fn parse_located(
                 range: start..lines[close].start + lines[close].len,
                 source_segments: Vec::new(),
                 generated_prefixes: Vec::new(),
+                inline_nested_numbers: false,
             });
             index = close + 1;
             continue;
@@ -645,7 +666,12 @@ fn parse_located(
                 .iter()
                 .any(|next| crate::mermaid::is_close(&next.text))
         {
-            flush(&mut paragraph, &mut paragraph_range, &mut blocks);
+            flush(
+                &mut paragraph,
+                &mut paragraph_range,
+                &mut blocks,
+                &mut paragraph_inline_nested,
+            );
             index += 1;
             let mut source = Vec::new();
             while !crate::mermaid::is_close(&lines[index].text) {
@@ -670,18 +696,25 @@ fn parse_located(
                 range: start..end,
                 source_segments: Vec::new(),
                 generated_prefixes: Vec::new(),
+                inline_nested_numbers: false,
             });
             continue;
         } else if let Some(mut align) = parse_align_marker(line) {
             // 居中 / 居右区：标记行本身按 Html 跳过，不落纸面；其下每条非空行
             // 原样成一行，遇到空行结束，恢复正常排版。区内再写一个对齐标记
             // 就从那一行起换成新的对齐方式。
-            flush(&mut paragraph, &mut paragraph_range, &mut blocks);
+            flush(
+                &mut paragraph,
+                &mut paragraph_range,
+                &mut blocks,
+                &mut paragraph_inline_nested,
+            );
             blocks.push(LocatedBlock {
                 block: MarkdownBlock::Html(line.to_string()),
                 range: span,
                 source_segments: Vec::new(),
                 generated_prefixes: Vec::new(),
+                inline_nested_numbers: false,
             });
             index += 1;
             while index < lines.len() {
@@ -705,6 +738,7 @@ fn parse_located(
                     range: span,
                     source_segments: Vec::new(),
                     generated_prefixes: Vec::new(),
+                    inline_nested_numbers: false,
                 });
                 index += 1;
             }
@@ -712,7 +746,12 @@ fn parse_located(
         } else if parse_subtitle_marker(line) {
             // 副标题文字必须紧贴在标记的下一行（中间不空行），且只取这一行。
             // 漏写文字时下一行若是正文第一段，绝不会把正文吞成副标题。
-            flush(&mut paragraph, &mut paragraph_range, &mut blocks);
+            flush(
+                &mut paragraph,
+                &mut paragraph_range,
+                &mut blocks,
+                &mut paragraph_inline_nested,
+            );
             let cursor = index + 1;
             let content = lines.get(cursor).map(|l| l.text.trim()).unwrap_or("");
             if cursor < lines.len() && is_subtitle_text_line(content) {
@@ -722,6 +761,7 @@ fn parse_located(
                     range: span.start..end,
                     source_segments: Vec::new(),
                     generated_prefixes: Vec::new(),
+                    inline_nested_numbers: false,
                 });
                 index = cursor + 1;
             } else {
@@ -731,6 +771,7 @@ fn parse_located(
                     range: span,
                     source_segments: Vec::new(),
                     generated_prefixes: Vec::new(),
+                    inline_nested_numbers: false,
                 });
                 index += 1;
             }
@@ -739,7 +780,12 @@ fn parse_located(
             // 引用块：连续的 `>` 行，遇到不带 `>` 的行（含空行）结束。认法与
             // mdx 同用 `crate::document::quote`：块内一行一段，列表项、出处行各自认出来，
             // 文框首行的行尾锚点剥掉（锚点由研究报告预览回原文去取）。
-            flush(&mut paragraph, &mut paragraph_range, &mut blocks);
+            flush(
+                &mut paragraph,
+                &mut paragraph_range,
+                &mut blocks,
+                &mut paragraph_inline_nested,
+            );
             let first = index;
             let mut end = span.end;
             let mut boxed = None;
@@ -787,18 +833,30 @@ fn parse_located(
                 range: start..end,
                 source_segments: Vec::new(),
                 generated_prefixes: Vec::new(),
+                inline_nested_numbers: false,
             });
             continue;
         } else if let Some(section) = parse_section_marker(line) {
-            flush(&mut paragraph, &mut paragraph_range, &mut blocks);
+            flush(
+                &mut paragraph,
+                &mut paragraph_range,
+                &mut blocks,
+                &mut paragraph_inline_nested,
+            );
             blocks.push(LocatedBlock {
                 block: MarkdownBlock::Marker(section),
                 range: span,
                 source_segments: Vec::new(),
                 generated_prefixes: Vec::new(),
+                inline_nested_numbers: false,
             });
         } else if let Some((level, text)) = parse_heading(line) {
-            flush(&mut paragraph, &mut paragraph_range, &mut blocks);
+            flush(
+                &mut paragraph,
+                &mut paragraph_range,
+                &mut blocks,
+                &mut paragraph_inline_nested,
+            );
             let block = if level == 1 {
                 MarkdownBlock::Title(text.to_string())
             } else {
@@ -809,52 +867,82 @@ fn parse_located(
                 range: span,
                 source_segments: Vec::new(),
                 generated_prefixes: Vec::new(),
+                inline_nested_numbers: false,
             });
         } else if let Some((alt, src)) = parse_image(line) {
-            flush(&mut paragraph, &mut paragraph_range, &mut blocks);
+            flush(
+                &mut paragraph,
+                &mut paragraph_range,
+                &mut blocks,
+                &mut paragraph_inline_nested,
+            );
             blocks.push(LocatedBlock {
                 block: MarkdownBlock::Image { alt, src },
                 range: span,
                 source_segments: Vec::new(),
                 generated_prefixes: Vec::new(),
+                inline_nested_numbers: false,
             });
         } else if line.starts_with("<div") {
-            flush(&mut paragraph, &mut paragraph_range, &mut blocks);
+            flush(
+                &mut paragraph,
+                &mut paragraph_range,
+                &mut blocks,
+                &mut paragraph_inline_nested,
+            );
             blocks.push(LocatedBlock {
                 block: MarkdownBlock::Html(line.to_string()),
                 range: span,
                 source_segments: Vec::new(),
                 generated_prefixes: Vec::new(),
+                inline_nested_numbers: false,
             });
             in_html_block = true;
         } else if parse_numbered_table_marker(line) {
             // 序号表的标记行：记下行号留给紧邻的表格，本身照旧按 Html 处理——
             // 各版式对 Html 都是跳过，纸面上不会多出一行字。
-            flush(&mut paragraph, &mut paragraph_range, &mut blocks);
+            flush(
+                &mut paragraph,
+                &mut paragraph_range,
+                &mut blocks,
+                &mut paragraph_inline_nested,
+            );
             numbered_table_line = Some(index);
             blocks.push(LocatedBlock {
                 block: MarkdownBlock::Html(line.to_string()),
                 range: span,
                 source_segments: Vec::new(),
                 generated_prefixes: Vec::new(),
+                inline_nested_numbers: false,
             });
         } else if line.starts_with("<!--") && line.ends_with("-->") {
             // 不是公文那两种区段标记的 HTML 注释：研究报告的「摘要」「版本变更
             // 记录」「参考文献」都长这样。注释是写给解析器看的，一律不落到纸上，
             // 所以归到 Html——各版式和导出器对 Html 的处理正是"跳过"。当成段落
             // 排的话，`<!-- [版本变更记录] -->` 这一串会原样印在版心里。
-            flush(&mut paragraph, &mut paragraph_range, &mut blocks);
+            flush(
+                &mut paragraph,
+                &mut paragraph_range,
+                &mut blocks,
+                &mut paragraph_inline_nested,
+            );
             blocks.push(LocatedBlock {
                 block: MarkdownBlock::Html(line.to_string()),
                 range: span,
                 source_segments: Vec::new(),
                 generated_prefixes: Vec::new(),
+                inline_nested_numbers: false,
             });
         } else if let Some(header_rows) = is_table_row(line)
             .then(|| table_header_rows(lines[index..].iter().map(|line| line.text.trim())))
             .flatten()
         {
-            flush(&mut paragraph, &mut paragraph_range, &mut blocks);
+            flush(
+                &mut paragraph,
+                &mut paragraph_range,
+                &mut blocks,
+                &mut paragraph_inline_nested,
+            );
             let header_line = index;
             let separator = index + header_rows;
             let mut source_rows = lines[index..separator]
@@ -894,6 +982,7 @@ fn parse_located(
                 range: start..end,
                 source_segments: Vec::new(),
                 generated_prefixes: Vec::new(),
+                inline_nested_numbers: false,
             });
             continue;
         } else if let Some((start_number, _)) = parse_list_item(line) {
@@ -919,17 +1008,51 @@ fn parse_located(
                 index += 1;
             }
             if !paragraph.is_empty() {
-                // 正文之后没有空行：源码仍逐项换行，成文时把它们接回同一自然段，
-                // 使用圈号且不额外插入空格。段内列表不分父子，缩进一律拉平。
-                let items = items.into_iter().map(|(source, _, _, text)| (source, text));
-                for (offset, (source, text)) in items.enumerate() {
-                    let number = render_list_number(numbering.list1, start_number + offset);
-                    paragraph.push(ParagraphPart {
-                        prefix_chars: number.chars().count(),
-                        source,
-                        text: format!("{number}{text}"),
-                        join: ParagraphJoin::Direct,
-                    });
+                // 正文之后没有空行：源码仍逐项换行，成文时接回同一自然段。
+                // 没有缩进子项的是纯段内列表，整组拉平用圈号（①②③）；
+                // 写了缩进子项的保留父子：父项排 `1. ` 序号字样，子项从 ① 起接在
+                // 父项文字后面，整段仍是一行自然段（不分段、不另起列表）。
+                let nested = nest_list_items(
+                    items
+                        .into_iter()
+                        .map(|(source, indent, number, text)| (indent, (source, number, text)))
+                        .collect(),
+                );
+                let has_children = nested.iter().any(|item| !item.children.is_empty());
+                if !has_children {
+                    for (offset, item) in nested.into_iter().enumerate() {
+                        let (source, _, text) = item.head;
+                        let number = render_list_number(numbering.list1, start_number + offset);
+                        paragraph.push(ParagraphPart {
+                            prefix_chars: number.chars().count(),
+                            source,
+                            text: format!("{number}{text}"),
+                            join: ParagraphJoin::Direct,
+                        });
+                    }
+                } else {
+                    for (parent_offset, item) in nested.iter().enumerate() {
+                        let parent_label =
+                            render_list_number(numbering.list2, start_number + parent_offset);
+                        paragraph.push(ParagraphPart {
+                            source: item.head.0.clone(),
+                            text: format!("{parent_label}{}", item.head.2),
+                            join: ParagraphJoin::Direct,
+                            // 标签是版式编号而非正文括号：计入 generated_prefixes，
+                            // 让预览与 PDF 用正文字面字号排（不缩成四号楷体）。
+                            prefix_chars: parent_label.chars().count(),
+                        });
+                        for (child_offset, child) in item.children.iter().enumerate() {
+                            let label = render_list_number(numbering.list1, child_offset + 1);
+                            paragraph.push(ParagraphPart {
+                                source: child.0.clone(),
+                                text: format!("{label}{}", child.2),
+                                join: ParagraphJoin::Direct,
+                                prefix_chars: label.chars().count(),
+                            });
+                        }
+                    }
+                    paragraph_inline_nested = true;
                 }
                 paragraph_range.end = group_end;
             } else {
@@ -960,6 +1083,7 @@ fn parse_located(
                             range: head_source,
                             source_segments: Vec::new(),
                             generated_prefixes: Vec::new(),
+                            inline_nested_numbers: false,
                         });
                         continue;
                     }
@@ -989,6 +1113,7 @@ fn parse_located(
                         range: head_source.start..range_end,
                         source_segments: Vec::new(),
                         generated_prefixes,
+                        inline_nested_numbers: false,
                     });
                 }
             }
@@ -1007,7 +1132,12 @@ fn parse_located(
         }
         index += 1;
     }
-    flush(&mut paragraph, &mut paragraph_range, &mut blocks);
+    flush(
+        &mut paragraph,
+        &mut paragraph_range,
+        &mut blocks,
+        &mut paragraph_inline_nested,
+    );
     bind_main_subtitle(normalize_legacy_attachments(blocks))
 }
 
@@ -1122,8 +1252,9 @@ pub(crate) fn parse_indented_ordered_item(line: &str) -> Option<(usize, usize, &
     Some((indent, number, text))
 }
 
-/// 一组列表行是否紧贴在一段正文后面（中间没有空行）：那样的列表并进上一段
-/// 成为段内列表，不分父子。`previous` 是组首项的上一行；判定口径与
+/// 一组列表行是否紧贴在一段正文后面（中间没有空行）：那样的列表并进上一段；
+/// 其中没有缩进子项的成为不分父子的段内列表，有缩进子项的保留父子连排。
+/// `previous` 是组首项的上一行；判定口径与
 /// `parse_located` 一致——标题、表格、图片、HTML 注释、引用块之后都不算正文。
 fn list_follows_paragraph(previous: Option<&str>) -> bool {
     let Some(previous) = previous.map(str::trim) else {
@@ -1243,7 +1374,7 @@ struct SourceOrderedLine<'a> {
 }
 
 /// 按行切开的源码里，每组连续有序列表行，连同这一组是否紧贴在正文后面
-/// （段内列表不分父子，见 [`list_follows_paragraph`]）。
+/// （紧贴正文且无缩进子项时不分父子，见 [`list_follows_paragraph`]）。
 fn source_ordered_groups<'a>(lines: &[&'a str]) -> Vec<(bool, Vec<SourceOrderedLine<'a>>)> {
     let strip = |line: &'a str| line.strip_suffix('\r').unwrap_or(line);
     let mut groups = Vec::new();
@@ -1297,7 +1428,8 @@ fn nested_line_indices(lines: &[&str], group: &[SourceOrderedLine]) -> Vec<Neste
 /// 仅重写列表项正文，保留用户写下的序号、缩进、空行与换行结尾。
 ///
 /// 独立列表里缩进写的子项与解析器同一个口径（见 [`normalize_nested_item_punctuation`]）：
-/// 父项的冒号保留，子项另成一组；紧贴正文的段内列表不分父子，整组统一。
+/// 父项的冒号保留，子项另成一组；紧贴正文且没有缩进子项的段内列表整组统一，
+/// 写了缩进子项时同样按父子两组处理（与解析口径一致）。
 pub(crate) fn normalize_ordered_list_punctuation(markdown: &str) -> String {
     let lines = markdown.split('\n').collect::<Vec<_>>();
     let mut output = lines
@@ -1309,10 +1441,11 @@ pub(crate) fn normalize_ordered_list_punctuation(markdown: &str) -> String {
             .iter()
             .map(|item| item.content.to_string())
             .collect::<Vec<_>>();
-        let normalized = if inline {
+        let nested = nested_line_indices(&lines, &group);
+        let has_children = nested.iter().any(|item| !item.children.is_empty());
+        let normalized = if inline && !has_children {
             normalize_ordered_item_punctuation(&contents)
         } else {
-            let nested = nested_line_indices(&lines, &group);
             let texts = nested
                 .iter()
                 .map(|item| NestedItem {
@@ -1350,8 +1483,8 @@ pub(crate) fn normalize_ordered_list_punctuation(markdown: &str) -> String {
 ///
 /// 组首的序号原样保留——源码里第一项写几，整组就从几开始编，
 /// 见 `first_source_number_controls_automatic_numbering`。缩进、`. ` 分隔符与
-/// 内容也原样保留，只重写数字那几个字符。独立列表里缩进写的子项各按父项
-/// 另编一串，从该父项下第一个子项写的序号起编。
+/// 内容也原样保留，只重写数字那几个字符。有缩进子项的列表（含紧贴正文的）
+/// 子项各按父项另编一串，从该父项下第一个子项写的序号起编。
 ///
 /// 排版结果本来就会自动编号，源码写成一串 `1.` 也能导出对的文件；但源码是**给人
 /// 看、给人改的**，一列全是 `1.` 时挪动、删除某一项完全看不出位置，所以工具栏
@@ -1364,12 +1497,13 @@ pub(crate) fn renumber_ordered_groups(markdown: &str) -> String {
         .collect::<Vec<_>>();
     for (inline, group) in source_ordered_groups(&lines) {
         let mut numbers = vec![0usize; group.len()];
-        if inline {
+        let nested = nested_line_indices(&lines, &group);
+        let has_children = nested.iter().any(|item| !item.children.is_empty());
+        if inline && !has_children {
             for (offset, number) in numbers.iter_mut().enumerate() {
                 *number = group[0].number + offset;
             }
         } else {
-            let nested = nested_line_indices(&lines, &group);
             let first = group[nested[0].head].number;
             for (offset, item) in nested.iter().enumerate() {
                 numbers[item.head] = first + offset;
@@ -1447,6 +1581,7 @@ pub(crate) fn normalize_legacy_attachments(blocks: Vec<LocatedBlock>) -> Vec<Loc
                         range: located.range.start..located.range.start,
                         source_segments: Vec::new(),
                         generated_prefixes: Vec::new(),
+                        inline_nested_numbers: false,
                     });
                 }
                 at_attachment_start = false;

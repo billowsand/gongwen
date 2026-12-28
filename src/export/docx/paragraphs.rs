@@ -3,7 +3,9 @@
 //! 由 src/export/docx.rs 拆分而来：本文件是模块 `export::docx::paragraphs`，与其它子模块共享
 //! `export::docx` 根模块的私有可见性（结构体与根模块类型/常量仍在根文件中）。
 
-use super::runs::{body_line_runs, plain_marked_runs, title_plain_run};
+use super::runs::{
+    body_line_runs, numbered_body_runs, numbered_line_body_runs, plain_marked_runs, title_plain_run,
+};
 use crate::export::docx::{
     BoldFont, RED_APPROVAL_TITLE_SIZE, TITLE_SIZE, body_font, body_run, body_runs, body_size,
     chinese_fonts, closing_gap_twips, marked_runs, security_runs,
@@ -50,10 +52,23 @@ pub(crate) fn subtitle_paragraph(text: &str) -> Paragraph {
 }
 
 pub(crate) fn body_paragraph(text: &str, bold: BoldFont<'_>) -> Paragraph {
-    body_paragraph_runs(text, bold, true)
+    numbered_body_paragraph(text, bold, &[])
 }
 
-fn body_paragraph_runs(text: &str, bold: BoldFont<'_>, line_context: bool) -> Paragraph {
+pub(crate) fn numbered_body_paragraph(
+    text: &str,
+    bold: BoldFont<'_>,
+    numbers: &[std::ops::Range<usize>],
+) -> Paragraph {
+    body_paragraph_runs(text, bold, numbers, true)
+}
+
+fn body_paragraph_runs(
+    text: &str,
+    bold: BoldFont<'_>,
+    numbers: &[std::ops::Range<usize>],
+    line_context: bool,
+) -> Paragraph {
     let mut paragraph = Paragraph::new()
         .align(AlignmentType::Both)
         .indent(
@@ -71,9 +86,9 @@ fn body_paragraph_runs(text: &str, bold: BoldFont<'_>, line_context: bool) -> Pa
         )
         .widow_control(false);
     let runs = if line_context {
-        body_line_runs(text, bold)
+        numbered_line_body_runs(text, bold, numbers)
     } else {
-        body_runs(text, bold)
+        numbered_body_runs(text, bold, numbers)
     };
     for run in runs {
         paragraph = paragraph.add_run(run);
@@ -137,10 +152,41 @@ pub(crate) fn ordered_list_paragraph(
     text: &str,
     style: ListNumbering,
     bold: BoldFont<'_>,
+    numbers: &[std::ops::Range<usize>],
 ) -> Paragraph {
     let prefix = crate::export::render_list_number(style, number);
     // 列表项带自动编号，始终算行内：即使正文只有括号也不按「单独成行」缩字号。
-    body_paragraph_runs(&format!("{prefix}{text}"), bold, false)
+    // 前缀与正文拼成同一串排版：前缀区间与 `numbers`（平移前缀长度）都登记为编号，
+    // 这样前缀括号不会套楷体小一号，前缀与首段正文也能落在同一个 run 里。
+    let prefix_chars = prefix.chars().count();
+    let full_text = format!("{prefix}{text}");
+    let mut full_numbers = Vec::with_capacity(numbers.len() + 1);
+    full_numbers.push(0..prefix_chars);
+    full_numbers.extend(
+        numbers
+            .iter()
+            .map(|r| (r.start + prefix_chars)..(r.end + prefix_chars)),
+    );
+    let mut paragraph = Paragraph::new()
+        .align(AlignmentType::Both)
+        .indent(
+            None,
+            Some(SpecialIndentType::FirstLine(
+                super::first_line_indent_twips(),
+            )),
+            None,
+            None,
+        )
+        .line_spacing(
+            LineSpacing::new()
+                .line(super::body_line_twips() as i32)
+                .line_rule(LineSpacingType::Exact),
+        )
+        .widow_control(false);
+    for run in numbered_body_runs(&full_text, bold, &full_numbers) {
+        paragraph = paragraph.add_run(run);
+    }
+    paragraph
 }
 
 /// 函稿/电话通知顶格的密级行：密级 + ★ + 保密期限。勾选“指人专办”时，
