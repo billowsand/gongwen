@@ -787,3 +787,162 @@ fn typst_samples_research_terminal() {
     }
     crate::storage::set_test_config_dir(None);
 }
+
+/// 解耦封面样张：6 款新封面 × 研究类 / 项目类，另加跨正文组合，供目视检查 PDF 与 Word。
+/// cargo test --locked typst_samples_cover_styles -- --ignored --nocapture
+#[test]
+#[ignore = "依赖本机 runtime，手动运行"]
+fn typst_samples_cover_styles() {
+    use crate::models::{ResearchCoverStyle, ResearchPalette, ResearchTemplate};
+    let base = sample_dir().join("cover-styles-work");
+    write_images(&base);
+    crate::storage::set_test_config_dir(Some(base.clone()));
+    let numbering = NumberingConfig::default();
+    let research_md = concat!(
+        "# 市域公共数据授权运营的路径与对策研究\n\n",
+        "<!-- [目录] -->\n\n<!-- [正文] -->\n\n",
+        "## 公共数据授权运营的制度逻辑与实践进展\n\n正文。\n\n",
+        "## 市域公共数据资源供给与开发利用现状\n\n正文。\n\n",
+        "## 授权运营中的权责边界与收益分配机制\n\n正文。\n\n",
+        "## 安全合规风险识别与全流程管控体系\n\n正文。\n\n",
+        "## 推进市域公共数据授权运营的对策建议\n\n正文。\n",
+    );
+    let project_md = concat!(
+        "# 市域一体化公共数据授权运营平台\n\n",
+        "<!-- [目录] -->\n\n<!-- [正文] -->\n\n",
+        "## 项目建设背景\n\n正文。\n\n",
+        "## 总体架构设计\n\n正文。\n\n",
+        "## 安全保障体系\n\n正文。\n\n"
+    );
+    for style in ResearchCoverStyle::ALL.iter().filter(|s| !s.is_default()) {
+        for (tag, file_type, md) in [
+            ("research", "专题研究报告", research_md),
+            ("project", "立项论证报告", project_md),
+        ] {
+            let name = format!("{}-{}", style.as_key(), tag);
+            let dir = sample_dir().join("cover-styles").join(&name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut input = base_input();
+            input.title_hint = if tag == "project" {
+                "市域一体化公共数据授权运营平台".into()
+            } else {
+                "市域公共数据授权运营的路径与对策研究".into()
+            };
+            input.research.cover_style = *style;
+            input.research.file_type = file_type.into();
+            input.research.security = "秘密".into();
+            input.research.security_years = "5年".into();
+            input.research.file_number = "SZ2026-012".into();
+            input.research.ident = "课题编号：SZ2026-KT-018".into();
+            input.research.version = "送审稿".into();
+            input.research.byline = "数据要素配置改革课题组".into();
+            input.research.institution = "市大数据发展研究中心".into();
+            input.research.date = "2026-12".into();
+            let outcome = super::research::write_pdf_with_base(
+                &dir.join("cover.pdf"),
+                &input,
+                md,
+                &numbering,
+                &base,
+            )
+            .unwrap();
+            assert!(
+                outcome.warnings.is_empty(),
+                "{name}: {:?}",
+                outcome.warnings
+            );
+            crate::export::research::write_docx(&dir.join("cover.docx"), &input, md, &numbering)
+                .unwrap();
+            // 只渲染首页封面，避免整份样张页数太多。
+            render_first_page(&outcome.pdf, &dir);
+        }
+    }
+    // 跨正文：终端深色正文配各新封面，验证封面白底与正文网格隔离。
+    for style in [
+        ResearchCoverStyle::GovRed,
+        ResearchCoverStyle::Whitepaper,
+        ResearchCoverStyle::Archive,
+        ResearchCoverStyle::Blueprint,
+    ] {
+        let name = format!("{}-terminal-dark-body", style.as_key());
+        let dir = sample_dir().join("cover-styles").join(&name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut input = base_input();
+        input.title_hint = "市域公共数据授权运营的路径与对策研究".into();
+        input.research.template = ResearchTemplate::Terminal;
+        input.research.palette = ResearchPalette::Dark;
+        input.research.cover_style = style;
+        input.research.file_type = "专题研究报告".into();
+        input.research.file_number = "SZ2026-012".into();
+        input.research.ident = "课题编号：SZ2026-KT-018".into();
+        input.research.version = "送审稿".into();
+        input.research.byline = "数据要素配置改革课题组".into();
+        input.research.institution = "市大数据发展研究中心".into();
+        input.research.date = "2026-12".into();
+        let outcome = super::research::write_pdf_with_base(
+            &dir.join("cover.pdf"),
+            &input,
+            research_md,
+            &numbering,
+            &base,
+        )
+        .unwrap();
+        render_first_page(&outcome.pdf, &dir);
+        crate::export::research::write_docx(
+            &dir.join("cover.docx"),
+            &input,
+            research_md,
+            &numbering,
+        )
+        .unwrap();
+    }
+    // 反向组合：经典正文配终端款封面。
+    let dir = sample_dir()
+        .join("cover-styles")
+        .join("terminal-on-classic-body");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut input = base_input();
+    input.title_hint = "市域公共数据授权运营的路径与对策研究".into();
+    input.research.cover_style = ResearchCoverStyle::Terminal;
+    input.research.institution = "市大数据发展研究中心".into();
+    let outcome = super::research::write_pdf_with_base(
+        &dir.join("cover.pdf"),
+        &input,
+        research_md,
+        &numbering,
+        &base,
+    )
+    .unwrap();
+    render_first_page(&outcome.pdf, &dir);
+    crate::storage::set_test_config_dir(None);
+}
+
+fn render_first_page(bytes: &[u8], dir: &Path) {
+    use hayro::{
+        RenderCache,
+        hayro_interpret::{InterpreterSettings, hayro_syntax::Pdf},
+    };
+    let pdf = Pdf::new(bytes.to_vec()).unwrap();
+    let cache = RenderCache::new();
+    let page = &pdf.pages()[0];
+    let scale = 1200.0 / page.render_dimensions().0;
+    let pixmap = hayro::render(
+        page,
+        &cache,
+        &InterpreterSettings::default(),
+        &hayro::RenderSettings::default(),
+        &hayro::PixmapSettings {
+            x_scale: scale,
+            y_scale: scale,
+            bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+        },
+    );
+    image::RgbaImage::from_raw(
+        u32::from(pixmap.width()),
+        u32::from(pixmap.height()),
+        pixmap.data_as_u8_slice().to_vec(),
+    )
+    .unwrap()
+    .save(dir.join("cover.png"))
+    .unwrap();
+}

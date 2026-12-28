@@ -618,6 +618,12 @@ fn merged_snapshot(a: &[VocabularyEntry], b: &[VocabularyEntry]) -> Vec<Vocabula
 fn research_changes(a: &ResearchMetadata, b: &ResearchMetadata) -> Vec<FieldChange> {
     let mut out = Vec::new();
     field(&mut out, "格式", a.template.label(), b.template.label());
+    field(
+        &mut out,
+        "封面版式",
+        a.cover_style.label(),
+        b.cover_style.label(),
+    );
     field(&mut out, "配色", a.palette.label(), b.palette.label());
     let toc_label = |toc: Option<bool>| match toc {
         None => "按正文标记",

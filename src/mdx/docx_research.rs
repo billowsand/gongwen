@@ -38,6 +38,8 @@ use crate::mdx::common::table_layout::{
 #[cfg(test)]
 use crate::mdx::parser;
 
+mod cover_styles;
+
 // ===== 字体（与 LaTeX md2tex.cls 一致；用户须装相应字体，否则 Word 端字体回退） =====
 const FONT_TITLE: &str = "FZXiaoBiaoSong-B05"; // 方正小标宋简体
 const FONT_HEAD: &str = "FZHei-B01"; // 方正黑体
@@ -204,7 +206,29 @@ fn build_docx(blocks: &[Block], metadata: &Metadata, image_base_dir: PathBuf) ->
 
     let mut docx = base_docx();
     docx = register_styles(docx);
-    docx = add_cover(docx, cover_title, metadata);
+    let mut skipped_report_title = false;
+    let chapters: Vec<String> = split
+        .main
+        .iter()
+        .filter_map(|b| {
+            let Block::Heading { level, text, .. } = b else {
+                return None;
+            };
+            if !matches!(*level, 1 | 2) || text.trim() == "版本变更记录" {
+                return None;
+            }
+            if *level == 1
+                && !skipped_report_title
+                && split.title.as_deref().map(str::trim) == Some(text.trim())
+            {
+                skipped_report_title = true;
+                return None;
+            }
+            Some(heading_plain_text(text))
+        })
+        .take(5)
+        .collect();
+    docx = add_cover(docx, cover_title, metadata, &chapters);
     let cover_end = docx.document.children.len();
 
     if !split.changelog.is_empty() {
@@ -426,7 +450,28 @@ fn register_styles(docx: Docx) -> Docx {
 // 封面
 // ============================================================
 
-fn add_cover(mut docx: Docx, title: Option<&str>, metadata: &Metadata) -> Docx {
+fn add_cover(docx: Docx, title: Option<&str>, metadata: &Metadata, chapters: &[String]) -> Docx {
+    use crate::models::{ResearchCoverStyle, ResearchTemplate};
+    let style = ResearchCoverStyle::from_key(metadata.cover_style.as_deref().unwrap_or("auto"));
+    let body_template = match metadata.template.as_deref().map(str::trim) {
+        Some("terminal" | "研究终端") => ResearchTemplate::Terminal,
+        Some("official" | "公文" | "公文格式" | "gongwen") => ResearchTemplate::Official,
+        _ => ResearchTemplate::Classic,
+    };
+    let resolved = style.resolve(body_template);
+    match resolved {
+        ResearchCoverStyle::Auto | ResearchCoverStyle::Classic | ResearchCoverStyle::Terminal => {
+            add_cover_classic(docx, title, metadata)
+        }
+        other => {
+            let mut docx = docx;
+            cover_styles::add_new_cover(&mut docx, title, metadata, chapters, other);
+            docx
+        }
+    }
+}
+
+fn add_cover_classic(mut docx: Docx, title: Option<&str>, metadata: &Metadata) -> Docx {
     use crate::research::cover::{self, Family, layout as l};
 
     let title_text = title.unwrap_or("研究报告");
@@ -2926,7 +2971,7 @@ mod tests {
             ident: Some("项目编号：XM-2026-014".into()),
             ..Metadata::default()
         };
-        let docx = add_cover(Docx::new(), metadata.title.as_deref(), &metadata);
+        let docx = add_cover(Docx::new(), metadata.title.as_deref(), &metadata, &[]);
         let text = paragraph_texts(&docx).join("\n");
 
         for expected in [
@@ -2954,7 +2999,7 @@ mod tests {
             original_title: Some("AI Risk Management Framework".into()),
             ..Metadata::default()
         };
-        let docx = add_cover(Docx::new(), Some("人工智能风险管理框架"), &metadata);
+        let docx = add_cover(Docx::new(), Some("人工智能风险管理框架"), &metadata, &[]);
         let text = paragraph_texts(&docx).join("\n");
         assert!(text.contains("编译：信息资源处"), "{text}");
         assert!(text.contains("AI Risk Management Framework"), "{text}");
@@ -2972,6 +3017,7 @@ mod tests {
             Docx::new(),
             Some("全市一体化政务数据共享平台建设项目"),
             &metadata,
+            &[],
         );
         let xml = String::from_utf8(docx.build().document).unwrap();
         let title = xml
@@ -3311,7 +3357,7 @@ mod research_docx_consistency_tests {
             title: Some("封面*题名*报告".into()),
             ..Metadata::default()
         };
-        let mut docx = add_cover(Docx::new(), metadata.title.as_deref(), &metadata);
+        let mut docx = add_cover(Docx::new(), metadata.title.as_deref(), &metadata, &[]);
         let blocks = parser::parse("<!-- [正文] -->\n## 基本*概念*与趋势\n### 标题*强调* $x$\n");
         let mut e = MainEmitter::new();
         docx = e.emit_all(docx, &blocks);

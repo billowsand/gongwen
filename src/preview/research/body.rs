@@ -97,10 +97,43 @@ fn draw_research(
         crate::preview::research_terminal::structure_for(&located, markdown, false, numbering, true)
     });
 
-    if terminal {
-        crate::preview::research_terminal::cover(ui, &metrics, input, markdown);
+    if input.research.cover_style == crate::models::ResearchCoverStyle::Auto {
+        if terminal {
+            crate::preview::research_terminal::cover(ui, &metrics, input, markdown);
+        } else {
+            cover_sheet(ui, &metrics, input, markdown);
+        }
     } else {
-        cover_sheet(ui, &metrics, input, markdown);
+        // 封面与正文解耦：封面单独用纸面配色与字体模式，正文仍按自身模板画。
+        let cover_kind = input.research.cover_style.resolve(input.research.template);
+        let _cover_paper = theme::paper::report_paper(
+            cover_kind == crate::models::ResearchCoverStyle::Terminal
+                && terminal
+                && input.research.palette == crate::models::ResearchPalette::Dark,
+        );
+        let mut cover_metrics = if official {
+            Metrics::research_official(scale.viewport.unwrap_or(visible.width()), scale.zoom)
+        } else {
+            Metrics::research(scale.viewport.unwrap_or(visible.width()), scale.zoom)
+        }
+        .with_bold_style(ui.ctx());
+        cover_metrics.terminal = cover_kind == crate::models::ResearchCoverStyle::Terminal;
+        match cover_kind {
+            crate::models::ResearchCoverStyle::Terminal => {
+                crate::preview::research_terminal::cover(ui, &cover_metrics, input, markdown);
+            }
+            crate::models::ResearchCoverStyle::Classic => {
+                cover_sheet(ui, &cover_metrics, input, markdown);
+            }
+            other => super::cover_styles::draw_cover_style(
+                ui,
+                &cover_metrics,
+                input,
+                markdown,
+                numbering,
+                other,
+            ),
+        }
     }
 
     ui.add_space(14.0);

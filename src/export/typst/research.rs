@@ -118,6 +118,7 @@ fn document_with_fonts_for_source(
     data["terminal"] = terminal.into();
     data["dark"] = dark.into();
     data["official"] = official.into();
+    data["cover-style"] = input.research.cover_style.as_key().into();
     let data = serde_json::to_string(&data).context("无法序列化研究报告排版数据")?;
     Ok((data, files, warnings))
 }
@@ -1401,5 +1402,86 @@ mod refactor_regression_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn decoupled_cover_styles_compile_in_typst_and_keep_body_layout() {
+        use crate::models::{ResearchCoverStyle, ResearchTemplate};
+        if crate::portable_runtime::find_font_dir().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let markdown = concat!(
+            "# 市域公共数据授权运营研究\n\n",
+            "<!-- [目录] -->\n\n<!-- [正文] -->\n\n",
+            "## 制度逻辑\n\n正文。\n\n## 资源供给\n\n正文。\n\n## 对策建议\n\n正文。\n",
+        );
+        for style in ResearchCoverStyle::ALL {
+            let mut input = DraftInput {
+                kind: crate::models::TemplateKind::ResearchReport,
+                title_hint: "市域公共数据授权运营研究".into(),
+                ..Default::default()
+            };
+            input.research.cover_style = style;
+            input.research.file_type = "专题研究报告".into();
+            input.research.file_number = "SZ2026-012".into();
+            input.research.ident = "课题编号：SZ2026-KT-018".into();
+            input.research.version = "送审稿".into();
+            input.research.byline = "数据要素配置改革课题组".into();
+            input.research.institution = "市大数据发展研究中心".into();
+            input.research.date = "2026-12".into();
+            let path = dir.path().join(format!("{}.pdf", style.as_key()));
+            let outcome = write_pdf_with_base(
+                &path,
+                &input,
+                markdown,
+                &NumberingConfig::default(),
+                dir.path(),
+            )
+            .unwrap_or_else(|e| panic!("{} Typst 编译失败：{e:?}", style.as_key()));
+            assert!(
+                outcome.warnings.is_empty(),
+                "{} 警告：{:?}",
+                style.as_key(),
+                outcome.warnings
+            );
+            let json =
+                document_json(&input, markdown, &NumberingConfig::default(), dir.path()).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(v["cover-style"], serde_json::json!(style.as_key()));
+            let pdf = lopdf::Document::load(&path).unwrap();
+            let pages: Vec<u32> = pdf.get_pages().keys().copied().collect();
+            assert!(pages.len() >= 2, "{} 应有封面和正文页", style.as_key());
+            let p1 = pdf
+                .extract_text(&pages[..1])
+                .unwrap()
+                .replace(char::is_whitespace, "");
+            assert!(
+                p1.contains("市大数据发展研究中心"),
+                "{} 首页应印落款单位：{p1}",
+                style.as_key()
+            );
+        }
+
+        // 跨组合：项目类阶段条 + 终端正文配白底新封面（白底盖住深色纸底）。
+        let mut input = DraftInput {
+            kind: crate::models::TemplateKind::ResearchReport,
+            title_hint: "一体化公共数据平台项目".into(),
+            ..Default::default()
+        };
+        input.research.file_type = "立项论证报告".into();
+        input.research.template = ResearchTemplate::Terminal;
+        input.research.palette = crate::models::ResearchPalette::Dark;
+        input.research.cover_style = ResearchCoverStyle::Blueprint;
+        input.research.cover_style = ResearchCoverStyle::Blueprint;
+        let outcome = write_pdf_with_base(
+            &dir.path().join("terminal-blueprint.pdf"),
+            &input,
+            markdown,
+            &NumberingConfig::default(),
+            dir.path(),
+        )
+        .unwrap();
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
     }
 }

@@ -140,6 +140,9 @@ pub struct ResearchMetadata {
     /// 版式主题与配色独立于文件类型，随稿件快照保存。
     #[serde(skip_serializing_if = "ResearchTemplate::is_default")]
     pub template: ResearchTemplate,
+    /// 封面版式：默认跟随正文格式（Auto），旧稿件缺省时不写入快照、不改变哈希。
+    #[serde(skip_serializing_if = "ResearchCoverStyle::is_default")]
+    pub cover_style: ResearchCoverStyle,
     #[serde(skip_serializing_if = "ResearchPalette::is_default")]
     pub palette: ResearchPalette,
     /// 目录开关。None 沿用正文 `<!-- [目录] -->` 标记的旧行为；Some(true) 无标记时
@@ -168,6 +171,7 @@ impl Default for ResearchMetadata {
     fn default() -> Self {
         Self {
             template: ResearchTemplate::default(),
+            cover_style: ResearchCoverStyle::default(),
             palette: ResearchPalette::default(),
             toc: None,
             security: "公开".into(),
@@ -216,6 +220,100 @@ impl ResearchTemplate {
     /// 公式）保留。研究终端与配色只在非公文格式下生效。
     pub(crate) fn is_official(self) -> bool {
         self == Self::Official
+    }
+}
+
+/// 研究报告封面版式：与正文格式 `ResearchTemplate` 解耦。
+/// `Auto` 沿用旧口径（终端正文配终端封面，其余配经典封面）；其余款式全部
+/// 白底排版（含为白底打印设计的终端蓝图款），`Terminal` 在暗场正文下沿用暗场封面。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ResearchCoverStyle {
+    #[default]
+    Auto,
+    Classic,
+    Terminal,
+    GovRed,
+    GovBlack,
+    Whitepaper,
+    Briefing,
+    Archive,
+    Blueprint,
+}
+
+impl ResearchCoverStyle {
+    pub(crate) fn is_default(&self) -> bool {
+        *self == Self::Auto
+    }
+
+    pub const ALL: [Self; 9] = [
+        Self::Auto,
+        Self::Classic,
+        Self::Terminal,
+        Self::GovRed,
+        Self::GovBlack,
+        Self::Whitepaper,
+        Self::Briefing,
+        Self::Archive,
+        Self::Blueprint,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "跟随正文（默认）",
+            Self::Classic => "经典款",
+            Self::Terminal => "研究终端款",
+            Self::GovRed => "政务报送·红线",
+            Self::GovBlack => "政务报送·纯黑",
+            Self::Whitepaper => "学术白皮书",
+            Self::Briefing => "决策内参",
+            Self::Archive => "档案卷宗",
+            Self::Blueprint => "终端蓝图（白底）",
+        }
+    }
+
+    /// 写入 frontmatter 与传给 Typst 模板的稳定键名。
+    pub(crate) fn as_key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Classic => "classic",
+            Self::Terminal => "terminal",
+            Self::GovRed => "gov-red",
+            Self::GovBlack => "gov-black",
+            Self::Whitepaper => "whitepaper",
+            Self::Briefing => "briefing",
+            Self::Archive => "archive",
+            Self::Blueprint => "blueprint",
+        }
+    }
+
+    pub(crate) fn from_key(raw: &str) -> Self {
+        match raw.trim() {
+            "auto" => Self::Auto,
+            "classic" => Self::Classic,
+            "terminal" => Self::Terminal,
+            "gov-red" => Self::GovRed,
+            "gov-black" => Self::GovBlack,
+            "whitepaper" => Self::Whitepaper,
+            "briefing" => Self::Briefing,
+            "archive" => Self::Archive,
+            "blueprint" => Self::Blueprint,
+            _ => Self::Auto,
+        }
+    }
+
+    /// 实际排版的封面款式（把 Auto 展开成经典或终端）。
+    pub(crate) fn resolve(self, template: ResearchTemplate) -> Self {
+        match self {
+            Self::Auto => {
+                if template == ResearchTemplate::Terminal {
+                    Self::Terminal
+                } else {
+                    Self::Classic
+                }
+            }
+            other => other,
+        }
     }
 }
 
@@ -510,5 +608,43 @@ mod tests {
         assert_eq!(prefs.paper.as_deref(), Some("9"));
         assert!(prefs.manual_reverse);
         assert_eq!(prefs.scaling, Scaling::Fit);
+    }
+
+    #[test]
+    fn research_cover_style_keys_resolve_and_skip_default_in_json() {
+        for style in ResearchCoverStyle::ALL {
+            assert_eq!(ResearchCoverStyle::from_key(style.as_key()), style);
+        }
+        assert_eq!(
+            ResearchCoverStyle::from_key("不认识的款"),
+            ResearchCoverStyle::Auto
+        );
+        assert_eq!(
+            ResearchCoverStyle::Auto.resolve(ResearchTemplate::Terminal),
+            ResearchCoverStyle::Terminal
+        );
+        assert_eq!(
+            ResearchCoverStyle::Auto.resolve(ResearchTemplate::Official),
+            ResearchCoverStyle::Classic
+        );
+        assert_eq!(
+            ResearchCoverStyle::GovRed.resolve(ResearchTemplate::Terminal),
+            ResearchCoverStyle::GovRed
+        );
+        // 默认 Auto 不写进 JSON：旧稿件序列化哈希与文件内容保持不变。
+        let auto = ResearchMetadata::default();
+        let json = serde_json::to_string(&auto).unwrap();
+        assert!(!json.contains("cover_style"), "{json}");
+        let back: ResearchMetadata = serde_json::from_str("{}").unwrap();
+        assert_eq!(back.cover_style, ResearchCoverStyle::Auto);
+        let gov = ResearchMetadata {
+            cover_style: ResearchCoverStyle::GovRed,
+            ..ResearchMetadata::default()
+        };
+        let gov_json = serde_json::to_string(&gov).unwrap();
+        assert!(
+            gov_json.contains("\"cover_style\":\"gov-red\""),
+            "{gov_json}"
+        );
     }
 }

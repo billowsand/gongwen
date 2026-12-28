@@ -891,8 +891,301 @@
   }
 }
 
+// 封面版式：auto 跟随正文版式（终端正文用终端封面，其余用经典封面）；
+// 新封面一律白底黑字打印友好，只换封面画法，页码/分页/正文仍由正文版式决定。
+#let cover-style = doc.at("cover-style", default: "auto")
+#let cover-kind = if cover-style == "auto" { if terminal { "terminal" } else { "classic" } } else { cover-style }
+// 新封面专用字体链：不随 terminal 把宋/楷/小标宋替换成黑体。
+#let c-latin = latin-families(F.latin)
+#let c-song = (..c-latin, ..chain(F.song), ..chain(F.fallback))
+#let c-hei = (..c-latin, ..chain(F.hei), ..chain(F.fallback))
+#let c-kai = (..c-latin, ..chain(F.kai), ..chain(F.fallback))
+#let c-xbs = (..c-latin, ..chain(F.xbs), ..chain(F.fallback))
+#let c-fs = (..c-latin, ..chain(F.at("fangsong", default: F.song)), ..chain(F.fallback))
+#let c-mono = (..chain(F.mono), ..chain(F.hei), ..chain(F.fallback))
+#let c-stages = ("立项论证", "建设实施", "技术实现", "项目总结")
+#let c-sp(s, e) = s.clusters().join(h(e))
+#let c-sec(c) = c.security + (if c.security-years != "" { "★" + c.security-years } else { "" })
+#let c-raw-version(c) = c.version.trim(regex("[（(）)]"))
+#let c-cat(x, y, body, w: 210mm, anchor: left) = place(top + left, dx: x - inner-m, dy: y - top-m,
+  box(width: w, align(anchor, body)))
+#let c-cp(x, y, body) = place(top + left, dx: x - inner-m, dy: y - top-m, body)
+
+#let gov-cover(red) = {
+  let c = doc.cover
+  let rc = if red { rgb(192, 0, 0) } else { black }
+  if c.security != "" {
+    c-cat(25mm, 23mm, text(font: c-hei, size: 12.5pt, c-sec(c)))
+  }
+  if c.number != "" {
+    c-cat(105mm, 23mm, text(font: c-fs, size: 12.5pt, "编号：" + c.number), w: 80mm, anchor: right)
+  }
+  c-cat(25mm, 56mm, heavy(c-xbs, size: 34pt, fill: rc, c-sp(c.doc-type, 0.24em)), w: 160mm, anchor: center)
+  if c.ident != "" {
+    c-cat(25mm, 82mm, text(font: c-kai, size: 14pt, fill: rgb("#333333"), c.ident), w: 160mm, anchor: center)
+  }
+  c-cp(25mm, 99mm, line(length: 160mm, stroke: 1.1mm + rc))
+  c-cp(25mm, 104mm, line(length: 160mm, stroke: 0.3mm + rc))
+  context {
+    let title = box(width: 158mm, align(center, heavy(c-xbs, size: 30pt,
+      par(leading: 18pt, justify: false, c.title.map(runs).join(linebreak())))))
+    place(top + left, dx: 26mm - inner-m, dy: 120mm - top-m, title)
+    let vy = 120mm + measure(title).height + 9mm
+    if c.version != "" {
+      c-cat(25mm, vy, text(font: c-kai, size: 16pt, c.version), w: 160mm, anchor: center)
+    }
+  }
+  let inst-y = if c.stage != none { 238mm } else { 235mm }
+  if c.stage != none {
+    for (i, name) in c-stages.enumerate() {
+      let x = 25 + i * 40
+      let on = i == c.stage
+      let col = if on { rgb(17, 17, 17) } else { rgb(150, 150, 150) }
+      c-cp(x * 1mm, 214mm, line(length: 38mm, stroke: (if on { 1mm } else { 0.3mm }) + col))
+      c-cat(x * 1mm, 217.5mm, text(font: c-hei, size: if on { 11pt } else { 10.5pt }, fill: col, name),
+        w: 38mm, anchor: center)
+    }
+  } else if c.byline.len() > 0 {
+    c-cat(25mm, 216mm, text(font: c-kai, size: 15.5pt, c.byline.join(h(1em))), w: 160mm, anchor: center)
+  }
+  c-cat(25mm, inst-y, text(font: c-hei, size: 20pt, c.institution), w: 160mm, anchor: center)
+  c-cat(25mm, if c.stage != none { 254mm } else { 251mm },
+    text(font: c-fs, size: 16pt, c.date), w: 160mm, anchor: center)
+}
+
+#let whitepaper-cover() = {
+  let c = doc.cover
+  let navy = rgb("#1B3A5C")
+  c-cp(26mm, 24.2mm, rect(width: 3mm, height: 3mm, fill: navy, stroke: none))
+  c-cat(31.5mm, 23mm, text(font: c-hei, size: 12.5pt, fill: navy, c-sp(c.doc-type, 0.25em)))
+  if c.ident != "" {
+    c-cat(120mm, 23.5mm, text(font: c-song, size: 10.5pt, fill: rgb("#5A6470"), c.ident), w: 64mm, anchor: right)
+  }
+  c-cp(26mm, 38mm, line(length: 158mm, stroke: 0.7pt + navy))
+  let tag-text = c-raw-version(c)
+  if tag-text != "" {
+    c-cat(26mm, 62mm, box(stroke: 0.7pt + navy, inset: (x: 3mm, y: 1.6mm),
+      text(font: c-mono, size: 10pt, fill: navy, tag-text)))
+  }
+  context {
+    let t = box(width: 158mm, align(left, text(font: c-xbs, size: 35pt, fill: rgb("#14263A"),
+      par(leading: 21pt, justify: false, c.title.map(runs).join(linebreak())))))
+    place(top + left, dx: 26mm - inner-m, dy: 80mm - top-m, t)
+    if c.original != "" {
+      let oy = 80mm + measure(t).height + 10mm
+      place(top + left, dx: 26mm - inner-m, dy: oy - top-m, box(width: 150mm,
+        text(font: (..c-latin, ..chain(F.song)), style: "italic", size: 14.5pt, fill: rgb("#4A5560"),
+          par(leading: 8pt, justify: false, c.original))))
+    }
+  }
+  c-cp(26mm, 188mm, line(length: 22mm, stroke: 1.6pt + navy))
+  let items = ()
+  items.push(("文件编号", if c.number != "" { c.number } else { "" }))
+  items.push(("报告版本", c.version))
+  items.push(("编制单位", c.institution))
+  if c.stage != none { items.push(("项目阶段", c-stages.at(c.stage))) }
+  items.push(("课题署名", c.byline.join("  ")))
+  items.push(("完成日期", c.date))
+  items = items.filter(it => it.at(1) != "")
+  let n = items.len()
+  for (i, it) in items.enumerate() {
+    let y = (204.0 + i * 11.0) * 1mm
+    let ty = y + 3mm
+    c-cp(26mm, y, line(length: 158mm, stroke: 0.35pt + rgb("#C8CED4")))
+    c-cat(26mm, ty, text(font: c-hei, size: 10.5pt, fill: rgb("#4A5560"), it.at(0)))
+    c-cat(58mm, ty, text(font: c-song, size: 12.5pt, it.at(1)))
+  }
+  c-cp(26mm, (204.0 + n * 11.0) * 1mm, line(length: 158mm, stroke: 0.35pt + rgb("#C8CED4")))
+}
+
+#let briefing-cover() = {
+  let c = doc.cover
+  let red = rgb("#B53D30")
+  if c.security != "" { c-cat(24mm, 20mm, text(font: c-hei, size: 11.5pt, c-sec(c))) }
+  if c.number != "" {
+    c-cat(114mm, 20.5mm, text(font: c-fs, size: 11.5pt, "编号：" + c.number), w: 72mm, anchor: right)
+  }
+  c-cat(24mm, 40mm, text(font: c-xbs, size: 36pt, fill: red, c-sp(c.doc-type, 0.26em)), w: 162mm, anchor: center)
+  if c.ident != "" {
+    c-cat(24mm, 64mm, text(font: c-song, size: 14pt, c-sp(c.ident, 0.12em)), w: 162mm, anchor: center)
+  }
+  c-cp(24mm, 79mm, line(length: 162mm, stroke: 1.2mm + red))
+  c-cp(24mm, 84.5mm, line(length: 162mm, stroke: 0.3mm + red))
+  c-cat(24mm, 99mm, align(center, par(leading: 17pt, justify: false,
+    text(font: c-xbs, size: 27.5pt, c.title.map(runs).join(linebreak())))), w: 162mm)
+  if c.byline.len() > 0 {
+    c-cat(24mm, 151mm, text(font: c-kai, size: 15pt, c.byline.join(h(1em))), w: 162mm, anchor: center)
+  }
+  let chapters = doc.blocks.filter(b => b.k == "chapter")
+  let n = calc.min(5, chapters.len())
+  if n > 0 {
+    let box-h = (11.0 + n * 12.0 + 7.0) * 1mm
+    c-cp(24mm, 176mm, rect(width: 162mm, height: box-h, fill: white, stroke: 0.8pt + red))
+    context {
+      let tag = box(fill: white, inset: (x: 5mm, y: 1mm),
+        text(font: c-xbs, size: 15pt, fill: red, c-sp("本期要目", 0.2em)))
+      let s = measure(tag)
+      place(top + left, dx: 105mm - s.width / 2 - inner-m, dy: 176mm - s.height / 2 + 0.4mm - top-m, tag)
+    }
+    for i in range(n) {
+      let b = chapters.at(i)
+      let y = (188.0 + i * 12.0) * 1mm
+      let num = if i + 1 < 10 { "0" + str(i + 1) } else { str(i + 1) }
+      c-cat(37mm, y, text(font: c-mono, size: 10.5pt, fill: red, weight: "bold", num))
+      c-cat(47mm, y - 0.4mm, text(font: c-song, size: 12.8pt, runs(b.text)))
+      c-cp(37mm, y + 8.4mm, line(length: 134mm,
+        stroke: (paint: rgb("#D5D9DD"), thickness: 0.4pt, dash: "dotted")))
+    }
+  }
+  c-cp(24mm, 267mm, line(length: 162mm, stroke: 0.5pt + black))
+  c-cat(24mm, 273mm, text(font: c-hei, size: 12.5pt, c.institution))
+  c-cat(114mm, 273mm, text(font: c-song, size: 12.5pt, c.date), w: 72mm, anchor: right)
+}
+
+#let archive-cover() = {
+  let c = doc.cover
+  c-cp(18mm, 18mm, rect(width: 174mm, height: 261mm, fill: none, stroke: 1.2pt + black))
+  c-cp(20.6mm, 20.6mm, rect(width: 168.8mm, height: 255.8mm, fill: none, stroke: 0.4pt + black))
+  if c.security != "" { c-cat(31mm, 30.5mm, text(font: c-hei, size: 12pt, c-sec(c))) }
+  if c.number != "" {
+    c-cat(129mm, 31mm, text(font: c-fs, size: 12pt, "编号：" + c.number), w: 50mm, anchor: right)
+  }
+  context {
+    let c1 = text(font: c-hei, size: 15.5pt, c-sp(c.doc-type, 0.35em))
+    let c2 = line(length: 28mm, stroke: 0.5pt + black)
+    let c3 = text(font: c-xbs, size: 26pt, par(leading: 15pt, justify: false, c.title.map(runs).join(linebreak())))
+    let parts = (c1, v(7mm), c2, v(8mm), c3)
+    if c.version != "" { parts += (v(7mm), text(font: c-song, size: 12.5pt, c.version)) }
+    let inner = box(width: 131.6mm, stroke: 0.5pt + black, inset: (x: 8mm, y: 11mm),
+      align(center, stack(dir: ttb, ..parts)))
+    let outer = box(stroke: 1.5pt + black, inset: 2.4mm, inner)
+    let s = measure(outer)
+    place(top + left, dx: 105mm - s.width / 2 - inner-m, dy: 66mm - top-m, outer)
+  }
+  let rows = (("编制单位", c.institution),)
+  if c.byline.len() > 0 { rows.push(("课题署名", c.byline.join("  "))) }
+  else if c.ident != "" { rows.push(("课题编号", c.ident)) }
+  rows.push(("编制日期", c.date))
+  for (i, it) in rows.enumerate() {
+    let y = (172.0 + i * 13.0) * 1mm
+    c-cat(38mm, y, text(font: c-fs, size: 14pt, it.at(0)), w: 26mm, anchor: right)
+    c-cp(69mm, y - 1.2mm, box(width: 100mm, stroke: (bottom: 0.5pt + black), inset: (left: 3mm, bottom: 3mm),
+      align(left, text(font: c-song, size: 14.5pt, it.at(1)))))
+  }
+  if c.stage != none {
+    c-cat(38mm, 211.5mm, text(font: c-fs, size: 12.5pt, "归档阶段"), w: 26mm, anchor: right)
+    for (i, name) in c-stages.enumerate() {
+      let x = (69.0 + i * 26.8) * 1mm
+      let on = i == c.stage
+      c-cp(x, 222mm, rect(width: 3.2mm, height: 3.2mm, fill: white, stroke: 0.5pt + black))
+      if on { c-cp(x + 0.8mm, 222.8mm, rect(width: 1.6mm, height: 1.6mm, fill: black, stroke: none)) }
+      c-cat(x + 5.2mm, 221.6mm, text(font: c-hei, size: if on { 10.5pt } else { 10.0pt },
+        fill: if on { black } else { rgb(68, 68, 68) }, name))
+    }
+  }
+}
+
+#let blueprint-cover() = {
+  let c = doc.cover
+  let b-ink = rgb("#16242E")
+  let b-accent = rgb("#B53D30")
+  let b-cyan = rgb("#365563")
+  let b-panel = rgb("#F4F5F5")
+  let b-rule = rgb("#A0ADB3")
+  c-cp(14mm, 14mm, line(length: 6mm, stroke: 0.5pt + b-rule))
+  c-cp(14mm, 14mm, line(length: 6mm, angle: 90deg, stroke: 0.5pt + b-rule))
+  c-cp(190mm, 14mm, line(length: 6mm, stroke: 0.5pt + b-rule))
+  c-cp(196mm, 14mm, line(length: 6mm, angle: 90deg, stroke: 0.5pt + b-rule))
+  c-cp(14mm, 283mm, line(length: 6mm, stroke: 0.5pt + b-rule))
+  c-cp(14mm, 277mm, line(length: 6mm, angle: 90deg, stroke: 0.5pt + b-rule))
+  c-cp(190mm, 283mm, line(length: 6mm, stroke: 0.5pt + b-rule))
+  c-cp(196mm, 277mm, line(length: 6mm, angle: 90deg, stroke: 0.5pt + b-rule))
+
+  c-cat(25mm, 23mm, text(font: c-mono, size: 9.5pt, fill: b-cyan, "RESEARCH / 研究报告"))
+  if c.security != "" {
+    c-cat(110mm, 22mm, text(font: c-hei, size: 10.5pt, fill: b-accent, c-sec(c)), w: 75mm, anchor: right)
+  }
+  let no = if c.number != "" { c.number } else { "" }
+  if no != "" {
+    c-cat(110mm, 28mm, text(font: c-mono, size: 9pt, fill: b-cyan, "NO. " + no), w: 75mm, anchor: right)
+  }
+  context {
+    let badge = rect(fill: b-accent, inset: (x: 4mm, y: 2.2mm),
+      text(font: c-hei, size: 14pt, fill: white, c-sp(c.doc-type, 0.12em)))
+    place(top + left, dx: 25mm - inner-m, dy: 44mm - top-m, badge)
+    if c.ident != "" {
+      let bw = measure(badge).width
+      place(top + left, dx: 25mm + bw + 5mm - inner-m, dy: 47.2mm - top-m,
+        text(font: c-mono, size: 10.5pt, fill: b-cyan, c.ident))
+    }
+  }
+  c-cat(25mm, 71mm, heavy(c-hei, size: 29pt, fill: b-ink,
+    par(leading: 18pt, justify: false, c.title.map(runs).join(linebreak()))), w: 160mm)
+  c-cp(25mm, 122mm, line(length: 28mm, stroke: 2pt + b-accent))
+  c-cp(53mm, 122mm, line(length: 132mm, stroke: 0.6pt + b-rule))
+
+  let chapters = doc.blocks.filter(b => b.k == "chapter")
+  let n = calc.min(5, chapters.len())
+  let panel-h = if n > 0 { (23.0 + n * 11.2) * 1mm } else { 22mm }
+  c-cp(25mm, 130mm, rect(width: 160mm, height: panel-h, fill: b-panel, stroke: none))
+  c-cp(25mm, 130mm, rect(width: 1.8mm, height: panel-h, fill: b-accent, stroke: none))
+  c-cat(33mm, 134mm, text(font: c-mono, size: 9.5pt, fill: b-cyan, "CONTENTS / 研究结构"))
+  if n > 0 {
+    let ch-tag = if n < 10 { "0" + str(n) } else { str(n) }
+    c-cat(145mm, 134mm, text(font: c-mono, size: 9pt, fill: b-cyan, "CH.01—" + ch-tag), w: 32mm, anchor: right)
+    for i in range(n) {
+      let b = chapters.at(i)
+      let y = (144.0 + i * 11.2) * 1mm
+      let num = if i + 1 < 10 { "0" + str(i + 1) } else { str(i + 1) }
+      c-cp(33mm, y, box(width: 7mm, height: 6.8mm, stroke: 0.7pt + b-accent, inset: 0mm,
+        align(center + horizon, text(font: c-mono, size: 9.5pt, fill: b-accent, num))))
+      c-cat(43mm, y - 0.6mm, text(font: c-hei, size: 12pt, fill: b-ink, runs(b.text)))
+    }
+  }
+  if c.stage != none {
+    for (i, name) in c-stages.enumerate() {
+      let x = (25.0 + i * 40.6) * 1mm
+      let on = i == c.stage
+      let bg = if on { b-accent } else { white }
+      let fg = if on { white } else { b-ink }
+      let sub = if on { rgb(255, 227, 223) } else { rgb(138, 152, 159) }
+      let border = if on { none } else { 0.6pt + b-rule }
+      let s1 = text(font: c-mono, size: 8.5pt, fill: sub, "STAGE 0" + str(i + 1))
+      let s2 = text(font: c-hei, size: 11.5pt, fill: fg, name)
+      c-cp(x, 222mm, box(width: 37.4mm, height: 19mm, fill: bg, stroke: border, inset: (x: 3mm, y: 2.8mm),
+        stack(dir: ttb, s1, v(1.8mm), s2)))
+    }
+  } else if c.byline.len() > 0 {
+    c-cat(25mm, 232mm, text(font: c-kai, size: 14pt, fill: b-ink, c.byline.join(h(1.2em))))
+  }
+  c-cp(25mm, 258mm, line(length: 160mm, stroke: 1pt + b-ink))
+  c-cat(25mm, 264mm, text(font: c-hei, size: 16.5pt, fill: b-ink, c.institution))
+  c-cat(25mm, 275mm, text(font: c-song, size: 11.5pt, fill: b-cyan, c.date))
+  let rv = c-raw-version(c)
+  if rv != "" {
+    c-cat(140mm, 266mm, box(stroke: 1pt + b-accent, inset: (x: 4mm, y: 2.2mm),
+      text(font: c-mono, size: 12pt, fill: b-accent, weight: "bold", rv)), w: 45mm, anchor: right)
+  }
+}
+
 #let cover() = {
-  if terminal { return terminal-cover() }
+  if cover-kind == "terminal" { return terminal-cover() }
+  if cover-kind != "classic" {
+    // 白底封面自绘整页白纸盖住页背景（终端网格 / 深色底），正文分页与页码逻辑不变。
+    {
+      set text(font: c-song, fill: black, size: 12pt)
+      set par(first-line-indent: 0pt, justify: false, leading: 0.8em, spacing: 0pt)
+      set block(spacing: 0pt)
+      c-cp(0mm, 0mm, rect(width: 210mm, height: 297mm, fill: white, stroke: none))
+      if cover-kind == "gov-red" { gov-cover(true) }
+      else if cover-kind == "gov-black" { gov-cover(false) }
+      else if cover-kind == "whitepaper" { whitepaper-cover() }
+      else if cover-kind == "briefing" { briefing-cover() }
+      else if cover-kind == "archive" { archive-cover() }
+      else if cover-kind == "blueprint" { blueprint-cover() }
+    }
+    return
+  }
   // 封面始终沿用研究报告封面字体（不随公文格式的正文仿宋改变）。
   set text(font: song)
   let c = doc.cover

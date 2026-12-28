@@ -7,7 +7,7 @@ use std::{
     path::Path,
 };
 
-pub(super) fn style_docx(path: &Path) -> Result<()> {
+pub(super) fn style_docx(path: &Path, separate_cover: bool) -> Result<()> {
     let source = crate::memory_io::read_output(path)?;
     let mut archive = zip::ZipArchive::new(Cursor::new(source))?;
     let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -20,7 +20,7 @@ pub(super) fn style_docx(path: &Path) -> Result<()> {
         entry.read_to_end(&mut bytes)?;
         if name.starts_with("word/") && name.ends_with(".xml") {
             let xml = String::from_utf8(bytes).context("Word XML 不是 UTF-8")?;
-            bytes = style_xml(&name, &xml).into_bytes();
+            bytes = style_xml(&name, &xml, separate_cover).into_bytes();
         }
         output.start_file(name, options)?;
         output.write_all(&bytes)?;
@@ -29,7 +29,22 @@ pub(super) fn style_docx(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn style_xml(name: &str, xml: &str) -> String {
+fn style_xml(name: &str, xml: &str, separate_cover: bool) -> String {
+    // 封面独立成第一节（sectPr 结束封面节）：选了独立封面款式时只给正文节换终端字体、
+    // 改灰色边框与加外框，封面自己的标题字体与反线不被覆盖。
+    if name == "word/document.xml"
+        && separate_cover
+        && let Some(pos) = xml.find("</w:sectPr>")
+    {
+        let split_at = pos + "</w:sectPr>".len();
+        let head = &xml[..split_at];
+        let tail = style_terminal_body_xml(&xml[split_at..], false);
+        return format!("{head}{tail}");
+    }
+    style_terminal_body_xml(xml, name == "word/styles.xml")
+}
+
+fn style_terminal_body_xml(xml: &str, is_styles: bool) -> String {
     // 正则只编译一次：每次调用都重编译既慢又没必要。
     static FONTS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static BORDERS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
@@ -59,7 +74,7 @@ fn style_xml(name: &str, xml: &str) -> String {
             caps[0].replace("000000", "A0ADB3")
         })
         .into_owned();
-    if name == "word/styles.xml" {
+    if is_styles {
         let headings = HEADINGS.get_or_init(|| {
             regex::Regex::new(r#"(?s)<w:style\b[^>]*w:styleId="Heading[123]".*?</w:style>"#)
                 .expect("标题样式正则")
@@ -69,8 +84,7 @@ fn style_xml(name: &str, xml: &str) -> String {
                 caps[0].replace("<w:rPr>", "<w:rPr><w:color w:val=\"B53D30\"/>")
             })
             .into_owned();
-    }
-    if name == "word/document.xml" {
+    } else if xml.contains("<w:pgMar") {
         let frame = "<w:pgBorders w:offsetFrom=\"page\"><w:top w:val=\"single\" w:sz=\"4\" w:space=\"24\" w:color=\"A0ADB3\"/><w:left w:val=\"single\" w:sz=\"4\" w:space=\"24\" w:color=\"A0ADB3\"/><w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"24\" w:color=\"A0ADB3\"/><w:right w:val=\"single\" w:sz=\"4\" w:space=\"24\" w:color=\"A0ADB3\"/></w:pgBorders>";
         // pgBorders 位于页尺寸、页边距之后，遵守 WordprocessingML 的节属性顺序。
         let margins =
@@ -91,10 +105,24 @@ mod tests {
     #[test]
     fn word_theme_changes_formatting_without_rewriting_report_text() {
         let xml = r#"<w:document><w:rFonts w:eastAsia="FZShuSong-Z01"/><w:t>FZShuSong-Z01 研究结论</w:t><w:pgMar w:top="100"/></w:document>"#;
-        let themed = style_xml("word/document.xml", xml);
+        let themed = style_xml("word/document.xml", xml, false);
         assert!(themed.contains("w:eastAsia=\"FZHei-B01\""));
         assert!(themed.contains("<w:t>FZShuSong-Z01 研究结论</w:t>"));
         assert!(themed.contains("<w:pgBorders"));
+    }
+
+    #[test]
+    fn separate_cover_keeps_cover_fonts_and_borders() {
+        let xml = concat!(
+            r#"<w:document><w:body><w:p><w:r><w:rFonts w:eastAsia="FZXiaoBiaoSong-B05"/></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:pgMar w:top="100"/></w:sectPr></w:pPr></w:p>"#,
+            r#"<w:p><w:r><w:rFonts w:eastAsia="FZShuSong-Z01"/></w:r></w:p><w:sectPr><w:pgMar w:top="100"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#
+        );
+        let themed = style_xml("word/document.xml", xml, true);
+        assert!(themed.contains("w:eastAsia=\"FZXiaoBiaoSong-B05\""));
+        assert!(themed.contains("w:eastAsia=\"FZHei-B01\""));
+        assert_eq!(themed.matches("<w:pgBorders").count(), 1);
     }
 
     #[test]

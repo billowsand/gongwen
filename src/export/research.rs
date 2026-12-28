@@ -46,6 +46,9 @@ pub(crate) fn markdown_with_frontmatter(
             crate::models::ResearchTemplate::Classic => "classic",
         }
     ));
+    if !meta.cover_style.is_default() {
+        lines.push(format!("封面版式: {}", meta.cover_style.as_key()));
+    }
     if meta.template.is_official() {
         lines.push(format!("标题编号: {}", heading_numbering_value(numbering)));
     }
@@ -373,7 +376,12 @@ pub(crate) fn write_docx(
         })
         .with_context(|| format!("研究报告 Word 转换失败：{}", path.display()))?;
     if input.research.template == crate::models::ResearchTemplate::Terminal {
-        super::research_theme::style_docx(path)?;
+        super::research_theme::style_docx(
+            path,
+            !input.research.cover_style.is_default()
+                && input.research.cover_style.resolve(input.research.template)
+                    != crate::models::ResearchCoverStyle::Terminal,
+        )?;
     }
     Ok(())
 }
@@ -760,6 +768,124 @@ mod tests {
         let parts: Vec<&str> = line["题名分行: ".len()..].split('｜').collect();
         assert_eq!(parts.len(), 2, "{line}");
         assert_eq!(parts.concat(), input.title_hint);
+    }
+
+    #[test]
+    fn cover_style_frontmatter_roundtrip_and_omitted_when_auto() {
+        use crate::models::ResearchCoverStyle;
+        let mut input = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            title_hint: "测试报告".into(),
+            ..Default::default()
+        };
+        let auto = markdown_with_frontmatter(&input, "正文", None, &NumberingConfig::default());
+        assert!(!auto.contains("封面版式"), "{auto}");
+        assert_eq!(
+            crate::mdx::common::front_matter::parse(&auto).0.cover_style,
+            None
+        );
+        for style in ResearchCoverStyle::ALL.iter().filter(|s| !s.is_default()) {
+            input.research.cover_style = *style;
+            let md = markdown_with_frontmatter(&input, "正文", None, &NumberingConfig::default());
+            let expected = format!("封面版式: {}", style.as_key());
+            assert!(md.contains(&expected), "{md}");
+            assert_eq!(
+                crate::mdx::common::front_matter::parse(&md)
+                    .0
+                    .cover_style
+                    .as_deref(),
+                Some(style.as_key())
+            );
+        }
+    }
+
+    #[test]
+    fn new_cover_styles_export_word_with_cover_fields() {
+        use crate::models::{ResearchCoverStyle, ResearchTemplate};
+        use std::io::Read as _;
+        let dir = tempfile::tempdir().unwrap();
+        crate::storage::set_test_config_dir(Some(dir.path().to_path_buf()));
+        let markdown = concat!(
+            "# 市域公共数据授权运营研究\n\n<!-- [正文] -->\n\n",
+            "## 制度逻辑\n\n第一章正文。\n\n",
+            "## 资源供给\n\n第二章正文。\n\n",
+            "## 权责边界\n\n第三章正文。\n\n"
+        );
+        for style in [
+            ResearchCoverStyle::GovRed,
+            ResearchCoverStyle::GovBlack,
+            ResearchCoverStyle::Whitepaper,
+            ResearchCoverStyle::Briefing,
+            ResearchCoverStyle::Archive,
+            ResearchCoverStyle::Blueprint,
+        ] {
+            let mut input = DraftInput {
+                kind: TemplateKind::ResearchReport,
+                title_hint: "市域公共数据授权运营研究".into(),
+                ..Default::default()
+            };
+            input.research.cover_style = style;
+            input.research.file_type = "专题研究报告".into();
+            input.research.ident = "课题编号：SZ2026-018".into();
+            input.research.file_number = "SZ2026-018".into();
+            input.research.version = "V2.0".into();
+            input.research.byline = "数据要素课题组".into();
+            input.research.institution = "市大数据发展研究中心".into();
+            input.research.date = "2026-12".into();
+            let path = dir.path().join(format!("{}.docx", style.as_key()));
+            write_docx(&path, &input, markdown, &NumberingConfig::default())
+                .unwrap_or_else(|e| panic!("{} Word 导出失败：{e:?}", style.as_key()));
+            let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+            let mut xml = String::new();
+            archive
+                .by_name("word/document.xml")
+                .unwrap()
+                .read_to_string(&mut xml)
+                .unwrap();
+            for expected in ["市域公共数据", "市大数据发展研究中心", "二〇二六年十二月"]
+            {
+                assert!(
+                    xml.contains(expected),
+                    "{} 的 Word 封面缺少 {expected}",
+                    style.as_key()
+                );
+            }
+            assert!(
+                xml.contains("<w:framePr"),
+                "{} 应使用页面图文框",
+                style.as_key()
+            );
+            if style == ResearchCoverStyle::Briefing || style == ResearchCoverStyle::Blueprint {
+                assert!(xml.contains("制度逻辑"), "{} 应列出章名", style.as_key());
+            }
+        }
+
+        // 终端正文配非终端封面：封面节保留小标宋，正文节换终端字体与外框。
+        let mut input = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            title_hint: "市域公共数据授权运营研究".into(),
+            ..Default::default()
+        };
+        input.research.template = ResearchTemplate::Terminal;
+        input.research.cover_style = ResearchCoverStyle::GovRed;
+        input.research.file_type = "专题研究报告".into();
+        input.research.institution = "市大数据发展研究中心".into();
+        let path = dir.path().join("terminal-body-gov-cover.docx");
+        write_docx(&path, &input, markdown, &NumberingConfig::default()).unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        let split = xml.find("</w:sectPr>").expect("封面独立成节");
+        let (head, tail) = xml.split_at(split);
+        assert!(head.contains("FZXiaoBiaoSong-B05"), "封面应保留小标宋");
+        assert!(tail.contains("FZHei-B01"), "正文应换终端黑体");
+        assert!(!head.contains("<w:pgBorders"), "封面不加终端外框");
+        assert_eq!(tail.matches("<w:pgBorders").count(), 1, "正文保留终端外框");
+        crate::storage::set_test_config_dir(None);
     }
 
     /// 研究报告的 Word 由 mdx research 转换器生成，封面要素一个不少。

@@ -23,6 +23,8 @@ pub struct Metadata {
     pub bibliography: Option<String>,
     /// 研究报告的模板/正文格式：classic、terminal 或 official（公文格式）。
     pub template: Option<String>,
+    /// 封面版式（与正文模板解耦）：classic、terminal、gov-red、gov-black、whitepaper、briefing、archive、blueprint。
+    pub cover_style: Option<String>,
     /// 公文格式的四级标题编号样式；缺省按宿主的默认设置。
     pub heading_numbering: Option<crate::models::NumberingConfig>,
 }
@@ -83,6 +85,9 @@ pub fn parse(content: &str) -> (Metadata, String) {
             "bibliography" => metadata.bibliography = Some(value.into()),
             "研究模板" | "模板" | "研究格式" | "排版格式" | "template" | "layout" => {
                 metadata.template = Some(value.into())
+            }
+            "封面版式" | "封面样式" | "cover-style" | "cover_style" => {
+                metadata.cover_style = Some(value.into())
             }
             "标题编号" | "标题编号样式" | "heading-numbering" => {
                 if let Some(styles) = crate::research::numbering::parse_styles(value) {

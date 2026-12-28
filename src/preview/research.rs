@@ -18,6 +18,7 @@ use std::ops::Range;
 mod blocks;
 mod body;
 mod cover;
+mod cover_styles;
 mod headings;
 mod marks;
 pub(crate) mod numbering;
@@ -1557,6 +1558,70 @@ mod heading_and_container_font_tests {
 
             for f in formats_touching(&jobs, "概念") {
                 assert!(!f.italics, "{template:?} 标题强调不斜体");
+            }
+        }
+    }
+
+    #[test]
+    fn cover_styles_preview_decouples_fonts_and_paper_from_terminal_body() {
+        use crate::models::{ResearchCoverStyle, ResearchPalette};
+        let markdown = concat!(
+            "# 市域公共数据授权运营研究\n\n<!-- [正文] -->\n\n",
+            "## 制度逻辑\n\n正文。\n\n## 资源供给\n\n正文。\n",
+        );
+        for style in ResearchCoverStyle::ALL {
+            for (template, palette) in [
+                (ResearchTemplate::Classic, ResearchPalette::Bright),
+                (ResearchTemplate::Terminal, ResearchPalette::Dark),
+            ] {
+                let mut input = DraftInput {
+                    kind: TemplateKind::ResearchReport,
+                    title_hint: "市域公共数据授权运营研究".into(),
+                    ..Default::default()
+                };
+                input.research.template = template;
+                input.research.palette = palette;
+                input.research.cover_style = style;
+                input.research.institution = "市大数据发展研究中心".into();
+                let shapes = render_input(&input, markdown);
+                let jobs = jobs_of(&shapes);
+                let families = formats_touching(&jobs, "市域公共数据授权运营")
+                    .into_iter()
+                    .map(|f| f.font_id.family)
+                    .collect::<Vec<_>>();
+                assert!(!families.is_empty());
+                let institution_fmts = formats_touching(&jobs, "市大数据发展研究中心");
+                assert!(!institution_fmts.is_empty());
+                let resolved = style.resolve(template);
+                if !matches!(
+                    resolved,
+                    ResearchCoverStyle::Auto | ResearchCoverStyle::Terminal
+                ) {
+                    let mut tm = Metrics::research(1000.0, Some(1.0));
+                    tm.terminal = true;
+                    let terminal_family = tm.font(theme::FONT_RESEARCH_TERMINAL, 10.0).family;
+                    // 非终端封面：题名不落终端等宽字体，且用深色墨（白底封面）。
+                    for f in &formats_touching(&jobs, "市域公共数据授权运营") {
+                        assert_ne!(
+                            f.font_id.family, terminal_family,
+                            "{style:?} 在 {template:?} 正文下封面题名不应变成终端字体"
+                        );
+                        let c = f.color;
+                        assert!(
+                            c.r() < 90 && c.g() < 90 && c.b() < 90,
+                            "{style:?} 封面墨应深色：{c:?}"
+                        );
+                    }
+                    let mut metrics = Metrics::research(1000.0, Some(1.0));
+                    metrics.terminal = false;
+                    let expected = match resolved {
+                        ResearchCoverStyle::Blueprint => {
+                            metrics.font(theme::FONT_HEITI, 10.0).family
+                        }
+                        _ => metrics.font(theme::FONT_BIAOSONG, 10.0).family,
+                    };
+                    assert_eq!(families[0], expected, "{style:?} 封面题名字体应跟封面款走");
+                }
             }
         }
     }

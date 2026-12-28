@@ -31,6 +31,24 @@ impl DraftPage<'_> {
                         }
                     });
                 ui.end_row();
+                row_label_with_info(
+                    ui,
+                    "封面版式",
+                    "封面与正文格式解耦：默认跟随正文（研究终端正文配终端封面，其余配经典封面）。也可单独挑选任意封面款式，正文格式、目录与页码编排不受影响；新款式均为白底排版，方便打印与报送。项目类仍按文件类型印阶段信息，研究类印署名行。",
+                );
+                egui::ComboBox::from_id_salt("research_cover_style")
+                    .selected_text(self.doc.draft.research.cover_style.label())
+                    .width(field_width)
+                    .show_ui(ui, |ui| {
+                        for style in crate::models::ResearchCoverStyle::ALL {
+                            ui.selectable_value(
+                                &mut self.doc.draft.research.cover_style,
+                                style,
+                                style.label(),
+                            );
+                        }
+                    });
+                ui.end_row();
                 if self.doc.draft.research.template == crate::models::ResearchTemplate::Terminal {
                     row_label(ui, "配色");
                     egui::ComboBox::from_id_salt("research_palette")
