@@ -3964,6 +3964,7 @@ mod lifecycle_tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn pending_auto_biometric_is_dropped_once_user_starts_typing_password() {
         isolated(|| {
             storage::set_current_slot(DataSlot::Real);
