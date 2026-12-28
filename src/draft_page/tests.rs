@@ -1346,73 +1346,81 @@ fn ribbon_tab_row_height_stays_put_across_frames() {
 #[test]
 fn ribbon_output_does_not_scroll_when_the_row_fits() {
     for ppp in [1.0f32, 1.25, 1.75] {
-        let ctx = egui::Context::default();
-        crate::theme::configure_icons(&ctx);
-        crate::theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
-        let mut config = AppConfig {
-            ribbon_tab: crate::models::RibbonTab::Output,
-            ribbon_collapsed: false,
-            ..AppConfig::default()
-        };
-        let markdown = "# 测试标题\n\n正文内容。".to_string();
-        let mut doc = DraftSession::with_markdown(1, &config, markdown);
-        doc.form_collapsed = true;
-        let (sender, _keep) = std::sync::mpsc::channel();
-        let mut status = String::new();
-        let mut version_switch = None;
-        let mut revert_confirm = None;
-        let mut actions = Vec::new();
-        let mut export_links = ExportLinks::default();
-        let mut metrics = crate::metrics::Metrics::default();
-        let mut frame = |ctx: &egui::Context, width: f32| {
-            let raw = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(width, 800.0),
-                )),
-                ..Default::default()
+        for tab in [
+            crate::models::RibbonTab::Home,
+            crate::models::RibbonTab::Output,
+        ] {
+            let ctx = egui::Context::default();
+            crate::theme::configure_icons(&ctx);
+            crate::theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+            let mut config = AppConfig {
+                ribbon_tab: tab,
+                ribbon_collapsed: false,
+                ..AppConfig::default()
             };
-            crate::test_support::run_ui(ctx, raw, |ui| {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    let mut page = DraftPage {
-                        doc: &mut doc,
-                        config: &mut config,
-                        store: None,
-                        sender: &sender,
-                        status: &mut status,
-                        version_switch: &mut version_switch,
-                        revert_confirm: &mut revert_confirm,
-                        actions: &mut actions,
-                        export_links: &mut export_links,
-                        metrics: &mut metrics,
-                    };
-                    page.create_ui(ui);
-                });
-            })
-        };
-        // 先按默认缩放画一帧，再把缩放定到要测的值（首帧前设会改变输入坐标换算）。
-        let _ = frame(&ctx, 1200.0);
-        ctx.set_pixels_per_point(ppp);
-        for width in (760..=1400).step_by(40).flat_map(|w| {
-            let w = w as f32;
-            [w, w + 0.5]
-        }) {
-            // 滚动区首帧还没量到内容宽度，会画临时的滚动提示；第二帧才是稳态。
-            let _ = frame(&ctx, width);
-            let _ = frame(&ctx, width);
-            let output = frame(&ctx, width);
-            assert!(
-                !output.shapes.is_empty(),
-                "ppp={ppp} 宽 {width}：界面没有画出来"
-            );
-            let overflow = super::ribbon::RIBBON_OVERFLOW
-                .with(|slot| slot.get())
-                .expect("功能区应已绘制，才能量到滚动区溢出");
-            assert!(
-                overflow.x <= 0.001,
-                "ppp={ppp} 宽 {width}：功能区横向溢出 {} 点，明明排得下却出了滚动条",
-                overflow.x
-            );
+            let markdown = "# 测试标题\n\n正文内容。".to_string();
+            let mut doc = DraftSession::with_markdown(1, &config, markdown);
+            if cfg!(feature = "ai-workbench") {
+                doc.generated_markdown.clear(); // 空正文时也能排下 AI 版入口。
+            }
+            doc.form_collapsed = false;
+            let (sender, _keep) = std::sync::mpsc::channel();
+            let mut status = String::new();
+            let mut version_switch = None;
+            let mut revert_confirm = None;
+            let mut actions = Vec::new();
+            let mut export_links = ExportLinks::default();
+            let mut metrics = crate::metrics::Metrics::default();
+            let mut frame = |ctx: &egui::Context, width: f32| {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 800.0),
+                    )),
+                    ..Default::default()
+                };
+                crate::test_support::run_ui(ctx, raw, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let mut page = DraftPage {
+                            doc: &mut doc,
+                            config: &mut config,
+                            store: None,
+                            sender: &sender,
+                            status: &mut status,
+                            version_switch: &mut version_switch,
+                            revert_confirm: &mut revert_confirm,
+                            actions: &mut actions,
+                            export_links: &mut export_links,
+                            metrics: &mut metrics,
+                        };
+                        page.create_ui(ui);
+                    });
+                })
+            };
+            // 先按默认缩放画一帧，再把缩放定到要测的值（首帧前设会改变输入坐标换算）。
+            let _ = frame(&ctx, 1200.0);
+            ctx.set_pixels_per_point(ppp);
+            for width in (760..=1400).step_by(40).flat_map(|w| {
+                let w = w as f32;
+                [w, w + 0.5]
+            }) {
+                // 滚动区首帧还没量到内容宽度，会画临时的滚动提示；第二帧才是稳态。
+                let _ = frame(&ctx, width);
+                let _ = frame(&ctx, width);
+                let output = frame(&ctx, width);
+                assert!(
+                    !output.shapes.is_empty(),
+                    "{tab:?} ppp={ppp} 宽 {width}：界面没有画出来"
+                );
+                let overflow = super::ribbon::RIBBON_OVERFLOW
+                    .with(|slot| slot.get())
+                    .expect("功能区应已绘制，才能量到滚动区溢出");
+                assert!(
+                    overflow.x <= 0.001,
+                    "{tab:?} ppp={ppp} 宽 {width}：功能区横向溢出 {} 点，明明排得下却出了滚动条",
+                    overflow.x
+                );
+            }
         }
     }
 }

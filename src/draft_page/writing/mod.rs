@@ -88,6 +88,12 @@ struct CoverageCache {
 }
 
 impl WritingPanel {
+    /// 打开旧分阶段写作任务的历史界面，保留现有的侧栏切换与权限入口。
+    #[cfg(feature = "ai-workbench")]
+    pub(crate) fn open_legacy(&mut self) {
+        self.open = true;
+    }
+
     pub(crate) fn has_history(&self) -> bool {
         self.load_failed
             || !self.task.topic.trim().is_empty()

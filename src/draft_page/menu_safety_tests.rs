@@ -671,7 +671,9 @@ fn ribbon_tab_serde_and_hints_match_current_structure() {
     );
 
     use crate::models::RibbonTab;
-    assert!(RibbonTab::Home.hint().contains("加粗"));
+    assert!(RibbonTab::Home.hint().contains("标题层级"));
+    assert!(!RibbonTab::Home.hint().contains("复制全文"));
+    assert!(!RibbonTab::Home.hint().contains("校验"));
     assert!(!RibbonTab::Home.hint().contains("AI 起草与优化"));
     assert!(!RibbonTab::Insert.hint().contains("词库词条"));
     assert!(!RibbonTab::Format.hint().contains("引号与空行"));

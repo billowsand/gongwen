@@ -1925,9 +1925,8 @@ mod tests {
     use crate::app::management_samples;
     use crate::models::{SecurityLevel, VocabularyCategory, VocabularyEntry};
 
-    /// 2026-12-22 用户确认采用「开始」推荐版：高频的标题/加粗/楷体/常用插入/查找校验/
-    /// 快捷导出提到开始（与审校、格式、输出同源，写回都走统一撤销点），不再要求「开始」
-    /// 只能放稿件级动作；破坏性「清空审校稿」收进「更多」下拉，AI 专属入口按版本开关。
+    /// 日常写作采用方案 A：开始栏只平铺九个入口，审校与输出各归其位；
+    /// AI 专属入口按版本开关，菜单收纳项在工作区入口仍然可用。
     #[test]
     fn writing_toolbar_matches_compiled_edition() {
         use egui_kittest::kittest::Queryable;
@@ -1939,42 +1938,45 @@ mod tests {
         home.set_size(egui::vec2(2200.0, 400.0));
         home.run();
 
-        for label in [
+        let directly_present = [
             "撤销",
-            "加粗",
-            "楷体",
+            "重做",
             "标题层级",
             "表格",
-            "公文引用",
+            "图片",
             "查找替换",
-            "重新校验",
             "导出 PDF",
-        ] {
-            assert!(
-                home.query_by_label_contains(label).is_some(),
-                "推荐版「开始」应直接提供高频入口：{label}"
+        ];
+        for label in directly_present {
+            assert_eq!(
+                home.query_all_by_label_contains(label).count(),
+                1,
+                "开始栏应直接提供一次 {label}"
             );
         }
         assert_eq!(
-            home.query_by_label_contains("智能写作").is_some(),
-            cfg!(feature = "ai-workbench"),
-            "智能写作入口只随 AI 版出现"
+            home.query_all_by_label_contains("智能写作").count(),
+            usize::from(cfg!(feature = "ai-workbench")),
+            "智能写作入口只随 AI 版出现，凑满九项"
         );
-        assert!(
-            home.query_by_label_contains("清空审校稿").is_none(),
-            "清空审校稿是破坏性动作，不应平铺在开始主栏"
-        );
+        for label in [
+            "复制全文",
+            "加粗",
+            "楷体",
+            "公文引用",
+            "重新校验",
+            "校验结果",
+            "更多",
+            "清空审校稿",
+        ] {
+            assert_eq!(
+                home.query_all_by_label_contains(label).count(),
+                0,
+                "已收起的动作不再平铺或挂在下拉中：{label}"
+            );
+        }
 
-        // 点开「更多」应能看到版本、清空等收纳项，且菜单真实可用。
-        home.get_by_label_contains("更多").click();
-        home.run();
-        assert!(
-            home.query_by_label_contains("清空审校稿").is_some(),
-            "点「更多」后应出现收进去的「清空审校稿」"
-        );
-        assert!(home.query_by_label_contains("提交版本…").is_some());
-
-        // 「审校」卡继续保留完整审校入口（与开始的高频快捷入口同源）。
+        // 「审校」和「输出」保留各自入口，精简开始栏不缩减可用功能。
         let mut app = management_samples::fixture();
         app.config.ribbon_tab = crate::models::RibbonTab::Review;
         let mut review =
@@ -1982,12 +1984,35 @@ mod tests {
         review.set_size(egui::vec2(2200.0, 400.0));
         review.run();
         assert!(review.query_by_label_contains("重新校验").is_some());
+        assert!(review.query_by_label_contains("校验结果").is_some());
         assert!(review.query_by_label_contains("查找替换").is_some());
         assert_eq!(
             review.query_by_label_contains("AI 文字复核").is_some(),
             cfg!(feature = "ai-workbench"),
             "AI 文字复核"
         );
+
+        for (tab, labels) in [
+            (
+                crate::models::RibbonTab::Output,
+                &["PDF", "Word", "打印…", "PDF 预览"][..],
+            ),
+            (crate::models::RibbonTab::Insert, &["公文引用"]),
+            (crate::models::RibbonTab::Format, &["加粗", "楷体"]),
+        ] {
+            for label in labels {
+                let mut app = management_samples::fixture();
+                app.config.ribbon_tab = tab;
+                let mut panel = crate::test_support::harness_ui_state(
+                    |ui, app| app.draft_page().ribbon(ui),
+                    app,
+                );
+                panel.set_size(egui::vec2(2200.0, 400.0));
+                panel.run();
+                let mut matches = panel.query_all_by_label_contains(label);
+                assert!(matches.next().is_some(), "{tab:?} 分区应提供 {label}");
+            }
+        }
     }
 
     /// 显示开关的新分工：状态栏「倍率」只管缩放档位；纸面/源码显示开关集中在功能区

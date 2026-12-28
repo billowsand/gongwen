@@ -50,6 +50,8 @@ pub(super) enum CommandId {
     ExportRedlinePdf,
     ExportRedlineWord,
     SendPackage,
+    #[cfg(feature = "ai-workbench")]
+    OpenLegacyWriting,
     OpenIssueLedger,
     ImportPackageGwx,
     NewFromFile,
@@ -440,6 +442,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         true,
         false
     ),
+    #[cfg(feature = "ai-workbench")]
+    spec!(
+        OpenLegacyWriting,
+        "旧分阶段写作（历史）…",
+        "输出",
+        "旧分阶段写作 历史 ai写作 旧任务",
+        Icon::FilePlus,
+        true,
+        false
+    ),
     spec!(
         OpenIssueLedger,
         "打开本篇发文登记簿",
@@ -565,6 +577,25 @@ pub(super) fn availability(id: CommandId, app: &GongwenApp) -> Result<(), &'stat
             }
         }
     }
+    if id == CommandId::Revalidate
+        && let Some(doc) = target_doc
+        && doc.generated_markdown.trim().is_empty()
+    {
+        return Err("正文为空，没有可校验的内容。");
+    }
+    if id == CommandId::CopyFullSystem
+        && let Some(doc) = target_doc
+        && doc.generated_markdown.trim().is_empty()
+    {
+        return Err("当前稿件正文为空，没有可复制的内容。");
+    }
+    #[cfg(feature = "ai-workbench")]
+    if id == CommandId::OpenLegacyWriting
+        && let Some(doc) = target_doc
+        && !doc.writing.has_history()
+    {
+        return Err("当前稿件没有旧分阶段写作历史。");
+    }
     Ok(())
 }
 
@@ -621,6 +652,7 @@ pub(super) fn run(app: &mut GongwenApp, id: CommandId, ctx: &egui::Context) {
         CommandId::Undo => app.draft_page().editor_undo_redo(ctx, true),
         CommandId::Redo => app.draft_page().editor_undo_redo(ctx, false),
         CommandId::CopyFullSystem => {
+            // 复制不是编辑正文，保留旧版开始栏对只读稿与 AI 工作区视图的支持。
             let text = app.draft_page().doc.generated_markdown.clone();
             crate::app::clipboard::request_system_copy(ctx, text);
             app.status = "已请求复制全文到系统剪贴板，请按提示确认外发风险。".into();
@@ -675,6 +707,10 @@ pub(super) fn run(app: &mut GongwenApp, id: CommandId, ctx: &egui::Context) {
         }
         CommandId::OpenReviewDrawer => {
             app.draft_page().open_result_drawer();
+        }
+        #[cfg(feature = "ai-workbench")]
+        CommandId::OpenLegacyWriting => {
+            app.draft_page().open_legacy_writing();
         }
         CommandId::ViewSource => app.draft_page().switch_preview_mode(PreviewMode::Source),
         CommandId::ViewRendered => app.draft_page().switch_preview_mode(PreviewMode::Rendered),
@@ -1250,6 +1286,57 @@ mod tests {
         run(&mut app, CommandId::HeadingFocus, &ctx);
         assert!(app.showing_doc(), "执行标题聚焦后目标稿件标签在前台");
         assert_eq!(app.active_doc, 0);
+    }
+
+    #[cfg(feature = "ai-workbench")]
+    #[test]
+    fn legacy_writing_command_keeps_its_history_gate() {
+        let mut app = crate::app::management_samples::fixture();
+        assert!(availability(CommandId::OpenLegacyWriting, &app).is_err());
+        app.docs[0].writing.task.topic = "历史任务".into();
+        app.docs[0].record_status = crate::models::ManuscriptStatus::Published;
+        assert!(availability(CommandId::OpenLegacyWriting, &app).is_ok());
+        let doc = app.doc_mut();
+        doc.form_collapsed = false;
+        doc.ai_panel.open = true;
+        doc.result_drawer_open = true;
+        let ctx = eframe::egui::Context::default();
+        run(&mut app, CommandId::OpenLegacyWriting, &ctx);
+        assert!(app.docs[0].writing.open);
+        assert!(app.docs[0].form_collapsed);
+        assert!(!app.docs[0].ai_panel.open);
+        assert!(!app.docs[0].result_drawer_open);
+    }
+
+    #[cfg(feature = "ai-workbench")]
+    #[test]
+    fn copy_all_remains_available_for_readonly_and_ai_workspace_views() {
+        let mut app = crate::app::management_samples::fixture();
+        app.docs[0].generated_markdown = "   ".into();
+        assert!(availability(CommandId::CopyFullSystem, &app).is_err());
+        app.docs[0].generated_markdown = "正文。".into();
+        app.docs[0].record_status = crate::models::ManuscriptStatus::Published;
+        assert!(availability(CommandId::CopyFullSystem, &app).is_ok());
+        app.docs[0].record_status = crate::models::ManuscriptStatus::Draft;
+        let ctx = eframe::egui::Context::default();
+        app.doc_mut()
+            .ai_panel
+            .push_turn("起草".into(), "写稿".into(), vec![], None);
+        let turn_id = app.docs[0].ai_panel.turns[0].id;
+        app.doc_mut().ai_panel.workspace_view = Some(turn_id);
+        assert!(availability(CommandId::CopyFullSystem, &app).is_ok());
+        for label in ["复制全文到系统剪贴板", "旧分阶段写作（历史）…"] {
+            assert!(
+                command_entries(&app)
+                    .iter()
+                    .any(|entry| entry.title == label)
+            );
+        }
+        run(&mut app, CommandId::CopyFullSystem, &ctx);
+        assert!(app.status.contains("复制全文"));
+        app.doc_mut().generated_markdown.clear();
+        run(&mut app, CommandId::CopyFullSystem, &ctx);
+        assert!(app.status.contains("正文为空"));
     }
 
     #[cfg(feature = "ai-workbench")]

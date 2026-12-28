@@ -350,7 +350,7 @@ impl EditorFontPreset {
 /// 换一篇稿子通常还在干同一类活，每开一篇都要重新切反而累。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum RibbonTab {
-    /// 常用：撤销复制、标题与文字格式、常用插入、查找校验、快捷导出与 AI。
+    /// 日常写作：撤销、重做、标题层级、表格、图片、查找替换、导出 PDF 与智能写作（AI 版）。
     ///
     /// 「视图」分区已退役（显示开关改在状态栏右端与设置页），旧配置里的
     /// `"View"` 读回时落到这里；不加这条别名，整份配置会因反序列化失败被重置。
@@ -404,9 +404,7 @@ impl RibbonTab {
 
     pub(crate) fn hint(self) -> &'static str {
         match self {
-            Self::Home => {
-                "撤销重做、复制全文、标题与加粗楷体、常用插入、查找校验、快捷导出与智能写作"
-            }
+            Self::Home => "撤销重做、标题层级、表格、图片、查找替换、导出 PDF 与智能写作",
             Self::Insert => {
                 "公文引用、新建表格与表题、图片与PDF插图、流程图、导入文档、区段与附件构件"
             }

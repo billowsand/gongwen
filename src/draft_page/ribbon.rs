@@ -4,7 +4,7 @@
 //! 由 src/draft_page.rs 拆分而来：本文件是模块 `draft_page::ribbon`，与其它子模块共享
 //! `draft_page` 根模块的私有可见性（结构体与根模块类型/常量仍在根文件中）。
 
-use crate::app::{DraftAction, warn};
+use crate::app::warn;
 use crate::doc_import::clean;
 #[cfg(feature = "ai-workbench")]
 use crate::draft_page::editor_selection;
@@ -401,15 +401,18 @@ impl DraftPage<'_> {
         });
     }
 
-    /// 开始（推荐版）：撤销/复制、标题/加粗/楷体、常用插入、查找校验、快捷导出与智能写作。
+    /// 开始：日常写作保留九个入口。其余能力仍在各自分区与命令面板，
+    /// 不把低频检查和额外输出平铺到开始栏。
     pub(crate) fn ribbon_home(&mut self, ui: &mut egui::Ui) {
-        let has_draft = !self.doc.generated_markdown.trim().is_empty();
-        let saved = self.doc.manuscript_id.is_some();
         let editable = self.doc.can_edit_body();
-        let manuscript_id = self.doc.manuscript_id;
+        let has_draft = !self.doc.generated_markdown.trim().is_empty();
         let ready_export = has_draft && !self.doc.busy;
+        // 九项都保留完整标签。最小窗宽下每项留 7px 水平内边距、彼此留 3px，
+        // 仅本栏收紧 3px 边距与 1px 间隙。按钮按 style 的内边距计算，不能只改 spacing_mut。
+        ui.style_mut().spacing.button_padding.x = 7.0;
+        ui.spacing_mut().item_spacing.x = 3.0;
 
-        // 一、撤销与复制
+        // 一、撤销与重做：两个独立动作，不合并成带下拉的切换按钮。
         if ui
             .add_enabled(editable, theme::icon_text_button(theme::Icon::Undo, "撤销"))
             .on_hover_text("撤销上一次修改（也可按 Ctrl+Z；编辑区右键同样有撤销）")
@@ -430,31 +433,9 @@ impl DraftPage<'_> {
         {
             self.editor_undo_redo(ui.ctx(), false);
         }
-        let copy_all_resp = ui
-            .add_enabled(
-                has_draft,
-                theme::icon_text_button(theme::Icon::Copy, "复制全文"),
-            )
-            .on_hover_text(
-                "复制全文到系统剪贴板（外发前按安全策略确认）；右键可复制到应用内剪贴板",
-            );
-        if copy_all_resp.clicked() {
-            crate::app::clipboard::request_system_copy(
-                ui.ctx(),
-                self.doc.generated_markdown.clone(),
-            );
-            *self.status = "已请求复制全文到系统剪贴板，请按提示确认外发风险。".into();
-        }
-        copy_all_resp.context_menu(|ui| {
-            if ui.button("复制到应用内剪贴板（仅本程序内粘贴）").clicked() {
-                ui.ctx().copy_text(self.doc.generated_markdown.clone());
-                *self.status = "已复制到应用内剪贴板（仅本程序内可粘贴）。".into();
-                ui.close();
-            }
-        });
         toolbar_separator(ui);
 
-        // 二、标题与文字格式（紧凑三件套：标题层级下拉、加粗、楷体）
+        // 二、标题层级。行内加粗、楷体由选区工具条与格式分区提供。
         let current_heading = self.heading_level_at_cursor(ui.ctx());
         let research = self.doc.draft.kind.is_research();
         let mut picked_heading: Option<(u8, String)> = None;
@@ -509,8 +490,15 @@ impl DraftPage<'_> {
                     (0, "降为正文（去掉 # 标记）".to_string()),
                 ];
                 for (level, label) in items {
+                    let icon = if level == 0 {
+                        theme::Icon::RemoveFormatting
+                    } else {
+                        theme::Icon::Heading
+                    };
                     if ui
-                        .add(theme::menu_text_item(&label).selected(current_heading == Some(level)))
+                        .add(
+                            theme::menu_item(icon, &label).selected(current_heading == Some(level)),
+                        )
                         .clicked()
                     {
                         picked_heading = Some((level, label));
@@ -518,33 +506,13 @@ impl DraftPage<'_> {
                     }
                 }
             });
-            if ui
-                .add(theme::icon_text_button(theme::Icon::Bold, "加粗"))
-                .on_hover_text(format!(
-                    "加粗选中文本（{}），再点一次取消",
-                    theme::primary_shortcut("B")
-                ))
-                .clicked()
-            {
-                self.toggle_bold(ui.ctx());
-            }
-            if ui
-                .add(theme::icon_text_button(theme::Icon::Italic, "楷体"))
-                .on_hover_text(format!(
-                    "把选中文本设为楷体强调（{}），再点一次取消",
-                    theme::primary_shortcut("I")
-                ))
-                .clicked()
-            {
-                self.toggle_emphasis(ui.ctx());
-            }
         });
         if let Some((level, label)) = picked_heading {
             self.apply_heading(ui.ctx(), level, &label);
         }
         toolbar_separator(ui);
 
-        // 三、常用插入三件套
+        // 三、表格与图片。公文引用与其余构件仍在插入分区。
         let (table_rows, table_cols) = self.doc.table_size;
         if ui
             .add_enabled(
@@ -568,16 +536,9 @@ impl DraftPage<'_> {
         {
             self.insert_images(ui.ctx());
         }
-        if ui
-            .add(theme::icon_text_button(theme::Icon::Quote, "公文引用"))
-            .on_hover_text("插入规范公文引用或核对本篇已有引用（只读稿件也可查看与定位）")
-            .clicked()
-        {
-            self.open_reference_picker(ui.ctx());
-        }
         toolbar_separator(ui);
 
-        // 四、查找与校验
+        // 四、查找。规则校验、结果抽屉与提示徽章仍在审校分区。
         if ui
             .add(theme::icon_text_button(
                 theme::Icon::SearchClear,
@@ -597,186 +558,21 @@ impl DraftPage<'_> {
             self.doc.markdown_find.open = true;
             self.doc.markdown_find.focus_query = true;
         }
-        if ui
-            .add_enabled(
-                has_draft,
-                theme::icon_text_button(theme::Icon::Refresh, "重新校验"),
-            )
-            .on_hover_text("按当前文档要素与规则重新检查一遍正文")
-            .clicked()
-        {
-            self.revalidate();
-            if !self.doc.warnings.is_empty() || !self.doc.revisions.is_empty() {
-                self.open_result_drawer();
-            }
-            *self.status = "已重新执行规则校验。".into();
-        }
-        self.warning_badge(ui);
-        let drawer_open = self.doc.result_drawer_open;
-        if ui
-            .add(
-                theme::icon_text_button(theme::Icon::SquareCheck, "校验结果").selected(drawer_open),
-            )
-            .on_hover_text("开关右侧的审校提示与修订建议抽屉")
-            .clicked()
-        {
-            self.doc.result_drawer_open = !drawer_open;
-        }
         toolbar_separator(ui);
 
-        // 五、快捷导出（单击出 PDF，右侧小箭头选 Word / PDF 预览 / 打印）与更多、智能写作
+        // 五、导出 PDF。Word、PDF 预览、打印、版本与清空不再占用开始栏。
         if ui
             .add_enabled(
                 ready_export,
                 theme::icon_text_button(theme::Icon::FileTypePdf, "导出 PDF"),
             )
-            .on_hover_text("按当前正文与文档要素导出 PDF 并在应用内打开（点右侧 ▾ 选其他输出）")
+            .on_hover_text(
+                "按当前正文与文档要素导出 PDF 并在应用内打开（其他格式与打印在「输出」）",
+            )
             .clicked()
         {
             self.start_export_and_open(ExportKind::Pdf);
         }
-        ui.menu_button("▾", |ui| {
-            ui.set_min_width(170.0);
-            if ui
-                .add_enabled(
-                    ready_export,
-                    theme::menu_item(theme::Icon::FileTypeDoc, "导出 Word"),
-                )
-                .clicked()
-            {
-                self.start_export_and_open(ExportKind::Word);
-                ui.close();
-            }
-            if ui
-                .add_enabled(
-                    ready_export,
-                    theme::menu_item(theme::Icon::Eye, "PDF 分页预览"),
-                )
-                .clicked()
-            {
-                self.actions.push(DraftAction::PreviewPdf(self.doc.key));
-                ui.close();
-            }
-            let can_print = crate::print::printing_available_cached();
-            if ui
-                .add_enabled(
-                    ready_export && can_print,
-                    theme::menu_item(theme::Icon::Print, "打印…"),
-                )
-                .clicked()
-            {
-                self.start_export_for_print();
-                ui.close();
-            }
-        });
-
-        // 六、更多（版本、送批、历史兼容、清空）——低频或有破坏性的入口收在这里
-        ui.menu_button("更多", |ui| {
-            ui.set_min_width(230.0);
-            let current_label = match self.current_version_target() {
-                crate::app::VersionTarget::Working => "稿件库当前稿（未提交新本）".to_string(),
-                crate::app::VersionTarget::Version(n) => format!("历史版本 v{n}"),
-            };
-            ui.weak(format!("当前对应：{current_label}"));
-            if ui
-                .add_enabled(
-                    saved && !self.doc.read_only(),
-                    theme::menu_item(theme::Icon::GitCommit, "提交版本…"),
-                )
-                .on_hover_text("把当前内容固化为稿件库的一个新版本")
-                .clicked()
-            {
-                if let Some(id) = manuscript_id {
-                    self.actions.push(DraftAction::OpenVersionCommit(
-                        crate::app::VersionScope::Manuscript(id),
-                    ));
-                }
-                ui.close();
-            }
-            if ui
-                .add(theme::menu_item(
-                    theme::Icon::History,
-                    "打开版本对照与历史时间轴",
-                ))
-                .clicked()
-            {
-                self.switch_preview_mode(PreviewMode::VersionDiff);
-                self.doc.draft_diff.timeline.expanded = true;
-                ui.close();
-            }
-            ui.menu_button("载入某个版本到编辑器…", |ui| {
-                ui.set_min_width(240.0);
-                // 只在下拉真正展开时查一次库，不放在每帧绘制里查 SQLite。
-                let versions = self.draft_version_rows();
-                if versions.is_empty() {
-                    ui.weak("先保存并提交版本后，这里会列出版本列表。");
-                    return;
-                }
-                if ui.button("稿件库当前稿（上次保存的内容）").clicked() {
-                    self.request_version_switch(crate::app::VersionTarget::Working);
-                    ui.close();
-                }
-                ui.separator();
-                for row in versions.iter().rev() {
-                    let text = format!(
-                        "v{} · {}{}",
-                        row.version_number,
-                        row.name,
-                        if row.is_latest { " · 最新" } else { "" }
-                    );
-                    if ui.button(text).clicked() {
-                        self.request_version_switch(crate::app::VersionTarget::Version(
-                            row.version_number,
-                        ));
-                        ui.close();
-                    }
-                }
-            });
-            if crate::manuscript::send_package::is_owner_kind(self.doc.draft.kind) {
-                ui.separator();
-                if ui
-                    .add_enabled(saved, theme::menu_item(theme::Icon::Package, "送批材料…"))
-                    .on_disabled_hover_text("先保存到稿件库，再挂送批材料")
-                    .clicked()
-                {
-                    if let Some(id) = manuscript_id {
-                        self.actions.push(DraftAction::OpenSendPackage(id));
-                    }
-                    ui.close();
-                }
-            }
-            #[cfg(feature = "ai-workbench")]
-            if self.doc.writing.has_history()
-                && ui
-                    .add(theme::menu_item(
-                        theme::Icon::FilePlus,
-                        "旧分阶段写作（历史）…",
-                    ))
-                    .on_hover_text("查看、导出之前的分阶段写作任务，或复制素材为新 Pi 任务")
-                    .clicked()
-            {
-                self.doc.writing.open = true;
-                self.doc.form_collapsed = true;
-                self.doc.ai_panel.open = false;
-                self.doc.result_drawer_open = false;
-                ui.close();
-            }
-            ui.separator();
-            if ui
-                .add_enabled(
-                    has_draft && editable,
-                    theme::warning_icon_button(theme::Icon::Trash, "清空审校稿…"),
-                )
-                .on_hover_text(
-                    "清空当前正文（需二次确认，清空后可按 Ctrl+Z 撤销；不删除稿件库已保存版本）",
-                )
-                .clicked()
-            {
-                self.doc.clear_review_confirm = true;
-                ui.close();
-            }
-        });
-
         #[cfg(feature = "ai-workbench")]
         {
             toolbar_separator(ui);
@@ -792,6 +588,15 @@ impl DraftPage<'_> {
                 self.toggle_ai_panel(selection);
             }
         }
+    }
+
+    /// 从命令面板打开旧写作历史时沿用原来的侧栏布局，不改变稿件状态。
+    #[cfg(feature = "ai-workbench")]
+    pub(crate) fn open_legacy_writing(&mut self) {
+        self.doc.writing.open_legacy();
+        self.doc.form_collapsed = true;
+        self.doc.ai_panel.open = false;
+        self.doc.result_drawer_open = false;
     }
 
     /// 校验提示的计数徽章：有提示才出现，点一下开抽屉。放在“重新校验”旁边，
@@ -851,7 +656,10 @@ impl DraftPage<'_> {
                     ui.label("行 ×");
                     ui.add(egui::DragValue::new(&mut size.1).range(2..=20).speed(0.15));
                     ui.label("列");
-                    if ui.button("插入").clicked() {
+                    if ui
+                        .add(theme::icon_text_button(theme::Icon::Plus, "插入"))
+                        .clicked()
+                    {
                         insert_table = Some(size);
                         ui.close();
                     }
@@ -1264,7 +1072,10 @@ impl DraftPage<'_> {
                             .hint_text("如：名词解释")
                             .desired_width(110.0),
                     );
-                    if ui.button("插入文框").clicked() {
+                    if ui
+                        .add(theme::icon_text_button(theme::Icon::Plus, "插入文框"))
+                        .clicked()
+                    {
                         let cleaned: String = custom_name
                             .trim()
                             .chars()
@@ -1356,7 +1167,7 @@ impl DraftPage<'_> {
             for (label, level, tip) in levels {
                 if ui
                     .add(
-                        egui::Button::new(label)
+                        theme::icon_text_button(theme::Icon::Heading, label)
                             .selected(current == Some(level))
                             .min_size(egui::vec2(40.0, TOOLBAR_CONTROL_HEIGHT)),
                     )
@@ -1473,41 +1284,73 @@ impl DraftPage<'_> {
                     ui.weak("把光标放进表格里，这里的工具就会亮起。");
                 }
                 ui.add_enabled_ui(in_table_now, |ui| {
-                    ui.menu_button("行", |ui| {
-                        for (label, action) in [
-                            ("在上方插入行", TableOp::InsertRowAbove),
-                            ("在下方插入行", TableOp::InsertRowBelow),
-                            ("删除本行", TableOp::DeleteRow),
+                    egui::containers::menu::SubMenuButton::from_button(
+                        theme::menu_item(theme::Icon::Rows, "行")
+                            .right_text(egui::containers::menu::SubMenuButton::arrow_atom(None)),
+                    )
+                    .ui(ui, |ui| {
+                        for (icon, label, action) in [
+                            (theme::Icon::ArrowUp, "在上方插入行", TableOp::InsertRowAbove),
+                            (
+                                theme::Icon::ArrowDown,
+                                "在下方插入行",
+                                TableOp::InsertRowBelow,
+                            ),
+                            (theme::Icon::Trash, "删除本行", TableOp::DeleteRow),
                         ] {
-                            if ui.button(label).clicked() {
+                            if ui.add(theme::menu_item(icon, label)).clicked() {
                                 table_op = Some(action);
                             }
                         }
                     });
-                    ui.menu_button("列", |ui| {
-                        for (label, action) in [
-                            ("在左侧插入列", TableOp::InsertColumnLeft),
-                            ("在右侧插入列", TableOp::InsertColumnRight),
-                            ("删除本列", TableOp::DeleteColumn),
+                    egui::containers::menu::SubMenuButton::from_button(
+                        theme::menu_item(theme::Icon::Columns, "列")
+                            .right_text(egui::containers::menu::SubMenuButton::arrow_atom(None)),
+                    )
+                    .ui(ui, |ui| {
+                        for (icon, label, action) in [
+                            (
+                                theme::Icon::ArrowLeft,
+                                "在左侧插入列",
+                                TableOp::InsertColumnLeft,
+                            ),
+                            (
+                                theme::Icon::ArrowRight,
+                                "在右侧插入列",
+                                TableOp::InsertColumnRight,
+                            ),
+                            (theme::Icon::Trash, "删除本列", TableOp::DeleteColumn),
                         ] {
-                            if ui.button(label).clicked() {
+                            if ui.add(theme::menu_item(icon, label)).clicked() {
                                 table_op = Some(action);
                             }
                         }
                     });
-                    ui.menu_button("合并与拆分", |ui| {
+                    egui::containers::menu::SubMenuButton::from_button(
+                        theme::menu_item(theme::Icon::Table, "合并与拆分")
+                            .right_text(egui::containers::menu::SubMenuButton::arrow_atom(None)),
+                    )
+                    .ui(ui, |ui| {
                         ui.weak("目标格必须为空；拆分不会恢复已清除的内容");
-                        for (label, action) in [
-                            ("向右合并一格", TableOp::MergeRight),
-                            ("向下合并一格", TableOp::MergeDown),
-                            ("拆分当前单元格", TableOp::SplitCell),
+                        for (icon, label, action) in [
+                            (theme::Icon::Columns, "向右合并一格", TableOp::MergeRight),
+                            (theme::Icon::Rows, "向下合并一格", TableOp::MergeDown),
+                            (
+                                theme::Icon::Expand,
+                                "拆分当前单元格",
+                                TableOp::SplitCell,
+                            ),
                         ] {
-                            if ui.button(label).clicked() {
+                            if ui.add(theme::menu_item(icon, label)).clicked() {
                                 table_op = Some(action);
                             }
                         }
                     });
-                    ui.menu_button("列对齐", |ui| {
+                    egui::containers::menu::SubMenuButton::from_button(
+                        theme::menu_item(theme::Icon::AlignLeft, "列对齐")
+                            .right_text(egui::containers::menu::SubMenuButton::arrow_atom(None)),
+                    )
+                    .ui(ui, |ui| {
                         for (align, icon) in [
                             (crate::export::ColumnAlign::Auto, theme::Icon::WandSparkles),
                             (crate::export::ColumnAlign::Left, theme::Icon::AlignLeft),
@@ -1525,7 +1368,14 @@ impl DraftPage<'_> {
                     ui.separator();
                     let cur_numbered = self.numbered_table_at_cursor(ui.ctx()).unwrap_or(false);
                     if ui
-                        .button(if cur_numbered { "取消序号表格" } else { "设为序号表格" })
+                        .add(theme::icon_text_button(
+                            theme::Icon::WandSparkles,
+                            if cur_numbered {
+                                "取消序号表格"
+                            } else {
+                                "设为序号表格"
+                            },
+                        ))
                         .clicked()
                     {
                         toggle_numbered = true;
