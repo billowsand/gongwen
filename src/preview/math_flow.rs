@@ -153,8 +153,8 @@ pub(crate) fn display_line(
 
 impl FlowStyle {
     /// 居中 / 居右区的一行：正文字面，不缩进，满版心宽。
-    pub(crate) fn aligned(metrics: &Metrics, align: egui::Align) -> Self {
-        let mut style = Self::body(metrics);
+    pub(crate) fn aligned(metrics: &Metrics, align: egui::Align, standalone_parens: bool) -> Self {
+        let mut style = Self::body_line(metrics, standalone_parens);
         style.lead.clear();
         style.align = align;
         style
@@ -361,10 +361,23 @@ pub(crate) struct FlowStyle {
 impl FlowStyle {
     /// 研究报告正文段落：首行缩进 2 字，满版心宽。
     fn body(metrics: &Metrics) -> Self {
+        Self::body_line(metrics, false)
+    }
+
+    /// 同 [`Self::body`]；`standalone_parens` 为真（整行只有括号内容）时括号字号随正文，
+    /// 否则按 `metrics.paren_pt`（普通研究模板同正文，公文格式研究模板四号）。
+    fn body_line(metrics: &Metrics, standalone_parens: bool) -> Self {
         Self {
             normal: metrics.body_font(),
             bold: metrics.body_bold_font(),
-            paren: Some(metrics.font(theme::FONT_KAITI, metrics.body_pt)),
+            paren: Some(metrics.font(
+                theme::FONT_KAITI,
+                if standalone_parens {
+                    metrics.body_pt
+                } else {
+                    metrics.paren_pt
+                },
+            )),
             kai: Some(metrics.font(theme::FONT_KAITI, metrics.body_pt)),
             math_pt: metrics.body_pt,
             line: metrics.line,
@@ -419,7 +432,13 @@ pub(crate) fn has_math(text: &str) -> bool {
 /// 取舍：含公式的段落不做两端对齐，一律左对齐——公式是固定宽度的盒子，
 /// 两端对齐只能拉伸文本原子之间的缝隙，盒子两侧的空白忽宽忽窄反而更难看。
 pub(crate) fn paragraph(ui: &mut egui::Ui, metrics: &Metrics, text: &str) {
-    flow(ui, metrics, text, &FlowStyle::body(metrics));
+    let standalone = export::line_is_parenthesized_only(text);
+    flow(
+        ui,
+        metrics,
+        text,
+        &FlowStyle::body_line(metrics, standalone),
+    );
 }
 
 /// 按给定字面与位置混排一段。
@@ -472,7 +491,8 @@ fn atoms(
     for chunk in export::redline_chunks(&joined) {
         let mark = chunk.kind;
         for segment in export::inline_segments(&chunk.text) {
-            let synthetic_bold = segment.bold && !segment.parenthesized && !metrics.dedicated_bold;
+            // 括号内加粗仍保持楷体，用合成粗体叠绘；其余加粗按专用粗体设置走。
+            let synthetic_bold = segment.bold && (segment.parenthesized || !metrics.dedicated_bold);
             let font = if segment.parenthesized
                 && let Some(paren) = &style.paren
             {
@@ -961,8 +981,20 @@ fn paint_slot(
     origin: egui::Pos2,
     galley: &egui::Galley,
     slot: usize,
-    pad: f32,
-    atom: &MathAtom,
+    math: &MathSlot,
+) {
+    paint_slot_scaled(painter, metrics, origin, galley, slot, math, 1.0);
+}
+
+/// 与外层 galley 一起横向压窄后的公式：字高不变，只按 `scale` 收窄盒宽与前导空白。
+fn paint_slot_scaled(
+    painter: &egui::Painter,
+    metrics: &Metrics,
+    origin: egui::Pos2,
+    galley: &egui::Galley,
+    slot: usize,
+    math: &MathSlot,
+    scale: f32,
 ) {
     let mut first = 0usize;
     for row in &galley.rows {
@@ -970,11 +1002,12 @@ fn paint_slot(
         if slot < first + count
             && let Some(glyph) = row.glyphs.get(slot - first)
         {
-            let x = origin.x + row.pos.x + glyph.pos.x - pad;
+            let x = origin.x + row.pos.x + glyph.pos.x - math.pad * scale;
             let baseline = origin.y + row.pos.y + glyph.pos.y;
+            let size = egui::vec2(math.atom.size.x * scale, math.atom.size.y);
             let rect =
-                egui::Rect::from_min_size(egui::pos2(x, baseline - atom.baseline), atom.size);
-            paint_math(painter, metrics, rect, atom);
+                egui::Rect::from_min_size(egui::pos2(x, baseline - math.atom.baseline), size);
+            paint_math(painter, metrics, rect, &math.atom);
             break;
         }
         first += count;
@@ -989,10 +1022,21 @@ pub(crate) fn paint_slots(
     galley: &egui::Galley,
     maths: &[MathSlot],
 ) {
+    paint_slots_scaled(painter, metrics, origin, galley, maths, 1.0);
+}
+
+/// 同 [`paint_slots`]，但整行已按 `scale` 横向压窄（字高不变）：公式盒宽与前导
+/// 空白跟着一起压，竖直基线保持原样。
+pub(crate) fn paint_slots_scaled(
+    painter: &egui::Painter,
+    metrics: &Metrics,
+    origin: egui::Pos2,
+    galley: &egui::Galley,
+    maths: &[MathSlot],
+    scale: f32,
+) {
     for math in maths {
-        paint_slot(
-            painter, metrics, origin, galley, math.slot, math.pad, &math.atom,
-        );
+        paint_slot_scaled(painter, metrics, origin, galley, math.slot, math, scale);
     }
 }
 
@@ -1013,15 +1057,7 @@ pub(crate) fn paint_justified_slots(
             .iter()
             .filter(|math| math.slot >= first && math.slot < first + count)
         {
-            paint_slot(
-                painter,
-                metrics,
-                at,
-                galley,
-                math.slot - first,
-                math.pad,
-                &math.atom,
-            );
+            paint_slot(painter, metrics, at, galley, math.slot - first, math);
         }
         first += count;
     }

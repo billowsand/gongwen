@@ -46,6 +46,24 @@ impl Fit {
         }
     }
 
+    fn from_layout(marked: &str, layout: &title::TitleLayout) -> Self {
+        if layout.lines.len() > 1 {
+            return Self {
+                text: export::redline_slice_lines(marked, &layout.lines).join("\n"),
+                scale: 1.0,
+                plain_lines: false,
+            };
+        }
+        if layout.scale_percent < 100 {
+            return Self {
+                text: marked.to_string(),
+                scale: layout.scale_percent as f32 / 100.0,
+                plain_lines: false,
+            };
+        }
+        Self::plain(marked)
+    }
+
     fn plain(text: &str) -> Self {
         Self {
             text: text.to_string(),
@@ -75,6 +93,17 @@ pub(crate) fn document_title(ctx: &egui::Context, marked: &str, landscape: bool)
             &plan,
             title::document_compressed_scale_percent(&plain, landscape),
         )
+    })
+}
+
+/// 研究报告「公文格式」正文首页主标题：与普通公文主标题同一套排布（小标宋
+/// 二号、竖页 156mm 版心，超出一行 1–2 字横向压缩，再多按词均衡换行），行内
+/// 公式与封面题名一样整个不拆。
+pub(crate) fn research_official_title(ctx: &egui::Context, marked: &str) -> Fit {
+    cached(ctx, ("research-official-title", marked), || {
+        let plain = export::strip_redline(marked);
+        let layout = title::official_report_title_layout(&plain);
+        Fit::from_layout(marked, &layout)
     })
 }
 
@@ -217,6 +246,63 @@ pub(crate) fn title_block(ui: &mut egui::Ui, metrics: &Metrics, marked: &str) {
     });
 }
 
+/// 研究报告「公文格式」正文首页主标题：小标宋二号，居中，排布见
+/// [`research_official_title`]；含行内公式时公式占位随整行一起横向压缩。
+pub(crate) fn research_official_title_block(ui: &mut egui::Ui, metrics: &Metrics, marked: &str) {
+    let fit = research_official_title(ui.ctx(), marked);
+    let font = metrics.font(theme::FONT_BIAOSONG, super::TITLE_PT);
+    if super::math_flow::has_math(&fit.text) {
+        let width = if fit.compressed() {
+            f32::INFINITY
+        } else {
+            metrics.content
+        };
+        let style = super::math_flow::FlowStyle::block(
+            (font.clone(), font),
+            super::TITLE_PT,
+            metrics.line,
+            width,
+            None,
+        );
+        let mut job = job(width);
+        job.halign = Align::Center;
+        let mut bold_ranges = Vec::new();
+        let slots = super::math_flow::append_with_math(
+            ui,
+            metrics,
+            &mut job,
+            &fit.text,
+            &style,
+            &mut bold_ranges,
+        );
+        let galley = squeeze(layout(ui, job), fit.scale);
+        let height = galley.size().y;
+        let rows = row_spans(&galley);
+        place(ui, metrics, height, |painter, rect| {
+            let origin = egui::pos2(rect.left() + metrics.content / 2.0, rect.top());
+            push_galley_tints(metrics, &galley, origin);
+            marks::paint_galley_marks(painter, metrics, origin, &galley);
+            painter.galley(origin, galley.clone(), theme::paper::ink());
+            super::math_flow::paint_slots_scaled(
+                painter, metrics, origin, &galley, &slots, fit.scale,
+            );
+            mark_gutter_rows(metrics, rect, &rows);
+        });
+        return;
+    }
+    let format = text_format(font, metrics.line);
+    let galley = centered_galley(ui, metrics, &fit, format, metrics.content);
+    let height = galley.size().y;
+    let rows = row_spans(&galley);
+    place(ui, metrics, height, |painter, rect| {
+        let origin = egui::pos2(rect.left() + metrics.content / 2.0, rect.top());
+        push_galley_tints(metrics, &galley, origin);
+        marks::paint_galley_marks(painter, metrics, origin, &galley);
+        painter.galley(origin, galley, theme::paper::ink());
+        mark_gutter_rows(metrics, rect, &rows);
+    });
+}
+
 /// 公文副标题：正文字号楷体、靠右贴版心右沿，不做横向压缩；保留花脸稿标注。
 /// 调用方负责排主标题与画完后的空一行间距。
 pub(crate) fn subtitle_block(ui: &mut egui::Ui, metrics: &Metrics, text: &str) {
@@ -282,6 +368,35 @@ mod tests {
             title::document_compressed_scale_percent(text, false) as f32 / 100.0
         );
         assert!(fit.compressed());
+    }
+
+    #[test]
+    fn research_official_titles_follow_the_document_title_layout() {
+        let ctx = egui::Context::default();
+        let compressed = "一二三四五六七八九十一二三四五六七八九十一";
+        let fit = research_official_title(&ctx, compressed);
+        assert_eq!(fit.text, compressed);
+        assert_eq!(
+            fit.scale,
+            title::document_compressed_scale_percent(compressed, false) as f32 / 100.0
+        );
+        assert!(fit.compressed());
+
+        let long = "关于转发国家互联网信息办公室有关网络安全和信息化工作重点任务实施方案的通知";
+        let fit = research_official_title(&ctx, long);
+        let title::TitlePlan::Wrapped(lines) = title::title_plan(long, title::chars_per_line())
+        else {
+            panic!("长标题应换行");
+        };
+        assert_eq!(fit.text, lines.join("\n"));
+        assert_eq!(fit.scale, 1.0);
+
+        let math =
+            "关于加快构建全市一体化算力网络体系推动高质量发展的若干建议$\\sum_{i=1}^{n} x_i$";
+        let fit = research_official_title(&ctx, math);
+        assert_eq!(fit.text.replace('\n', ""), math);
+        assert!(fit.text.contains('\n'));
+        assert!(super::super::math_flow::has_math(&fit.text));
     }
 
     #[test]

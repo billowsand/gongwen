@@ -226,6 +226,7 @@ pub(crate) fn clickable_content_block(
                 text,
                 &located.generated_prefixes,
                 true,
+                export::line_is_parenthesized_only(text),
                 &segments,
                 anchor,
                 scroll_to_anchor,
@@ -337,6 +338,7 @@ fn clickable_text_block(
         text,
         numbers,
         first_line_indent,
+        false,
         &segments,
         anchor,
         scroll_to_anchor,
@@ -960,7 +962,8 @@ fn clickable_compact_block(
         text_format(metrics.heading_font(level), metrics.line),
     );
     let body_start = INDENT_CHARS as usize + export::strip_redline(&heading_text).chars().count();
-    let mut bold_ranges = append_numbered_inline(&mut job, metrics, body, &normal, body_numbers);
+    let mut bold_ranges =
+        append_numbered_inline(&mut job, metrics, body, &normal, body_numbers, false);
     if metrics.all_bold {
         bold_ranges = std::iter::once(body_start..job.text.chars().count()).collect();
     }
@@ -1100,6 +1103,7 @@ pub(crate) fn content_block(
                 &format!("{prefix}{text}"),
                 std::slice::from_ref(&(0..prefix.chars().count())),
                 true,
+                false,
             );
         }
         MarkdownBlock::Table {

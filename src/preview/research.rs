@@ -1690,4 +1690,44 @@ mod heading_and_container_font_tests {
             }
         }
     }
+    #[test]
+    fn compressed_cover_and_official_titles_stay_on_one_line_in_preview() {
+        let cover_title = "全市一体化政务数据共享平台建设项目";
+        let mut input = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            title_hint: cover_title.into(),
+            ..Default::default()
+        };
+        let shapes = render_input(&input, "# 同题\n\n<!-- [正文] -->\n\n正文。");
+        let jobs = jobs_of(&shapes);
+        let cover = jobs
+            .iter()
+            .find(|shape| shape.galley.text().contains(cover_title))
+            .expect("应画封面题名");
+        let classic = Metrics::research(1000.0, Some(1.0));
+        assert_eq!(cover.galley.rows.len(), 1, "封面题名压缩后保持一行");
+        assert!(
+            cover.galley.size().x <= classic.mm(150.0) + 0.5,
+            "封面题名应压进 150mm 框内：{}",
+            cover.galley.size().x
+        );
+
+        let body_title = "一二三四五六七八九十一二三四五六七八九十一";
+        input.title_hint = body_title.into();
+        input.research.template = ResearchTemplate::Official;
+        let markdown = "# 同题\n\n<!-- [正文] -->\n\n正文。\n";
+        let shapes = render_input(&input, markdown);
+        let jobs = jobs_of(&shapes);
+        let official = Metrics::research_official(1000.0, Some(1.0));
+        let body = jobs
+            .iter()
+            .find(|shape| shape.galley.text().contains(body_title))
+            .expect("应画正文主标题");
+        assert_eq!(body.galley.rows.len(), 1, "正文主标题压缩后保持一行");
+        assert!(
+            body.galley.size().x <= official.mm(156.0) + 0.5,
+            "正文主标题应压进 156mm 版心：{}",
+            body.galley.size().x
+        );
+    }
 }

@@ -7,8 +7,8 @@ use std::ops::Range;
 
 use super::data::{Run, Runs};
 use crate::export::{
-    RedlineKind, inline_segments, numbered_inline_segments, plain_text, redline_chunks,
-    whole_chunk_kind,
+    RedlineKind, inline_segments, line_is_parenthesized_only, numbered_inline_segments, plain_text,
+    redline_chunks, whole_chunk_kind,
 };
 
 /// xeCJK 的 CJKecglue：`\hskip 2pt`（TeX pt）。
@@ -22,15 +22,26 @@ fn mark_of(kind: RedlineKind) -> Option<&'static str> {
     }
 }
 
-/// 正文段落：先按花脸稿哨兵切块，块内再切加粗 / 括号楷体。
+/// 独立成行的正文（段落 / 对齐行）：先按花脸稿哨兵切块，块内再切加粗 / 括号楷体。
+/// 整行只有括号内容时括号字号随正文；否则括号算行内、用四号。
 pub(crate) fn body_runs(text: &str) -> Runs {
-    numbered_body_runs(text, &[])
+    numbered_body_runs_with(text, &[], line_is_parenthesized_only(text))
 }
 
-/// 同 [`body_runs`]，`numbers` 是段内列表编号占的可见字符范围（解析器生成，见
+/// 行内语境的正文（列表项、紧缩标题正文、附件说明等）：括号一律算行内。
+/// `numbers` 是段内列表编号占的可见字符范围（解析器生成，见
 /// `LocatedBlock::generated_prefixes`）：编号是版式不是括号注释，「(1)」「（1）」这类
 /// 编号不排括号楷体，与正文同字面。
 pub(crate) fn numbered_body_runs(text: &str, numbers: &[Range<usize>]) -> Runs {
+    numbered_body_runs_with(text, numbers, false)
+}
+
+/// 正文段落：按整行文字判断括号是否独立成行。
+pub(crate) fn numbered_line_body_runs(text: &str, numbers: &[Range<usize>]) -> Runs {
+    numbered_body_runs_with(text, numbers, line_is_parenthesized_only(text))
+}
+
+fn numbered_body_runs_with(text: &str, numbers: &[Range<usize>], standalone_parens: bool) -> Runs {
     let out = numbered_inline_segments(text, numbers)
         .into_iter()
         .filter(|piece| !piece.segment.text.is_empty())
@@ -38,6 +49,7 @@ pub(crate) fn numbered_body_runs(text: &str, numbers: &[Range<usize>]) -> Runs {
             t: Some(piece.segment.text),
             b: piece.segment.bold,
             k: piece.segment.parenthesized,
+            ki: piece.segment.parenthesized && !standalone_parens,
             e: piece.segment.kai && !piece.segment.bold && !piece.segment.parenthesized,
             m: mark_of(piece.kind),
             ..Run::default()
@@ -207,15 +219,15 @@ fn is_squeezable_punct(ch: char) -> bool {
     )
 }
 
-/// 片段的字号：正文一律三号 16pt（括号楷体与普通正文同字号）。
-fn run_size_pt(_run: &Run) -> f64 {
-    16.0
+/// 片段的字号：行内括号楷体四号 14pt，其余正文三号 16pt。
+fn run_size_pt(run: &Run) -> f64 {
+    if run.k && run.ki { 14.0 } else { 16.0 }
 }
 
 /// 相邻标点挤压（「。（」「）。」这类）。Typst 只在同一段文字内部挤，换字体、加粗、
 /// 花脸稿标注都会切成两段，跨段的一对就不挤了；TeX（xeCJK）照挤。实测 TeX 挤掉
-/// 两者中较小那个字号的半个字宽（同为三号时挤 8pt），这里在跨段处补一段等量的
-/// 负间隙。
+/// 两者中较小那个字号的半个字宽（「。」三号接「（」四号：挤 7pt），这里在跨段处补
+/// 一段等量的负间隙。
 pub(crate) fn with_punct_kerning(runs: Runs) -> Runs {
     let mut out: Runs = Vec::with_capacity(runs.len());
     for run in runs {
@@ -324,10 +336,10 @@ mod tests {
 
     #[test]
     fn adjacent_punctuation_across_runs_is_squeezed() {
-        // 括号楷体在「）」处结束，下一段正文以「。」开头：字号同为三号，补 -8pt。
+        // 行内括号楷体在「）」处结束，下一段正文以「。」开头：按较小的四号半字补 -7pt。
         let runs = body_runs("说明（附后）。");
         let gaps: Vec<_> = runs.iter().filter_map(|r| r.g).collect();
-        assert_eq!(gaps, [-8.0]);
+        assert_eq!(gaps, [-7.0]);
         // 同一段里的相邻标点由 Typst 自己挤，不另补。
         assert!(body_runs("好。」").iter().all(|r| r.g.is_none()));
     }
@@ -365,6 +377,10 @@ mod tests {
             .filter_map(|r| r.t.clone())
             .collect();
         assert_eq!(kai, ["（办法另行印发）"]);
+        assert!(runs.iter().filter(|r| r.k).all(|r| r.ki), "行内括号标四号");
+        // 独立成行的括号仍排楷体，但不另设字号（随正文）。
+        let standalone = body_runs("（此页无正文）");
+        assert!(standalone.iter().all(|r| r.k && !r.ki));
     }
 
     #[test]

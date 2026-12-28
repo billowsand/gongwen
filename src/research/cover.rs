@@ -130,16 +130,44 @@ pub fn version_mark(version: &str) -> Option<String> {
 /// 传进来（行间用全角竖线 `｜` 隔开）。拼回去与题名不一致（改了题名没重算）
 /// 时不用，退回整段交给排版引擎自己折行。
 pub fn title_lines(title: &str, lines: Option<&[String]>) -> Vec<String> {
+    match lines {
+        Some(lines) if title_lines_match(title, lines) => {
+            lines.iter().map(|line| line.trim().to_string()).collect()
+        }
+        _ => vec![title.trim().to_string()],
+    }
+}
+
+fn title_lines_match(title: &str, lines: &[String]) -> bool {
     let squash = |text: &str| {
         text.chars()
             .filter(|ch| !ch.is_whitespace())
             .collect::<String>()
     };
-    match lines {
-        Some(lines) if lines.len() > 1 && squash(&lines.concat()) == squash(title) => {
-            lines.iter().map(|line| line.trim().to_string()).collect()
-        }
-        _ => vec![title.trim().to_string()],
+    lines.len() > 1 && squash(&lines.concat()) == squash(title)
+}
+
+/// 题名的横向压缩比（1.0 为不压缩）：宿主经 frontmatter 的「题名压缩」传来
+/// 百分比；只有分行与当前题名仍对得上、且按当前封面版式重算确为同一压缩比时
+/// 才用，改了题名没重算就退回不压缩与自然折行。各新款封面框宽字号不同，必须
+/// 按同一版式重算，避免把经典款的压缩比错套到更窄的题名框里。
+pub fn title_scale_for(
+    style: crate::models::ResearchCoverStyle,
+    title: &str,
+    lines: Option<&[String]>,
+    percent: Option<usize>,
+) -> f32 {
+    let Some(percent) = percent.filter(|p| (80..100).contains(p)) else {
+        return 1.0;
+    };
+    if lines.is_some_and(|lines| !title_lines_match(title, lines) || lines.len() > 1) {
+        return 1.0;
+    }
+    let layout = crate::export::title::research_cover_title_layout(style, title);
+    if layout.lines.len() == 1 && layout.scale_percent == percent {
+        percent as f32 / 100.0
+    } else {
+        1.0
     }
 }
 
@@ -199,6 +227,7 @@ pub mod layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::ResearchCoverStyle;
 
     #[test]
     fn presets_fall_into_the_expected_family() {
@@ -245,6 +274,51 @@ mod tests {
         );
         assert_eq!(title_lines("改过的题名", Some(&lines)), ["改过的题名"]);
         assert_eq!(title_lines("题名", None), ["题名"]);
+
+        let title = "全市一体化政务数据共享平台建设项目";
+        let scale = crate::export::title::cover_title_layout(title).scale_percent;
+        assert!(scale < 100);
+        assert_eq!(
+            title_scale_for(ResearchCoverStyle::Classic, title, None, Some(scale)),
+            scale as f32 / 100.0
+        );
+        let wrong = if scale > 80 { scale - 1 } else { scale + 1 };
+        assert_eq!(
+            title_scale_for(ResearchCoverStyle::Classic, title, None, Some(wrong)),
+            1.0,
+            "压缩比与题名对不上时不用"
+        );
+        assert_eq!(
+            title_scale_for(
+                ResearchCoverStyle::Classic,
+                title,
+                Some(&lines),
+                Some(scale)
+            ),
+            1.0,
+            "分行不符时不用"
+        );
+        assert_eq!(
+            title_scale_for(ResearchCoverStyle::Classic, "短题名", None, Some(90)),
+            1.0
+        );
+
+        // 同一题名在不同封面版式下的压缩比不同，必须按各自框宽/字号重算。
+        let style_scale = crate::export::title::research_cover_title_layout(
+            crate::models::ResearchCoverStyle::Briefing,
+            title,
+        )
+        .scale_percent;
+        assert!(style_scale < 100);
+        assert_eq!(
+            title_scale_for(ResearchCoverStyle::Briefing, title, None, Some(style_scale),),
+            style_scale as f32 / 100.0
+        );
+        assert_eq!(
+            title_scale_for(ResearchCoverStyle::Briefing, title, None, Some(scale),),
+            1.0,
+            "经典款的压缩比不能套到内参款"
+        );
     }
 
     #[test]

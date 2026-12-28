@@ -1,9 +1,9 @@
 //! 研究终端纸面装饰与封面；正文仍走研究报告的编号、公式和源码定位。
 
-use super::{Metrics, layout::sheet, math_flow};
+use super::{Metrics, fit, layout::sheet, math_flow};
 use crate::{
     export,
-    models::{DraftInput, NumberingConfig},
+    models::{DraftInput, NumberingConfig, ResearchCoverStyle},
     theme,
 };
 use eframe::egui::{self, Color32, Stroke};
@@ -613,7 +613,15 @@ pub(super) fn cover(ui: &mut egui::Ui, metrics: &Metrics, input: &DraftInput, ma
         let title = export::research::cover_title(input, markdown)
             .unwrap_or_else(|| "【待核实：文件名称】".into());
         let clean_title = export::strip_redline(&crate::document::visible_inline_text(&title));
-        let title = export::title::cover_title_lines(&clean_title).join("\n");
+        let layout =
+            export::title::research_cover_title_layout(ResearchCoverStyle::Terminal, &clean_title);
+        let scale = layout.scale_percent as f32 / 100.0;
+        let title = layout.lines.join("\n");
+        let title_wrap = if scale < 1.0 {
+            f32::INFINITY
+        } else {
+            metrics.content
+        };
         let title_bottom = if math_flow::has_math(&title) {
             let font = metrics.font(theme::FONT_HEITI, 28.0);
             let style = math_flow::FlowStyle::block(
@@ -624,7 +632,7 @@ pub(super) fn cover(ui: &mut egui::Ui, metrics: &Metrics, input: &DraftInput, ma
                 None,
             );
             let mut job = egui::text::LayoutJob::default();
-            job.wrap.max_width = metrics.content;
+            job.wrap.max_width = title_wrap;
             let mut bold_ranges = Vec::new();
             let slots = math_flow::append_with_math(
                 ui,
@@ -634,13 +642,28 @@ pub(super) fn cover(ui: &mut egui::Ui, metrics: &Metrics, input: &DraftInput, ma
                 &style,
                 &mut bold_ranges,
             );
-            let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+            let galley = fit::squeeze(ui.fonts_mut(|fonts| fonts.layout_job(job)), scale);
             let origin = rect.min + egui::vec2(0.0, metrics.mm(58.0));
             painter.galley(origin, galley.clone(), ink);
-            math_flow::paint_slots(painter, metrics, origin, &galley, &slots);
+            math_flow::paint_slots_scaled(painter, metrics, origin, &galley, &slots, scale);
             58.0 + galley.size().y / metrics.mm(1.0)
         } else {
-            text(58.0, &title, 28.0, ink)
+            let mut job = egui::text::LayoutJob::default();
+            job.wrap.max_width = title_wrap;
+            job.append(
+                &title,
+                0.0,
+                egui::TextFormat {
+                    font_id: metrics.font(theme::FONT_HEITI, 28.0),
+                    color: ink,
+                    line_height: Some(metrics.pt(38.0)),
+                    ..Default::default()
+                },
+            );
+            let galley = fit::squeeze(ui.fonts_mut(|fonts| fonts.layout_job(job)), scale);
+            let origin = rect.min + egui::vec2(0.0, metrics.mm(58.0));
+            painter.galley(origin, galley.clone(), ink);
+            58.0 + galley.size().y / metrics.mm(1.0)
         };
         if !meta.original_title.is_empty() {
             text(title_bottom + 6.0, &meta.original_title, 12.0, ink);

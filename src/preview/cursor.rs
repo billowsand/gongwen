@@ -173,6 +173,7 @@ mod tests {
                                 source,
                                 &[],
                                 false,
+                                false,
                                 &segments,
                                 Some(&(0..source.len())),
                                 &mut false,

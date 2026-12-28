@@ -70,6 +70,26 @@ pub(crate) fn parenthesized_char_mask(text: &str) -> Vec<bool> {
     mask
 }
 
+/// 整行是否只由完整括号与空白组成（例如 `（此页无正文）`）。
+/// 含图片、公式、引用、脚注等非纯文字构造时不算，避免把它们误当括号内容。
+pub(crate) fn line_is_parenthesized_only(inlines: &[Inline]) -> bool {
+    if inlines.iter().any(|ip| {
+        matches!(
+            ip,
+            Inline::Image { .. }
+                | Inline::Math(_)
+                | Inline::DisplayMath(_)
+                | Inline::CrossRef(_)
+                | Inline::Citation(_)
+                | Inline::TextCitation(_)
+                | Inline::Footnote(_)
+        )
+    }) {
+        return false;
+    }
+    crate::export::parenthesized_only_line(&flatten(inlines))
+}
+
 /// 行内构造统一匹配层：代码、链接/图片、强调、交叉引用、文献引用同处一层。
 ///
 /// 关键在于它们的起始字符互不相同（`` ` `` / `[` / `!` / `*` / `{` / `$` / `@`），因此

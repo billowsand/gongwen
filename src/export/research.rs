@@ -63,14 +63,19 @@ pub(crate) fn markdown_with_frontmatter(
     if !meta.security_years.trim().is_empty() {
         lines.insert(2, format!("保密年限: {}", one_line(&meta.security_years)));
     }
-    // 封面题名的分行由这里按公文标题的断行规矩算好（jieba 分词 + 本单位词表），
-    // PDF、Word、预览三处断在同一个地方。一行放得下就不写。
+    // 封面题名的分行与横向压缩比由这里按公文标题的规矩算好（jieba 分词 + 本单位
+    // 词表），PDF、Word、预览三处断在同一个地方。一行放得下就不写分行；
+    // 只在压缩单行时写压缩比。
     if let Some(title) = cover_title(input, markdown) {
         // 题名分行按去掉行内强调标记后的纯文本算，封面三端都不印星号。
         let clean_title = crate::export::strip_redline(&super::table::plain_keep_marks(&title));
-        let title_lines = super::title::cover_title_lines(&clean_title);
-        if title_lines.len() > 1 {
-            lines.push(format!("题名分行: {}", title_lines.join("｜")));
+        let cover_style = meta.cover_style.resolve(meta.template);
+        let layout = super::title::research_cover_title_layout(cover_style, &clean_title);
+        if layout.lines.len() > 1 {
+            lines.push(format!("题名分行: {}", layout.lines.join("｜")));
+        }
+        if layout.scale_percent < 100 {
+            lines.push(format!("题名压缩: {}", layout.scale_percent));
         }
     }
     if let Some(subtitle) = &subtitle {
@@ -768,6 +773,43 @@ mod tests {
         let parts: Vec<&str> = line["题名分行: ".len()..].split('｜').collect();
         assert_eq!(parts.len(), 2, "{line}");
         assert_eq!(parts.concat(), input.title_hint);
+    }
+
+    #[test]
+    fn frontmatter_title_layout_follows_the_cover_style_box() {
+        use crate::models::ResearchCoverStyle;
+        let mut input = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            title_hint: "全市一体化政务数据共享平台建设项目".into(),
+            ..Default::default()
+        };
+        input.research.cover_style = ResearchCoverStyle::GovRed;
+        let md = markdown_with_frontmatter(&input, "正文", None, &NumberingConfig::default());
+        let expected = crate::export::title::research_cover_title_layout(
+            ResearchCoverStyle::GovRed,
+            &input.title_hint,
+        );
+        let line = md
+            .lines()
+            .find(|line| line.starts_with("题名分行: "))
+            .expect("政务款题名应按 158mm/30pt 框宽分行");
+        assert_eq!(
+            line["题名分行: ".len()..].split('｜').collect::<Vec<_>>(),
+            expected.lines
+        );
+        assert!(!md.contains("题名压缩"), "分行时不写压缩比：{md}");
+
+        input.research.cover_style = ResearchCoverStyle::Briefing;
+        let md = markdown_with_frontmatter(&input, "正文", None, &NumberingConfig::default());
+        let expected = crate::export::title::research_cover_title_layout(
+            ResearchCoverStyle::Briefing,
+            &input.title_hint,
+        );
+        assert!(expected.scale_percent < 100);
+        assert!(
+            md.contains(&format!("题名压缩: {}", expected.scale_percent)),
+            "{md}"
+        );
     }
 
     #[test]

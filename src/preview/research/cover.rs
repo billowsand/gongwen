@@ -7,7 +7,7 @@ use crate::export;
 use crate::models::DraftInput;
 use crate::preview::layout::sheet;
 use crate::preview::research::report_title;
-use crate::preview::{Metrics, math_flow};
+use crate::preview::{Metrics, fit, math_flow};
 use crate::theme;
 use egui::Align;
 
@@ -136,23 +136,25 @@ pub(crate) fn cover_sheet(
             );
         }
 
-        // 题名、稿次、外文原题顺排。题名按公文标题的断行规矩分行，与导出的
-        // PDF、Word 用同一个函数，断在同一处。
+        // 题名、稿次、外文原题顺排。题名按公文标题的断行与横向压缩规矩排布，
+        // 与导出的 PDF、Word 用同一个函数，断行与压缩比一致。
         // 封面题名也是标题：先去掉行内强调标记再分行，题名本身字体排整行。
         let clean_title = export::strip_redline(&crate::document::visible_inline_text(title));
-        let title = export::title::cover_title_lines(&clean_title).join("\n");
+        let layout = export::title::cover_title_layout(&clean_title);
+        let scale = layout.scale_percent as f32 / 100.0;
+        let title = layout.lines.join("\n");
         let spec =
             CoverText::new(&title, theme::FONT_BIAOSONG, l::TITLE_PT).leading(l::TITLE_LEADING);
         let mut bottom = if math_flow::has_math(&title) {
             // 题名里有行内公式：公式占位排进同一个 galley，再按占位贴图，
-            // 与 PDF 封面一样排成公式。
+            // 与 PDF 封面一样排成公式；压缩时公式与外层文字一起横向收窄。
             let font = metrics.font(spec.family, spec.pt);
             let wrap = metrics.mm(spec.wrap);
             let line = font.size * spec.leading;
             let style =
                 math_flow::FlowStyle::block((font.clone(), font), spec.pt, line, wrap, None);
             let mut job = egui::text::LayoutJob::default();
-            job.wrap.max_width = wrap;
+            job.wrap.max_width = if scale < 1.0 { f32::INFINITY } else { wrap };
             job.halign = spec.align;
             let mut bold_ranges = Vec::new();
             let slots = math_flow::append_with_math(
@@ -165,7 +167,7 @@ pub(crate) fn cover_sheet(
             );
             // 题名按标题断行规则拼成多行（`\n`），合成粗体按字形下标画，先换算。
             let bold_ranges = crate::preview::layout::glyph_ranges(&job.text, &bold_ranges);
-            let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+            let galley = fit::squeeze(ui.fonts_mut(|fonts| fonts.layout_job(job)), scale);
             let origin = at(center_x, l::TITLE_TOP);
             painter.galley(origin, galley.clone(), ink);
             for chars in bold_ranges {
@@ -173,10 +175,34 @@ pub(crate) fn cover_sheet(
                     painter, origin, &galley, chars,
                 );
             }
-            math_flow::paint_slots(painter, metrics, origin, &galley, &slots);
+            math_flow::paint_slots_scaled(painter, metrics, origin, &galley, &slots, scale);
             l::TITLE_TOP + galley.size().y / metrics.mm(1.0)
         } else {
-            text(spec, center_x, l::TITLE_TOP)
+            let font = metrics.font(spec.family, spec.pt);
+            let size = font.size;
+            let mut job = egui::text::LayoutJob::default();
+            job.wrap.max_width = if scale < 1.0 {
+                f32::INFINITY
+            } else {
+                metrics.mm(spec.wrap)
+            };
+            job.halign = spec.align;
+            job.append(
+                &title,
+                0.0,
+                egui::TextFormat {
+                    font_id: font,
+                    color: spec.color.unwrap_or(ink),
+                    line_height: Some(size * spec.leading),
+                    extra_letter_spacing: size * spec.tracking,
+                    italics: spec.italic,
+                    ..Default::default()
+                },
+            );
+            let galley = fit::squeeze(ui.fonts_mut(|fonts| fonts.layout_job(job)), scale);
+            let origin = at(center_x, l::TITLE_TOP);
+            painter.galley(origin, galley.clone(), ink);
+            l::TITLE_TOP + galley.size().y / metrics.mm(1.0)
         };
         if let Some(version) = cover::version_mark(&meta.version) {
             bottom = text(

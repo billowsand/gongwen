@@ -102,6 +102,7 @@ const PT: f32 = 96.0 / 72.0;
 const BODY_PT: f32 = 16.0;
 const TITLE_PT: f32 = 22.0; // 二号
 const TABLE_PT: f32 = 14.0; // 四号
+pub(crate) const PAREN_PT: f32 = 14.0; // 行内括号内容，楷体四号
 // 固定行距：PDF 的 pitch 为 28.98 TeX pt（折合约 28.87bp），与 Word 577 缇（28.85bp）同源。
 const BODY_LINE_PT: f32 = 28.98 * 72.0 / 72.27;
 const LINE_PT: f32 = BODY_LINE_PT;
@@ -191,6 +192,9 @@ pub(crate) struct Metrics {
     /// 共用的块渲染自动跟着版式走，不必为研究报告各复制一份。
     body_family: &'static str,
     body_pt: f32,
+    /// 正文行内完整括号的楷体字号：比正文小一号（常规四号、领导阅件三号）。
+    /// 研究报告（普通模板与公文格式）沿用研究报告规则，见各构造函数。
+    paren_pt: f32,
     dedicated_bold: bool,
     /// 领导阅件勾了加粗：正文段落（含列表、对齐行、附件说明）整段合成加粗，
     /// 行内加粗不再另换字面；层级标题不受影响。
@@ -300,6 +304,7 @@ impl Metrics {
             line: LINE_PT * PT * scale,
             body_family: theme::FONT_FANGSONG,
             body_pt: BODY_PT,
+            paren_pt: PAREN_PT,
             dedicated_bold: false,
             all_bold: false,
             table_family: theme::FONT_FANGSONG,
@@ -384,6 +389,8 @@ impl Metrics {
             // PDF 同字面。
             body_family: theme::FONT_SONGTI,
             body_pt: RESEARCH_BODY_PT,
+            // 普通研究模板：括号楷体与正文同字号，不缩小。
+            paren_pt: RESEARCH_BODY_PT,
             dedicated_bold: false,
             all_bold: false,
             table_family: theme::FONT_SONGTI,
@@ -406,6 +413,8 @@ impl Metrics {
         let mut metrics = Self::research(available, zoom);
         metrics.body_family = theme::FONT_FANGSONG;
         metrics.body_pt = RESEARCH_OFFICIAL_BODY_PT;
+        // 公文格式的研究报告与公文版式一致：行内括号四号。
+        metrics.paren_pt = PAREN_PT;
         metrics.line = metrics.pt(RESEARCH_OFFICIAL_LINE_PT);
         metrics.table_family = theme::FONT_FANGSONG;
         metrics.table_header_family = theme::FONT_HEITI;
@@ -440,6 +449,7 @@ impl Metrics {
             self.line = self.pt(LeaderReading::LINE_PT);
             self.body_family = theme::FONT_SONGTI;
             self.body_pt = LeaderReading::BODY_PT;
+            self.paren_pt = LeaderReading::PAREN_PT;
             self.all_bold = leader.bold;
         }
         self

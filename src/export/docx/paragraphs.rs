@@ -3,7 +3,7 @@
 //! 由 src/export/docx.rs 拆分而来：本文件是模块 `export::docx::paragraphs`，与其它子模块共享
 //! `export::docx` 根模块的私有可见性（结构体与根模块类型/常量仍在根文件中）。
 
-use super::runs::{plain_marked_runs, title_plain_run};
+use super::runs::{body_line_runs, plain_marked_runs, title_plain_run};
 use crate::export::docx::{
     BoldFont, RED_APPROVAL_TITLE_SIZE, TITLE_SIZE, body_font, body_run, body_runs, body_size,
     chinese_fonts, closing_gap_twips, marked_runs, security_runs,
@@ -50,6 +50,10 @@ pub(crate) fn subtitle_paragraph(text: &str) -> Paragraph {
 }
 
 pub(crate) fn body_paragraph(text: &str, bold: BoldFont<'_>) -> Paragraph {
+    body_paragraph_runs(text, bold, true)
+}
+
+fn body_paragraph_runs(text: &str, bold: BoldFont<'_>, line_context: bool) -> Paragraph {
     let mut paragraph = Paragraph::new()
         .align(AlignmentType::Both)
         .indent(
@@ -66,7 +70,12 @@ pub(crate) fn body_paragraph(text: &str, bold: BoldFont<'_>) -> Paragraph {
                 .line_rule(LineSpacingType::Exact),
         )
         .widow_control(false);
-    for run in body_runs(text, bold) {
+    let runs = if line_context {
+        body_line_runs(text, bold)
+    } else {
+        body_runs(text, bold)
+    };
+    for run in runs {
         paragraph = paragraph.add_run(run);
     }
     paragraph
@@ -85,7 +94,7 @@ pub(crate) fn aligned_paragraph(align: LineAlign, text: &str, bold: BoldFont<'_>
                 .line_rule(LineSpacingType::Exact),
         )
         .widow_control(false);
-    for run in body_runs(text, bold) {
+    for run in body_line_runs(text, bold) {
         paragraph = paragraph.add_run(run);
     }
     paragraph
@@ -130,7 +139,8 @@ pub(crate) fn ordered_list_paragraph(
     bold: BoldFont<'_>,
 ) -> Paragraph {
     let prefix = crate::export::render_list_number(style, number);
-    body_paragraph(&format!("{prefix}{text}"), bold)
+    // 列表项带自动编号，始终算行内：即使正文只有括号也不按「单独成行」缩字号。
+    body_paragraph_runs(&format!("{prefix}{text}"), bold, false)
 }
 
 /// 函稿/电话通知顶格的密级行：密级 + ★ + 保密期限。勾选“指人专办”时，

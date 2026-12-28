@@ -20,6 +20,8 @@ pub struct Metadata {
     pub original_title: Option<String>,
     /// 封面题名的分行（宿主按词边界算好），见 `cover::title_lines`。
     pub title_lines: Option<Vec<String>>,
+    /// 封面题名横向压缩比（百分比，100 为不压缩），见 `cover::title_scale`。
+    pub title_scale: Option<usize>,
     pub bibliography: Option<String>,
     /// 研究报告的模板/正文格式：classic、terminal 或 official（公文格式）。
     pub template: Option<String>,
@@ -82,6 +84,13 @@ pub fn parse(content: &str) -> (Metadata, String) {
             "题名分行" | "title_lines" => {
                 metadata.title_lines = Some(value.split('｜').map(str::to_string).collect())
             }
+            "题名压缩" | "title_scale" => {
+                metadata.title_scale = value
+                    .trim_end_matches(['%', '％'])
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+            }
             "bibliography" => metadata.bibliography = Some(value.into()),
             "研究模板" | "模板" | "研究格式" | "排版格式" | "template" | "layout" => {
                 metadata.template = Some(value.into())
@@ -143,8 +152,9 @@ mod tests {
         assert_eq!(meta.ident.as_deref(), Some("二〇二六年第3期"));
         assert_eq!(meta.byline.as_deref(), Some("某课题组"));
         assert_eq!(meta.original_title.as_deref(), Some("AI RMF 1.0"));
-        let (meta, _body) = parse("---\n题名分行: 上行｜下行\n---\n");
+        let (meta, _body) = parse("---\n题名分行: 上行｜下行\n题名压缩: 96%\n---\n");
         assert_eq!(meta.title_lines, Some(vec!["上行".into(), "下行".into()]));
+        assert_eq!(meta.title_scale, Some(96));
     }
 
     #[test]

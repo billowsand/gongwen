@@ -1168,13 +1168,65 @@ mod official_subtitle_pdf_tests {
     }
 
     #[test]
+    fn compressed_research_cover_and_official_titles_stay_on_one_line_in_pdf() {
+        if crate::portable_runtime::find_font_dir().is_none() {
+            return;
+        }
+        let mut input = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            title_hint: "全市一体化政务数据共享平台建设项目".into(),
+            ..Default::default()
+        };
+        input.research.template = ResearchTemplate::Official;
+        let cover_title = input.title_hint.clone();
+        let (data, items) = prepare_items(&input, "# 同题\n\n<!-- [正文] -->\n\n正文。\n");
+        let expected =
+            crate::export::title::cover_title_layout(&cover_title).scale_percent as f64 / 100.0;
+        assert!(expected < 1.0, "17 字封面题名应横向压缩");
+        let actual = data["cover"]["scale"].as_f64().unwrap();
+        assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
+        assert!(
+            items
+                .iter()
+                .any(|item| item.page == 1 && item.text.contains(&cover_title)),
+            "压缩后的封面题名应保持整行：{:?}",
+            items
+                .iter()
+                .filter(|item| item.page == 1)
+                .map(|item| item.text.as_str())
+                .collect::<Vec<_>>()
+        );
+
+        let body_title = "一二三四五六七八九十一二三四五六七八九十一";
+        input.title_hint = body_title.into();
+        let markdown = format!("# {body_title}\n\n<!-- [正文] -->\n\n正文。\n");
+        let (data, items) = prepare_items(&input, &markdown);
+        let expected = crate::export::title::document_compressed_scale_percent(body_title, false)
+            as f64
+            / 100.0;
+        assert!(expected < 1.0, "21 字公文主标题应横向压缩");
+        let actual = data["official-title"]["scale"].as_f64().unwrap();
+        assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
+        let body_items: Vec<_> = items
+            .iter()
+            .filter(|item| item.page > 1 && item.text.contains(body_title))
+            .collect();
+        assert_eq!(
+            body_items.len(),
+            1,
+            "压缩后的正文主标题应保持整行：{body_items:?}"
+        );
+        assert!((body_items[0].size_pt - 22.0).abs() < 0.05, "字高保持二号");
+    }
+
+    #[test]
     fn official_report_subtitle_redline_marks_survive_without_sentinels() {
         if crate::portable_runtime::find_font_dir().is_none() {
             return;
         }
         let old =
-            "# 报告题名\n\n<!-- [副标题] -->\n——以旧方案为牵引\n\n<!-- [正文] -->\n\n正文。\n";
-        let new = "# 报告题名\n\n<!-- [副标题] -->\n——以数据要素改革为牵引\n\n<!-- [正文] -->\n\n正文。\n";
+            "# 报告旧题名\n\n<!-- [副标题] -->\n——以旧方案为牵引\n\n<!-- [正文] -->\n\n正文。\n";
+        let new = "# 报告新题名\n\n<!-- [副标题] -->\n——以数据要素改革为牵引\n\n<!-- [正文] -->\n\n正文。\n";
         let redline = crate::redline::build(old, new);
         let mut input = DraftInput {
             kind: TemplateKind::ResearchReport,
@@ -1209,6 +1261,11 @@ mod official_subtitle_pdf_tests {
         assert!(
             sub.iter().any(|r| r.get("m").is_some()),
             "副标题花脸稿标注在 official-subtitle 上：{sub:?}"
+        );
+        let title = value["official-title"]["lines"].to_string();
+        assert!(
+            title.contains("\"m\""),
+            "公文主标题花脸稿标注在 official-title 上：{title}"
         );
     }
 }

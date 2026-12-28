@@ -3,7 +3,11 @@
 //!
 //! 断行点在词边界之外还要守几条排版规矩（见 [`title_words`]）：标点不落行首、
 //! 开括号不落行尾、短括注整体不拆、“的”不起行、“第”与数字、数字与量词不分家。
-//! 研究报告封面题名（[`cover_title_lines`]）用同一套算法，只是换了字号与框宽。
+//! 研究报告封面题名（[`cover_title_layout`] / [`research_cover_title_layout`]）与公文格式
+//! 正文主标题（[`official_report_title_layout`]）用同一套算法，只是字号与框宽不同；
+//! 行内公式整个不拆。
+
+use crate::models::ResearchCoverStyle;
 
 /// 标题基准字号：二号（22 pt）。汉字为方形，字宽=字高=字号。
 pub const TITLE_BASE_SIZE_PT: usize = 22;
@@ -33,6 +37,15 @@ pub enum TitlePlan {
     Compressed,
     /// 多行：jieba 分词后在词边界均衡换行，每行不超 `chars_per_line` 个全角字宽。
     Wrapped(Vec<String>),
+}
+
+/// 标题的最终排布：已定好的各行（压缩与单行都只有一行）与横向缩放百分比。
+/// 供还需要保留行内公式、花脸稿标题的研究报告公文主标题等复用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitleLayout {
+    pub lines: Vec<String>,
+    /// 横向压缩比：100 为不压缩，小于 100 为仅横向收窄字形（字高不变）。
+    pub scale_percent: usize,
 }
 
 /// 一行（二号字号）能容纳的汉字数。
@@ -66,7 +79,11 @@ pub fn document_compressed_scale_percent(title: &str, landscape: bool) -> usize 
 }
 
 pub fn chars_per_line_for(width_pt: f64, size_pt: usize) -> usize {
-    (width_pt / size_pt as f64).floor() as usize
+    chars_per_line_for_size(width_pt, size_pt as f64)
+}
+
+fn chars_per_line_for_size(width_pt: f64, size_pt: f64) -> usize {
+    (width_pt / size_pt).floor() as usize
 }
 
 pub fn red_approval_chars_per_line() -> usize {
@@ -74,8 +91,12 @@ pub fn red_approval_chars_per_line() -> usize {
 }
 
 pub fn compressed_scale_percent_for(title: &str, width_pt: f64, size_pt: usize) -> usize {
+    compressed_scale_percent_for_size(title, width_pt, size_pt as f64)
+}
+
+fn compressed_scale_percent_for_size(title: &str, width_pt: f64, size_pt: f64) -> usize {
     let count = display_units(title).max(2) as f64 / 2.0;
-    let scale = width_pt / (count * size_pt as f64);
+    let scale = width_pt / (count * size_pt);
     (scale * 100.0).floor().clamp(80.0, 100.0) as usize
 }
 
@@ -120,20 +141,125 @@ pub fn cell_plan(text: &str, width_twips: usize, em_twips: usize) -> (TitlePlan,
     (plan, scale)
 }
 
-/// 研究报告封面题名的分行：一行放得下就一行，否则按公文标题的规矩在词边界
-/// 均衡换行（首行不短于末行）。封面题名不做横向压缩——封面留白足，分两行
-/// 比把字压扁更庄重。
+/// 研究报告封面题名的最终排布：小标宋一号、150mm 框宽，与公文主标题同一套
+/// 智能换行与横向压缩算法（字号与框宽不同）。一行放得下就一行，超出一行
+/// 1–2 个全角字宽时横向压缩单行，再多按公文标题的规矩在词边界均衡换行
+/// （首行不短于末行）。
 ///
 /// 题名里的行内公式 `$...$` 整个不拆：先换成一个占位字（按一个汉字宽计，
 /// 与排出来的公式差不多宽），分好行再换回源码。
-pub fn cover_title_lines(title: &str) -> Vec<String> {
-    let title = title.trim();
-    if title.is_empty() {
-        return Vec::new();
+pub fn cover_title_layout(title: &str) -> TitleLayout {
+    research_cover_title_layout(ResearchCoverStyle::Classic, title)
+}
+
+/// 各封面版式的题名框宽（mm）与字号（pt），与 Typst 模板、Word 与预览逐项一致。
+/// 档案卷宗签条最窄，取 110mm；压缩比按这个框宽算，保证三端都不再二次折行。
+fn cover_style_title_metrics(style: ResearchCoverStyle) -> (f64, f64) {
+    match style {
+        ResearchCoverStyle::Auto | ResearchCoverStyle::Classic => {
+            (COVER_TITLE_WIDTH_PT, COVER_TITLE_SIZE_PT as f64)
+        }
+        ResearchCoverStyle::Terminal => (156.0 / 25.4 * 72.0, 28.0),
+        ResearchCoverStyle::GovRed | ResearchCoverStyle::GovBlack => (158.0 / 25.4 * 72.0, 30.0),
+        ResearchCoverStyle::Whitepaper => (158.0 / 25.4 * 72.0, 35.0),
+        ResearchCoverStyle::Briefing => (162.0 / 25.4 * 72.0, 27.5),
+        ResearchCoverStyle::Archive => (110.0 / 25.4 * 72.0, 26.0),
+        ResearchCoverStyle::Blueprint => (160.0 / 25.4 * 72.0, 29.0),
     }
+}
+
+/// 研究报告封面题名按实际封面版式的框宽与字号排布：超出一行 1–2 字宽时横向
+/// 压缩成单行，再多按公文标题规矩分词换行；行内公式整体不拆。
+pub fn research_cover_title_layout(style: ResearchCoverStyle, title: &str) -> TitleLayout {
+    let (width_pt, size_pt) = cover_style_title_metrics(style);
+    title_layout(
+        title,
+        chars_per_line_for_size(width_pt, size_pt),
+        width_pt,
+        size_pt,
+        false,
+        true,
+    )
+}
+
+/// 研究报告「公文格式」正文首页主标题：与普通公文主标题同一套排布
+/// （小标宋二号、156mm 版心，超出一行 1–2 字横向压缩，再多分词均衡换行）。
+/// 行内公式 `$...$` 与封面题名一样整个不拆。
+pub fn official_report_title_layout(title: &str) -> TitleLayout {
+    title_layout(
+        title,
+        document_chars_per_line(false),
+        document_title_width_pt(false),
+        TITLE_BASE_SIZE_PT as f64,
+        true,
+        true,
+    )
+}
+
+/// 按框宽、字号与方向生成标题排布，并把行内公式整体保留。
+fn title_layout(
+    title: &str,
+    chars_per_line: usize,
+    width_pt: f64,
+    size_pt: f64,
+    prefer_wider_first_line: bool,
+    allow_compress: bool,
+) -> TitleLayout {
+    // 花脸稿哨兵不占版面，宽度与断行都不该把它们算进去。
+    let clean: String = title
+        .trim()
+        .chars()
+        .filter(|ch| !super::is_redline_sentinel(*ch))
+        .collect();
+    if clean.is_empty() {
+        return TitleLayout {
+            lines: Vec::new(),
+            scale_percent: 100,
+        };
+    }
+    let (masked, sources) = mask_inline_math(&clean);
+    let width = display_units(&masked);
+    let line_units = chars_per_line * 2;
+    if width <= line_units {
+        return TitleLayout {
+            lines: vec![clean],
+            scale_percent: 100,
+        };
+    }
+    if allow_compress && width <= line_units + 4 {
+        return TitleLayout {
+            lines: vec![clean],
+            scale_percent: compressed_scale_percent_for_size(&masked, width_pt, size_pt),
+        };
+    }
+    let wrapped = wrap_units(
+        &title_units(&masked),
+        chars_per_line,
+        prefer_wider_first_line,
+    );
+    let mut sources = sources.into_iter();
+    let lines = wrapped
+        .into_iter()
+        .map(|line| {
+            line.chars()
+                .map(|ch| match ch {
+                    MATH_MASK => sources.next().unwrap_or_default().to_string(),
+                    other => other.to_string(),
+                })
+                .collect()
+        })
+        .collect();
+    TitleLayout {
+        lines,
+        scale_percent: 100,
+    }
+}
+
+/// 把行内公式 `$...$` 换成占位字（按一个汉字宽计，与排出来的公式差不多宽）。
+fn mask_inline_math(title: &str) -> (String, Vec<&str>) {
     let spans = super::inline_math_spans(title);
     if spans.is_empty() {
-        return plain_cover_title_lines(title);
+        return (title.to_string(), Vec::new());
     }
     let mut masked = String::with_capacity(title.len());
     let mut sources = Vec::with_capacity(spans.len());
@@ -145,30 +271,11 @@ pub fn cover_title_lines(title: &str) -> Vec<String> {
         start = span.end;
     }
     masked.push_str(&title[start..]);
-    let mut sources = sources.into_iter();
-    plain_cover_title_lines(&masked)
-        .into_iter()
-        .map(|line| {
-            line.chars()
-                .map(|ch| match ch {
-                    MATH_MASK => sources.next().unwrap_or_default().to_string(),
-                    other => other.to_string(),
-                })
-                .collect()
-        })
-        .collect()
+    (masked, sources)
 }
 
-/// 封面题名分行时顶替一个行内公式的占位字（对象替换符，题名里不会出现）。
+/// 公式占位字（对象替换符，题名里不会出现）。
 const MATH_MASK: char = '\u{FFFC}';
-
-fn plain_cover_title_lines(title: &str) -> Vec<String> {
-    let per_line = chars_per_line_for(COVER_TITLE_WIDTH_PT, COVER_TITLE_SIZE_PT);
-    if display_units(title) <= per_line * 2 {
-        return vec![title.to_string()];
-    }
-    wrap_units(&title_units(title), per_line, false)
-}
 
 /// 行首不能出现的字符：句读、点号与各种闭括号、闭引号。
 const NO_LINE_START: &str = "）》〉」』】〕〗”’、，。：；！？…·%％)]},.:;!?";
@@ -658,11 +765,11 @@ mod tests {
             16
         );
         assert_eq!(
-            cover_title_lines("人工智能风险管理框架（1.0版）"),
+            cover_title_layout("人工智能风险管理框架（1.0版）").lines,
             ["人工智能风险管理框架（1.0版）"]
         );
         let title = "全市一体化政务数据共享平台（二期）建设项目";
-        let lines = cover_title_lines(title);
+        let lines = cover_title_layout(title).lines;
         assert_eq!(lines.join(""), title);
         assert_eq!(lines.len(), 2);
         assert!(
@@ -679,7 +786,7 @@ mod tests {
             "关于加快构建全市一体化算力网络的若干建议",
             "大模型在政务服务中的应用风险与治理对策研究",
         ] {
-            let lines = cover_title_lines(title);
+            let lines = cover_title_layout(title).lines;
             assert_eq!(lines.join(""), title);
             assert!(
                 lines.iter().all(|line| display_units(line) <= 32),
@@ -689,15 +796,92 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cover_titles_compress_a_small_overflow_onto_one_line() {
+        let title = "全市一体化政务数据共享平台建设项目";
+        let layout = cover_title_layout(title);
+        assert_eq!(layout.lines, [title]);
+        assert!(
+            layout.scale_percent < 100,
+            "超出一行 1 字宽度应横向压缩：{layout:?}"
+        );
+        assert_eq!(
+            layout.scale_percent,
+            compressed_scale_percent_for(title, COVER_TITLE_WIDTH_PT, COVER_TITLE_SIZE_PT)
+        );
+        assert!(
+            cover_title_layout("全市一体化政务数据共享平台（二期）建设项目")
+                .lines
+                .len()
+                > 1
+        );
+    }
+
+    #[test]
+    fn research_cover_titles_follow_the_selected_cover_style() {
+        use crate::models::ResearchCoverStyle;
+        let title = "全市一体化政务数据共享平台建设项目";
+        let classic = cover_title_layout(title);
+        assert_eq!(classic.lines, [title]);
+        assert!(classic.scale_percent < 100);
+        // 30pt、158mm 的政务款一行只放 14 字，17 字须分词换行；不再沿用经典款
+        // 16 字/行下的单行压缩比，否则会超出题名框二次折行。
+        let gov = research_cover_title_layout(ResearchCoverStyle::GovRed, title);
+        assert_eq!(gov.lines.concat(), title);
+        assert!(gov.lines.len() > 1, "{gov:?}");
+        assert_eq!(gov.scale_percent, 100);
+        // 内参款 27.5pt、162mm 仍可把 17 字横向压缩成单行。
+        let briefing = research_cover_title_layout(ResearchCoverStyle::Briefing, title);
+        assert_eq!(briefing.lines, [title]);
+        assert!(briefing.scale_percent < 100);
+        // 卷宗签条只有 110mm，分行由宿主按窄框算好。
+        let archive = research_cover_title_layout(ResearchCoverStyle::Archive, title);
+        assert!(archive.lines.len() > 1, "{archive:?}");
+        assert_eq!(archive.lines.concat(), title);
+        for style in ResearchCoverStyle::ALL {
+            let layout = research_cover_title_layout(style, title);
+            assert_eq!(layout.lines.concat(), title, "{style:?}");
+        }
+    }
+
+    #[test]
+    fn official_report_titles_use_the_document_title_layout() {
+        let compressed = "一二三四五六七八九十一二三四五六七八九十一";
+        let layout = official_report_title_layout(compressed);
+        assert_eq!(layout.lines, [compressed]);
+        assert_eq!(
+            layout.scale_percent,
+            document_compressed_scale_percent(compressed, false)
+        );
+        let long = "关于转发国家互联网信息办公室有关网络安全和信息化工作重点任务实施方案的通知";
+        let layout = official_report_title_layout(long);
+        let TitlePlan::Wrapped(lines) = title_plan(long, document_chars_per_line(false)) else {
+            panic!("长标题应换行");
+        };
+        assert_eq!(layout.lines, lines);
+        assert_eq!(layout.scale_percent, 100);
+        let math =
+            "关于加快构建全市一体化算力网络体系推动高质量发展的若干建议$\\sum_{i=1}^{n} x_i$";
+        let layout = official_report_title_layout(math);
+        assert!(layout.lines.len() > 1);
+        assert_eq!(layout.lines.concat(), math);
+        assert!(
+            layout
+                .lines
+                .iter()
+                .all(|line| line.matches('$').count() % 2 == 0)
+        );
+    }
+
     /// 题名里的行内公式整个不拆：分行后每行的 `$` 成对，拼回去与原题名一致。
     #[test]
     fn cover_title_keeps_inline_math_whole() {
         assert_eq!(
-            cover_title_lines("这时白头件的题目$\\sum_a^b$"),
+            cover_title_layout("这时白头件的题目$\\sum_a^b$").lines,
             ["这时白头件的题目$\\sum_a^b$"]
         );
         let title = "关于加快构建全市一体化算力网络$\\sum_{i=1}^{n} x_i$的若干建议";
-        let lines = cover_title_lines(title);
+        let lines = cover_title_layout(title).lines;
         assert_eq!(lines.join(""), title);
         assert!(lines.len() > 1, "{lines:?}");
         assert!(

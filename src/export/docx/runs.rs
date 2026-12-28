@@ -3,8 +3,10 @@
 //! 由 src/export/docx.rs 拆分而来：本文件是模块 `export::docx::runs`，与其它子模块共享
 //! `export::docx` 根模块的私有可见性（结构体与根模块类型/常量仍在根文件中）。
 
-use crate::export::docx::{FOOTER_SIZE, body_font, body_size, leader_bold};
-use crate::export::{RedlineKind, inline_segments, plain_text, redline_chunks};
+use crate::export::docx::{FOOTER_SIZE, body_font, body_size, leader_bold, paren_size};
+use crate::export::{
+    RedlineKind, inline_segments, line_is_parenthesized_only, plain_text, redline_chunks,
+};
 use crate::models::split_period_digits;
 use crate::visual_diff::elements::FieldMark;
 use docx_rs::*;
@@ -33,12 +35,23 @@ pub(crate) fn body_run(text: impl Into<String>) -> Run {
         .size(body_size())
 }
 
-/// 正文 run 序列：Markdown 加粗保留为同字体自动加粗；完整圆括号/方头括号及其中内容
-/// 用楷体_GB2312，字号随正文，其余用仿宋。
+/// 正文行内 run 序列（列表、紧缩标题、附件说明等行内语境）：
+/// Markdown 加粗保留为同字体自动加粗；完整圆括号/方头括号及其中内容用楷体_GB2312，
+/// 行内括号用四号（比正文小一号；领导阅件三号），其余用仿宋。
 /// 标题（文档标题、各级标题、附件标签）不经由此处，不受此规则影响。
 ///
 /// 领导阅件勾了加粗：每个 run 一律合成加粗，行内加粗不再另换专用粗体字面。
 pub(crate) fn body_runs(text: &str, bold: BoldFont<'_>) -> Vec<Run> {
+    body_runs_with(text, bold, false)
+}
+
+/// 独立成段的正文行：整行只有括号内容时括号字号随正文、不缩小；
+/// 其余情况与 [`body_runs`] 相同（行内括号四号）。
+pub(crate) fn body_line_runs(text: &str, bold: BoldFont<'_>) -> Vec<Run> {
+    body_runs_with(text, bold, line_is_parenthesized_only(text))
+}
+
+fn body_runs_with(text: &str, bold: BoldFont<'_>, standalone_parens: bool) -> Vec<Run> {
     let all_bold = leader_bold();
     let bold = if all_bold { None } else { bold };
     // 先按花脸稿哨兵切块。没有哨兵时只有一块 `Same`，与从前完全一致。
@@ -50,16 +63,26 @@ pub(crate) fn body_runs(text: &str, bold: BoldFont<'_>) -> Vec<Run> {
             continue;
         }
         for segment in segments {
-            let mut run = if segment.parenthesized || (segment.kai && !segment.bold) {
+            let is_paren = segment.parenthesized;
+            let mut run = if is_paren || (segment.kai && !segment.bold) {
                 Run::new()
                     .add_text(segment.text)
                     .fonts(chinese_fonts("楷体_GB2312"))
-                    .size(body_size())
+                    .size(if is_paren && !standalone_parens {
+                        paren_size()
+                    } else {
+                        body_size()
+                    })
             } else {
                 body_run(segment.text)
             };
             if segment.bold || all_bold {
-                run = apply_bold(run, bold);
+                // 括号内加粗仍保持楷体：不换专用粗体字面，只让 Word 在原字面上加粗。
+                if is_paren {
+                    run = run.bold();
+                } else {
+                    run = apply_bold(run, bold);
+                }
             }
             run = apply_redline(run, chunk.kind);
             runs.push(run);

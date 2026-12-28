@@ -51,6 +51,20 @@ pub struct Doc {
     /// 不进 `cover.title`，封面题名保持原样。
     #[serde(rename = "official-subtitle")]
     pub official_subtitle: Vec<Run>,
+    /// 公文格式正文首页主标题：按普通公文二号标题的智能换行 / 横向压缩算好的
+    /// 各行与缩放比；封面题名仍用 `cover.title`（一号、150mm 框宽），两者不混用。
+    #[serde(rename = "official-title")]
+    pub official_title: TitleData,
+}
+
+/// 一份已算好换行与横向压缩比的标题。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct TitleData {
+    /// 标题各行（行内公式已是 `Run::Math`，花脸稿哨兵已由宿主后处理标注）。
+    pub lines: Vec<Vec<Run>>,
+    /// 横向压缩比（1 = 不压）。
+    pub scale: f64,
 }
 
 /// 封面（`template.tex` 的 titlepage）。空串表示那一行不排。
@@ -68,6 +82,8 @@ pub struct Cover {
     pub ident: String,
     /// 题名各行。
     pub title: Vec<Vec<Run>>,
+    /// 题名横向压缩比（1 = 不压），与普通公文标题同一套算法。
+    pub scale: f64,
     /// 稿次（已带全角括号）。
     pub version: String,
     pub original: String,
@@ -96,6 +112,13 @@ pub enum Run {
     },
     I {
         c: Vec<Run>,
+    },
+    /// 正文/对齐行/列表里的完整括号片段：括号本身与内部都排楷体。
+    /// `inline` 为真表示括号在行内（公文格式研究模板用四号），假表示整行只有括号内容
+    /// （字号随正文）。普通研究模板字号始终随正文。
+    Paren {
+        c: Vec<Run>,
+        inline: bool,
     },
     /// 楷体容器里的行内强调：排黑体、不加粗不斜体（终端下仍是终端黑体/等宽字面）。
     #[serde(rename = "hk")]
@@ -373,15 +396,38 @@ pub fn build_with_block_builder(
     } else {
         Vec::new()
     };
+    let cover_data = cover_of(&cover, title.as_deref());
+    let official_title = official_title_data(title.as_deref(), official);
     Ok(Doc {
-        cover: cover_of(&cover, title.as_deref()),
+        cover: cover_data,
         blocks: items,
         bibliography: citations.has_citations,
         text_cites: citations.text_cited.into_iter().collect(),
         warnings,
         official,
         official_subtitle,
+        official_title,
     })
+}
+
+/// 公文格式正文主标题的排布：与普通公文主标题同一套算法（小标宋二号、156mm
+/// 版心，多出 1–2 字横向压缩、再多按分词均衡换行），封面题名的分行不参与。
+fn official_title_data(title: Option<&str>, official: bool) -> TitleData {
+    if !official {
+        return TitleData {
+            lines: Vec::new(),
+            scale: 1.0,
+        };
+    }
+    let raw = title.unwrap_or("文档标题");
+    let marked = crate::mdx::common::inline::flatten(&crate::mdx::common::inline::parse(raw));
+    let plain = crate::export::strip_redline(&marked);
+    let layout = crate::export::title::official_report_title_layout(&plain);
+    let lines = crate::export::redline_slice_lines(&marked, &layout.lines);
+    TitleData {
+        lines: lines.iter().map(|line| heading_runs(line)).collect(),
+        scale: layout.scale_percent as f64 / 100.0,
+    }
 }
 
 /// 报告题名所在的行号：正文区段里的第一个 `#` 标题。
@@ -533,19 +579,40 @@ fn cover_of(meta: &front_matter::Metadata, title: Option<&str>) -> Cover {
             let date = now.date();
             format!("{}年{}月", date.year(), date.month())
         });
-    let title = match title {
+    let (title, scale) = match title {
         Some(title) => {
             // 封面题名也是标题：先拍平强调标记再分行，避免星号参与断行宽度计算。
             let clean =
                 crate::mdx::common::inline::flatten(&crate::mdx::common::inline::parse(title));
-            crate::research::cover::title_lines(&clean, meta.title_lines.as_deref())
+            use crate::models::{ResearchCoverStyle, ResearchTemplate};
+            let template = if matches!(
+                meta.template.as_deref().map(str::trim),
+                Some("terminal" | "研究终端")
+            ) {
+                ResearchTemplate::Terminal
+            } else {
+                ResearchTemplate::Classic
+            };
+            let style = ResearchCoverStyle::from_key(meta.cover_style.as_deref().unwrap_or("auto"))
+                .resolve(template);
+            let scale = crate::research::cover::title_scale_for(
+                style,
+                &clean,
+                meta.title_lines.as_deref(),
+                meta.title_scale,
+            );
+            let lines = crate::research::cover::title_lines(&clean, meta.title_lines.as_deref())
                 .iter()
                 .map(|line| heading_runs(line))
-                .collect()
+                .collect();
+            (lines, scale)
         }
-        None => vec![vec![Run::S {
-            v: "文档标题".into(),
-        }]],
+        None => (
+            vec![vec![Run::S {
+                v: "文档标题".into(),
+            }]],
+            1.0,
+        ),
     };
     let opt = |value: &Option<String>| value.as_deref().unwrap_or("").trim().to_string();
     Cover {
@@ -559,6 +626,7 @@ fn cover_of(meta: &front_matter::Metadata, title: Option<&str>) -> Cover {
         doc_type,
         ident: opt(&meta.ident),
         title,
+        scale: scale as f64,
         version: crate::research::cover::version_mark(meta.version.as_deref().unwrap_or(""))
             .unwrap_or_default(),
         original: opt(&meta.original_title),
@@ -680,7 +748,7 @@ impl Builder {
             Block::Heading { level, text, line } => self.heading(*level, text, *line),
             Block::Paragraph(inlines) => self.paragraph(inlines),
             Block::Aligned { align, content } => {
-                let c = runs(content);
+                let c = line_runs(content);
                 if !c.is_empty() {
                     let align = match align {
                         LineAlign::Center => "center",
@@ -916,7 +984,7 @@ impl Builder {
             self.figure(alt, url, label);
             return;
         }
-        let c = runs(inlines);
+        let c = line_runs(inlines);
         if c.is_empty() {
             return;
         }
@@ -1237,14 +1305,21 @@ fn sole_image(inlines: &[Inline]) -> Option<(&str, &str, Option<&str>)> {
     }
 }
 
-/// 正文行内片段。
+/// 正文行内片段（列表、引文等强制按行内括号处理）。
 fn runs(inlines: &[Inline]) -> Vec<Run> {
-    with_parenthesized_kai(runs_mode(inlines, false))
+    with_parenthesized_kai(runs_mode(inlines, false), true)
 }
 
-/// 正文、对齐行与列表共用的括号规则：完整括号内改排楷体，字号随正文。
+/// 正文段落与对齐行：整行只有括号内容时括号字号随正文，否则按行内括号处理。
+fn line_runs(inlines: &[Inline]) -> Vec<Run> {
+    let inline = !crate::mdx::common::inline::line_is_parenthesized_only(inlines);
+    with_parenthesized_kai(runs_mode(inlines, false), inline)
+}
+
+/// 正文、对齐行与列表共用的括号规则：完整括号及其中文字改排楷体（括号本身也换）。
+/// 普通研究模板字号随正文；公文格式研究模板与公文一致：行内四号、整行括号随正文。
 /// 与公文助手预览/Word 同口径：只作用于正文类段落，引文、文框、表格不套用。
-fn with_parenthesized_kai(runs: Vec<Run>) -> Vec<Run> {
+fn with_parenthesized_kai(runs: Vec<Run>, inline: bool) -> Vec<Run> {
     let mut text = String::new();
     collect_s_text(&runs, &mut text);
     if !text.contains(['（', '(', '【']) {
@@ -1252,26 +1327,29 @@ fn with_parenthesized_kai(runs: Vec<Run>) -> Vec<Run> {
     }
     let mask = crate::mdx::common::inline::parenthesized_char_mask(&text);
     let mut offset = 0usize;
-    rewrite_parenthesized_kai(runs, &mask, &mut offset, false)
+    rewrite_parenthesized_kai(runs, &mask, &mut offset, inline)
 }
 
 fn collect_s_text(runs: &[Run], out: &mut String) {
     for run in runs {
         match run {
             Run::S { v } => out.push_str(v),
-            Run::B { c } | Run::I { c } | Run::HK { c } => collect_s_text(c, out),
+            Run::B { c } | Run::I { c } | Run::HK { c } | Run::Paren { c, .. } => {
+                collect_s_text(c, out)
+            }
             _ => {}
         }
     }
 }
 
-fn write_parenthesized_run(out: &mut Vec<Run>, text: String, parenthesized: bool) {
+fn write_parenthesized_run(out: &mut Vec<Run>, text: String, parenthesized: bool, inline: bool) {
     if text.is_empty() {
         return;
     }
     if parenthesized {
-        out.push(Run::I {
+        out.push(Run::Paren {
             c: vec![Run::S { v: text }],
+            inline,
         });
     } else {
         out.push(Run::S { v: text });
@@ -1282,7 +1360,7 @@ fn rewrite_parenthesized_kai(
     runs: Vec<Run>,
     mask: &[bool],
     offset: &mut usize,
-    in_kai: bool,
+    inline: bool,
 ) -> Vec<Run> {
     let mut out = Vec::new();
     for run in runs {
@@ -1291,10 +1369,6 @@ fn rewrite_parenthesized_kai(
                 let count = v.chars().count();
                 let slice = &mask[*offset..*offset + count];
                 *offset += count;
-                if in_kai {
-                    out.push(Run::S { v });
-                    continue;
-                }
                 let mut piece = String::new();
                 let mut parenthesized = false;
                 let mut started = false;
@@ -1304,6 +1378,7 @@ fn rewrite_parenthesized_kai(
                             &mut out,
                             std::mem::take(&mut piece),
                             parenthesized,
+                            inline,
                         );
                     }
                     piece.push(ch);
@@ -1311,17 +1386,17 @@ fn rewrite_parenthesized_kai(
                     started = true;
                 }
                 if started {
-                    write_parenthesized_run(&mut out, piece, parenthesized);
+                    write_parenthesized_run(&mut out, piece, parenthesized, inline);
                 }
             }
             Run::B { c } => out.push(Run::B {
-                c: rewrite_parenthesized_kai(c, mask, offset, in_kai),
+                c: rewrite_parenthesized_kai(c, mask, offset, inline),
             }),
             Run::I { c } => out.push(Run::I {
-                c: rewrite_parenthesized_kai(c, mask, offset, true),
+                c: rewrite_parenthesized_kai(c, mask, offset, inline),
             }),
             Run::HK { c } => out.push(Run::HK {
-                c: rewrite_parenthesized_kai(c, mask, offset, in_kai),
+                c: rewrite_parenthesized_kai(c, mask, offset, inline),
             }),
             other => out.push(other),
         }
@@ -1618,6 +1693,50 @@ mod tests {
         assert_eq!(cell.lines.as_ref().map(Vec::len), Some(2));
         assert!(table.rows[1][0].as_ref().unwrap().lines.is_none());
     }
+
+    fn run_text(runs: &[Run]) -> String {
+        runs.iter()
+            .map(|run| match run {
+                Run::S { v } => v.clone(),
+                Run::Math { v, .. } => format!("${v}$"),
+                other => serde_json::to_value(other)
+                    .ok()
+                    .and_then(|value| value.get("v").and_then(|v| v.as_str()).map(str::to_string))
+                    .unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn official_title_uses_the_document_title_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        for title in [
+            "一二三四五六七八九十一二三四五六七八九十一",
+            "关于转发国家互联网信息办公室有关网络安全和信息化工作重点任务实施方案的通知",
+            "关于加快构建全市一体化算力网络体系推动高质量发展的若干建议$\\sum_{i=1}^{n} x_i$",
+        ] {
+            let input = dir.path().join("report.md");
+            std::fs::write(
+                &input,
+                format!("---\n研究模板: official\n---\n\n# {title}\n\n正文。\n"),
+            )
+            .unwrap();
+            let doc = build(&input).unwrap();
+            let layout = crate::export::title::official_report_title_layout(title);
+            assert_eq!(
+                doc.official_title.scale,
+                layout.scale_percent as f64 / 100.0,
+                "{title}"
+            );
+            let lines: Vec<String> = doc
+                .official_title
+                .lines
+                .iter()
+                .map(|line| run_text(line))
+                .collect();
+            assert_eq!(lines, layout.lines, "{title}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1791,29 +1910,62 @@ mod research_run_consistency_tests {
             runs.iter()
                 .map(|run| match run {
                     Run::S { v } => v.clone(),
-                    Run::B { c } | Run::I { c } | Run::HK { c } => all_text(c),
+                    Run::B { c } | Run::I { c } | Run::HK { c } | Run::Paren { c, .. } => {
+                        all_text(c)
+                    }
                     _ => String::new(),
+                })
+                .collect()
+        }
+        fn paren_texts(runs: &[Run]) -> Vec<(String, bool)> {
+            runs.iter()
+                .flat_map(|run| match run {
+                    Run::Paren { c, inline } => vec![(all_text(c), *inline)],
+                    Run::B { c } | Run::I { c } | Run::HK { c } => paren_texts(c),
+                    _ => Vec::new(),
                 })
                 .collect()
         }
         let body = runs(&crate::mdx::common::inline::parse("正文（附注）结束。"));
         assert_eq!(all_text(&body), "正文（附注）结束。");
-        let kai: Vec<String> = body
-            .iter()
-            .filter_map(|run| match run {
-                Run::I { c } => Some(all_text(c)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(kai, ["（附注）"], "{body:?}");
+        assert_eq!(
+            paren_texts(&body),
+            [("（附注）".to_string(), true)],
+            "{body:?}"
+        );
 
-        // 括号跨过加粗节点时仍整段标成楷体。
+        // 整行只有括号内容时走独立行，模板在公文格式下字号随正文。
+        let standalone = line_runs(&crate::mdx::common::inline::parse("（附注）"));
+        assert_eq!(
+            paren_texts(&standalone),
+            [("（附注）".to_string(), false)],
+            "{standalone:?}"
+        );
+        // 列表即使内容只有括号也按行内处理。
+        let list = runs(&crate::mdx::common::inline::parse("（附注）"));
+        assert_eq!(
+            paren_texts(&list),
+            [("（附注）".to_string(), true)],
+            "{list:?}"
+        );
+
+        // 括号跨过加粗节点时仍整段标成楷体（加粗保留在原字面内）。
         let crossed = runs(&crate::mdx::common::inline::parse("正文（**重点**内容）"));
-        assert!(has_i(&crossed), "{crossed:?}");
+        assert!(has_b(&crossed), "{crossed:?}");
         assert_eq!(all_text(&crossed), "正文（重点内容）");
+        assert_eq!(
+            paren_texts(&crossed),
+            [
+                ("（".to_string(), true),
+                ("重点".to_string(), true),
+                ("内容）".to_string(), true),
+            ],
+            "{crossed:?}"
+        );
 
         // 引文（楷体容器）沿用自身版式，不套正文括号规则。
         let container = container_runs(&crate::mdx::common::inline::parse("引（附注）"));
         assert!(!has_i(&container), "{container:?}");
+        assert!(paren_texts(&container).is_empty(), "{container:?}");
     }
 }

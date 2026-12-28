@@ -461,7 +461,7 @@ fn add_cover(docx: Docx, title: Option<&str>, metadata: &Metadata, chapters: &[S
     let resolved = style.resolve(body_template);
     match resolved {
         ResearchCoverStyle::Auto | ResearchCoverStyle::Classic | ResearchCoverStyle::Terminal => {
-            add_cover_classic(docx, title, metadata)
+            add_cover_classic(docx, title, metadata, resolved)
         }
         other => {
             let mut docx = docx;
@@ -471,7 +471,12 @@ fn add_cover(docx: Docx, title: Option<&str>, metadata: &Metadata, chapters: &[S
     }
 }
 
-fn add_cover_classic(mut docx: Docx, title: Option<&str>, metadata: &Metadata) -> Docx {
+fn add_cover_classic(
+    mut docx: Docx,
+    title: Option<&str>,
+    metadata: &Metadata,
+    style: crate::models::ResearchCoverStyle,
+) -> Docx {
     use crate::research::cover::{self, Family, layout as l};
 
     let title_text = title.unwrap_or("研究报告");
@@ -570,6 +575,13 @@ fn add_cover_classic(mut docx: Docx, title: Option<&str>, metadata: &Metadata) -
         .align(AlignmentType::Center)
         .line_spacing(exact_line(l::TITLE_PT * l::TITLE_LEADING));
     let clean_title = heading_plain_text(title_text);
+    let title_scale = cover::title_scale_for(
+        style,
+        &clean_title,
+        metadata.title_lines.as_deref(),
+        metadata.title_scale,
+    );
+    let stretch = (title_scale < 1.0).then_some((title_scale * 100.0).round() as i32);
     for (index, line) in cover::title_lines(&clean_title, metadata.title_lines.as_deref())
         .iter()
         .enumerate()
@@ -578,7 +590,11 @@ fn add_cover_classic(mut docx: Docx, title: Option<&str>, metadata: &Metadata) -
             title_paragraph =
                 title_paragraph.add_run(Run::new().add_break(BreakType::TextWrapping));
         }
-        title_paragraph = title_paragraph.add_run(text_run(line, FONT_TITLE, l::TITLE_PT));
+        let mut run = text_run(line, FONT_TITLE, l::TITLE_PT);
+        if let Some(stretch) = stretch {
+            run = run.stretch(stretch);
+        }
+        title_paragraph = title_paragraph.add_run(run);
     }
     docx = docx.add_paragraph(title_frame(title_paragraph));
     let gap = mm_to_twips(l::TITLE_GAP) as u32;
@@ -1159,14 +1175,14 @@ impl MainEmitter {
                     self.add_figure(docx, alt, url)
                 } else {
                     let base_dir = &self.image_base_dir;
-                    add_body_paragraph(docx, |p| add_inlines(p, inlines, base_dir))
+                    add_body_paragraph(docx, |p| add_line_inlines(p, inlines, base_dir))
                 }
             }
             Block::Aligned { align, content } => {
                 self.list.reset();
                 let base_dir = &self.image_base_dir;
                 add_body_paragraph(docx, |p| {
-                    add_inlines(aligned_paragraph(p, *align), content, base_dir)
+                    add_line_inlines(aligned_paragraph(p, *align), content, base_dir)
                 })
             }
             Block::List {
@@ -1673,12 +1689,12 @@ impl ChangelogEmitter {
             }
             Block::Paragraph(inlines) => {
                 self.list.reset();
-                add_body_paragraph(docx, |p| add_inlines(p, inlines, &self.image_base_dir))
+                add_body_paragraph(docx, |p| add_line_inlines(p, inlines, &self.image_base_dir))
             }
             Block::Aligned { align, content } => {
                 self.list.reset();
                 add_body_paragraph(docx, |p| {
-                    add_inlines(aligned_paragraph(p, *align), content, &self.image_base_dir)
+                    add_line_inlines(aligned_paragraph(p, *align), content, &self.image_base_dir)
                 })
             }
             Block::List {
@@ -1870,9 +1886,15 @@ fn official_heading_paragraph(level: u8, prefix: Option<&str>, text: &str) -> Pa
 }
 
 /// 公文格式的正文主标题：方正小标宋二号居中，之后空一行。
+/// 与普通公文主标题共用 `export::title` 的排布：超出一行 1–2 字横向压缩
+/// （字高不变），再多按分词在词边界均衡换行；花脸稿哨兵随文字进 w:t，由宿主
+/// 后处理换成删除线 / 新增框。
 fn official_body_title_paragraph(text: &str, has_subtitle: bool) -> Paragraph {
-    let text = heading_plain_text(text);
-    Paragraph::new()
+    let marked = heading_plain_text(text);
+    let plain = crate::export::strip_redline(&marked);
+    let layout = crate::export::title::official_report_title_layout(&plain);
+    let lines = crate::export::redline_slice_lines(&marked, &layout.lines);
+    let mut paragraph = Paragraph::new()
         .align(AlignmentType::Center)
         .line_spacing(
             LineSpacing::new()
@@ -1881,13 +1903,23 @@ fn official_body_title_paragraph(text: &str, has_subtitle: bool) -> Paragraph {
                 .line(640)
                 .line_rule(LineSpacingType::AtLeast),
         )
-        .keep_next(true)
-        .add_run(
-            Run::new()
-                .add_text(text)
-                .fonts(font_set(FONT_TITLE))
-                .size(44),
-        )
+        .keep_next(true);
+    let stretch = (layout.scale_percent < 100).then_some(layout.scale_percent as i32);
+    let count = lines.len();
+    for (index, line) in lines.into_iter().enumerate() {
+        let mut run = Run::new()
+            .add_text(line)
+            .fonts(font_set(FONT_TITLE))
+            .size(44);
+        if let Some(scale) = stretch {
+            run = run.stretch(scale);
+        }
+        paragraph = paragraph.add_run(run);
+        if index + 1 < count {
+            paragraph = paragraph.add_run(Run::new().add_break(BreakType::TextWrapping));
+        }
+    }
+    paragraph
 }
 
 /// 公文格式正文首页主标题的副标题：楷体三号、靠右、不缩进，之后空一行；不带大纲级别，
@@ -2164,14 +2196,33 @@ fn add_inlines(p: Paragraph, inlines: &[Inline], image_base_dir: &Path) -> Parag
         body_size(),
         false,
         true,
+        false,
+    )
+}
+
+/// 正文段落 / 对齐行：整行只有括号内容时括号字号随正文，否则按公文式行内括号处理。
+fn add_line_inlines(p: Paragraph, inlines: &[Inline], image_base_dir: &Path) -> Paragraph {
+    let standalone = crate::mdx::common::inline::line_is_parenthesized_only(inlines);
+    add_inlines_with(
+        p,
+        inlines,
+        image_base_dir,
+        body_font(),
+        body_size(),
+        false,
+        true,
+        standalone,
     )
 }
 
 /// 同 [`add_inlines`]，另给正文字体与字号：引文、文框用楷体，文框内文小四。
 /// kai_container 为 true 表示整段底色已是楷体：其中的纯强调改排黑体（head_font），
 /// 不加粗不斜体（终端模板随后由主题映射到终端黑体/等宽字面，口径不变）。
-/// parenthesized_kai 为 true 时完整括号内的文字改排楷体（字号随正文），
-/// 供正文段落、对齐行与列表使用；引文、文框保持自身版式，不套这条规则。
+/// parenthesized_kai 为 true 时完整括号及其中文字改排楷体（括号本身也换楷体）。
+/// 普通研究模板字号随正文；公文格式研究模板与公文版式一致：行内括号四号，
+/// `parenthesized_standalone` 为真（整行只有括号内容）时随正文。
+/// 引文、文框保持自身版式，不套这条规则。
+#[allow(clippy::too_many_arguments)]
 fn add_inlines_with(
     mut p: Paragraph,
     inlines: &[Inline],
@@ -2180,6 +2231,7 @@ fn add_inlines_with(
     size: usize,
     kai_container: bool,
     parenthesized_kai: bool,
+    parenthesized_standalone: bool,
 ) -> Paragraph {
     let paren_mask = if parenthesized_kai {
         let mut all = String::new();
@@ -2196,6 +2248,11 @@ fn add_inlines_with(
         Some(crate::mdx::common::inline::parenthesized_char_mask(&all))
     } else {
         None
+    };
+    let paren_size = if official() && !parenthesized_standalone {
+        SIZE_BODY
+    } else {
+        body_size()
     };
     let mut paren_offset = 0usize;
     for ip in inlines {
@@ -2226,36 +2283,43 @@ fn add_inlines_with(
                 .as_ref()
                 .map(|all| &all[paren_offset..paren_offset + chars]);
             paren_offset += chars;
-            // 完整括号内改成楷体；先按原始字符切片。
-            let mut styled = Vec::new();
+            // 完整括号内改成楷体（括号本身一起换）；先按原始字符切片。
+            // 三个状态分开记：括号内、纯强调、普通正文。
+            let mut styled: Vec<(String, bool, bool)> = Vec::new();
             for (index, ch) in text.chars().enumerate() {
-                let kai = kai_style || mask.is_some_and(|mask| mask[index]);
+                let paren = mask.is_some_and(|mask| mask[index]);
+                let emphasis = kai_style && !paren;
                 let merge = styled
                     .last()
-                    .is_some_and(|last: &(String, bool)| last.1 == kai);
+                    .is_some_and(|last| last.1 == emphasis && last.2 == paren);
                 if merge {
                     if let Some(last) = styled.last_mut() {
                         last.0.push(ch);
                     }
                 } else {
-                    styled.push((ch.to_string(), kai));
+                    styled.push((ch.to_string(), emphasis, paren));
                 }
             }
-            for (text, kai_style) in styled {
-                let mut run = Run::new().add_text(&text).size(size);
-                // 中文排版不排斜体、不写 w:i：bold 优先排加粗；纯强调在楷体容器里
-                // 用黑体、普通正文里用楷体。
-                if bold {
-                    run = run.fonts(font_set(font)).bold();
-                } else if kai_style {
+            for (text, emphasis, paren) in styled {
+                let mut run = Run::new().add_text(&text);
+                // 中文排版不排斜体、不写 w:i：括号内保持楷体，加粗在原字面上叠加；
+                // 其余 bold 优先排加粗；纯强调在楷体容器里用黑体、普通正文里用楷体。
+                if paren {
+                    run = run.fonts(font_set(kai_font())).size(paren_size);
+                    if bold {
+                        run = run.bold();
+                    }
+                } else if bold {
+                    run = run.fonts(font_set(font)).size(size).bold();
+                } else if emphasis {
                     let emphasis_font = if kai_container {
                         head_font()
                     } else {
                         kai_font()
                     };
-                    run = run.fonts(font_set(emphasis_font));
+                    run = run.fonts(font_set(emphasis_font)).size(size);
                 } else {
-                    run = run.fonts(font_set(font));
+                    run = run.fonts(font_set(font)).size(size);
                 }
                 p = p.add_run(run);
             }
@@ -2552,6 +2616,7 @@ fn add_citation(mut docx: Docx, items: &[QuoteItem], image_base_dir: &Path) -> D
             body_size(),
             true,
             false,
+            false,
         ));
     }
     docx
@@ -2590,6 +2655,7 @@ fn add_box(
         SIZE_BOX,
         true,
         false,
+        false,
     );
     let mut cell = TableCell::new()
         .width(TABLE_CONTENT_WIDTH_TWIPS, WidthType::Dxa)
@@ -2620,6 +2686,7 @@ fn add_box(
             kai_font(),
             SIZE_BOX,
             true,
+            false,
             false,
         ));
     }
@@ -3029,6 +3096,106 @@ mod tests {
     }
 
     #[test]
+    fn official_body_title_compresses_and_wraps_like_gongwen_titles() {
+        let compressed = "一二三四五六七八九十一二三四五六七八九十一";
+        let layout = crate::export::title::official_report_title_layout(compressed);
+        let xml = String::from_utf8(
+            Docx::new()
+                .add_paragraph(official_body_title_paragraph(compressed, false))
+                .build()
+                .document,
+        )
+        .unwrap();
+        assert!(
+            xml.contains(&format!(r#"<w:w w:val="{}""#, layout.scale_percent)),
+            "公文主标题仅横向缩放：{xml}"
+        );
+        assert!(!xml.contains("textWrapping"), "压缩保持单行：{xml}");
+
+        let long = "关于转发国家互联网信息办公室有关网络安全和信息化工作重点任务实施方案的通知";
+        let xml = String::from_utf8(
+            Docx::new()
+                .add_paragraph(official_body_title_paragraph(long, false))
+                .build()
+                .document,
+        )
+        .unwrap();
+        assert!(
+            xml.contains(r#"w:type="textWrapping""#),
+            "长标题应换行：{xml}"
+        );
+        for line in crate::export::title::official_report_title_layout(long).lines {
+            assert!(xml.contains(&line), "缺少分行 {line:?}：{xml}");
+        }
+    }
+
+    #[test]
+    fn cover_title_scale_follows_the_resolved_cover_style_in_word() {
+        use crate::models::ResearchCoverStyle;
+        let title = "全市一体化政务数据共享平台建设项目";
+        let terminal =
+            crate::export::title::research_cover_title_layout(ResearchCoverStyle::Terminal, title);
+        assert!(terminal.scale_percent < 100);
+        let metadata = Metadata {
+            template: Some("terminal".into()),
+            title_scale: Some(terminal.scale_percent),
+            ..Metadata::default()
+        };
+        let xml = String::from_utf8(
+            add_cover(Docx::new(), Some(title), &metadata, &[])
+                .build()
+                .document,
+        )
+        .unwrap();
+        assert!(
+            xml.contains(&format!(r#"<w:w w:val="{}""#, terminal.scale_percent)),
+            "终端封面应使用终端版式的压缩比：{xml}"
+        );
+
+        let briefing =
+            crate::export::title::research_cover_title_layout(ResearchCoverStyle::Briefing, title);
+        assert!(briefing.scale_percent < 100);
+        let metadata = Metadata {
+            cover_style: Some("briefing".into()),
+            title_scale: Some(briefing.scale_percent),
+            ..Metadata::default()
+        };
+        let xml = String::from_utf8(
+            add_cover(Docx::new(), Some(title), &metadata, &[])
+                .build()
+                .document,
+        )
+        .unwrap();
+        assert!(
+            xml.contains(&format!(r#"<w:w w:val="{}""#, briefing.scale_percent)),
+            "内参封面应使用内参版式的压缩比：{xml}"
+        );
+    }
+
+    #[test]
+    fn cover_title_compresses_a_small_overflow() {
+        let title = "全市一体化政务数据共享平台建设项目";
+        let layout = crate::export::title::cover_title_layout(title);
+        assert_eq!(layout.lines, [title]);
+        assert!(layout.scale_percent < 100);
+        let metadata = Metadata {
+            title_scale: Some(layout.scale_percent),
+            ..Metadata::default()
+        };
+        let docx = add_cover(Docx::new(), Some(title), &metadata, &[]);
+        let xml = String::from_utf8(docx.build().document).unwrap();
+        let para = xml
+            .split("<w:p>")
+            .find(|p| p.contains(title))
+            .expect("应有封面题名段");
+        assert!(
+            para.contains(&format!(r#"<w:w w:val="{}""#, layout.scale_percent)),
+            "封面题名同样横向压缩：{para}"
+        );
+        assert!(!para.contains("textWrapping"), "{para}");
+    }
+
+    #[test]
     fn section_markers_avoid_duplicate_titles_and_support_h1_appendix() {
         let blocks = parser::parse(
             "<!-- [参考文献] -->\n# 参考文献\n- 条目\n<!-- [附录] -->\n# 数据集\n## 说明\n",
@@ -3379,21 +3546,43 @@ mod research_docx_consistency_tests {
         let blocks = parser::parse(
             "<!-- [正文] -->\n## 测试\n\n\
              正文（附注）结束。\n\n\
+             正文（**重点**）结束。\n\n\
              <!-- [居中] -->\n（独立居中）\n\n\
              <!-- [居右] -->\n（独立居右）\n\n\
+             1. （列表附注）\n\n\
              | 列 |\n| --- |\n| 单元格（表注） |\n",
         );
-        let mut e = MainEmitter::new();
-        let xml = document_xml_of(e.emit_all(Docx::new(), &blocks));
-        for needle in ["（附注）", "（独立居中）", "（独立居右）"] {
-            let run = run_for(&xml, needle);
+        for official in [false, true] {
+            let _scope = OfficialScope::enter(official);
+            let mut e = MainEmitter::new();
+            let xml = document_xml_of(e.emit_all(Docx::new(), &blocks));
+            let kai = kai_font();
+            let body_pt = body_size();
+            for (needle, size) in [
+                ("（附注）", if official { 28 } else { body_pt }),
+                ("（独立居中）", body_pt),
+                ("（独立居右）", body_pt),
+                ("（列表附注）", if official { 28 } else { body_pt }),
+            ] {
+                let run = run_for(&xml, needle);
+                assert!(
+                    run.contains(kai),
+                    "正文与独立行的括号（含括号本身）应排楷体：{run}"
+                );
+                assert!(
+                    run.contains(&format!("<w:sz w:val=\"{size}\"")),
+                    "括号字号应随行内/独立行区分（{needle}，{size} 半磅）：{run}"
+                );
+            }
+            // 括号内加粗仍保持楷体，并在原字面上叠加粗体。
+            let bold = run_for(&xml, "重点");
             assert!(
-                run.contains(FONT_KAI),
-                "正文与独立行的括号内文字应排楷体：{run}"
+                bold.contains(kai) && bold.contains("<w:b"),
+                "括号内加粗应保持楷体并加粗：{bold}"
             );
+            // 表格格沿用表格自身版式，不套正文括号规则。
+            let cell = run_for(&xml, "（表注）");
+            assert!(!cell.contains(kai), "表格格不该换楷体：{cell}");
         }
-        // 表格格沿用表格自身版式，不套正文括号规则。
-        let cell = run_for(&xml, "（表注）");
-        assert!(!cell.contains(FONT_KAI), "表格格不该换楷体：{cell}");
     }
 }

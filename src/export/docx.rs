@@ -118,6 +118,8 @@ const RED_APPROVAL_NUMBER_AFTER_TWIPS: u32 = 240;
 /// 抬头三段（密级、发文机关、文号）都用固定行高排，把它们的实际高度从这里
 /// 扣掉就是标题的段前间距；文号缺省时标题也不会跟着上移。
 const RED_APPROVAL_TITLE_TOP_TWIPS: u32 = 2_902;
+/// 正文行内完整括号（全角/半角/方头）及其中内容的字号：四号 14 pt，比正文小一号。
+const PAREN_SIZE: usize = 28;
 pub(super) const TABLE_CONTENT_WIDTH_TWIPS: usize = 8_844; // 156 mm 版心
 /// 横页版心宽 225mm（普通公文的横页选项）。
 pub(super) const LANDSCAPE_CONTENT_WIDTH_TWIPS: usize = 12_755;
@@ -179,6 +181,11 @@ fn body_line_twips() -> u32 {
     leader().map_or(BODY_LINE_TWIPS, |_| {
         (LeaderReading::LINE_PT * 20.0).round() as u32
     })
+}
+
+/// 正文行内括号楷体的字号（半磅）：比所在正文小一号（常规四号，领导阅件三号）。
+fn paren_size() -> usize {
+    leader().map_or(PAREN_SIZE, |_| (LeaderReading::PAREN_PT * 2.0) as usize)
 }
 
 /// 正文、附件概要或“此页无正文”与落款之间通常空 3 行。

@@ -11,9 +11,10 @@ use crate::preview::gutter;
 use crate::preview::layout::{MeasuredTable, TableRowSources, measure_table};
 use crate::preview::marks;
 use crate::preview::{
-    BODY_PT, CLOSING_GAP_LINES, HEADER_PT, INDENT_CHARS, LINE_PT, MM, Metrics, document_number,
-    first_ink, header_unit, heading_family, indent, is_renderable_paragraph, job, justified_rows,
-    layout, row_tint_offset, scroll_preview_to_rect, signature_date, single_line, text_format,
+    BODY_PT, CLOSING_GAP_LINES, HEADER_PT, INDENT_CHARS, LINE_PT, MM, Metrics, PAREN_PT,
+    document_number, first_ink, header_unit, heading_family, indent, is_renderable_paragraph, job,
+    justified_rows, layout, row_tint_offset, scroll_preview_to_rect, signature_date, single_line,
+    text_format,
 };
 use crate::theme;
 use crate::units::UnitDisplay;
@@ -132,6 +133,8 @@ struct RedFlowSegment {
     bold: bool,
     kai: bool,
     parenthesized: bool,
+    /// 括号在正文行内：用四号；括号单独成行时为 false，字号随正文。
+    paren_inline: bool,
     style: RedTextStyle,
     /// 花脸稿标记：跨页切开时跟着字走，续页上的删除线与框不会丢。
     mark: RedlineKind,
@@ -144,6 +147,7 @@ fn red_flow_segments(
     text: &str,
     style: RedTextStyle,
     numbers: &[Range<usize>],
+    standalone_parens: bool,
 ) -> Vec<RedFlowSegment> {
     export::numbered_inline_segments(text, numbers)
         .into_iter()
@@ -152,6 +156,7 @@ fn red_flow_segments(
             bold: piece.segment.bold,
             kai: piece.segment.kai,
             parenthesized: piece.segment.parenthesized,
+            paren_inline: piece.segment.parenthesized && !standalone_parens,
             style,
             mark: piece.kind,
         })
@@ -167,6 +172,7 @@ fn red_plain_segments(text: &str, style: RedTextStyle) -> Vec<RedFlowSegment> {
             bold: false,
             kai: false,
             parenthesized: false,
+            paren_inline: false,
             style,
             mark: chunk.kind,
         })
@@ -279,9 +285,15 @@ fn red_inline_job(
     for segment in segments {
         let font = match segment.style {
             RedTextStyle::Heading(level) => metrics.font(heading_family(level), BODY_PT),
-            RedTextStyle::Body | RedTextStyle::List
-                if segment.parenthesized || (segment.kai && !segment.bold) =>
-            {
+            RedTextStyle::Body | RedTextStyle::List if segment.parenthesized => {
+                let size = if segment.paren_inline {
+                    PAREN_PT
+                } else {
+                    BODY_PT
+                };
+                metrics.font(theme::FONT_KAITI, size)
+            }
+            RedTextStyle::Body | RedTextStyle::List if segment.kai && !segment.bold => {
                 metrics.font(theme::FONT_KAITI, BODY_PT)
             }
             RedTextStyle::Body | RedTextStyle::List if segment.bold && metrics.dedicated_bold => {
@@ -368,8 +380,7 @@ fn red_place_styled_flow_text(
             if matches!(segment.style, RedTextStyle::Heading(4 | 5))
                 || (matches!(segment.style, RedTextStyle::Body | RedTextStyle::List)
                     && segment.bold
-                    && !segment.parenthesized
-                    && !metrics.dedicated_bold)
+                    && (segment.parenthesized || !metrics.dedicated_bold))
             {
                 synthetic_bold_chars.push(cursor..end);
             }
@@ -463,7 +474,21 @@ fn red_place_aligned_text(
         export::LineAlign::Center => Align::Center,
         export::LineAlign::Right => Align::Max,
     };
-    let segments = red_flow_segments(text, RedTextStyle::Body, &[]);
+    let segments = red_flow_segments(
+        text,
+        RedTextStyle::Body,
+        &[],
+        export::line_is_parenthesized_only(text),
+    );
+    let mut synthetic_bold_chars = Vec::new();
+    let mut bold_cursor = 0usize;
+    for segment in &segments {
+        let end = bold_cursor + segment.text.chars().count();
+        if segment.bold && (segment.parenthesized || !metrics.dedicated_bold) {
+            synthetic_bold_chars.push(bold_cursor..end);
+        }
+        bold_cursor = end;
+    }
     loop {
         let width = layout_state.body_width(metrics);
         let available = layout_state.body_bottom(metrics) - layout_state.cursor_y;
@@ -487,7 +512,7 @@ fn red_place_aligned_text(
             source_segments: Vec::new(),
             galley,
             justified: Vec::new(),
-            synthetic_bold_chars: Vec::new(),
+            synthetic_bold_chars: synthetic_bold_chars.clone(),
             x,
             y: layout_state.cursor_y,
             width,
@@ -877,6 +902,7 @@ pub(crate) fn red_build_print_layout(
                             body_text,
                             RedTextStyle::Body,
                             &next.generated_prefixes,
+                            false,
                         ));
                         let mut source_segments = vec![crate::preview::ClickableSourceSegment {
                             source: located.range.clone(),
@@ -909,6 +935,7 @@ pub(crate) fn red_build_print_layout(
                                 bold: false,
                                 kai: false,
                                 parenthesized: false,
+                                paren_inline: false,
                                 style: RedTextStyle::Heading(*level),
                                 mark: RedlineKind::Same,
                             },
@@ -931,7 +958,12 @@ pub(crate) fn red_build_print_layout(
                     ui,
                     metrics,
                     &mut state,
-                    red_flow_segments(text, RedTextStyle::Body, &located.generated_prefixes),
+                    red_flow_segments(
+                        text,
+                        RedTextStyle::Body,
+                        &located.generated_prefixes,
+                        export::line_is_parenthesized_only(text),
+                    ),
                     crate::preview::paragraph_source_segments(markdown, located, text),
                     true,
                 );
@@ -955,6 +987,7 @@ pub(crate) fn red_build_print_layout(
                         prefix.chars().count(),
                         &located.generated_prefixes,
                     ),
+                    false,
                 );
                 if let Some(first) = segments.first_mut() {
                     first.text = format!("{}{}", indent(INDENT_CHARS), first.text);
@@ -1016,6 +1049,7 @@ pub(crate) fn red_build_print_layout(
                         bold: false,
                         kai: false,
                         parenthesized: false,
+                        paren_inline: false,
                         style: RedTextStyle::Body,
                         mark: RedlineKind::Same,
                     }],
@@ -1050,6 +1084,7 @@ pub(crate) fn red_build_print_layout(
                         bold: false,
                         kai: false,
                         parenthesized: false,
+                        paren_inline: false,
                         style: RedTextStyle::Body,
                         mark: RedlineKind::Same,
                     }],
@@ -1087,19 +1122,14 @@ pub(crate) fn red_build_print_layout(
             } else {
                 format!("　　{}：{name}", index + 1)
             };
+            // 附件说明与列表一样按行内处理：括号楷体四号，不按独立成行。
+            let segments = red_flow_segments(&label, RedTextStyle::Body, &[], false);
             red_place_flow_text(
                 ui,
                 metrics,
                 &mut state,
                 0..0,
-                vec![RedFlowSegment {
-                    text: label,
-                    bold: false,
-                    kai: false,
-                    parenthesized: false,
-                    style: RedTextStyle::Body,
-                    mark: RedlineKind::Same,
-                }],
+                segments,
                 // 与 Word / TeX 一致：附件概要首行缩进两个汉字。
                 true,
             );

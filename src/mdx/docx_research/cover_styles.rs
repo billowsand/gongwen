@@ -24,7 +24,7 @@ pub(super) fn add_new_cover(
     chapters: &[String],
     style: ResearchCoverStyle,
 ) {
-    let ctx = CoverCtx::new(title, metadata, chapters);
+    let ctx = CoverCtx::new(title, metadata, chapters, style);
     match style {
         ResearchCoverStyle::GovRed => gov(docx, &ctx, true),
         ResearchCoverStyle::GovBlack => gov(docx, &ctx, false),
@@ -42,6 +42,7 @@ struct CoverCtx {
     number_line: String,
     ident: String,
     title_lines: Vec<String>,
+    title_stretch: Option<i32>,
     version_full: String,
     version_raw: String,
     original: String,
@@ -53,7 +54,12 @@ struct CoverCtx {
 }
 
 impl CoverCtx {
-    fn new(title: Option<&str>, metadata: &Metadata, chapters: &[String]) -> Self {
+    fn new(
+        title: Option<&str>,
+        metadata: &Metadata,
+        chapters: &[String],
+        style: ResearchCoverStyle,
+    ) -> Self {
         let doc_type = metadata
             .doc_type
             .as_deref()
@@ -82,6 +88,13 @@ impl CoverCtx {
         };
         let clean = heading_plain_text(title.unwrap_or("【待核实：文件名称】"));
         let title_lines = cover::title_lines(&clean, metadata.title_lines.as_deref());
+        let scale = cover::title_scale_for(
+            style,
+            &clean,
+            metadata.title_lines.as_deref(),
+            metadata.title_scale,
+        );
+        let title_stretch = (scale < 1.0).then_some((scale * 100.0).round() as i32);
         let version_full = metadata
             .version
             .as_deref()
@@ -132,6 +145,7 @@ impl CoverCtx {
                 .unwrap_or("")
                 .to_string(),
             title_lines,
+            title_stretch,
             version_full,
             version_raw,
             original: metadata
@@ -165,20 +179,29 @@ fn tracked(r: Run, spacing_pt: f32) -> Run {
     }
 }
 
-fn multiline_title(lines: &[String], font: &str, pt: f32, color: &str, line_pt: f32) -> Paragraph {
+fn multiline_title(
+    lines: &[String],
+    font: &str,
+    pt: f32,
+    color: &str,
+    line_pt: f32,
+    stretch: Option<i32>,
+) -> Paragraph {
+    let title_run = |text: &str| {
+        let r = run(text, font, pt, color);
+        match stretch {
+            Some(percent) => r.stretch(percent),
+            None => r,
+        }
+    };
     let mut p = Paragraph::new()
         .align(AlignmentType::Center)
         .line_spacing(exact_line(line_pt))
-        .add_run(run(
-            lines.first().map_or("", String::as_str),
-            font,
-            pt,
-            color,
-        ));
+        .add_run(title_run(lines.first().map_or("", String::as_str)));
     for line in lines.iter().skip(1) {
         p = p
             .add_run(Run::new().add_break(BreakType::TextWrapping))
-            .add_run(run(line, font, pt, color));
+            .add_run(title_run(line));
     }
     p
 }
@@ -387,6 +410,7 @@ fn gov(docx: &mut Docx, ctx: &CoverCtx, red: bool) {
             30.0,
             "000000",
             48.0,
+            ctx.title_stretch,
         )),
     );
     if !ctx.version_full.is_empty() {
@@ -503,8 +527,15 @@ fn whitepaper(docx: &mut Docx, ctx: &CoverCtx) {
     push(
         docx,
         title_frame(
-            multiline_title(&ctx.title_lines, FONT_TITLE, 35.0, "14263A", 56.0)
-                .align(AlignmentType::Left),
+            multiline_title(
+                &ctx.title_lines,
+                FONT_TITLE,
+                35.0,
+                "14263A",
+                56.0,
+                ctx.title_stretch,
+            )
+            .align(AlignmentType::Left),
         ),
     );
     if !ctx.original.is_empty() {
@@ -594,7 +625,14 @@ fn briefing(docx: &mut Docx, ctx: &CoverCtx) {
 
     plain_line(
         docx,
-        multiline_title(&ctx.title_lines, FONT_TITLE, 27.5, "000000", 44.5),
+        multiline_title(
+            &ctx.title_lines,
+            FONT_TITLE,
+            27.5,
+            "000000",
+            44.5,
+            ctx.title_stretch,
+        ),
         24.0,
         99.0,
         162.0,
@@ -704,6 +742,7 @@ fn archive(docx: &mut Docx, ctx: &CoverCtx) {
             26.0,
             ink,
             41.0,
+            ctx.title_stretch,
         )),
     );
     if !ctx.version_full.is_empty() {
@@ -888,7 +927,15 @@ fn blueprint(docx: &mut Docx, ctx: &CoverCtx) {
 
     plain_line(
         docx,
-        multiline_title(&ctx.title_lines, FONT_HEAD, 29.0, ink, 47.0).align(AlignmentType::Left),
+        multiline_title(
+            &ctx.title_lines,
+            FONT_HEAD,
+            29.0,
+            ink,
+            47.0,
+            ctx.title_stretch,
+        )
+        .align(AlignmentType::Left),
         25.0,
         71.0,
         160.0,

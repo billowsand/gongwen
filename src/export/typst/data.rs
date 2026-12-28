@@ -13,9 +13,13 @@ pub(crate) struct Run {
     /// 加粗。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub b: bool,
-    /// 括号内文字排楷体，字号随所在正文。
+    /// 括号内文字排楷体（括号本身与其中文字一起）。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub k: bool,
+    /// 括号在正文行内：在 `k` 的基础上用四号（领导阅件三号），不再随正文。
+    /// 括号单独成行时不设此标记，字号随正文。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ki: bool,
     /// 花脸稿标注：`del` / `add`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub m: Option<&'static str>,

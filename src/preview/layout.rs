@@ -1234,7 +1234,14 @@ pub(crate) fn body_block(
     text: &str,
     first_line_indent: bool,
 ) {
-    numbered_body_block(ui, metrics, text, &[], first_line_indent);
+    numbered_body_block(
+        ui,
+        metrics,
+        text,
+        &[],
+        first_line_indent,
+        export::line_is_parenthesized_only(text),
+    );
 }
 
 /// 同 [`body_block`]，`numbers` 范围内的列表编号换宋体西文数字（见 [`append_numbered_inline`]）。
@@ -1244,6 +1251,7 @@ pub(crate) fn numbered_body_block(
     text: &str,
     numbers: &[Range<usize>],
     first_line_indent: bool,
+    standalone_parens: bool,
 ) {
     let mut job = job(metrics.content);
     let normal = metrics.body_font();
@@ -1254,7 +1262,8 @@ pub(crate) fn numbered_body_block(
             text_format(normal.clone(), metrics.line),
         );
     }
-    let bold_ranges = append_numbered_inline(&mut job, metrics, text, &normal, numbers);
+    let bold_ranges =
+        append_numbered_inline(&mut job, metrics, text, &normal, numbers, standalone_parens);
     let bold_ranges = metrics.paragraph_bold(job.text.chars().count(), bold_ranges);
     draw_justified_with_bold_ranges(ui, metrics, job, &bold_ranges);
 }
@@ -1275,7 +1284,11 @@ pub(crate) fn aligned_block(
             export::LineAlign::Center => Align::Center,
             export::LineAlign::Right => Align::Max,
         };
-        let style = math_flow::FlowStyle::aligned(metrics, flow_align);
+        let style = math_flow::FlowStyle::aligned(
+            metrics,
+            flow_align,
+            export::line_is_parenthesized_only(text),
+        );
         if let Some((src, mark)) = math_flow::display_source(text) {
             math_flow::display_line(ui, metrics, &src, mark, &style);
             return;
@@ -1323,6 +1336,7 @@ pub(crate) fn clickable_body_block(
     text: &str,
     numbers: &[Range<usize>],
     first_line_indent: bool,
+    standalone_parens: bool,
     segments: &[ClickableSourceSegment],
     anchor: Option<&Range<usize>>,
     scroll_to_anchor: &mut bool,
@@ -1340,7 +1354,8 @@ pub(crate) fn clickable_body_block(
     } else {
         0
     };
-    let bold_ranges = append_numbered_inline(&mut job, metrics, text, &normal, numbers);
+    let bold_ranges =
+        append_numbered_inline(&mut job, metrics, text, &normal, numbers, standalone_parens);
     let bold_ranges = metrics.paragraph_bold(job.text.chars().count(), bold_ranges);
     let adjusted = segments
         .iter()
@@ -1607,17 +1622,27 @@ pub(crate) fn append_inline_with_bold_ranges(
     text: &str,
     normal: &FontId,
 ) -> Vec<Range<usize>> {
-    append_numbered_inline(job, metrics, text, normal, &[])
+    append_numbered_inline(
+        job,
+        metrics,
+        text,
+        normal,
+        &[],
+        export::line_is_parenthesized_only(text),
+    )
 }
 
 /// 同 [`append_inline_with_bold_ranges`]，`numbers` 是段内列表编号的可见字符范围
 /// （见 `LocatedBlock::generated_prefixes`）：编号不套括号楷体，与 PDF 一致。
+/// `standalone_parens` 为真（整行只有括号内容）时括号字号随正文，
+/// 否则按行内括号取 `metrics.paren_pt`（常规四号、领导阅件三号）。
 pub(crate) fn append_numbered_inline(
     job: &mut LayoutJob,
     metrics: &Metrics,
     text: &str,
     normal: &FontId,
     numbers: &[Range<usize>],
+    standalone_parens: bool,
 ) -> Vec<Range<usize>> {
     let mut bold_ranges = Vec::new();
     let mut previous = export::RedlineKind::Same;
@@ -1636,7 +1661,14 @@ pub(crate) fn append_numbered_inline(
     for piece in &pieces {
         let segment = &piece.segment;
         for (part, kai) in export::minutes::kai_pieces(&segment.text, offset, &spans) {
-            let font = if segment.parenthesized || kai || (segment.kai && !segment.bold) {
+            let font = if segment.parenthesized {
+                let size = if standalone_parens {
+                    metrics.body_pt
+                } else {
+                    metrics.paren_pt
+                };
+                metrics.font(theme::FONT_KAITI, size)
+            } else if kai || (segment.kai && !segment.bold) {
                 metrics.font(theme::FONT_KAITI, metrics.body_pt)
             } else if segment.bold && metrics.dedicated_bold {
                 metrics.body_bold_font()
@@ -1649,7 +1681,8 @@ pub(crate) fn append_numbered_inline(
                 marks::chunk_gap(metrics, previous, piece.kind),
                 marks::mark_format(text_format(font, metrics.line), piece.kind),
             );
-            if segment.bold && !segment.parenthesized && !metrics.dedicated_bold {
+            // 括号内加粗仍保持楷体，用合成粗体叠绘；其余加粗按专用粗体设置走。
+            if segment.bold && (segment.parenthesized || !metrics.dedicated_bold) {
                 bold_ranges.push(range);
             }
             previous = piece.kind;
@@ -2960,6 +2993,7 @@ mod tests {
             "正文*重点*与**加粗**。",
             &metrics.body_font(),
             &[],
+            false,
         );
         assert_eq!(job.text, "正文重点与加粗。");
         let format_of = |needle: &str| {
@@ -2990,38 +3024,137 @@ mod tests {
     }
 
     #[test]
-    fn parentheses_use_kai_at_body_size_even_in_leader_reading() {
+    fn parentheses_use_kai_four_size_inline_and_body_size_standalone() {
         let plain = Metrics::new(1000.0, Some(1.0));
         let leader = Metrics::new(1000.0, Some(1.0))
             .with_leader_reading(Some(crate::models::LeaderReading { bold: false }));
-        for metrics in [plain, leader] {
-            let mut job = LayoutJob::default();
-            let _ = append_numbered_inline(
-                &mut job,
-                &metrics,
-                "正文（附后）。",
-                &metrics.body_font(),
-                &[],
-            );
-            assert_eq!(job.text, "正文（附后）。");
-            let range = job.text.find("（附后）").unwrap();
-            let section = job
-                .sections
-                .iter()
-                .find(|section| {
-                    section.byte_range.start.0 <= range && range < section.byte_range.end.0
-                })
-                .unwrap();
-            assert_eq!(
-                section.format.font_id.family,
-                egui::FontFamily::Name(theme::FONT_KAITI.into())
-            );
-            assert_eq!(
-                section.format.font_id.size,
-                metrics.body_font().size,
-                "括号内文字字号应与正文相同"
-            );
+        for (metrics, expected_paren) in [(plain, crate::preview::PAREN_PT), (leader, 16.0)] {
+            for (text, standalone, expected_size) in [
+                ("正文（附后）。", false, metrics.pt(expected_paren)),
+                ("（附注）", true, metrics.body_font().size),
+            ] {
+                let mut job = LayoutJob::default();
+                let _ = append_numbered_inline(
+                    &mut job,
+                    &metrics,
+                    text,
+                    &metrics.body_font(),
+                    &[],
+                    standalone,
+                );
+                assert_eq!(job.text, text);
+                let needle = if standalone {
+                    "（附注）"
+                } else {
+                    "（附后）"
+                };
+                let range = job.text.find(needle).unwrap();
+                let section = job
+                    .sections
+                    .iter()
+                    .find(|section| {
+                        section.byte_range.start.0 <= range && range < section.byte_range.end.0
+                    })
+                    .unwrap();
+                assert_eq!(
+                    section.format.font_id.family,
+                    egui::FontFamily::Name(theme::FONT_KAITI.into())
+                );
+                assert_eq!(
+                    section.format.font_id.size, expected_size,
+                    "{text} 括号字号"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn research_parentheses_follow_template_and_bold_stays_kai() {
+        let _ = crate::preview::PAREN_PT;
+        for (metrics, inline_pt, standalone_pt) in [
+            (
+                Metrics::research(1000.0, Some(1.0)),
+                crate::preview::RESEARCH_BODY_PT,
+                crate::preview::RESEARCH_BODY_PT,
+            ),
+            (
+                Metrics::research_official(1000.0, Some(1.0)),
+                crate::preview::PAREN_PT,
+                crate::preview::RESEARCH_OFFICIAL_BODY_PT,
+            ),
+        ] {
+            for (text, standalone, expected) in [
+                ("正文（附后）。", false, inline_pt),
+                ("（附注）", true, standalone_pt),
+            ] {
+                let mut job = LayoutJob::default();
+                let _ = append_numbered_inline(
+                    &mut job,
+                    &metrics,
+                    text,
+                    &metrics.body_font(),
+                    &[],
+                    standalone,
+                );
+                let needle = if standalone {
+                    "（附注）"
+                } else {
+                    "（附后）"
+                };
+                let range = job.text.find(needle).unwrap();
+                let section = job
+                    .sections
+                    .iter()
+                    .find(|section| {
+                        section.byte_range.start.0 <= range && range < section.byte_range.end.0
+                    })
+                    .unwrap();
+                assert_eq!(
+                    section.format.font_id.family,
+                    metrics.font(theme::FONT_KAITI, expected).family
+                );
+                assert_eq!(
+                    section.format.font_id.size,
+                    metrics.pt(expected),
+                    "{text} 括号字号"
+                );
+            }
+        }
+
+        // 括号内加粗仍保持楷体，并用合成粗体（bold_ranges）叠加。
+        let metrics = Metrics::research_official(1000.0, Some(1.0));
+        let mut job = LayoutJob::default();
+        let bold = append_numbered_inline(
+            &mut job,
+            &metrics,
+            "正文（**重点**）",
+            &metrics.body_font(),
+            &[],
+            false,
+        );
+        assert_eq!(job.text, "正文（重点）");
+        let range = job.text.find("重点").unwrap();
+        let section = job
+            .sections
+            .iter()
+            .find(|section| section.byte_range.start.0 <= range && range < section.byte_range.end.0)
+            .unwrap();
+        assert_eq!(
+            section.format.font_id.family,
+            metrics
+                .font(theme::FONT_KAITI, crate::preview::PAREN_PT)
+                .family
+        );
+        assert_eq!(
+            section.format.font_id.size,
+            metrics.pt(crate::preview::PAREN_PT)
+        );
+        let chars = job.text.chars().count();
+        let start = job.text[..range].chars().count();
+        assert!(
+            bold.iter().any(|r| r.start <= start && start + 2 <= r.end),
+            "括号内加粗应进合成粗体范围：{bold:?} / {chars}"
+        );
     }
 
     #[test]
@@ -3034,6 +3167,7 @@ mod tests {
             "正文*重点*与_要点_。",
             &metrics.body_font(),
             &[],
+            false,
         );
         assert_eq!(job.text, "正文重点与要点。");
         for needle in ["重点", "要点"] {
@@ -3180,6 +3314,7 @@ mod tests {
                 "第一行第二行",
                 &[],
                 false,
+                false,
                 &segments,
                 Some(&range),
                 &mut scroll,
@@ -3281,6 +3416,7 @@ mod tests {
                     &metrics,
                     "第一行第二行",
                     &[],
+                    false,
                     false,
                     &segments,
                     Some(&anchor),

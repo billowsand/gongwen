@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::export;
 use crate::models::{DraftInput, NumberingConfig, ResearchCoverStyle, ResearchMetadata};
 use crate::preview::layout::sheet;
-use crate::preview::{Metrics, math_flow};
+use crate::preview::{Metrics, fit, math_flow};
 use crate::research::cover;
 use crate::theme;
 use egui::{Align, Color32, Stroke};
@@ -38,7 +38,12 @@ pub(crate) fn draw_cover_style(
         let (rect, _) =
             ui.allocate_exact_size(egui::vec2(metrics.content, height), egui::Sense::hover());
         let page = rect.min - egui::vec2(metrics.margin_left, metrics.margin_top);
-        let grid = Grid { ui, metrics, page };
+        let grid = Grid {
+            ui,
+            metrics,
+            page,
+            style: kind,
+        };
         grid.bar(0.0, 0.0, 210.0, 297.0, Color32::WHITE);
         match kind {
             ResearchCoverStyle::GovRed => grid.gov(input, markdown, true),
@@ -65,6 +70,8 @@ struct Spec<'a> {
     italic: bool,
     math: bool,
     color: Color32,
+    /// 横向压缩比（1.0 为不压缩）；与新封面各款的框宽、字号配套。
+    scale: f32,
 }
 
 impl<'a> Spec<'a> {
@@ -80,6 +87,7 @@ impl<'a> Spec<'a> {
             italic: false,
             math: false,
             color: Color32::BLACK,
+            scale: 1.0,
         }
     }
 
@@ -122,12 +130,18 @@ impl<'a> Spec<'a> {
         self.color = color;
         self
     }
+
+    fn scale(mut self, scale: f32) -> Self {
+        self.scale = scale;
+        self
+    }
 }
 
 struct Grid<'a> {
     ui: &'a egui::Ui,
     metrics: &'a Metrics,
     page: egui::Pos2,
+    style: ResearchCoverStyle,
 }
 
 impl Grid<'_> {
@@ -147,7 +161,11 @@ impl Grid<'_> {
         let font = self.metrics.font(s.family, s.pt);
         let size = font.size;
         let mut job = egui::text::LayoutJob::default();
-        job.wrap.max_width = self.mm(s.wrap);
+        job.wrap.max_width = if s.scale < 1.0 {
+            f32::INFINITY
+        } else {
+            self.mm(s.wrap)
+        };
         job.halign = s.align;
         job.append(
             s.text,
@@ -161,7 +179,8 @@ impl Grid<'_> {
                 ..Default::default()
             },
         );
-        self.ui.ctx().fonts_mut(|fonts| fonts.layout_job(job))
+        let galley = self.ui.ctx().fonts_mut(|fonts| fonts.layout_job(job));
+        fit::squeeze(galley, s.scale)
     }
 
     /// 在 `(x, y)` 画一段字（x 按对齐方式作左缘 / 中线 / 右缘锚点），返回底边 y（mm）。
@@ -171,7 +190,11 @@ impl Grid<'_> {
             let painter = self.ui.painter();
             let font = self.metrics.font(s.family, s.pt);
             let line_h = font.size * s.leading;
-            let wrap = self.mm(s.wrap);
+            let wrap = if s.scale < 1.0 {
+                f32::INFINITY
+            } else {
+                self.mm(s.wrap)
+            };
             let style = math_flow::FlowStyle::block((font.clone(), font), s.pt, line_h, wrap, None);
             let mut job = egui::text::LayoutJob::default();
             job.wrap.max_width = wrap;
@@ -185,9 +208,12 @@ impl Grid<'_> {
                 &style,
                 &mut bold_ranges,
             );
-            let galley = self.ui.ctx().fonts_mut(|fonts| fonts.layout_job(job));
+            let galley = fit::squeeze(
+                self.ui.ctx().fonts_mut(|fonts| fonts.layout_job(job)),
+                s.scale,
+            );
             painter.galley(origin, galley.clone(), s.color);
-            math_flow::paint_slots(painter, self.metrics, origin, &galley, &slots);
+            math_flow::paint_slots_scaled(painter, self.metrics, origin, &galley, &slots, s.scale);
             return y + galley.size().y / self.mm(1.0);
         }
         let g = self.galley(s);
@@ -268,11 +294,12 @@ impl Grid<'_> {
         }
         self.hline(25.0, 99.0, 160.0, 1.1, rc);
         self.hline(25.0, 104.0, 160.0, 0.3, rc);
-        let title = clean_title(input, markdown);
+        let (title, scale) = clean_title(input, markdown, self.style);
         let title_bottom = self.paint(
             &Spec::new(&title, theme::FONT_BIAOSONG, 30.0)
                 .leading(1.6)
                 .wrap(158.0)
+                .scale(scale)
                 .math(),
             105.0,
             120.0,
@@ -365,12 +392,13 @@ impl Grid<'_> {
                 .painter()
                 .galley(self.pos(29.0, 62.0 + 1.6), g, navy);
         }
-        let title = clean_title(input, markdown);
+        let (title, scale) = clean_title(input, markdown, self.style);
         let bottom = self.paint(
             &Spec::new(&title, theme::FONT_BIAOSONG, 35.0)
                 .left()
                 .leading(1.6)
                 .wrap(158.0)
+                .scale(scale)
                 .color(Color32::from_rgb(20, 38, 58))
                 .math(),
             26.0,
@@ -475,11 +503,12 @@ impl Grid<'_> {
         }
         self.hline(24.0, 79.0, 162.0, 1.2, red);
         self.hline(24.0, 84.5, 162.0, 0.3, red);
-        let title = clean_title(input, markdown);
+        let (title, scale) = clean_title(input, markdown, self.style);
         self.paint(
             &Spec::new(&title, theme::FONT_BIAOSONG, 27.5)
                 .leading(1.62)
                 .wrap(162.0)
+                .scale(scale)
                 .math(),
             105.0,
             99.0,
@@ -578,11 +607,12 @@ impl Grid<'_> {
             .tracking(0.35)
             .wrap(120.0);
         let c1_g = self.galley(&c1_s);
-        let c3_title = clean_title(input, markdown);
+        let (c3_title, c3_scale) = clean_title(input, markdown, self.style);
         let c3_g = self.galley(
             &Spec::new(&c3_title, theme::FONT_BIAOSONG, 26.0)
                 .leading(1.58)
-                .wrap(110.0),
+                .wrap(110.0)
+                .scale(c3_scale),
         );
         let c4_text = cover::version_mark(&meta.version);
         let c4_g = c4_text
@@ -771,12 +801,13 @@ impl Grid<'_> {
                 47.2,
             );
         }
-        let title = clean_title(input, markdown);
+        let (title, scale) = clean_title(input, markdown, self.style);
         self.paint(
             &Spec::new(&title, theme::FONT_HEITI, 29.0)
                 .left()
                 .leading(1.62)
                 .wrap(160.0)
+                .scale(scale)
                 .color(ink)
                 .math(),
             25.0,
@@ -980,9 +1011,10 @@ fn raw_version(meta: &ResearchMetadata) -> String {
     trimmed.trim().to_string()
 }
 
-fn clean_title(input: &DraftInput, markdown: &str) -> String {
+fn clean_title(input: &DraftInput, markdown: &str, style: ResearchCoverStyle) -> (String, f32) {
     let raw = export::research::cover_title(input, markdown)
         .unwrap_or_else(|| "【待核实：文件名称】".into());
     let clean = export::strip_redline(&crate::document::visible_inline_text(&raw));
-    export::title::cover_title_lines(&clean).join("\n")
+    let layout = export::title::research_cover_title_layout(style, &clean);
+    (layout.lines.join("\n"), layout.scale_percent as f32 / 100.0)
 }

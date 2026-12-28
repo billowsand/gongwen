@@ -270,15 +270,10 @@ fn draw_official_front(ui: &mut egui::Ui, metrics: &Metrics, input: &DraftInput,
         ui.add_space(metrics.line);
     }
     if let Some(title) = export::research::cover_title(input, markdown) {
-        title_line(
-            ui,
-            metrics,
-            &title,
-            theme::FONT_BIAOSONG,
-            22.0,
-            egui::Align::Center,
-            "",
-        );
+        // 与 Word / Typst 导出同一套公文主标题排布：超出一行 1–2 字横向压缩，
+        // 再多按词均衡换行；强调标记剥掉，花脸稿哨兵与行内公式保留。
+        let marked = crate::document::visible_inline_text(&title);
+        crate::preview::fit::research_official_title_block(ui, metrics, &marked);
         let subtitle = crate::preview::memo::memo(
             ui.ctx(),
             "research-official-subtitle",

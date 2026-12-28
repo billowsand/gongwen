@@ -27,6 +27,9 @@
 #let body-size = if leader != none { 18pt } else { 16pt }
 #let asc = 0.85 * body-size
 #let desc = 0.15 * body-size
+// 正文行内括号内楷体比正文小一号：常规四号，领导阅件三号。
+// 括号单独成行时不用这个字号，随所在正文。
+#let paren-size = if leader != none { 16pt } else { 14pt }
 #let text-w = if landscape { 225mm } else { 156mm }
 #let text-h = if landscape { 156mm } else { 225mm }
 #let top-m = if landscape { 28mm } else { 37mm }
@@ -52,7 +55,8 @@
 #let body-font = if leader != none { song } else { fs }
 
 // ---------------- 行内片段 ----------------
-// 片段：t 文字；b 加粗；k 括号内楷体（字号随正文）；h 段内楷体三号（会议纪要「一是」）；
+// 片段：t 文字；b 加粗；k 括号内楷体（括号与其中文字一起）；ki 行内括号用四号
+// （独立成行时不带 ki，字号随正文）；h 段内楷体三号（会议纪要「一是」）；
 // e 行内强调楷体（字号随所在语境）；m 花脸稿（del / add）；g 中西文间隙（pt）；
 // w 空占位（em，预览版的文号、日期留空）。
 
@@ -71,13 +75,22 @@
   if "g" in r { return h(r.g * 1pt, weak: true) }
   if "w" in r { return box(width: r.w * 1em) }
   let c = [#r.t]
-  if r.at("k", default: false) { c = text(font: kai, tracking: 0pt, c) }
+  if r.at("k", default: false) {
+    c = if r.at("ki", default: false) {
+      text(font: kai, size: paren-size, tracking: 0pt, c)
+    } else {
+      text(font: kai, tracking: 0pt, c)
+    }
+  }
   // 会议纪要段内「一是……」：楷体，字号随正文。
   if r.at("h", default: false) { c = text(font: kai, c) }
   // 行内强调（*…* / _…_）：楷体，字号随所在语境（正文三号、表格随表格字号）。
   if r.at("e", default: false) { c = text(font: kai, c) }
   // 领导阅件整段加粗时行内加粗不再另加（段落外层已统一加粗）。
-  if r.at("b", default: false) and not all-bold { c = bold(c) }
+  // 括号内加粗保持楷体，只描边伪粗，不换专用粗体字面。
+  if r.at("b", default: false) and not all-bold {
+    c = if r.at("k", default: false) { fake-bold(c) } else { bold(c) }
+  }
   c
 }
 

@@ -28,6 +28,8 @@
 // 公文格式走普通公文版式：仿宋三号 16pt、28.98pt 行距（与 gongwen.typ 同源）。
 #let pitch = if official { 28.98 * texpt } else { 24 * texpt }
 #let body-size = if official { 16pt } else { 14pt }
+// 公文格式行内括号四号（比正文小一号）；独立成行与普通研究模板都随正文字号。
+#let paren-size = if official { 14pt } else { body-size }
 #let top-edge = if official { 0.85 * body-size } else { 11.59pt }
 #let bottom-edge = body-size - top-edge
 #let text-w = 156mm
@@ -137,6 +139,11 @@
     else if r.t == "list-label" { box(generated-list-label(r.v) + h(0.25em)) + "\u{2060}" }
     else if r.t == "b" { fake-bold-cjk(runs(r.c)) }
     else if r.t == "i" { text(font: if official { o-kai } else { kai }, runs(r.c)) }
+    else if r.t == "paren" {
+      text(font: if official { o-kai } else { kai },
+        size: if r.at("inline", default: false) { paren-size } else { body-size },
+        runs(r.c))
+    }
     // 楷体容器里的行内强调：黑体、不加粗不斜体（终端沿用等宽黑体字面 kai）。
     else if r.t == "hk" { text(font: if terminal { kai } else { o-hei }, runs(r.c)) }
     else if r.t == "code" { code-text(r.v) }
@@ -844,6 +851,14 @@
 }
 
 // ---------------- 封面（template.tex 的 titlepage） ----------------
+// 横向压窄：只压字宽、字高不变，与公文模板同一实现。先按自然宽度排成一行再压；
+// 外层再包 box——scale(reflow) 是块级元素，直接放进段落会被丢掉。
+#let squeeze(s, body) = if s >= 1 { body } else {
+  context {
+    let w = measure(body).width
+    box(scale(x: s * 100%, reflow: true, box(width: w, body)))
+  }
+}
 // 位置按距页面左上角的毫米数（TikZ 节点 anchor=north：节点顶即字形上缘）。
 // 终端封面沿用文件类型的语义，不虚构摘要、图表、英译名或机构资料。
 #let terminal-cover() = {
@@ -854,8 +869,9 @@
   at(22mm, block(fill: accent, inset: (x: 3mm, y: 2mm), text(font: hei, fill: if dark { rgb("#141B21") } else { white }, size: 14pt, c.doc-type)))
   if c.ident != "" { at(40mm, text(size: 12pt, fill: cyan, c.ident)) }
   at(58mm, {
+    let scale = c.at("scale", default: 1)
     heavy(hei, size: 28pt, top-edge: "bounds", bottom-edge: "bounds",
-      par(leading: 12pt, c.title.map(runs).join(linebreak())))
+      par(leading: 12pt, c.title.map(line => squeeze(scale, runs(line))).join(linebreak())))
     if c.original != "" { v(6mm); text(size: 12pt, c.original) }
   })
   at(118mm, line(length: text-w, stroke: 1pt + accent))
@@ -927,8 +943,9 @@
   c-cp(25mm, 99mm, line(length: 160mm, stroke: 1.1mm + rc))
   c-cp(25mm, 104mm, line(length: 160mm, stroke: 0.3mm + rc))
   context {
+    let scale = c.at("scale", default: 1)
     let title = box(width: 158mm, align(center, heavy(c-xbs, size: 30pt,
-      par(leading: 18pt, justify: false, c.title.map(runs).join(linebreak())))))
+      par(leading: 18pt, justify: false, c.title.map(line => squeeze(scale, runs(line))).join(linebreak())))))
     place(top + left, dx: 26mm - inner-m, dy: 120mm - top-m, title)
     let vy = 120mm + measure(title).height + 9mm
     if c.version != "" {
@@ -968,8 +985,9 @@
       text(font: c-mono, size: 10pt, fill: navy, tag-text)))
   }
   context {
+    let scale = c.at("scale", default: 1)
     let t = box(width: 158mm, align(left, text(font: c-xbs, size: 35pt, fill: rgb("#14263A"),
-      par(leading: 21pt, justify: false, c.title.map(runs).join(linebreak())))))
+      par(leading: 21pt, justify: false, c.title.map(line => squeeze(scale, runs(line))).join(linebreak())))))
     place(top + left, dx: 26mm - inner-m, dy: 80mm - top-m, t)
     if c.original != "" {
       let oy = 80mm + measure(t).height + 10mm
@@ -1011,8 +1029,11 @@
   }
   c-cp(24mm, 79mm, line(length: 162mm, stroke: 1.2mm + red))
   c-cp(24mm, 84.5mm, line(length: 162mm, stroke: 0.3mm + red))
-  c-cat(24mm, 99mm, align(center, par(leading: 17pt, justify: false,
-    text(font: c-xbs, size: 27.5pt, c.title.map(runs).join(linebreak())))), w: 162mm)
+  context {
+    let scale = c.at("scale", default: 1)
+    c-cat(24mm, 99mm, align(center, par(leading: 17pt, justify: false,
+      text(font: c-xbs, size: 27.5pt, c.title.map(line => squeeze(scale, runs(line))).join(linebreak())))), w: 162mm)
+  }
   if c.byline.len() > 0 {
     c-cat(24mm, 151mm, text(font: c-kai, size: 15pt, c.byline.join(h(1em))), w: 162mm, anchor: center)
   }
@@ -1051,9 +1072,10 @@
     c-cat(129mm, 31mm, text(font: c-fs, size: 12pt, "编号：" + c.number), w: 50mm, anchor: right)
   }
   context {
+    let scale = c.at("scale", default: 1)
     let c1 = text(font: c-hei, size: 15.5pt, c-sp(c.doc-type, 0.35em))
     let c2 = line(length: 28mm, stroke: 0.5pt + black)
-    let c3 = text(font: c-xbs, size: 26pt, par(leading: 15pt, justify: false, c.title.map(runs).join(linebreak())))
+    let c3 = text(font: c-xbs, size: 26pt, par(leading: 15pt, justify: false, c.title.map(line => squeeze(scale, runs(line))).join(linebreak())))
     let parts = (c1, v(7mm), c2, v(8mm), c3)
     if c.version != "" { parts += (v(7mm), text(font: c-song, size: 12.5pt, c.version)) }
     let inner = box(width: 131.6mm, stroke: 0.5pt + black, inset: (x: 8mm, y: 11mm),
@@ -1119,8 +1141,11 @@
         text(font: c-mono, size: 10.5pt, fill: b-cyan, c.ident))
     }
   }
-  c-cat(25mm, 71mm, heavy(c-hei, size: 29pt, fill: b-ink,
-    par(leading: 18pt, justify: false, c.title.map(runs).join(linebreak()))), w: 160mm)
+  context {
+    let scale = c.at("scale", default: 1)
+    c-cat(25mm, 71mm, heavy(c-hei, size: 29pt, fill: b-ink,
+      par(leading: 18pt, justify: false, c.title.map(line => squeeze(scale, runs(line))).join(linebreak()))), w: 160mm)
+  }
   c-cp(25mm, 122mm, line(length: 28mm, stroke: 2pt + b-accent))
   c-cp(53mm, 122mm, line(length: 132mm, stroke: 0.6pt + b-rule))
 
@@ -1208,8 +1233,10 @@
     place(top + left, dx: 25mm - inner-m, dy: 95.3mm - top-m, rect(width: 160mm, height: 0.2mm, fill: black, stroke: none))
   }
   context {
+    let scale = c.at("scale", default: 1)
     let title = box(width: 150mm, align(center, heavy(xbs, size: 26pt, top-edge: "bounds", bottom-edge: "bounds",
-      par(leading: 37.7pt - 26pt, first-line-indent: 0pt, justify: false, c.title.map(runs).join(linebreak())))))
+      par(leading: 37.7pt - 26pt, first-line-indent: 0pt, justify: false,
+        c.title.map(line => squeeze(scale, runs(line))).join(linebreak())))))
     let y = 114mm
     place(top + left, dx: 105mm - 75mm - inner-m, dy: y - top-m, title)
     y += measure(title).height
@@ -1257,11 +1284,14 @@
 }
 #let official-title() = {
   let sub = doc.at("official-subtitle", default: ())
-  if doc.cover.title.len() == 0 { return }
+  let t = doc.at("official-title", default: none)
+  let lines = if t != none { t.lines } else { doc.cover.title }
+  if lines.len() == 0 { return }
+  let scale = if t != none { t.at("scale", default: 1) } else { 1 }
   set par(first-line-indent: 0pt, justify: false)
   set text(font: o-xbs, size: 22pt, tracking: 0pt)
-  for line in doc.cover.title {
-    align(center, par(runs(line)))
+  for line in lines {
+    align(center, par(squeeze(scale, runs(line))))
   }
   // 副标题：正文字号楷体（公文楷体 o-kai）、靠右，排在主标题下一行，之后再空一行。
   if sub.len() > 0 {

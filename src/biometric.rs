@@ -56,6 +56,7 @@ impl BioCancelToken {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
     }

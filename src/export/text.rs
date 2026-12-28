@@ -180,6 +180,35 @@ pub(crate) fn parenthesized_ranges(text: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
+/// 整行可见文字（已归一引号与中文语境半角标点）是否只由完整括号与空白组成。
+/// 例如 `（此页无正文）`、`（甲）（乙）` 返回 true；`正文（附注）`、
+/// `（附注）。` 返回 false。用于区分「括号单独成行」与「正文中的括号」。
+pub(crate) fn parenthesized_only_line(visible: &str) -> bool {
+    let trimmed = visible.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let ranges = parenthesized_ranges(trimmed);
+    if ranges.is_empty() {
+        return false;
+    }
+    let mut at = 0usize;
+    for (start, end) in ranges {
+        if trimmed[at..start].chars().any(|ch| !ch.is_whitespace()) {
+            return false;
+        }
+        at = end;
+    }
+    !trimmed[at..].chars().any(|ch| !ch.is_whitespace())
+}
+
+/// 整行原文（可含 Markdown 强调、花脸稿哨兵）是否只由完整括号组成，
+/// 与 [`inline_segments`] 看的是同一份可见文字。
+pub(crate) fn line_is_parenthesized_only(text: &str) -> bool {
+    let visible: String = inline_atoms(text).iter().map(|atom| atom.ch).collect();
+    parenthesized_only_line(&visible)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InlineSegment {
     pub(crate) text: String,

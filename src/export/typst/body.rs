@@ -3,7 +3,10 @@
 //! 紧缩合并、附件分区与横页判定，只是产出模板数据。
 
 use super::data::{Attachment, Block, Caption, Runs, Title};
-use super::runs::{body_runs, heading_runs, marked_runs, numbered_body_runs, plain_marked_runs};
+use super::runs::{
+    body_runs, heading_runs, marked_runs, numbered_body_runs, numbered_line_body_runs,
+    plain_marked_runs,
+};
 use crate::export::table::{plain_keep_marks, requires_landscape};
 use crate::export::title::{self, TitlePlan};
 use crate::export::{
@@ -71,7 +74,7 @@ pub(crate) fn attachment_summary(blocks: &[MarkdownBlock]) -> Vec<Runs> {
             } else {
                 format!("{}：{name}", index + 1)
             };
-            body_runs(&label)
+            numbered_body_runs(&label, &[])
         })
         .collect()
 }
@@ -214,7 +217,7 @@ pub(crate) fn sections(
                     // 已吸收为表题的段落：随表格上方排出，不再按普通段落出现。
                 } else if is_plain_paragraph(text) {
                     target(section, &mut body, &mut attachments).push(Block::Par {
-                        runs: numbered_body_runs(text, numbers(index)),
+                        runs: numbered_line_body_runs(text, numbers(index)),
                         line,
                     });
                 }
@@ -370,8 +373,8 @@ mod tests {
         assert!(json.contains("甲表") && json.contains("乙表") && json.contains("甲图"));
     }
 
-    /// 实际排成独立一行的括注（居中 / 靠右）与正文里的括注一样标成楷体，
-    /// 不含任何字号字段：字号由模板按所在正文继承。
+    /// 完整括号都标成楷体；只有正文行内的括号带 `ki`（四号），
+    /// 独立成行的居中 / 靠右括注与整行只有括号的段落不带 `ki`（随正文）。
     #[test]
     fn aligned_and_body_parentheses_all_mark_kai() {
         let markdown = "# 标题\n\n\
@@ -408,18 +411,34 @@ mod tests {
         assert_eq!(aligned.len(), 2);
         assert_eq!(aligned[0].0, "center");
         assert_eq!(kai_text(aligned[0].1), "（居中括注）");
+        assert!(
+            aligned[0].1.iter().all(|run| !run.ki),
+            "独立成行的对齐行随正文"
+        );
         assert_eq!(aligned[1].0, "right");
         assert_eq!(kai_text(aligned[1].1), "（居右括注）");
+        assert!(aligned[1].1.iter().all(|run| !run.ki));
         let paragraphs: Vec<_> = parts
             .body
             .iter()
             .filter_map(|block| match block {
-                Block::Par { runs, .. } => Some(kai_text(runs)),
+                Block::Par { runs, .. } => Some(runs),
                 _ => None,
             })
             .collect();
-        assert!(paragraphs.iter().any(|text| text == "（正文独立行）"));
-        assert!(paragraphs.iter().any(|text| text == "（行内括注）"));
+        let standalone = paragraphs
+            .iter()
+            .find(|runs| kai_text(runs) == "（正文独立行）")
+            .expect("独立行段落");
+        assert!(standalone.iter().all(|run| !run.ki), "独立成行的括号随正文");
+        let inline = paragraphs
+            .iter()
+            .find(|runs| kai_text(runs) == "（行内括注）")
+            .expect("行内括号段落");
+        assert!(
+            inline.iter().filter(|run| run.k).all(|run| run.ki),
+            "行内括号用四号"
+        );
     }
 }
 
