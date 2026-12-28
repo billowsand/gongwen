@@ -1041,7 +1041,7 @@ pub(super) fn heading_job(
     Some(job)
 }
 
-/// 公文图表题注：标签「表 N」「图 N」黑体、题名仿宋（`metrics.body_family`），
+/// 公文图表题注：标签「表 N」「图 N」与题名统一用正文字体（`metrics.body_family`），
 /// 与表格同为四号（`metrics.table_pt`），编号后空半字，整行居中——与 PDF 的
 /// `caption-line`、Word 的 `caption_paragraph` 同一风格。
 fn official_caption_line(
@@ -1059,7 +1059,7 @@ fn official_caption_line(
         &[
             crate::preview::layout::TextRun {
                 text: &format!("{tag} {number} "),
-                family: theme::FONT_HEITI,
+                family: metrics.body_family,
                 size: metrics.table_pt,
             },
             crate::preview::layout::TextRun {
@@ -1706,6 +1706,21 @@ mod official_caption_preview_tests {
         assert!(!all_text.contains('*'));
 
         let expected_font = metrics.font(metrics.body_family, metrics.table_pt);
+        for needle in ["表 1", "年度重点指标统计表"] {
+            let mut found = false;
+            for text in &jobs {
+                let job = &text.galley.job;
+                if let Some(at) = job.text.find(needle) {
+                    for section in &job.sections {
+                        if section.byte_range.start.0 <= at && at < section.byte_range.end.0 {
+                            assert_eq!(section.format.font_id.family, expected_font.family);
+                            found = true;
+                        }
+                    }
+                }
+            }
+            assert!(found, "题注「{needle}」应使用正文字体");
+        }
         for text in &jobs {
             let job = &text.galley.job;
             if let Some(at) = job.text.find("重点") {

@@ -730,7 +730,7 @@ pub(crate) fn red_responsible_rows(input: &DraftInput, display: &UnitDisplay) ->
         .collect()
 }
 
-/// 红头打印分页里的图表题注：黑体标签「表 N」「图 N」+ 仿宋题名，四号，
+/// 红头打印分页里的图表题注：标签「表 N」「图 N」与题名统一用正文字体，四号，
 /// 整行居中——与普通预览的 `official_caption_line` 同一风格。
 fn red_caption_fragment(
     ui: &egui::Ui,
@@ -748,7 +748,7 @@ fn red_caption_fragment(
         metrics,
         &format!("{tag} {number} "),
         text_format(
-            metrics.font(theme::FONT_HEITI, metrics.table_pt),
+            metrics.font(metrics.body_family, metrics.table_pt),
             metrics.line,
         ),
     );

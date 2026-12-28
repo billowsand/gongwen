@@ -51,7 +51,7 @@
 
 // ---------------- 字体 ----------------
 // 西文与数字一律 TeX Gyre Termes，只管拉丁字母（引号、破折号这些中西共用的符号归
-// 中文字体，与 xeCJK 的分类一致）。标题类（黑体：章节、部分、目录章条目、图表题标签、
+// 中文字体，与 xeCJK 的分类一致）。标题类（黑体：章节、部分、目录章条目、
 // 文框标题、封面黑体字；封面小标宋大标题）用 Termes Bold，见 heavy；其余 Regular，
 // 正文里的 **加粗** 另走 fake-bold-cjk。
 // 字体角色在应用内是字符串，导出的 Typst 包里是一串系统字体别名。chain 把两种取值
@@ -564,12 +564,12 @@
   }).join())
 }
 
-// 表题与图题（caption）：标签黑体、题名宋体，小四，二者空半字。
+// 表题与图题（caption）：标签与题名统一用正文字体，小四，二者空半字。
 // 公文格式下按公文图表题注字号（四号 14pt）。
 #let caption-size = if official { 14pt } else { 12pt }
 #let caption-line(tag, body) = align(center, par(first-line-indent: 0pt, justify: false,
   text(size: caption-size, top-edge: 0.83em, bottom-edge: -0.17em,
-    heavy(if official { o-hei } else { hei }, tag) + h(0.5em)
+    text(font: if official { fs } else { song }, tag) + h(0.5em)
       + if body != none { text(font: if official { fs } else { song }, body) } + keep-end)))
 
 // ---------------- 表格（longtblr） ----------------
@@ -617,7 +617,7 @@
         let first = locate(label(start)).page()
         let cont = if here().page() > first { h(0.25em) + [（续表）] }
         text(size: caption-size, top-edge: 0.83em, bottom-edge: -0.17em,
-          heavy(if official { o-hei } else { hei }, tag)
+          text(font: if official { fs } else { song }, tag)
           + h(0.5em) + text(font: if official { fs } else { song }, body + cont) + keep-end)
       })
     // 紧跟章题：实测表题基线在版心顶下 53.23mm（章题块量到 51.20mm 处的下一行基线）。
@@ -1296,6 +1296,23 @@
     v(pitch, weak: false)
   }
 }
+// 公文格式附件说明：正文末尾空一行，按普通公文的「附件：名称」格式逐行排。
+#let official-attachment-summary(b) = {
+  v(pitch, weak: false)
+  for line in b.lines { para(line) }
+}
+// 公文格式附件页：另起一页，「附件」/「附件N」黑体三号，空一行，附件标题
+// 小标宋二号居中（各行与压缩比由 Rust 侧按普通公文附件标题算好）。
+#let official-attachment(b) = {
+  pagebreak()
+  set par(first-line-indent: 0pt, justify: false)
+  text(font: o-hei, size: body-size, b.label)
+  v(pitch, weak: false)
+  set text(font: o-xbs, size: 22pt, tracking: 0pt)
+  for line in b.lines {
+    align(center, par(squeeze(b.scale, runs(line))))
+  }
+}
 #let official-title() = {
   let sub = doc.at("official-subtitle", default: ())
   let t = doc.at("official-title", default: none)
@@ -1334,7 +1351,7 @@
   for (i, b) in blocks.enumerate() {
     let k = b.k
     // 会主动起页的结构在新页内容里放边界；不能先占住旧页，让弱分页多造空白页。
-    if not ("par", "list", "section", "chapter", "part", "abstract", "toc", "bib", "front").contains(k) { place(flow-probe("boundary")) }
+    if not ("par", "list", "section", "chapter", "part", "abstract", "toc", "bib", "front", "attachment-summary", "attachment").contains(k) { place(flow-probe("boundary")) }
     let after = prev
     prev = k
     if k == "par" { para(b.c) }
@@ -1364,6 +1381,8 @@
     else if k == "box" { box-block(b, prev: after) }
     else if k == "bib" { bib-block(b) }
     else if k == "front" { }
+    else if k == "attachment-summary" { official-attachment-summary(b) }
+    else if k == "attachment" { official-attachment(b) }
     else if k == "abstract" { abstract(b, render.with(top: false)) }
     else if k == "toc" {
       toc-block()

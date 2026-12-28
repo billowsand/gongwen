@@ -208,7 +208,7 @@ fn section_of(line: &str, research: bool) -> Option<Section> {
     if research && let Some(section) = crate::export::parse_research_marker(line) {
         return Some(match section {
             ResearchSection::Part => Section::Part,
-            ResearchSection::Appendix => Section::Attachment,
+            ResearchSection::Appendix | ResearchSection::Attachment => Section::Attachment,
             _ => Section::Body,
         });
     }

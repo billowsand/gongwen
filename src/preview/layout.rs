@@ -1070,8 +1070,8 @@ pub(crate) fn line_block(
     line_block_runs(ui, metrics, &[TextRun { text, family, size }], align);
 }
 
-/// 同 [`line_block`]，但一行里可以换字面：研究报告的表题就是黑体的"表 1.1"
-/// 接宋体的题名，两段共用一行、一起居中。
+/// 同 [`line_block`]，但一行里可以换字面：研究报告的表题就是"表 1"
+/// 标签接题名，两段共用一行、一起居中。
 pub(crate) fn line_block_runs(
     ui: &mut egui::Ui,
     metrics: &Metrics,
@@ -1102,15 +1102,20 @@ pub(crate) fn line_block_runs_spaced(
             text_format(metrics.font(run.family, run.size), line),
         );
     }
-    if align == Align::Center {
-        // halign 只让 galley 内部每行相对自身宽度居中，经 Label 摆到光标处后，
-        // 单行标题会偏左、多行才看似居中。这里把 galley 直接画在版心正中，
-        // 让每一行都相对版心宽居中，与 Word 的居中段落一致。
+    if matches!(align, Align::Center | Align::Max) {
+        // halign 只让 galley 内部每行相对自身宽度对齐，经 Label 摆到光标处后，
+        // 单行标题会偏左、多行才看似居中/靠右。这里把 galley 的锚点直接放到
+        // 版心中线（居中）或右沿（靠右），让每一行都相对版心宽对齐，与 Word 一致。
         let galley = layout(ui, job);
         let height = galley.size().y;
         let rows = row_spans(&galley);
         place(ui, metrics, height, |painter, rect| {
-            let origin = egui::pos2(rect.left() + metrics.content / 2.0, rect.top());
+            let x = if align == Align::Center {
+                rect.left() + metrics.content / 2.0
+            } else {
+                rect.left() + metrics.content
+            };
+            let origin = egui::pos2(x, rect.top());
             push_galley_tints(metrics, &galley, origin);
             marks::paint_galley_marks(painter, metrics, origin, &galley);
             painter.galley(origin, galley, theme::paper::ink());

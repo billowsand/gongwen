@@ -542,7 +542,8 @@ pub(crate) fn parse_research_marker(line: &str) -> Option<ResearchSection> {
     match name.as_str() {
         "摘要" | "abstract" => Some(ResearchSection::Abstract),
         "正文" | "body" => Some(ResearchSection::Body),
-        "附录" | "附件" | "appendix" | "attachment" => Some(ResearchSection::Appendix),
+        "附录" | "appendix" => Some(ResearchSection::Appendix),
+        "附件" | "attachment" | "attachments" => Some(ResearchSection::Attachment),
         "版本变更记录" | "changelog" | "version" => Some(ResearchSection::ChangeLog),
         "参考文献" | "references" | "bibliography" => Some(ResearchSection::References),
         "部分" | "part" => Some(ResearchSection::Part),
@@ -699,6 +700,14 @@ mod tests {
         assert_eq!(
             parse_research_marker("<!-- [版本变更记录] -->"),
             Some(ResearchSection::ChangeLog)
+        );
+        assert_eq!(
+            parse_research_marker("<!-- [附件] -->"),
+            Some(ResearchSection::Attachment)
+        );
+        assert_eq!(
+            parse_research_marker("<!-- [附录] -->"),
+            Some(ResearchSection::Appendix)
         );
         assert!(is_official_marker("<!-- [序号表] -->"));
         assert!(is_official_marker("<!-- Center -->"));

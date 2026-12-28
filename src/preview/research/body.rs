@@ -92,6 +92,11 @@ fn draw_research(
             blocks
         },
     );
+    let attachment_names = if official {
+        official_attachment_names(&located, markdown)
+    } else {
+        Vec::new()
+    };
     let mut clicked = None;
     let terminal_entries = terminal.then(|| {
         crate::preview::research_terminal::structure_for(&located, markdown, false, numbering, true)
@@ -223,6 +228,8 @@ fn draw_research(
                         markdown,
                         located,
                         kind,
+                        numbering,
+                        &attachment_names,
                         anchor,
                         &mut scroll_to_anchor,
                         &mut clicked,
@@ -312,6 +319,24 @@ pub(crate) fn section_marker(markdown: &str, located: &LocatedBlock) -> Option<R
             .and_then(|raw| parse_research_marker(raw.trim())),
         _ => None,
     }
+}
+
+/// 公文格式下各附件的正式标题：`<!-- [附件] -->` 后第一个 `#`，
+/// 与普通公文的 `attachment_names` 同一口径。
+fn official_attachment_names(located: &[LocatedBlock], markdown: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut pending = false;
+    for item in located {
+        if let Some(section) = section_marker(markdown, item) {
+            pending = section == ResearchSection::Attachment;
+            continue;
+        }
+        if pending && let MarkdownBlock::Title(text) = &item.block {
+            names.push(crate::document::visible_inline_text(text));
+            pending = false;
+        }
+    }
+    names
 }
 
 /// 条目之间比行距多出的空：`research.typ` 的 `bib-block` 实测 2.80 mm。

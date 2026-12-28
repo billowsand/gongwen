@@ -152,7 +152,7 @@ fn is_unit_scale(value: &f64) -> bool {
     (*value - 1.0).abs() < f64::EPSILON
 }
 
-/// 图表题注：标签「表 N」「图 N」由模板按 number 排黑体，题名 runs 排仿宋。
+/// 图表题注：标签「表 N」「图 N」由模板按 number 与题名 runs 统一排正文字体。
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct Caption {
     pub number: usize,

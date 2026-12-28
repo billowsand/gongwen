@@ -24,6 +24,8 @@ pub(crate) fn body_item(
     markdown: &str,
     located: &LocatedBlock,
     kind: Kind<'_>,
+    numbering: &NumberingConfig,
+    attachment_names: &[String],
     anchor: Option<&Range<usize>>,
     scroll_to_anchor: &mut bool,
     clicked: &mut Option<Range<usize>>,
@@ -73,6 +75,50 @@ pub(crate) fn body_item(
                 scroll_to_anchor,
                 clicked,
                 |ui| chapter_title(ui, metrics, &text),
+            );
+        }
+        Kind::AttachmentTitle { index, total, text } => {
+            // 普通公文的附件说明写在正文末尾、附件页之前；预览没有分页，
+            // 因此挂在第一份附件的首部之前，紧接正文最后一段。
+            if index == 1 && !attachment_names.is_empty() {
+                ui.add_space(metrics.line);
+                for line in crate::mdx::common::attachments::summary_lines(attachment_names) {
+                    title_line(
+                        ui,
+                        metrics,
+                        &line,
+                        metrics.body_family,
+                        metrics.body_pt,
+                        Align::LEFT,
+                        &indent(INDENT_CHARS),
+                    );
+                }
+            }
+            let label = crate::mdx::common::attachments::label(index, total);
+            title_line(
+                ui,
+                metrics,
+                &label,
+                theme::FONT_HEITI,
+                metrics.body_pt,
+                Align::LEFT,
+                "",
+            );
+            clickable_rows(
+                ui,
+                metrics,
+                &source,
+                anchor,
+                scroll_to_anchor,
+                clicked,
+                |ui| {
+                    crate::preview::fit::title_block(
+                        ui,
+                        metrics,
+                        &crate::preview::marks::plain_keep_marks(&text),
+                    );
+                    ui.add_space(metrics.pt(18.0));
+                },
             );
         }
         Kind::Part { heading, text, .. } => {
@@ -252,6 +298,7 @@ pub(crate) fn body_item(
                 metrics,
                 markdown,
                 located,
+                numbering,
                 anchor,
                 scroll_to_anchor,
                 clicked,
@@ -281,6 +328,7 @@ pub(crate) fn body_item(
             metrics,
             markdown,
             located,
+            numbering,
             anchor,
             scroll_to_anchor,
             clicked,
@@ -296,11 +344,13 @@ pub(crate) fn body_item(
 ///
 /// 含 `$` 的段落是例外：`$$...$$` 独占一段居中，`$...$` 与文字混排，都交给
 /// `math_flow`，同样按行高亮（`clickable_rows`）；不含 `$` 的段落保持原路径不动。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn plain(
     ui: &mut egui::Ui,
     metrics: &Metrics,
     markdown: &str,
     located: &LocatedBlock,
+    numbering: &NumberingConfig,
     anchor: Option<&Range<usize>>,
     scroll_to_anchor: &mut bool,
     clicked: &mut Option<Range<usize>>,
@@ -339,7 +389,7 @@ pub(crate) fn plain(
         markdown,
         &mut counters,
         false,
-        &NumberingConfig::default(),
+        numbering,
         anchor,
         scroll_to_anchor,
         clicked,

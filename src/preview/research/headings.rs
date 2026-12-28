@@ -48,9 +48,8 @@ pub(crate) fn space_after_float(ui: &mut egui::Ui, metrics: &Metrics) {
     ui.add_space(metrics.pt(FLOAT_SEP_PT) + leading);
 }
 
-/// 图题、表题：标签（"图 1.1""表 1.1"）黑体、题名宋体，都是小四，居中一行，
-/// 标签后空半个字——与 `md2tex.cls` 里 caption 包和 tabularray 的两处设置一致。
-/// 预览的黑体西文是半角，一个 ASCII 空格正好是 0.5em（同 [`SECTION_GAP`]）。
+/// 图题、表题：标签（"图 1""表 1"）与题名统一用正文字体，都是小四，居中一行，
+/// 标签后空半个字。公文格式沿用公文正文仿宋四号，经典研究报告用宋体小四。
 pub(crate) fn caption_line(
     ui: &mut egui::Ui,
     metrics: &Metrics,
@@ -69,7 +68,7 @@ pub(crate) fn caption_line(
         &[
             TextRun {
                 text: &format!("{tag} {number} "),
-                family: theme::FONT_HEITI,
+                family: metrics.body_family,
                 size,
             },
             TextRun {

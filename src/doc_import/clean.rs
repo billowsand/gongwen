@@ -389,7 +389,10 @@ fn convert_punctuation(
             let close = index + *dist;
             let left = last_visible(&out);
             let right = next_visible(chars, close + 1);
-            if in_cjk_context(left, right) {
+            // 半角左括号配到全角右括号（旧版曾把独立行的半角括号只转了右半边），
+            // 或成对半角括号处于中文语境，都统一转成全角；非中文语境的成对半角
+            // 括号必须两边一起保留，不能让后面的单字符规则再把右括号转成全角。
+            if chars[close] == '）' || in_cjk_context(left, right) {
                 let mut inner_comment = false;
                 out.push('（');
                 out.push_str(&convert_punctuation(
@@ -460,6 +463,14 @@ fn convert_punctuation(
             }
         }
         if ch == ')' {
+            // 属于成对 `(...)` 的右括号由左括号分支整体决定全角/半角；走到这里
+            // 说明左括号有意保留了半角，右括号必须跟着保留，否则会拆成
+            // 「(说明。）」这种不配对的半角左、全角右，括号楷体随之失效。
+            if paren_dist.get(index).and_then(|dist| *dist).is_some() {
+                out.push(ch);
+                index += 1;
+                continue;
+            }
             let left = last_visible(&out);
             let right = next_visible(chars, index + 1);
             if in_cjk_context(left, right) {
@@ -801,17 +812,21 @@ fn link_close_paren(chars: &[char], mut i: usize) -> Option<usize> {
     None
 }
 
-/// 预计算每个 `(` 到配对 `)` 的距离（栈一次扫描，替代逐个 `(` 向后扫的 O(n²) 做法）；
-/// 距离按相对下标存，递归传子切片 `&paren_dist[a..b]` 时无需换算下标。
+/// 预计算每个 `(` 到配对 `)` / `）` 的距离，并在右括号位置也记下同一个距离
+/// （栈一次扫描，替代逐个 `(` 向后扫的 O(n²) 做法）；距离按相对下标存，递归传
+/// 子切片 `&paren_dist[a..b]` 时无需换算下标。右括号位置有值，供转换时判断它是否
+/// 属于一对成对括号，不能再按孤立右括号单独转全角。
 fn paren_distances(chars: &[char]) -> Vec<Option<usize>> {
     let mut out = vec![None; chars.len()];
     let mut stack: Vec<usize> = Vec::new();
     for (index, ch) in chars.iter().enumerate() {
         match ch {
             '(' => stack.push(index),
-            ')' => {
+            ')' | '）' => {
                 if let Some(open) = stack.pop() {
-                    out[open] = Some(index - open);
+                    let dist = index - open;
+                    out[open] = Some(dist);
+                    out[index] = Some(dist);
                 }
             }
             _ => {}
@@ -1675,6 +1690,32 @@ mod tests {
         assert_eq!(
             normalize_punctuation("工作,通知;时间:上午(附件)!"),
             "工作，通知；时间：上午（附件）！"
+        );
+    }
+
+    #[test]
+    fn 标点_独立半角括号保持成对且仍识别为括号行() {
+        let raw = "(半角圆括号单独成段，随正文字号排版。)";
+        let normalized = normalize_punctuation(raw);
+        assert_eq!(normalized, raw, "行首行尾的半角括号不能被转成半边全角");
+        assert!(
+            crate::export::line_is_parenthesized_only(&normalized),
+            "成对半角括号行应继续按独立括号行排版"
+        );
+        assert_eq!(
+            normalize_punctuation("正文(半角说明)"),
+            "正文（半角说明）",
+            "中文语境的成对半角括号仍整体转全角"
+        );
+        assert_eq!(
+            normalize_punctuation("API(说明)"),
+            "API(说明)",
+            "西文语境下成对半角括号保持两边一致"
+        );
+        assert_eq!(
+            normalize_punctuation("(旧版混用括号）"),
+            "（旧版混用括号）",
+            "旧版半边全角括号修正为成对全角"
         );
     }
 

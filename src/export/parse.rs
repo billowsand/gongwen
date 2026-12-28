@@ -1898,6 +1898,8 @@ pub(crate) enum ResearchSection {
     /// 部分段：段内每个 `#` 开一个部分（`\part`，"第一部分"），`##` 起与正文段相同。
     Part,
     Appendix,
+    /// 附件段：`<!-- [附件] -->`。研报公文格式按普通公文附件排版，其余模板按附录。
+    Attachment,
     ChangeLog,
     References,
 }
@@ -1910,6 +1912,7 @@ impl ResearchSection {
             Self::Body => "正文",
             Self::Part => "部分",
             Self::Appendix => "附录",
+            Self::Attachment => "附件",
             Self::ChangeLog => "版本变更记录",
             Self::References => "参考文献",
         }

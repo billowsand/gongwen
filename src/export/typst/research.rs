@@ -333,7 +333,7 @@ mod tests {
         assert_eq!(lines, [3, 9, 13, 15]);
     }
 
-    /// 西文数字一律 Termes：标题类（章节标题、图表题标签、封面黑体字与大标题、目录章条目）
+    /// 西文数字一律 Termes：标题类（章节标题、封面黑体字与大标题、目录章条目）
     /// 用 Bold，正文、页码、列表序号用 Regular。
     #[test]
     fn latin_is_termes_bold_in_headings_and_regular_elsewhere() {
@@ -1266,6 +1266,90 @@ mod official_subtitle_pdf_tests {
         assert!(
             title.contains("\"m\""),
             "公文主标题花脸稿标注在 official-title 上：{title}"
+        );
+    }
+
+    #[test]
+    fn official_research_attachments_compile_with_gongwen_layout() {
+        if crate::portable_runtime::find_font_dir().is_none() {
+            return;
+        }
+        let mut input = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            title_hint: "附件版式测试报告".into(),
+            ..Default::default()
+        };
+        input.research.template = ResearchTemplate::Official;
+        let markdown = concat!(
+            "<!-- [正文] -->\n\n## 研究背景\n\n正文。\n\n",
+            "<!-- [附件] -->\n\n# 情况统计表\n\n## 表内说明\n\n附件正文。\n\n",
+            "<!-- [附件] -->\n\n# 整改任务清单\n\n## 填写要求\n\n内容。\n"
+        );
+        let (data, items) = prepare_items(&input, markdown);
+        let blocks = data["blocks"].as_array().unwrap();
+        assert_eq!(
+            blocks
+                .iter()
+                .filter(|block| block["k"] == "attachment")
+                .count(),
+            2
+        );
+        assert!(
+            blocks
+                .iter()
+                .any(|block| block["k"] == "attachment-summary")
+        );
+
+        let hei = typst_engine::bundled_family("FZHei.ttf").unwrap();
+        let xbs = typst_engine::bundled_family("XiaoBiaoSong.ttf").unwrap();
+        let find = |needle: &str| {
+            items
+                .iter()
+                .find(|item| item.text.contains(needle))
+                .unwrap_or_else(|| panic!("PDF 未排出「{needle}」：{items:?}"))
+        };
+        let label = items
+            .iter()
+            .find(|item| item.text == "附件1")
+            .unwrap_or_else(|| panic!("PDF 未排出附件标识：{items:?}"));
+        assert!(
+            label.family == hei && (label.size_pt - 16.0).abs() < 0.05,
+            "附件标识应为黑体三号：{label:?}"
+        );
+        let title = items
+            .iter()
+            .find(|item| item.text == "情况统计表")
+            .unwrap_or_else(|| panic!("PDF 未排出附件标题：{items:?}"));
+        assert!(
+            title.family == xbs && (title.size_pt - 22.0).abs() < 0.05,
+            "附件标题应为小标宋二号：{title:?}"
+        );
+        let attachment_heading = find("一、表内说明");
+        assert_eq!(attachment_heading.family, hei, "附件内一级标题应为黑体");
+        assert!(
+            items.iter().any(|item| item.text.contains("填写要求")),
+            "第二份附件内容应保留：{items:?}"
+        );
+        assert!(
+            !items.iter().any(|item| item.text.contains("附录")),
+            "公文格式研报的附件不应排成附录：{items:?}"
+        );
+        let body = find("正文。");
+        assert!(
+            label.page > body.page,
+            "附件页应另起一页：正文 {} 页，附件 {} 页",
+            body.page,
+            label.page
+        );
+        let second_label = items
+            .iter()
+            .find(|item| item.text == "附件2")
+            .unwrap_or_else(|| panic!("PDF 未排出第二份附件标识：{items:?}"));
+        assert!(
+            second_label.page > label.page,
+            "第二份附件也应另起一页：{} 页 / {} 页",
+            label.page,
+            second_label.page
         );
     }
 }

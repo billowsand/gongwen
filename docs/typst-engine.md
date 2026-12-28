@@ -148,10 +148,11 @@ mdx 的 `md2tex.cls`、`texcompile`、随包 Tectonic 与离线 TeX bundle 都�
   楷体里的 GB2312 西文被排在前面的 Termes 盖住，只有 latin-in-cjk 让出的弯引号、破折号
   等落到楷体上。
   西文与数字一律 Termes（`covers: "latin-in-cjk"`，引号、破折号、省略号归中文字体）：
-  标题类——章 / 节 / 部分标题、目录标题与章条目、图表题标签、文框标题、封面黑体字与
+  标题类——章 / 节 / 部分标题、目录标题与章条目、文框标题、封面黑体字与
   小标宋大标题——走模板的 `heavy`（`weight: "bold"`，西文落到 Termes Bold，方正字体只有
   常规字重不受影响）；正文、页码、列表序号、表头为 Regular；正文 `**加粗**` 走
-  `fake-bold-cjk`。纸面预览用 `theme::FONT_RESEARCH_*` 字体族（`Metrics::font` 把公文
+  `fake-bold-cjk`。图表题注的编号与题名统一用正文字体（公文格式随正文仿宋，经典 / 终端随各自正文）。
+  纸面预览用 `theme::FONT_RESEARCH_*` 字体族（`Metrics::font` 把公文
   族名换过去），Termes 在内存里拿掉 latin-in-cjk 让出的码位（`font_cmap`），取字与 PDF 一致。
   缺字体时只挡研究报告（`portable_runtime::validate_research_fonts`）。
 - 文献：Typst 内置 hayagriva，样式 `gb-7714-2015-numeric`。样式整组标上标，模板先一律去掉，

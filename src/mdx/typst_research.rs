@@ -169,6 +169,16 @@ pub enum Item {
     },
     /// 目录（`\mdxtableofcontents`）。
     Toc,
+    /// 公文格式的附件说明：正文末尾的「附件：…」各行。
+    AttachmentSummary {
+        lines: Vec<Vec<Run>>,
+    },
+    /// 公文格式的附件首部：另起一页，排「附件」/「附件N」与居中的附件标题。
+    Attachment {
+        label: String,
+        lines: Vec<Vec<Run>>,
+        scale: f64,
+    },
     /// 部分：`number` 是“一”，`None` 是不编号部分。
     Part {
         number: Option<String>,
@@ -374,6 +384,7 @@ pub fn build_with_block_builder(
     )?;
 
     let mut builder = Builder::new(base_dir);
+    builder.official = official;
     builder.numbering.set_official(official);
     builder
         .numbering
@@ -427,6 +438,29 @@ fn official_title_data(title: Option<&str>, official: bool) -> TitleData {
     TitleData {
         lines: lines.iter().map(|line| heading_runs(line)).collect(),
         scale: layout.scale_percent as f64 / 100.0,
+    }
+}
+
+/// 公文格式附件的正式标题：与普通公文附件标题同一套排布（小标宋二号、
+/// 156mm 版心，超出一行 1–2 字横向压缩，再多按词均衡换行）。
+fn official_attachment_title_data(text: &str) -> (Vec<Vec<Run>>, f64) {
+    let marked = crate::mdx::common::inline::flatten(&crate::mdx::common::inline::parse(text));
+    let plain = crate::export::strip_redline(&marked);
+    match crate::export::title::title_plan(
+        &plain,
+        crate::export::title::document_chars_per_line(false),
+    ) {
+        crate::export::title::TitlePlan::SingleLine => (vec![heading_runs(text)], 1.0),
+        crate::export::title::TitlePlan::Compressed => {
+            let scale = crate::export::title::document_compressed_scale_percent(&plain, false)
+                as f64
+                / 100.0;
+            (vec![heading_runs(text)], scale)
+        }
+        crate::export::title::TitlePlan::Wrapped(lines) => {
+            let sliced = crate::export::redline_slice_lines(&marked, &lines);
+            (sliced.iter().map(|line| heading_runs(line)).collect(), 1.0)
+        }
     }
 }
 
@@ -649,6 +683,7 @@ enum Mode {
     Normal,
     Abstract,
     Appendix,
+    Attachment,
     Changelog,
     Reference,
     Part,
@@ -668,6 +703,12 @@ struct Builder {
     abstract_numbered_apart: bool,
     toc_done: bool,
     appendix_saw_h1: bool,
+    /// 公文格式：是否启用普通公文附件排版。
+    official: bool,
+    attachment_names: Vec<String>,
+    attachment_total: usize,
+    attachment_index: usize,
+    attachment_title_pending: bool,
     star_heading_done: bool,
     numbering: ResearchNumbering,
     /// 正在攒的列表段，及其层级栈：(层级, 本层序号)。
@@ -696,6 +737,11 @@ impl Builder {
             abstract_numbered_apart: false,
             toc_done: false,
             appendix_saw_h1: false,
+            official: false,
+            attachment_names: Vec::new(),
+            attachment_total: 0,
+            attachment_index: 0,
+            attachment_title_pending: false,
             star_heading_done: false,
             numbering: ResearchNumbering::default(),
             list: Vec::new(),
@@ -730,6 +776,13 @@ impl Builder {
 
     fn emit_all(&mut self, blocks: &[Block]) {
         self.abstract_numbered_apart = crate::mdx::common::ast::toc_follows_abstract(blocks);
+        if self.official {
+            self.attachment_names = crate::mdx::common::attachments::names(blocks);
+            self.attachment_total = blocks
+                .iter()
+                .filter(|block| matches!(block, Block::Marker(MarkerKind::Attachment)))
+                .count();
+        }
         for block in blocks {
             self.emit_block(block);
         }
@@ -818,6 +871,30 @@ impl Builder {
                 self.numbering.begin_appendix();
                 self.appendix_saw_h1 = false;
             }
+            MarkerKind::Attachment if self.official => {
+                self.mode = Mode::Attachment;
+                self.numbering.begin_attachment();
+                self.attachment_index += 1;
+                self.attachment_title_pending = true;
+                if self.attachment_index == 1 {
+                    let lines =
+                        crate::mdx::common::attachments::summary_lines(&self.attachment_names);
+                    if !lines.is_empty() {
+                        self.push(Item::AttachmentSummary {
+                            lines: lines
+                                .into_iter()
+                                .map(|line| line_runs(&[Inline::Text(line)]))
+                                .collect(),
+                        });
+                    }
+                }
+            }
+            // 经典 / 研究终端模板里的「附件」仍与「附录」同义。
+            MarkerKind::Attachment => {
+                self.mode = Mode::Appendix;
+                self.numbering.begin_appendix();
+                self.appendix_saw_h1 = false;
+            }
             MarkerKind::Changelog => {
                 self.mode = Mode::Changelog;
                 self.star_heading_done = false;
@@ -900,6 +977,30 @@ impl Builder {
             return;
         }
 
+        if self.mode == Mode::Attachment {
+            if self.attachment_title_pending && level == 1 {
+                self.attachment_title_pending = false;
+                let (lines, scale) = official_attachment_title_data(text);
+                self.items.push(Item::Attachment {
+                    label: crate::mdx::common::attachments::label(
+                        self.attachment_index,
+                        self.attachment_total,
+                    ),
+                    lines,
+                    scale,
+                });
+                return;
+            }
+            match level {
+                1 | 2 => self.chapter(text_runs, label, unnumbered, line),
+                3 => self.section(1, text_runs, label, unnumbered, line),
+                4 => self.section(2, text_runs, label, unnumbered, line),
+                5 => self.section(3, text_runs, label, unnumbered, line),
+                _ => {}
+            }
+            return;
+        }
+
         if self.mode == Mode::Appendix {
             if level == 1 {
                 self.appendix_saw_h1 = true;
@@ -942,7 +1043,7 @@ impl Builder {
                 prefix: None,
                 text,
                 label: None,
-                toc: true,
+                toc: self.mode != Mode::Attachment,
                 line: Some(line),
             });
             return;
@@ -953,7 +1054,7 @@ impl Builder {
             prefix: Some(prefix),
             text,
             label,
-            toc: true,
+            toc: self.mode != Mode::Attachment,
             line: Some(line),
         });
     }
@@ -972,7 +1073,7 @@ impl Builder {
             number,
             text,
             label,
-            toc: true,
+            toc: self.mode != Mode::Attachment,
             line: Some(line),
         });
     }

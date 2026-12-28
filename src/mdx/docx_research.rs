@@ -267,6 +267,13 @@ fn build_docx(blocks: &[Block], metadata: &Metadata, image_base_dir: PathBuf) ->
         let toc = main.remove(position);
         main.insert(0, toc);
     }
+    if official {
+        emitter.official_attachment_names = crate::mdx::common::attachments::names(&main);
+        emitter.official_attachment_total = main
+            .iter()
+            .filter(|block| matches!(block, Block::Marker(MarkerKind::Attachment)))
+            .count();
+    }
     docx = emitter.emit_all(docx, &main);
     let front = if official {
         false
@@ -317,6 +324,7 @@ fn split_blocks(blocks: &[Block]) -> SplitBlocks {
             Block::Marker(MarkerKind::Body)
             | Block::Marker(MarkerKind::Abstract)
             | Block::Marker(MarkerKind::Appendix)
+            | Block::Marker(MarkerKind::Attachment)
             | Block::Marker(MarkerKind::Reference)
             | Block::Marker(MarkerKind::Part) => {
                 bucket = Bucket::Main;
@@ -1007,6 +1015,7 @@ enum Mode {
     Body,
     Abstract,
     Appendix,
+    Attachment,
     Reference,
 }
 
@@ -1046,6 +1055,11 @@ struct MainEmitter {
     toc_done: bool,
     /// 目录在 `docx.document.children` 里占的区间，[`paginate`] 据此分节
     toc_range: Option<(usize, usize)>,
+    /// 公文格式附件：与普通公文同一套说明、标识与附件标题排版。
+    official_attachment_names: Vec<String>,
+    official_attachment_total: usize,
+    official_attachment_index: usize,
+    official_attachment_title_pending: bool,
 }
 
 #[derive(Default)]
@@ -1094,10 +1108,21 @@ impl MainEmitter {
             heading_numbering: crate::models::NumberingConfig::default(),
             toc_done: false,
             toc_range: None,
+            official_attachment_names: Vec::new(),
+            official_attachment_total: 0,
+            official_attachment_index: 0,
+            official_attachment_title_pending: false,
         }
     }
 
     fn emit_all(&mut self, mut docx: Docx, blocks: &[Block]) -> Docx {
+        if official() {
+            self.official_attachment_names = crate::mdx::common::attachments::names(blocks);
+            self.official_attachment_total = blocks
+                .iter()
+                .filter(|block| matches!(block, Block::Marker(MarkerKind::Attachment)))
+                .count();
+        }
         for b in blocks {
             docx = self.emit(docx, b);
         }
@@ -1145,6 +1170,19 @@ impl MainEmitter {
             }
             Block::Marker(kind) => {
                 self.list.reset();
+                if *kind == MarkerKind::Attachment && official() {
+                    self.handle_marker(*kind);
+                    if self.official_attachment_index == 1
+                        && !self.official_attachment_names.is_empty()
+                    {
+                        docx = crate::export::add_official_attachment_summary(
+                            docx,
+                            &self.official_attachment_names,
+                            None,
+                        );
+                    }
+                    return docx;
+                }
                 self.handle_marker(*kind);
                 if matches!(kind, MarkerKind::Abstract) {
                     self.suppress_next_heading = Some("摘要");
@@ -1260,6 +1298,25 @@ impl MainEmitter {
                 self.mode = Mode::Appendix;
                 self.appendix_saw_h1 = false;
             }
+            MarkerKind::Attachment if official() => {
+                self.mode = Mode::Attachment;
+                self.appendix_saw_h1 = false;
+                self.chapter = 0;
+                self.section = 0;
+                self.subsection = 0;
+                self.subsubsection = 0;
+                self.free_numbers = false;
+                for counter in self.box_counters.values_mut() {
+                    *counter = 0;
+                }
+                self.official_attachment_index += 1;
+                self.official_attachment_title_pending = true;
+            }
+            // 经典 / 研究终端模板里的「附件」仍与「附录」同义。
+            MarkerKind::Attachment => {
+                self.mode = Mode::Appendix;
+                self.appendix_saw_h1 = false;
+            }
             MarkerKind::Body => {
                 self.mode = Mode::Body;
                 self.chapter = 0;
@@ -1305,8 +1362,24 @@ impl MainEmitter {
         // 行内公式源码保留为 $...$（Word 现有公式降级口径），其余文字不另换强调字体。
         let clean_text = heading_plain_text(text);
         let text = clean_text.as_str();
+        if official()
+            && self.mode == Mode::Attachment
+            && self.official_attachment_title_pending
+            && level == 1
+        {
+            self.official_attachment_title_pending = false;
+            let label = crate::mdx::common::attachments::label(
+                self.official_attachment_index,
+                self.official_attachment_total,
+            );
+            docx =
+                docx.add_paragraph(Paragraph::new().add_run(Run::new().add_break(BreakType::Page)));
+            docx = docx.add_paragraph(crate::export::attachment_label_paragraph_docx(&label));
+            docx = docx.add_paragraph(crate::export::attachment_title_paragraph_docx(text, false));
+            return docx;
+        }
         let unnumbered = std::mem::take(&mut self.pending_unnumbered)
-            && matches!(self.mode, Mode::Body | Mode::Appendix);
+            && matches!(self.mode, Mode::Body | Mode::Appendix | Mode::Attachment);
         if official() {
             return self.emit_official_heading(docx, level, text, unnumbered);
         }
@@ -1418,7 +1491,7 @@ impl MainEmitter {
                 self.appendix_saw_h1 = true;
             }
             let effective = match (self.mode, level) {
-                (Mode::Appendix, 1) | (Mode::Body | Mode::Reference, 1 | 2) => 2,
+                (Mode::Appendix | Mode::Attachment, 1) | (Mode::Body | Mode::Reference, 1 | 2) => 2,
                 (_, 3) => 3,
                 (_, 4) | (_, 5) => 4,
                 _ => level.clamp(2, 5),
@@ -1473,6 +1546,21 @@ impl MainEmitter {
                 };
                 let prefix = self.official_section_prefix(effective);
                 docx.add_paragraph(official_heading_paragraph(effective, Some(&prefix), text))
+            }
+            Mode::Attachment => {
+                let effective = match level {
+                    2 => 2,
+                    3 => 3,
+                    4 => 4,
+                    5 => 5,
+                    _ => return docx,
+                };
+                let prefix = self.official_body_prefix(effective);
+                docx.add_paragraph(official_attachment_heading_paragraph(
+                    effective,
+                    Some(&prefix),
+                    text,
+                ))
             }
             Mode::Body => {
                 if level == 1 && self.part_mode {
@@ -1614,7 +1702,9 @@ impl MainEmitter {
                     counter
                 )
             }
-            Mode::Body if self.chapter > 0 => format!("{}.{}", self.chapter, counter),
+            Mode::Body | Mode::Attachment if self.chapter > 0 => {
+                format!("{}.{}", self.chapter, counter)
+            }
             _ => counter.to_string(),
         }
     }
@@ -1849,6 +1939,21 @@ impl ListState {
 
 /// 公文格式的层级标题段：首行缩进两字、固定行距、与下段同页。
 fn official_heading_paragraph(level: u8, prefix: Option<&str>, text: &str) -> Paragraph {
+    official_heading_paragraph_with_style(level, prefix, text, true)
+}
+
+/// 附件内的层级标题：字体、字号、编号与普通公文一致，但不带 Heading 样式，
+/// 不进研报目录，与 PDF 的附件标题不进目录保持同一口径。
+fn official_attachment_heading_paragraph(level: u8, prefix: Option<&str>, text: &str) -> Paragraph {
+    official_heading_paragraph_with_style(level, prefix, text, false)
+}
+
+fn official_heading_paragraph_with_style(
+    level: u8,
+    prefix: Option<&str>,
+    text: &str,
+    with_style: bool,
+) -> Paragraph {
     let font = match level {
         2 => head_font(),
         3 => kai_font(),
@@ -1867,8 +1972,12 @@ fn official_heading_paragraph(level: u8, prefix: Option<&str>, text: &str) -> Pa
         3 => "Heading2",
         _ => "Heading3",
     };
-    Paragraph::new()
-        .style(style)
+    let paragraph = if with_style {
+        Paragraph::new().style(style)
+    } else {
+        Paragraph::new()
+    };
+    paragraph
         .align(AlignmentType::Both)
         .indent(
             None,

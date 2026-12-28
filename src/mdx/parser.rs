@@ -707,7 +707,7 @@ mod tests {
     #[test]
     fn detects_markers() {
         let blocks = parse(
-            "<!-- [摘要] -->\n<!-- [附录] -->\n<!-- [版本变更记录] -->\n<!-- [正文] -->\n<!-- [参考文献] -->\n<!-- 【部分】 -->\n",
+            "<!-- [摘要] -->\n<!-- [附录] -->\n<!-- [附件] -->\n<!-- [版本变更记录] -->\n<!-- [正文] -->\n<!-- [参考文献] -->\n<!-- 【部分】 -->\n",
         );
         let kinds: Vec<MarkerKind> = blocks
             .iter()
@@ -721,6 +721,7 @@ mod tests {
             vec![
                 MarkerKind::Abstract,
                 MarkerKind::Appendix,
+                MarkerKind::Attachment,
                 MarkerKind::Changelog,
                 MarkerKind::Body,
                 MarkerKind::Reference,

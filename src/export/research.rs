@@ -2121,6 +2121,114 @@ mod export_consistency_tests {
             }
         }
     }
+
+    #[test]
+    fn official_research_attachments_match_gongwen_format() {
+        let input = base_input(ResearchTemplate::Official);
+        let markdown = concat!(
+            "<!-- [正文] -->\n\n## 研究背景\n\n正文。\n\n",
+            "<!-- [附件] -->\n\n# 情况统计表\n\n## 表内说明\n\n附件正文。\n\n",
+            "<!-- [附件] -->\n\n# 整改任务清单\n\n## 填写要求\n\n内容。\n"
+        );
+        let pdf = pdf_json(&input, markdown);
+        let blocks = pdf["blocks"].as_array().unwrap();
+        let run_text = |value: &serde_json::Value| -> String {
+            value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|run| run["v"].as_str())
+                .collect()
+        };
+        let attachments: Vec<&serde_json::Value> = blocks
+            .iter()
+            .filter(|block| block["k"] == "attachment")
+            .collect();
+        assert_eq!(
+            attachments.len(),
+            2,
+            "两份附件各有一个公文附件页首：{blocks:#?}"
+        );
+        assert_eq!(attachments[0]["label"], "附件1");
+        assert_eq!(attachments[1]["label"], "附件2");
+        let title = |attachment: &serde_json::Value| -> String {
+            attachment["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(&run_text)
+                .collect::<Vec<_>>()
+                .join("")
+        };
+        assert_eq!(title(attachments[0]), "情况统计表");
+        assert_eq!(title(attachments[1]), "整改任务清单");
+
+        let summary = blocks
+            .iter()
+            .find(|block| block["k"] == "attachment-summary")
+            .expect("公文格式研报的附件说明");
+        let summary_lines: Vec<String> = summary["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(&run_text)
+            .collect();
+        assert_eq!(
+            summary_lines,
+            ["附件1：情况统计表", "\u{3000}\u{3000}2：整改任务清单"]
+        );
+
+        let attachment_headings: Vec<&serde_json::Value> = blocks
+            .iter()
+            .filter(|block| {
+                block["k"] == "chapter"
+                    && matches!(run_text(&block["text"]).as_str(), "表内说明" | "填写要求")
+            })
+            .collect();
+        assert_eq!(
+            attachment_headings.len(),
+            2,
+            "附件内 ## 应各排一、：{blocks:#?}"
+        );
+        for heading in attachment_headings {
+            assert_eq!(heading["prefix"], "一、", "附件内标题从一、重新起算");
+            assert_eq!(heading["toc"], false, "附件内标题不进研报目录");
+        }
+        assert!(
+            !blocks.iter().any(|block| {
+                block["k"] == "chapter"
+                    && block["prefix"]
+                        .as_str()
+                        .is_some_and(|prefix| prefix.starts_with("附录"))
+            }),
+            "公文格式研报的附件不应再排成附录：{blocks:#?}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("official-attachments.docx");
+        write_docx(&path, &input, markdown, &NumberingConfig::default()).unwrap();
+        let xml = docx_xml(&path);
+        let texts = para_texts(&xml);
+        for expected in [
+            "附件1：情况统计表",
+            "\u{3000}\u{3000}2：整改任务清单",
+            "附件1",
+            "附件2",
+            "情况统计表",
+            "整改任务清单",
+            "一、表内说明",
+            "一、填写要求",
+        ] {
+            assert!(
+                texts.iter().any(|text| text.contains(expected)),
+                "Word 缺 {expected}：{texts:?}"
+            );
+        }
+        assert!(
+            !texts.iter().any(|text| text.contains("附录")),
+            "Word 不该把这份附件排成附录：{texts:?}"
+        );
+    }
 }
 
 #[cfg(test)]

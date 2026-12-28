@@ -16,6 +16,10 @@ use crate::research::numbering::ResearchNumbering;
 /// [`ResearchNumbering`] 里。
 pub(crate) struct Walk {
     section: ResearchSection,
+    /// 当前研究报告公文格式的附件总数与序号（用于「附件」/「附件N」）。
+    attachment_total: usize,
+    attachment_index: usize,
+    attachment_title_pending: bool,
     /// 附录段里是否已经用一级标题开过章：是则该段的 `##` 起整体下移一级。
     appendix_saw_h1: bool,
     /// 摘要里的首个标题已经跳过（摘要的标题由 `\begin{abstract}` 自己排）。
@@ -34,6 +38,9 @@ impl Default for Walk {
     fn default() -> Self {
         Self {
             section: ResearchSection::Body,
+            attachment_total: 0,
+            attachment_index: 0,
+            attachment_title_pending: false,
             appendix_saw_h1: false,
             abstract_skipped_heading: false,
             star_heading_done: false,
@@ -95,6 +102,12 @@ impl Walk {
                 self.numbering.begin_appendix();
                 self.appendix_saw_h1 = false;
             }
+            ResearchSection::Attachment => {
+                self.attachment_index += 1;
+                self.attachment_title_pending = true;
+                self.appendix_saw_h1 = false;
+                self.numbering.begin_attachment();
+            }
             ResearchSection::ChangeLog | ResearchSection::References => {
                 self.star_heading_done = false;
             }
@@ -130,7 +143,16 @@ pub(crate) fn walk_for<'a>(
 ) {
     let captions = table_captions(blocks);
     let merged: std::collections::HashSet<usize> = captions.values().copied().collect();
+    let attachment_total = if official {
+        blocks
+            .iter()
+            .filter(|block| section_of(block, markdown) == Some(ResearchSection::Attachment))
+            .count()
+    } else {
+        0
+    };
     let mut walk = Walk {
+        attachment_total,
         numbering: ResearchNumbering::new(official, *numbering),
         ..Walk::default()
     };
@@ -159,13 +181,16 @@ pub(crate) fn walk_for<'a>(
                     continue;
                 }
                 walk.unnumbered_state.clear_pending();
-                if let Some(next) = parse_research_marker(text) {
+                if let Some(next) = normalize_section(parse_research_marker(text), official) {
                     walk.enter(next);
                 }
                 Kind::Skip
             }
             MarkdownBlock::Marker(_) => {
-                if let Some(next) = parse_research_marker(&markdown[located.range.clone()]) {
+                if let Some(next) = normalize_section(
+                    parse_research_marker(&markdown[located.range.clone()]),
+                    official,
+                ) {
                     walk.enter(next);
                 }
                 Kind::Skip
@@ -230,6 +255,14 @@ pub(crate) fn heading(walk: &mut Walk, level: u8, text: &str) -> Kind<'static> {
     if walk.section == ResearchSection::Body && level == 1 {
         return Kind::ReportTitle(text);
     }
+    if walk.section == ResearchSection::Attachment && walk.attachment_title_pending && level == 1 {
+        walk.attachment_title_pending = false;
+        return Kind::AttachmentTitle {
+            index: walk.attachment_index,
+            total: walk.attachment_total,
+            text,
+        };
+    }
     let unnumbered = walk.unnumbered(level);
     match walk.section {
         ResearchSection::Abstract => {
@@ -271,6 +304,18 @@ pub(crate) fn heading(walk: &mut Walk, level: u8, text: &str) -> Kind<'static> {
                 },
             }
         }
+        // 公文格式附件：正文标题层级与普通公文一致，`##` 起「一、」，不按章另起页。
+        ResearchSection::Attachment => match level {
+            1 | 2 if unnumbered => unnumbered_chapter(walk, text),
+            1 | 2 => chapter(walk, text),
+            3..=5 if unnumbered => Kind::SectionStar(text, level),
+            3..=5 => Kind::Section {
+                number: walk.open_section(level),
+                text,
+                level,
+            },
+            _ => Kind::Skip,
+        },
         // 正文段的 `#` 已在上面当报告题名处理，走到这里的 `#` 都是部分段的。
         ResearchSection::Body | ResearchSection::Part => match level {
             1 => {
@@ -314,5 +359,27 @@ pub(crate) fn chapter(walk: &mut Walk, text: String) -> Kind<'static> {
         heading,
         number,
         text,
+    }
+}
+
+fn normalize_section(section: Option<ResearchSection>, official: bool) -> Option<ResearchSection> {
+    section.map(|section| {
+        if !official && section == ResearchSection::Attachment {
+            ResearchSection::Appendix
+        } else {
+            section
+        }
+    })
+}
+
+/// 取出这一块对应的研究报告区段。`MarkdownBlock::Marker` 是公文解析器认出的
+/// 正文/附件/附录标记，要回读原行才能分清「附件」与「附录」。
+fn section_of(block: &LocatedBlock, markdown: &str) -> Option<ResearchSection> {
+    match &block.block {
+        MarkdownBlock::Html(text) => parse_research_marker(text),
+        MarkdownBlock::Marker(_) => markdown
+            .get(block.range.clone())
+            .and_then(|raw| parse_research_marker(raw.trim())),
+        _ => None,
     }
 }

@@ -20,7 +20,8 @@ pub fn detect(line: &str) -> Option<MarkerKind> {
     let inner = comment_label(line)?;
     match inner.to_ascii_lowercase().as_str() {
         "摘要" | "abstract" => Some(MarkerKind::Abstract),
-        "附录" | "附件" | "appendix" => Some(MarkerKind::Appendix),
+        "附录" | "appendix" => Some(MarkerKind::Appendix),
+        "附件" | "attachment" | "attachments" => Some(MarkerKind::Attachment),
         "版本变更记录" | "changelog" => Some(MarkerKind::Changelog),
         "正文" => Some(MarkerKind::Body),
         "参考文献" | "reference" | "references" => Some(MarkerKind::Reference),

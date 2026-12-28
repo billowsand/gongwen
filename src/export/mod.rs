@@ -23,6 +23,11 @@ pub(crate) mod typst;
 pub(crate) mod vocabulary;
 pub(crate) use docx::disposal::build_disposal_docx;
 pub(crate) use docx::record::automatic_print_copies;
+pub(crate) use docx::{
+    add_attachment_summary as add_official_attachment_summary,
+    attachment_document_title_paragraph as attachment_title_paragraph_docx,
+    attachment_label_paragraph as attachment_label_paragraph_docx,
+};
 #[allow(unused_imports)]
 pub(crate) use docx::{write_docx, write_docx_with_numbering};
 // 花脸稿一致性测试直接驱动两个导出器的正文入口比对 (文字, 类型) 序列。

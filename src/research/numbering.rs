@@ -139,6 +139,20 @@ impl ResearchNumbering {
         }
     }
 
+    /// 公文格式的研究报告附件：与普通公文附件一样从「一、」重新起算；
+    /// 附件内部的 `##` 是一级标题、`###` 是二级标题。
+    pub(crate) fn begin_attachment(&mut self) {
+        self.appendix = false;
+        self.chapter = 0;
+        self.section = 0;
+        self.subsection = 0;
+        self.subsubsection = 0;
+        self.free = false;
+        for (_, chapter, _) in &mut self.boxes {
+            *chapter = 0;
+        }
+    }
+
     /// `\thechapter`：正文是阿拉伯数字，附录是大写字母。
     pub(crate) fn chapter_number(&self) -> String {
         if self.appendix {

@@ -77,6 +77,12 @@ pub(super) enum Kind<'a> {
     /// 所以它不落版面；只进导航大纲，并在文档要素的「文件名称」留空时
     /// 顶上封面题名（与 mdx 的 `TexResearchEmitter::report_title` 同一口径）。
     ReportTitle(String),
+    /// 公文格式的附件首部：标签「附件」/「附件N」与居中的附件标题。
+    AttachmentTitle {
+        index: usize,
+        total: usize,
+        text: String,
+    },
     /// 不编号的节标题：上面那些区段里后续的标题，以及不编号子树里的节。
     SectionStar(String, u8),
     /// 摘要里的标题，mdx 排成一段加粗正文。
@@ -556,6 +562,41 @@ mod tests {
         assert!(text.contains("图 1 问卷样张"), "{text}");
     }
 
+    #[test]
+    fn official_attachments_use_gongwen_layout_in_preview() {
+        use crate::models::ResearchTemplate;
+        let mut input = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            title_hint: "测试报告".into(),
+            ..Default::default()
+        };
+        input.research.template = ResearchTemplate::Official;
+        let text = drawn_input(
+            &input,
+            concat!(
+                "<!-- [正文] -->\n\n## 研究背景\n\n正文。\n\n",
+                "<!-- [附件] -->\n\n# 情况统计表\n\n## 表内说明\n\n附件正文。\n\n",
+                "<!-- [附件] -->\n\n# 整改任务清单\n\n## 填写要求\n\n内容。\n"
+            ),
+        );
+        for expected in [
+            "附件1：情况统计表",
+            "2：整改任务清单",
+            "附件1",
+            "附件2",
+            "情况统计表",
+            "整改任务清单",
+            "一、表内说明",
+            "一、填写要求",
+        ] {
+            assert!(
+                text.contains(expected),
+                "公文格式研报预览缺 {expected}：{text}"
+            );
+        }
+        assert!(!text.contains("附录"), "{text}");
+    }
+
     /// 引了不存在的锚点，就按 LaTeX 的办法印 `??`：预览里一眼看得出来，不必
     /// 等编译完再回头找。
     #[test]
@@ -575,8 +616,8 @@ mod tests {
             .collect()
     }
 
-    /// 图题与表题同一套字面（`md2tex.cls` 的 caption 包与 tabularray 两处一致）：
-    /// 标签黑体、题名宋体，都是小四；表格正文也是宋体小四，不是公文的仿宋四号。
+    /// 图题与表题同一套字面：标签与题名都用正文字体，都是小四；表格正文也是
+    /// 宋体小四，不是公文的仿宋四号。
     #[test]
     fn figure_and_table_captions_share_one_typeface() {
         let shapes = drawn_shapes(concat!(
@@ -601,14 +642,9 @@ mod tests {
         let table = caption_fonts("表 1");
         assert_eq!(figure, table, "图题与表题应同一套字面");
         let metrics = Metrics::research(1000.0, Some(1.0));
-        assert_eq!(
-            figure.0,
-            metrics.font(theme::FONT_HEITI, RESEARCH_CAPTION_PT)
-        );
-        assert_eq!(
-            figure.1,
-            metrics.font(theme::FONT_SONGTI, RESEARCH_CAPTION_PT)
-        );
+        let body_caption = metrics.font(metrics.body_family, RESEARCH_CAPTION_PT);
+        assert_eq!(figure.0, body_caption, "题注标签应与题名同为正文字体");
+        assert_eq!(figure.1, body_caption);
         let cell = texts
             .iter()
             .find(|text| text.galley.text() == "华东")
@@ -616,6 +652,34 @@ mod tests {
         assert_eq!(
             cell.galley.job.sections[0].format.font_id, figure.1,
             "表格正文与题名同为宋体小四"
+        );
+    }
+
+    #[test]
+    fn official_subtitle_is_right_aligned_like_gongwen() {
+        use crate::models::ResearchTemplate;
+        let mut input = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            title_hint: "公文格式报告".into(),
+            ..Default::default()
+        };
+        input.research.template = ResearchTemplate::Official;
+        let markdown = "# 公文格式报告\n\n<!-- [副标题] -->\n——副标题探索句\n\n<!-- [正文] -->\n\n<!-- [居右] -->\n右缘基准文字\n\n正文。\n";
+        let shapes = drawn_shapes_input(&input, markdown);
+        let texts = drawn_texts(&shapes);
+        let left_of = |needle: &str| {
+            texts
+                .iter()
+                .find(|text| text.galley.text().contains(needle))
+                .unwrap_or_else(|| panic!("没画出“{needle}”"))
+                .pos
+                .x
+        };
+        let subtitle = left_of("副标题探索句");
+        let reference = left_of("右缘基准文字");
+        assert!(
+            (subtitle - reference).abs() < 1.0,
+            "公文格式研报副标题应贴版心右缘，与居右标记对齐：subtitle={subtitle}, ref={reference}"
         );
     }
 
@@ -902,6 +966,42 @@ mod tests {
             );
         }
         assert!(!text.contains("一、研究背景"), "{text}");
+    }
+
+    #[test]
+    fn independent_list_numbers_follow_user_settings_in_every_research_template() {
+        use crate::models::{ListNumbering, ResearchTemplate};
+        let numbering = NumberingConfig {
+            list1: ListNumbering::HalfParen,
+            list2: ListNumbering::FullParen,
+            ..NumberingConfig::default()
+        };
+        let markdown = "<!-- [正文] -->\n\n## 研究背景\n\n正文引导。\n\n1. 第一项\n2. 第二项\n";
+        for template in [
+            ResearchTemplate::Classic,
+            ResearchTemplate::Terminal,
+            ResearchTemplate::Official,
+        ] {
+            let mut input = DraftInput {
+                kind: TemplateKind::ResearchReport,
+                title_hint: "编号设置测试报告".into(),
+                ..Default::default()
+            };
+            input.research.template = template;
+            let text = drawn_input_numbered(&input, markdown, &numbering);
+            assert!(
+                text.contains("（1）第一项"),
+                "{template:?} 的独立列表未采用设置里的（1）样式：{text}"
+            );
+            assert!(
+                text.contains("（2）第二项"),
+                "{template:?} 的独立列表未采用设置里的（2）样式：{text}"
+            );
+            assert!(
+                !text.contains("⑴第一项"),
+                "{template:?} 仍在用写死的 ⑴ 编号：{text}"
+            );
+        }
     }
 
     /// 公文格式的目录开关只影响导出，不改变预览正文：预览正文从封面直接

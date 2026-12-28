@@ -345,7 +345,7 @@ pub(crate) fn compact_heading_paragraph(
     paragraph
 }
 
-/// 图表题注：居中、与表格同为四号 14pt，标签「表 N」「图 N」黑体、题名仿宋，
+/// 图表题注：居中、与表格同为四号 14pt，标签「表 N」「图 N」与题名统一用正文字体，
 /// 编号与题名之间空半字（与 Typst 的 caption-line 同一风格）。
 /// 表题排在表格上方（`keep_next`），图题排在图下方。
 pub(crate) fn caption_paragraph(
@@ -356,7 +356,7 @@ pub(crate) fn caption_paragraph(
 ) -> Paragraph {
     let label = Run::new()
         .add_text(format!("{tag} {number} "))
-        .fonts(chinese_fonts("黑体"))
+        .fonts(chinese_fonts(body_font()))
         .size(super::TABLE_SIZE);
     let mut paragraph = Paragraph::new()
         .add_run(label)

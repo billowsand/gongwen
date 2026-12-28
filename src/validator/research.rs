@@ -211,7 +211,7 @@ pub(super) fn research_section_warnings(text: &str, warnings: &mut IssueList) {
             continue;
         };
         match section {
-            Section::Appendix => {
+            Section::Appendix | Section::Attachment => {
                 saw_h1 |= level == 1;
                 if level == 1 || (level == 2 && !saw_h1) {
                     *chapters += 1;

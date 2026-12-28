@@ -179,12 +179,12 @@
   align(a, par(first-line-indent: 0pt, justify: false, body-runs(b.runs)))
 }
 
-// 图表题注：居中、与表格同为四号 14pt；标签「表 N」「图 N」黑体、题名仿宋，
+// 图表题注：居中、与表格同为四号 14pt；标签「表 N」「图 N」与题名统一用正文字体，
 // 编号与题名之间空半字（与研究报告 caption-line 同一风格，字体随公文）。
 #let caption-line(tag, c) = align(center, {
-  text(font: hei, size: 14pt)[#tag#h(0.25em)#c.number]
+  text(font: body-font, size: 14pt)[#tag#h(0.25em)#c.number]
   h(0.5em)
-  text(font: fs, size: 14pt, runs(c.runs))
+  text(font: body-font, size: 14pt, runs(c.runs))
 })
 
 // 插图（TeX：\begin{center}\includegraphics[width=\textwidth]）。实测图前距上一行字底

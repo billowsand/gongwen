@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 pub mod ast;
+pub mod attachments;
 pub mod citation;
 pub mod crossref;
 pub mod docx_image;

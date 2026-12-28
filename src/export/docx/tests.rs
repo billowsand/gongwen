@@ -1755,7 +1755,7 @@ fn table_caption_exports_centered_keep_next_paragraph() {
     assert!(!xml.contains("表：甲表"), "表题行不应再按正文出现：{xml}");
 }
 
-/// 图题段落：黑体「图 N」标签 + 仿宋题名，居中；图题在图下方，不带 keepNext。
+/// 图题段落：「图 N」标签与题名统一用正文字体，居中；图题在图下方，不带 keepNext。
 #[test]
 fn figure_caption_paragraph_is_centered_without_keep_next() {
     let temp = tempfile::tempdir().unwrap();
@@ -1768,7 +1768,10 @@ fn figure_caption_paragraph_is_centered_without_keep_next() {
     assert!(caption.contains(r#"<w:jc w:val="center" />"#), "{caption}");
     assert!(!caption.contains("keepNext"), "{caption}");
     let label = bold_run(&xml, "图 3");
-    assert!(label.contains("w:eastAsia=\"黑体\""), "{label}");
+    assert!(
+        label.contains("w:eastAsia=\"仿宋_GB2312\""),
+        "图题标签应与题名同为正文字体：{label}"
+    );
     let title_at = xml.find("流程图").unwrap();
     let start = xml[..title_at].rfind("<w:r>").unwrap();
     let title_run = &xml[start..title_at];
