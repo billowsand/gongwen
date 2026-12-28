@@ -992,7 +992,9 @@ mod tests {
             app.start_update_check(&ctx);
             rx.recv_timeout(std::time::Duration::from_secs(5))
                 .expect("后台完成时必须唤醒空闲界面");
-            app.poll_worker(&ctx);
+            // 更新检查已收口到 TaskCenter，结果由后台任务泵动（主界面每帧
+            // 经 poll_import_sessions 调用），不再是旧的 WorkerResult 通道。
+            app.poll_background_tasks(&ctx);
             assert!(matches!(
                 app.update_check,
                 crate::update_check::UpdateCheckState::Failed(_)
