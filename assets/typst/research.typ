@@ -13,6 +13,10 @@
 #let terminal = doc.at("terminal", default: false)
 #let official = doc.at("official", default: false)
 #let dark = terminal and doc.at("dark", default: false)
+// 封面版式：auto 跟随正文版式（终端正文用终端封面，其余用经典封面）；
+// 新封面一律白底黑字打印友好，只换封面画法，页码/分页/正文仍由正文版式决定。
+#let cover-style = doc.at("cover-style", default: "auto")
+#let cover-kind = if cover-style == "auto" { if terminal { "terminal" } else { "classic" } } else { cover-style }
 #let ink = if dark { rgb("#E7EDF0") } else { black }
 #let accent = if dark { rgb("#FFBD59") } else { rgb("#B53D30") }
 #let cyan = if dark { rgb("#8DDAE9") } else { rgb("#365563") }
@@ -72,6 +76,9 @@
 // 标题类文字：西文落到 Termes Bold（中文字体只有常规字重，不受影响）。
 #let heavy(font, ..args, body) = text(font: font, weight: "bold", ..args, body)
 #let mono = (..latin-families(F.mono), ..chain(if terminal { F.hei } else { F.kai }), ..chain(F.fallback))
+// 终端封面固定使用终端字体链（西文等宽 + 黑体），不随正文模板切换。
+#let term-latin = latin-families(F.mono)
+#let term-font = (..term-latin, ..chain(F.hei), ..chain(F.fallback))
 // 代码（行内代码与代码块）：等宽字体管全部 ASCII——`latin-in-cjk` 会把 `[`、`<` 这类
 // 标点让给中文字体，代码里的方括号就成了全角宽；关掉 JetBrains Mono 的编程连字，
 // `<!--`、`-->` 原样印出，不变成箭头。中文仍回退到楷体（终端主题黑体）。
@@ -260,19 +267,25 @@
     place(top + left, dy: i * 5mm, line(length: 210mm, stroke: 0.2pt + grid-color))
   }
   place(top + left, dx: 15mm, dy: 12mm, rect(width: 180mm, height: 273mm, fill: none, stroke: 0.5pt + rule))
-  place(top + left, dx: 18mm, dy: 16mm, box(width: 174mm, text(font: mono, size: 8pt, fill: cyan,
+  place(top + left, dx: 18mm, dy: 16mm, box(width: 174mm, text(font: term-font, size: 8pt, fill: cyan,
     grid(columns: (1fr, auto), gutter: 5mm, doc.cover.doc-type, doc.cover.number))))
   place(top + left, dx: 15mm, dy: 25mm, line(length: 180mm, stroke: 0.5pt + rule))
   place(top + left, dx: 15mm, dy: 275mm, line(length: 180mm, stroke: 0.5pt + rule))
-  place(top + left, dx: 18mm, dy: 279mm, box(width: 174mm, text(font: mono, size: 8pt, fill: cyan,
+  place(top + left, dx: 18mm, dy: 279mm, box(width: 174mm, text(font: term-font, size: 8pt, fill: cyan,
     grid(columns: (1fr, auto, auto), gutter: 5mm, doc.cover.version,
       if logical != none { [P #logical] }, [#p / #total]))))
+}
+
+// 终端封面即使正文不是终端版式，也在封面页保留终端方框图（只作用于首页）。
+#let page-background = context {
+  let p = here().page()
+  if terminal or (p == 1 and cover-kind == "terminal") { terminal-paper } else { page-number }
 }
 
 #set page(paper: "a4", binding: left,
   margin: (inside: inner-m, outside: outer-m, top: top-m, bottom: 297mm - top-m - text-h),
   fill: if dark { rgb("#141B21") } else { white },
-  background: if terminal { terminal-paper } else { page-number })
+  background: page-background)
 
 #set text(font: if official { fs } else { song }, fill: ink, size: body-size, lang: "zh", region: "cn", top-edge: top-edge,
   // 正文逐行利用页尾空间；标题单挂交给实测审校提示，供人工精调。
@@ -864,24 +877,25 @@
 #let terminal-cover() = {
   let c = doc.cover
   let at(y, body) = place(top + left, dy: y, box(width: text-w, body))
+  set text(font: term-font, fill: ink)
   set par(first-line-indent: 0pt, justify: false)
-  at(4mm, text(font: mono, size: 10pt, fill: cyan, "RESEARCH / 研究终端"))
-  at(22mm, block(fill: accent, inset: (x: 3mm, y: 2mm), text(font: hei, fill: if dark { rgb("#141B21") } else { white }, size: 14pt, c.doc-type)))
+  at(4mm, text(font: term-font, size: 10pt, fill: cyan, "RESEARCH / 研究终端"))
+  at(22mm, block(fill: accent, inset: (x: 3mm, y: 2mm), text(font: term-font, fill: if dark { rgb("#141B21") } else { white }, size: 14pt, c.doc-type)))
   if c.ident != "" { at(40mm, text(size: 12pt, fill: cyan, c.ident)) }
   at(58mm, {
     let scale = c.at("scale", default: 1)
-    heavy(hei, size: 28pt, top-edge: "bounds", bottom-edge: "bounds",
+    heavy(term-font, size: 28pt, top-edge: "bounds", bottom-edge: "bounds",
       par(leading: 12pt, c.title.map(line => squeeze(scale, runs(line))).join(linebreak())))
     if c.original != "" { v(6mm); text(size: 12pt, c.original) }
   })
   at(118mm, line(length: text-w, stroke: 1pt + accent))
   at(128mm, {
-    text(font: mono, size: 10pt, fill: cyan, "CONTENTS / 研究结构")
+    text(font: term-font, size: 10pt, fill: cyan, "CONTENTS / 研究结构")
     v(4mm)
     let chapters = doc.blocks.filter(b => b.k == "chapter")
     for b in chapters.slice(0, calc.min(5, chapters.len())) {
       block(spacing: 2mm, text(size: 12pt, {
-        text(font: mono, fill: accent, if b.prefix != none { b.prefix } else { "—" })
+        text(font: term-font, fill: accent, if b.prefix != none { b.prefix } else { "—" })
         h(4mm)
         runs(b.text)
       }))
@@ -897,20 +911,16 @@
     v(6mm)
     line(length: text-w, stroke: 0.5pt + rule)
     v(4mm)
-    heavy(hei, size: 16pt, c.institution)
+    heavy(term-font, size: 16pt, c.institution)
     v(3mm)
     text(size: 12pt, c.date)
   })
   if c.security != "" {
-    at(-7mm, align(right, text(font: hei, size: 10pt, fill: accent,
+    at(-7mm, align(right, text(font: term-font, size: 10pt, fill: accent,
       c.security + if c.security-years != "" { "★" + c.security-years })))
   }
 }
 
-// 封面版式：auto 跟随正文版式（终端正文用终端封面，其余用经典封面）；
-// 新封面一律白底黑字打印友好，只换封面画法，页码/分页/正文仍由正文版式决定。
-#let cover-style = doc.at("cover-style", default: "auto")
-#let cover-kind = if cover-style == "auto" { if terminal { "terminal" } else { "classic" } } else { cover-style }
 // 新封面专用字体链：不随 terminal 把宋/楷/小标宋替换成黑体。
 #let c-latin = latin-families(F.latin)
 #let c-song = (..c-latin, ..chain(F.song), ..chain(F.fallback))
@@ -1211,8 +1221,12 @@
     }
     return
   }
-  // 封面始终沿用研究报告封面字体（不随公文格式的正文仿宋改变）。
-  set text(font: song)
+  // 封面始终沿用研究报告经典封面字体（不随公文格式正文或终端正文改变）。
+  set text(font: c-song, fill: black)
+  if terminal {
+    // 经典封面配终端正文：自绘白底盖住终端网格/深色底，封面仍按经典款排。
+    c-cp(0mm, 0mm, rect(width: 210mm, height: 297mm, fill: white, stroke: none))
+  }
   let c = doc.cover
   let at(x, y, anchor: center, body) = place(top + left, dx: x - inner-m - 100mm, dy: y - top-m,
     box(width: 200mm, align(anchor, text(top-edge: "bounds", bottom-edge: "bounds", body))))
@@ -1220,34 +1234,34 @@
   if c.security != "" {
     let years = if c.security-years != "" { [★#c.security-years] }
     place(top + left, dx: 25mm - inner-m, dy: 20mm - top-m,
-      heavy(hei, size: 12pt, top-edge: "bounds", bottom-edge: "bounds", [#c.security#years]))
+      heavy(c-hei, size: 12pt, top-edge: "bounds", bottom-edge: "bounds", [#c.security#years]))
   }
   if c.number != "" {
     place(top + left, dx: 185mm - inner-m - 100mm, dy: 20mm - top-m, box(width: 100mm, align(right,
-      heavy(hei, size: 12pt, top-edge: "bounds", bottom-edge: "bounds", [编号：#c.number]))))
+      heavy(c-hei, size: 12pt, top-edge: "bounds", bottom-edge: "bounds", [编号：#c.number]))))
   }
-  at(105mm, 68mm, heavy(hei, size: 18pt, c.doc-type.clusters().join(h(0.5em))))
-  if c.ident != "" { at(105mm, 83mm, text(font: song, size: 14pt, c.ident)) }
+  at(105mm, 68mm, heavy(c-hei, size: 18pt, c.doc-type.clusters().join(h(0.5em))))
+  if c.ident != "" { at(105mm, 83mm, text(font: c-song, size: 14pt, c.ident)) }
   place(top + left, dx: 25mm - inner-m, dy: 94mm - top-m, rect(width: 160mm, height: 0.5mm, fill: black, stroke: none))
   if c.stage == none {
     place(top + left, dx: 25mm - inner-m, dy: 95.3mm - top-m, rect(width: 160mm, height: 0.2mm, fill: black, stroke: none))
   }
   context {
     let scale = c.at("scale", default: 1)
-    let title = box(width: 150mm, align(center, heavy(xbs, size: 26pt, top-edge: "bounds", bottom-edge: "bounds",
+    let title = box(width: 150mm, align(center, heavy(c-xbs, size: 26pt, top-edge: "bounds", bottom-edge: "bounds",
       par(leading: 37.7pt - 26pt, first-line-indent: 0pt, justify: false,
         c.title.map(line => squeeze(scale, runs(line))).join(linebreak())))))
     let y = 114mm
     place(top + left, dx: 105mm - 75mm - inner-m, dy: y - top-m, title)
     y += measure(title).height
     if c.version != "" {
-      let v = text(font: song, size: 15pt, top-edge: "bounds", bottom-edge: "bounds", c.version)
+      let v = text(font: c-song, size: 15pt, top-edge: "bounds", bottom-edge: "bounds", c.version)
       y += 6mm
       at(105mm, y, v)
       y += measure(v).height
     }
     if c.original != "" {
-      at(105mm, y + 6mm, box(width: 150mm, text(font: (..latin, ..chain(F.song)), style: "italic", size: 15pt,
+      at(105mm, y + 6mm, box(width: 150mm, text(font: (..c-latin, ..chain(F.song)), style: "italic", size: 15pt,
         par(leading: 20pt - 15pt, first-line-indent: 0pt, justify: false, c.original))))
     }
   }
@@ -1258,15 +1272,15 @@
       place(top + left, dx: xl - inner-m, dy: 218mm - top-m,
         rect(width: 38.5mm, height: if current { 0.8mm } else { 0.2mm }, stroke: none,
           fill: if current { black } else { luma(65%) }))
-      at(xl + 19.25mm, 221.2mm, heavy(hei, size: 10.5pt, fill: if current { black } else { luma(55%) }, name))
+      at(xl + 19.25mm, 221.2mm, heavy(c-hei, size: 10.5pt, fill: if current { black } else { luma(55%) }, name))
     }
   } else if c.byline.len() > 0 {
-    at(105mm, 224mm, text(font: song, size: 14pt, c.byline.join(h(1em))))
+    at(105mm, 224mm, text(font: c-song, size: 14pt, c.byline.join(h(1em))))
   }
   context {
-    let inst = heavy(hei, size: 16pt, top-edge: "bounds", bottom-edge: "bounds", c.institution)
+    let inst = heavy(c-hei, size: 16pt, top-edge: "bounds", bottom-edge: "bounds", c.institution)
     at(105mm, 245mm, inst)
-    at(105mm, 245mm + measure(inst).height + 5mm, text(font: song, size: 15pt, c.date))
+    at(105mm, 245mm + measure(inst).height + 5mm, text(font: c-song, size: 15pt, c.date))
   }
 }
 

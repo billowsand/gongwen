@@ -2154,7 +2154,9 @@ fn inline_run_style(ip: &Inline) -> (String, bool, bool) {
 
 /// 递归展开 Bold / Italic 子树并向下累计 (bold, kai) 状态：
 /// 遇到 Bold 加 bold，遇到 Italic 加 kai；相邻同样式片段合并，避免嵌套时丢内层加粗。
-fn push_styled(ip: &Inline, bold: bool, kai: bool, out: &mut Vec<(String, bool, bool)>) {
+/// 第四项标记自动生成的列表编号（`Inline::ListLabel`）：编号是版式不是正文，
+/// 不参与括号楷体/括号字号判定。
+fn push_styled(ip: &Inline, bold: bool, kai: bool, out: &mut Vec<(String, bool, bool, bool)>) {
     match ip {
         Inline::Bold(children) => {
             for child in children {
@@ -2166,6 +2168,21 @@ fn push_styled(ip: &Inline, bold: bool, kai: bool, out: &mut Vec<(String, bool, 
                 push_styled(child, bold, true, out);
             }
         }
+        Inline::ListLabel(text) => {
+            if text.is_empty() {
+                return;
+            }
+            let merge = out
+                .last()
+                .is_some_and(|last| last.1 == bold && last.2 == kai && last.3);
+            if merge {
+                if let Some(last) = out.last_mut() {
+                    last.0.push_str(text);
+                }
+            } else {
+                out.push((text.clone(), bold, kai, true));
+            }
+        }
         other => {
             let (text, leaf_bold, leaf_kai) = inline_run_style(other);
             if text.is_empty() {
@@ -2175,13 +2192,13 @@ fn push_styled(ip: &Inline, bold: bool, kai: bool, out: &mut Vec<(String, bool, 
             let kai = kai || leaf_kai;
             let merge = out
                 .last()
-                .is_some_and(|last| last.1 == bold && last.2 == kai);
+                .is_some_and(|last| last.1 == bold && last.2 == kai && !last.3);
             if merge {
                 if let Some(last) = out.last_mut() {
                     last.0.push_str(&text);
                 }
             } else {
-                out.push((text, bold, kai));
+                out.push((text, bold, kai, false));
             }
         }
     }
@@ -2241,8 +2258,10 @@ fn add_inlines_with(
             }
             let mut pieces = Vec::new();
             push_styled(ip, false, false, &mut pieces);
-            for (text, _, _) in pieces {
-                all.push_str(&text);
+            for (text, _, _, label) in pieces {
+                if !label {
+                    all.push_str(&text);
+                }
             }
         }
         Some(crate::mdx::common::inline::parenthesized_char_mask(&all))
@@ -2277,7 +2296,16 @@ fn add_inlines_with(
         }
         let mut pieces = Vec::new();
         push_styled(ip, false, false, &mut pieces);
-        for (text, bold, kai_style) in pieces {
+        for (text, bold, kai_style, label) in pieces {
+            // 自动生成的列表编号（`Inline::ListLabel`）按正文普通文字排，不套括号楷体/四号。
+            if label {
+                let mut run = Run::new().add_text(&text).fonts(font_set(font)).size(size);
+                if bold {
+                    run = run.bold();
+                }
+                p = p.add_run(run);
+                continue;
+            }
             let chars = text.chars().count();
             let mask = paren_mask
                 .as_ref()
@@ -2482,7 +2510,7 @@ fn add_table(
                 };
                 let mut pieces = Vec::new();
                 push_styled(&ip, false, false, &mut pieces);
-                for (text, bold, kai_style) in pieces {
+                for (text, bold, kai_style, _label) in pieces {
                     let mut run = Run::new().add_text(&text).size(SIZE_BODY);
                     if is_header {
                         // 表头：行内标记已拍平，统一表头黑体加粗，不受局部强调影响。
@@ -3539,6 +3567,44 @@ mod research_docx_consistency_tests {
                 && xml.contains("标题强调"),
             "{xml}"
         );
+    }
+
+    #[test]
+    fn generated_list_labels_keep_body_font_and_size_not_paren_kai() {
+        let p = Paragraph::new();
+        let inlines = vec![
+            Inline::ListLabel("（1）".into()),
+            Inline::Text("正文（附注）".into()),
+        ];
+        for official in [false, true] {
+            let _scope = OfficialScope::enter(official);
+            let p = add_inlines_with(
+                p.clone(),
+                &inlines,
+                Path::new("."),
+                body_font(),
+                body_size(),
+                false,
+                true,
+                false,
+            );
+            let xml = document_xml_of(Docx::new().add_paragraph(p));
+            let label = run_for(&xml, "（1）");
+            assert!(
+                label.contains(body_font()) && !label.contains(kai_font()),
+                "列表编号按普通文字排，不套括号楷体：{label}"
+            );
+            assert!(
+                label.contains(&format!("<w:sz w:val=\"{}\"", body_size())),
+                "列表编号字号随正文：{label}"
+            );
+            let paren = run_for(&xml, "（附注）");
+            assert!(
+                paren.contains(kai_font())
+                    && paren.contains(&format!("<w:sz w:val=\"{}\"", SIZE_BODY)),
+                "正文行内括号仍是楷体四号：{paren}"
+            );
+        }
     }
 
     #[test]

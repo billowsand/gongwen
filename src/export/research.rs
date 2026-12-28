@@ -380,13 +380,17 @@ pub(crate) fn write_docx(
             })
         })
         .with_context(|| format!("研究报告 Word 转换失败：{}", path.display()))?;
-    if input.research.template == crate::models::ResearchTemplate::Terminal {
-        super::research_theme::style_docx(
-            path,
-            !input.research.cover_style.is_default()
-                && input.research.cover_style.resolve(input.research.template)
-                    != crate::models::ResearchCoverStyle::Terminal,
-        )?;
+    let cover_style = input.research.cover_style.resolve(input.research.template);
+    let body_terminal = input.research.template == crate::models::ResearchTemplate::Terminal;
+    let cover_terminal = cover_style == crate::models::ResearchCoverStyle::Terminal;
+    let scope = match (body_terminal, cover_terminal) {
+        (true, true) => Some(super::research_theme::StyleScope::Whole),
+        (true, false) => Some(super::research_theme::StyleScope::BodyOnly),
+        (false, true) => Some(super::research_theme::StyleScope::CoverOnly),
+        (false, false) => None,
+    };
+    if let Some(scope) = scope {
+        super::research_theme::style_docx(path, scope)?;
     }
     Ok(())
 }
@@ -927,6 +931,36 @@ mod tests {
         assert!(tail.contains("FZHei-B01"), "正文应换终端黑体");
         assert!(!head.contains("<w:pgBorders"), "封面不加终端外框");
         assert_eq!(tail.matches("<w:pgBorders").count(), 1, "正文保留终端外框");
+
+        // 经典正文配终端封面：只给封面节套终端字体与外框，正文保持经典字体。
+        let mut input = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            title_hint: "市域公共数据授权运营研究".into(),
+            ..Default::default()
+        };
+        input.research.cover_style = crate::models::ResearchCoverStyle::Terminal;
+        input.research.file_type = "专题研究报告".into();
+        input.research.institution = "市大数据发展研究中心".into();
+        let path = dir.path().join("classic-body-terminal-cover.docx");
+        write_docx(&path, &input, markdown, &NumberingConfig::default()).unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        let split = xml.find("</w:sectPr>").expect("封面独立成节");
+        let (head, tail) = xml.split_at(split);
+        assert!(head.contains("FZHei-B01"), "封面应换终端黑体：{head}");
+        assert!(
+            head.contains("JetBrains Mono"),
+            "封面西文应换终端等宽：{head}"
+        );
+        assert_eq!(head.matches("<w:pgBorders").count(), 1, "封面保留终端外框");
+        assert!(tail.contains("FZShuSong-Z01"), "正文应保留经典书宋");
+        assert!(!tail.contains("JetBrains Mono"), "正文不应被终端样式串染");
+        assert!(!tail.contains("<w:pgBorders"), "正文不加终端外框");
         crate::storage::set_test_config_dir(None);
     }
 

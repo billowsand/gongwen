@@ -7,7 +7,16 @@ use std::{
     path::Path,
 };
 
-pub(super) fn style_docx(path: &Path, separate_cover: bool) -> Result<()> {
+/// 研究终端样式作用范围：正文与封面同为终端时整份适配；封面版式与正文解耦后
+/// 只改正文节或只改封面节，避免一端的终端样式串染另一端。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StyleScope {
+    Whole,
+    BodyOnly,
+    CoverOnly,
+}
+
+pub(super) fn style_docx(path: &Path, scope: StyleScope) -> Result<()> {
     let source = crate::memory_io::read_output(path)?;
     let mut archive = zip::ZipArchive::new(Cursor::new(source))?;
     let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -20,7 +29,7 @@ pub(super) fn style_docx(path: &Path, separate_cover: bool) -> Result<()> {
         entry.read_to_end(&mut bytes)?;
         if name.starts_with("word/") && name.ends_with(".xml") {
             let xml = String::from_utf8(bytes).context("Word XML 不是 UTF-8")?;
-            bytes = style_xml(&name, &xml, separate_cover).into_bytes();
+            bytes = style_xml(&name, &xml, scope).into_bytes();
         }
         output.start_file(name, options)?;
         output.write_all(&bytes)?;
@@ -29,17 +38,31 @@ pub(super) fn style_docx(path: &Path, separate_cover: bool) -> Result<()> {
     Ok(())
 }
 
-fn style_xml(name: &str, xml: &str, separate_cover: bool) -> String {
-    // 封面独立成第一节（sectPr 结束封面节）：选了独立封面款式时只给正文节换终端字体、
-    // 改灰色边框与加外框，封面自己的标题字体与反线不被覆盖。
+fn style_xml(name: &str, xml: &str, scope: StyleScope) -> String {
+    // 封面独立成第一节（sectPr 结束封面节）：只改正文节时不碰封面字体与边框；
+    // 只改封面节时只改首节（封面），正文节保持原版式。
     if name == "word/document.xml"
-        && separate_cover
+        && scope != StyleScope::Whole
         && let Some(pos) = xml.find("</w:sectPr>")
     {
         let split_at = pos + "</w:sectPr>".len();
         let head = &xml[..split_at];
-        let tail = style_terminal_body_xml(&xml[split_at..], false);
-        return format!("{head}{tail}");
+        let tail = &xml[split_at..];
+        return match scope {
+            StyleScope::BodyOnly => {
+                let tail = style_terminal_body_xml(tail, false);
+                format!("{head}{tail}")
+            }
+            StyleScope::CoverOnly => {
+                let head = style_terminal_body_xml(head, false);
+                format!("{head}{tail}")
+            }
+            StyleScope::Whole => unreachable!(),
+        };
+    }
+    if scope == StyleScope::CoverOnly {
+        // styles.xml / 页眉页脚是正文用的，只改封面时不碰。
+        return xml.to_string();
     }
     style_terminal_body_xml(xml, name == "word/styles.xml")
 }
@@ -105,7 +128,7 @@ mod tests {
     #[test]
     fn word_theme_changes_formatting_without_rewriting_report_text() {
         let xml = r#"<w:document><w:rFonts w:eastAsia="FZShuSong-Z01"/><w:t>FZShuSong-Z01 研究结论</w:t><w:pgMar w:top="100"/></w:document>"#;
-        let themed = style_xml("word/document.xml", xml, false);
+        let themed = style_xml("word/document.xml", xml, StyleScope::Whole);
         assert!(themed.contains("w:eastAsia=\"FZHei-B01\""));
         assert!(themed.contains("<w:t>FZShuSong-Z01 研究结论</w:t>"));
         assert!(themed.contains("<w:pgBorders"));
@@ -119,10 +142,20 @@ mod tests {
             r#"<w:p><w:r><w:rFonts w:eastAsia="FZShuSong-Z01"/></w:r></w:p><w:sectPr><w:pgMar w:top="100"/></w:sectPr>"#,
             r#"</w:body></w:document>"#
         );
-        let themed = style_xml("word/document.xml", xml, true);
+        let themed = style_xml("word/document.xml", xml, StyleScope::BodyOnly);
         assert!(themed.contains("w:eastAsia=\"FZXiaoBiaoSong-B05\""));
         assert!(themed.contains("w:eastAsia=\"FZHei-B01\""));
         assert_eq!(themed.matches("<w:pgBorders").count(), 1);
+
+        // 只改封面：封面换终端字体并加边框，正文保持小标宋/书宋。
+        let cover_only = style_xml("word/document.xml", xml, StyleScope::CoverOnly);
+        assert!(cover_only.contains("w:eastAsia=\"FZHei-B01\""));
+        assert!(cover_only.contains("w:eastAsia=\"FZShuSong-Z01\""));
+        assert_eq!(cover_only.matches("<w:pgBorders").count(), 1);
+        assert_eq!(
+            style_xml("word/styles.xml", "<w:styles/>", StyleScope::CoverOnly),
+            "<w:styles/>"
+        );
     }
 
     #[test]

@@ -1541,4 +1541,96 @@ mod refactor_regression_tests {
         .unwrap();
         assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
     }
+
+    #[test]
+    fn decoupled_cover_fonts_do_not_follow_body_template_in_pdf() {
+        use crate::models::{ResearchCoverStyle, ResearchTemplate};
+        if crate::portable_runtime::find_font_dir().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let markdown = concat!(
+            "# 市域公共数据授权运营研究\n\n<!-- [正文] -->\n\n",
+            "## 制度逻辑\n\n正文。\n",
+        );
+        let font_items = |input: &DraftInput| {
+            let bundle = ResearchSourceBundle::create(
+                input,
+                markdown,
+                &NumberingConfig::default(),
+                crate::mermaid::Format::Pdf,
+                dir.path(),
+            )
+            .unwrap();
+            let (data, files, _) = bundle
+                .with_mdx(|| document(&bundle.markdown, input, &NumberingConfig::default()))
+                .unwrap();
+            let set = typst_engine::font_set(&crate::models::FontConfig::default()).unwrap();
+            typst_engine::text_fonts_for_test(
+                &TypstJob {
+                    data,
+                    base_dir: bundle.root(),
+                    allow_filesystem: false,
+                    template: Template::Research,
+                    files: bundle.files(files),
+                },
+                &set,
+            )
+            .unwrap()
+        };
+        let hei = typst_engine::bundled_family("FZHei.ttf").unwrap();
+        let xbs = typst_engine::bundled_family("XiaoBiaoSong.ttf").unwrap();
+        let song = typst_engine::bundled_family("FZShuSong.ttf").unwrap();
+
+        // 经典正文 + 终端封面：封面用终端黑体，正文保持经典书宋。
+        let mut input = DraftInput {
+            kind: crate::models::TemplateKind::ResearchReport,
+            title_hint: "市域公共数据授权运营研究".into(),
+            ..Default::default()
+        };
+        input.research.cover_style = ResearchCoverStyle::Terminal;
+        let items = font_items(&input);
+        let cover_title: Vec<_> = items
+            .iter()
+            .filter(|item| item.page == 1 && item.text.contains("市域公共数据"))
+            .map(|item| item.family.as_str())
+            .collect();
+        assert!(
+            !cover_title.is_empty() && cover_title.iter().all(|f| *f == hei),
+            "终端封面题名应落终端黑体：{cover_title:?}"
+        );
+        let body_text: Vec<_> = items
+            .iter()
+            .filter(|item| item.page > 1 && item.text.contains("正文"))
+            .map(|item| item.family.as_str())
+            .collect();
+        assert!(
+            !body_text.is_empty() && body_text.iter().all(|f| *f == song),
+            "经典正文不应被终端封面串染：{body_text:?}"
+        );
+
+        // 终端正文 + 经典封面：封面用小标宋，正文仍为终端黑体。
+        input.research.template = ResearchTemplate::Terminal;
+        input.research.palette = crate::models::ResearchPalette::Dark;
+        input.research.cover_style = ResearchCoverStyle::Classic;
+        let items = font_items(&input);
+        let cover_title: Vec<_> = items
+            .iter()
+            .filter(|item| item.page == 1 && item.text.contains("市域公共数据"))
+            .map(|item| item.family.as_str())
+            .collect();
+        assert!(
+            !cover_title.is_empty() && cover_title.iter().all(|f| *f == xbs),
+            "经典封面题名应落小标宋：{cover_title:?}"
+        );
+        let body_text: Vec<_> = items
+            .iter()
+            .filter(|item| item.page > 1 && item.text.contains("正文"))
+            .map(|item| item.family.as_str())
+            .collect();
+        assert!(
+            !body_text.is_empty() && body_text.iter().all(|f| *f == hei),
+            "终端正文应保持终端黑体：{body_text:?}"
+        );
+    }
 }
