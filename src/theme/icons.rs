@@ -36,6 +36,7 @@ pub enum Icon {
     Columns,
     Compare,
     Copy,
+    CopyExternal,
     Edit,
     Eraser,
     Expand,
@@ -182,6 +183,10 @@ impl Icon {
                 include_bytes!("../../assets/icons/arrow-left-right.svg"),
             ),
             Self::Copy => ("copy", include_bytes!("../../assets/icons/copy.svg")),
+            Self::CopyExternal => (
+                "copy-external",
+                include_bytes!("../../assets/icons/copy-external.svg"),
+            ),
             Self::Edit => ("pencil", include_bytes!("../../assets/icons/pencil.svg")),
             Self::Eraser => ("eraser", include_bytes!("../../assets/icons/eraser.svg")),
             Self::Expand => (

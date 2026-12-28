@@ -2077,3 +2077,117 @@ fn smartisan_ai_workspace_sample() {
     theme::set_current(crate::models::ThemeName::default());
     theme::set_current_paper(crate::models::PaperMode::default());
 }
+
+/// 真实编辑框里用鼠标拖选后，选区悬浮工具条应当出现；按 Esc 收起后同一选区不再自己弹出。
+#[test]
+fn mouse_drag_selection_reveals_the_floating_toolbar() {
+    fn frame(harness: &mut Harness, events: Vec<egui::Event>) -> egui::FullOutput {
+        harness.clock += 1;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 820.0),
+            )),
+            time: Some(harness.clock as f64 / 60.0),
+            predicted_dt: 1.0 / 60.0,
+            events,
+            ..Default::default()
+        };
+        crate::test_support::run_ui(&harness.ctx, raw, |ui| {
+            let mut page = DraftPage {
+                doc: &mut harness.doc,
+                config: &mut harness.config,
+                store: None,
+                sender: &harness.sender,
+                status: &mut harness.status,
+                version_switch: &mut harness.version_switch,
+                revert_confirm: &mut harness.revert_confirm,
+                actions: &mut harness.actions,
+                export_links: &mut harness.export_links,
+                metrics: &mut harness.metrics,
+            };
+            page.create_ui(ui);
+        })
+    }
+
+    let mut harness = Harness::new();
+    harness.doc.generated_markdown = "甲乙丙丁戊己庚辛\n".into();
+    harness.doc.preview_mode = PreviewMode::Source;
+    harness.doc.form_collapsed = true;
+    frame(&mut harness, Vec::new());
+    frame(&mut harness, Vec::new());
+
+    let editor = harness
+        .ctx
+        .read_response(editor_id())
+        .expect("源码编辑框应有响应")
+        .rect;
+    let y = editor.top() + 10.0;
+    let from = egui::pos2(editor.left() + 24.0, y);
+    let to = egui::pos2(editor.left() + 180.0, y);
+    let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    frame(
+        &mut harness,
+        vec![egui::Event::PointerMoved(from), button(from, true)],
+    );
+    frame(&mut harness, vec![egui::Event::PointerMoved(to)]);
+    frame(
+        &mut harness,
+        vec![egui::Event::PointerMoved(to), button(to, false)],
+    );
+    assert!(
+        harness
+            .doc
+            .editor_selection
+            .range_in(&harness.doc.generated_markdown)
+            .is_some(),
+        "拖选后应留下非空选区"
+    );
+    assert!(
+        harness.doc.selection_toolbar.is_visible(),
+        "松开鼠标后应弹出悬浮工具条"
+    );
+    let bar = harness
+        .ctx
+        .read_response(egui::Id::unique("gw-selection-toolbar"))
+        .expect("悬浮工具条应当真的绘制出来")
+        .rect;
+    // 点浮条最左边的「加粗」，选区应按快照写回并保留撤销点，浮条也不应被这次点击藏掉。
+    let bold = egui::pos2(bar.left() + 21.0, bar.center().y);
+    frame(&mut harness, Vec::new());
+    frame(&mut harness, vec![egui::Event::PointerMoved(bold)]);
+    frame(
+        &mut harness,
+        vec![egui::Event::PointerMoved(bold), button(bold, true)],
+    );
+    frame(
+        &mut harness,
+        vec![egui::Event::PointerMoved(bold), button(bold, false)],
+    );
+    assert!(
+        harness.doc.generated_markdown.contains("**"),
+        "点加粗后选区应当被包进 **：{}",
+        harness.doc.generated_markdown
+    );
+    assert!(harness.doc.selection_toolbar.is_visible());
+
+    // Esc 收起浮条，同一份选区下一帧不能再自动出现。
+    frame(
+        &mut harness,
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    frame(&mut harness, Vec::new());
+    assert!(!harness.doc.selection_toolbar.is_visible());
+}

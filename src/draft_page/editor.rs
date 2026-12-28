@@ -10,6 +10,7 @@ use crate::draft_page::citation_marks::CardAction;
 use crate::draft_page::markdown::byte_at_char;
 use crate::draft_page::references::CitationIndex;
 use crate::draft_page::selection::{SelectionRequest, store_editor_range};
+use crate::draft_page::selection_toolbar;
 use crate::draft_page::{
     DraftPage, PreviewMode, PreviewScroll, continue_ordered_list, editor_cursor, editor_selection,
     jump_to_source, select_source_range,
@@ -1150,6 +1151,7 @@ impl DraftPage<'_> {
         let mut selection_background = None;
         let mut selection_geometry = None;
         let mut editor_focused_at_draw = false;
+        let mut toolbar_capture: Option<selection_toolbar::Capture> = None;
         // 空稿提示语按正文的换行宽度排，与真敲出来的字同一行宽。
         let wrap_width = std::cell::Cell::new(f32::INFINITY);
         let mut layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, width: f32| {
@@ -1371,12 +1373,45 @@ impl DraftPage<'_> {
                     } else {
                         SelectionRequest::Preserve
                     };
-                    let _ = selection_memory.reconcile(
+                    let live_selection = selection_memory.reconcile(
                         ui.ctx(),
                         text,
                         output.response.has_focus(),
                         request,
                     );
+                    let visible_clip = ui.clip_rect().intersect(ui.ctx().content_rect());
+                    let live_range = live_selection.filter(|range| !range.is_empty());
+                    let rects = live_range.map_or_else(Vec::new, |range| {
+                        selection_toolbar::clip_selection_rects(
+                            selection_rects(&output.galley, range, output.galley_pos),
+                            visible_clip,
+                        )
+                    });
+                    let pointer = ui.input(|input| {
+                        (
+                            input
+                                .pointer
+                                .interact_pos()
+                                .or_else(|| input.pointer.latest_pos()),
+                            input.pointer.button_pressed(egui::PointerButton::Primary),
+                            input.pointer.primary_down(),
+                            input.pointer.primary_released(),
+                            input.pointer.button_pressed(egui::PointerButton::Secondary),
+                        )
+                    });
+                    toolbar_capture = Some(selection_toolbar::Capture {
+                        selection: live_range
+                            .map(|range| candidates::ccursor_range_bytes(text, range)),
+                        rects,
+                        clip_rect: visible_clip,
+                        pointer_in_editor: output.response.contains_pointer(),
+                        pointer: pointer.0,
+                        primary_pressed: pointer.1,
+                        primary_down: pointer.2,
+                        primary_released: pointer.3,
+                        secondary_pressed: pointer.4,
+                        text_changed: output.response.changed(),
+                    });
                     if reveal {
                         // 换模式重排后光标可能滚出了视野：拉回来并恢复焦点，
                         // 让用户接着刚才的位置改。本帧另有跳转/选区请求时以
@@ -1434,6 +1469,7 @@ impl DraftPage<'_> {
                 ui.ctx().request_repaint();
             }
         }
+        let drag_move_pending = drag_move.is_some();
         if let Some((updated, range)) = drag_move {
             crate::draft_page::diff_editor::replace_with_undo(ui.ctx(), text, updated, range.end);
             if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), editor_id()) {
@@ -1488,9 +1524,11 @@ impl DraftPage<'_> {
                 ui.ctx().request_repaint();
             }
         }
+        let menu_action_pending = menu_action.is_some();
         if let Some((action, selection)) = menu_action {
             self.run_editor_menu_action(ui.ctx(), action, selection);
         }
+        let citation_action_pending = citation_action.is_some();
         if let Some(action) = citation_action {
             self.run_citation_card_action(ui.ctx(), action);
         }
@@ -1515,6 +1553,43 @@ impl DraftPage<'_> {
                 .map(|rect| egui::Shape::rect_filled(rect, 0.0, background))
                 .collect();
             ui.painter().set(slot, egui::Shape::Vec(shapes));
+        }
+        if let Some(capture) = toolbar_capture {
+            let popup_open = ui.ctx().any_popup_open();
+            let escape_pressed = ui.input(|input| input.key_pressed(egui::Key::Escape));
+            // egui 会在本帧开始处理输入时因 Esc 清掉焦点，不能再用
+            // `editor_focused_at_draw` 判断；浮条可见且没有别的弹层时，Esc 就是收起浮条。
+            let escape_dismiss =
+                self.doc.selection_toolbar.is_visible() && escape_pressed && !popup_open;
+            if escape_dismiss {
+                ui.input_mut(|input| {
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+                });
+            }
+            let frame = capture.frame(
+                popup_open,
+                ime_composing,
+                self.doc.text_drag.is_some() || drag_move_pending,
+                escape_dismiss,
+            );
+            let show_now = self
+                .doc
+                .selection_toolbar
+                .update(&frame, &self.doc.generated_markdown);
+            if show_now
+                && !menu_action_pending
+                && !citation_action_pending
+                && let Some(range) = capture.selection.clone()
+                && let Some((action, range)) = selection_toolbar::show(
+                    ui.ctx(),
+                    &mut self.doc.selection_toolbar,
+                    &frame,
+                    editable,
+                    range,
+                )
+            {
+                self.run_selection_toolbar_action(ui.ctx(), action, range);
+            }
         }
     }
 
@@ -1560,6 +1635,7 @@ impl DraftPage<'_> {
     /// 模式时请求下一帧把光标滚回视野并恢复焦点，否则换栏宽重排后刚才改到
     /// 哪儿就看不到了。查找条开着时不抢输入焦点。
     pub(crate) fn switch_preview_mode(&mut self, mode: PreviewMode) {
+        self.doc.selection_toolbar.reset();
         // 版本对照复用同一个编辑框 id，却是在比较旧版与当前内容；不能把普通
         // 源码编辑时的选区带过去，回到源码模式时也不能凭空恢复。
         if mode == PreviewMode::VersionDiff {

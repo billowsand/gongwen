@@ -1,0 +1,18 @@
+<!-- @license lucide-static v1.28.0 - ISC -->
+<svg
+  class="lucide lucide-copy-external"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="#ffffff"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="11" height="11" x="3" y="10" rx="2" ry="2" />
+  <path d="M8 6h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-2" />
+  <path d="M15 3h6v6" />
+  <path d="m21 3-8 8" />
+</svg>

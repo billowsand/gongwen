@@ -770,3 +770,87 @@ fn every_ribbon_tab_renders_across_kinds_and_readonly() {
     assert!(!crate::models::RibbonTab::Research.shown_for(TemplateKind::OfficialLetter));
     assert!(crate::models::RibbonTab::Research.shown_for(TemplateKind::ResearchReport));
 }
+
+#[test]
+fn selection_toolbar_actions_use_the_snapshot_and_stay_undoable() {
+    let config = AppConfig::default();
+    let doc = DraftSession::with_markdown(1, &config, "前文内容后文。".to_string());
+    let mut h = Harness::new(doc, config.clone());
+    let ctx = h.ctx.clone();
+    let range = h.doc.generated_markdown.find("内容").unwrap()
+        ..h.doc.generated_markdown.find("内容").unwrap() + "内容".len();
+
+    h.page().run_selection_toolbar_action(
+        &ctx,
+        crate::draft_page::selection_toolbar::Action::Bold,
+        range,
+    );
+    assert_eq!(h.doc.generated_markdown, "前文**内容**后文。");
+    assert_eq!(
+        h.doc
+            .pending_source_selection
+            .as_ref()
+            .map(|range| &h.doc.generated_markdown[range.clone()]),
+        Some("内容"),
+        "加粗后应把新的选区交回编辑框，浮条才能继续显示"
+    );
+
+    h.page().editor_undo_redo(&ctx, true);
+    assert_eq!(
+        h.doc.generated_markdown, "前文内容后文。",
+        "悬浮条加粗必须是一次独立撤销步"
+    );
+
+    let kai_start = "前文内容后文。".find("内容").unwrap();
+    let kai_end = kai_start + "内容".len();
+    let doc = DraftSession::with_markdown(1, &config, "前文内容后文。".to_string());
+    let mut h = Harness::new(doc, config);
+    let ctx = h.ctx.clone();
+    h.page().run_selection_toolbar_action(
+        &ctx,
+        crate::draft_page::selection_toolbar::Action::Emphasis,
+        kai_start..kai_end,
+    );
+    assert_eq!(h.doc.generated_markdown, "前文*内容*后文。");
+}
+
+#[test]
+fn selection_toolbar_align_and_copy_follow_existing_boundaries() {
+    let config = AppConfig::default();
+    let doc = DraftSession::with_markdown(1, &config, "甲乙\n丙丁".to_string());
+    let mut h = Harness::new(doc, config.clone());
+    let ctx = h.ctx.clone();
+    let start = h.doc.generated_markdown.find("甲乙").unwrap();
+    let end = h.doc.generated_markdown.len();
+    h.page().run_selection_toolbar_action(
+        &ctx,
+        crate::draft_page::selection_toolbar::Action::Align(crate::export::LineAlign::Center),
+        start..end,
+    );
+    assert_eq!(h.doc.generated_markdown, "<!-- [居中] -->\n甲乙\n丙丁");
+
+    // 只读稿的格式动作不能改正文。
+    let doc = read_only_doc("甲乙\n丙丁", ManuscriptStatus::Published);
+    let original = doc.generated_markdown.clone();
+    let mut h = Harness::new(doc, AppConfig::default());
+    let ctx = h.ctx.clone();
+    h.page().run_selection_toolbar_action(
+        &ctx,
+        crate::draft_page::selection_toolbar::Action::Bold,
+        0..6,
+    );
+    assert_eq!(h.doc.generated_markdown, original);
+
+    // 外部复制只登记请求，由现有安全确认流程处理，不直接写系统剪贴板。
+    let doc = DraftSession::with_markdown(1, &config, "甲乙\n丙丁".to_string());
+    let mut h = Harness::new(doc, config.clone());
+    let ctx = h.ctx.clone();
+    h.page().run_selection_toolbar_action(
+        &ctx,
+        crate::draft_page::selection_toolbar::Action::CopyToSystem,
+        0..6,
+    );
+    let requested =
+        ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("gongwen_system_copy")));
+    assert_eq!(requested.as_deref(), Some("甲乙"));
+}

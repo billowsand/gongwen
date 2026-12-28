@@ -1457,6 +1457,7 @@ impl DraftPage<'_> {
         self.doc.pending_source_jump = None;
         self.doc.pending_source_selection = None;
         self.doc.editor_selection.clear();
+        self.doc.selection_toolbar.reset();
         if matches!(
             self.doc.preview_mode,
             crate::draft_page::PreviewMode::Source | crate::draft_page::PreviewMode::Split
