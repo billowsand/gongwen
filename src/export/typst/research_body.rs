@@ -131,7 +131,7 @@ pub(crate) fn blocks(markdown: &str, numbering: &NumberingConfig) -> Vec<Block> 
 }
 
 fn is_caption(line: &str) -> bool {
-    ["Table:", "table:", "TABLE:", "表:", "表：", ":"]
+    ["Table:", "table:", "TABLE:", "表:", "表：", ":", "："]
         .iter()
         .any(|prefix| line.starts_with(prefix))
 }
@@ -461,6 +461,22 @@ mod tests {
         }
         assert_eq!(paragraphs[5]["c"][0]["v"], "末段。");
         assert!(blocks.iter().all(|b| b["k"] != "list"));
+    }
+
+    #[test]
+    fn bare_fullwidth_colon_trailing_caption_stays_with_its_table() {
+        let source = "| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |\n\n：样本分布\n";
+        let blocks = blocks(source, &NumberingConfig::default());
+        assert!(matches!(
+            blocks.iter().find(|block| matches!(block, Block::Table { .. })),
+            Some(Block::Table { caption: Some(caption), .. }) if caption == "样本分布"
+        ));
+        assert!(
+            paragraphs(&blocks)
+                .iter()
+                .all(|text| !text.contains("样本分布")),
+            "表题不得残留为普通段落：{blocks:?}"
+        );
     }
 
     #[test]

@@ -824,11 +824,15 @@ mod tests {
 
     #[test]
     fn a_table_caption_written_after_the_table_still_prints_above_it() {
-        let text = drawn("## 章\n\n| 项 | 数 |\n| --- | --- |\n| 甲 | 1 |\n\n表：样本分布\n");
-        assert!(text.contains("表 1 "), "{text}");
-        let caption = text.find("样本分布").expect("表题");
-        let cell = text.find('甲').expect("表格内容");
-        assert!(caption < cell, "表题排在表格上方：{text}");
+        for caption_line in ["表：样本分布", "：样本分布"] {
+            let text = drawn(&format!(
+                "## 章\n\n| 项 | 数 |\n| --- | --- |\n| 甲 | 1 |\n\n{caption_line}\n"
+            ));
+            assert!(text.contains("表 1 "), "{caption_line}: {text}");
+            let caption = text.find("样本分布").expect("表题");
+            let cell = text.find('甲').expect("表格内容");
+            assert!(caption < cell, "{caption_line} 表题排在表格上方：{text}");
+        }
     }
 
     #[test]
@@ -836,6 +840,8 @@ mod tests {
         for line in [
             "表：样本分布",
             "表: 样本分布",
+            "：样本分布",
+            ": 样本分布",
             "Table: 样本分布",
             "表 1.2 样本分布",
         ] {

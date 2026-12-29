@@ -446,7 +446,8 @@ fn parse_table_caption_marker(line: &str) -> Option<(String, Option<String>)> {
         .or_else(|| trimmed.strip_prefix("TABLE:"))
         .or_else(|| trimmed.strip_prefix("表:"))
         .or_else(|| trimmed.strip_prefix("表："))
-        .or_else(|| trimmed.strip_prefix(':'))?;
+        .or_else(|| trimmed.strip_prefix(':'))
+        .or_else(|| trimmed.strip_prefix('：'))?;
     let caption = strip_caption_number(caption.trim());
     if caption.is_empty() {
         None
@@ -1017,6 +1018,32 @@ mod tests {
             })
             .expect("caption");
         assert_eq!(caption, "测试表格");
+    }
+
+    #[test]
+    fn parses_bare_fullwidth_colon_table_caption_before_and_after_table() {
+        let table = "| 列A | 列B |\n|---|---|\n| 1 | 2 |\n";
+        for md in [
+            format!("：中文表题\n\n{table}"),
+            format!("{table}\n\n：中文表题\n"),
+        ] {
+            let blocks = parse(&md);
+            let caption = blocks
+                .iter()
+                .find_map(|b| match b {
+                    Block::Table { caption, .. } => caption.as_deref(),
+                    _ => None,
+                })
+                .expect("caption");
+            assert_eq!(caption, "中文表题", "{md}");
+            assert!(
+                !blocks.iter().any(|b| matches!(
+                    b,
+                    Block::Paragraph(inlines) if inline::flatten(inlines).contains("中文表题")
+                )),
+                "表题不得残留为普通段落：{md}"
+            );
+        }
     }
 
     #[test]

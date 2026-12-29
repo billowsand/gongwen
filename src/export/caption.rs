@@ -71,7 +71,7 @@ pub(crate) fn caption_text<B: BlockRef>(located: &B) -> Option<String> {
     parse_table_caption(crossref::split_label(text).0)
 }
 
-/// 表题行：`表：题名`、`表 1.2 题名`、`Table: 题名`、`：题名`。
+/// 表题行：`表：题名`、`表 1.2 题名`、`Table: 题名`、`: 题名`、`：题名`。
 /// 编号由程序生成，源码里写的旧编号一律剥掉，免得印两遍。
 /// 写法与正则都照 mdx 的 `parser::parse_table_caption_marker`。
 pub(crate) fn parse_table_caption(line: &str) -> Option<String> {
@@ -95,7 +95,8 @@ pub(crate) fn parse_table_caption(line: &str) -> Option<String> {
         .or_else(|| trimmed.strip_prefix("TABLE:"))
         .or_else(|| trimmed.strip_prefix("表:"))
         .or_else(|| trimmed.strip_prefix("表："))
-        .or_else(|| trimmed.strip_prefix(':'))?;
+        .or_else(|| trimmed.strip_prefix(':'))
+        .or_else(|| trimmed.strip_prefix('：'))?;
     let caption = strip_caption_number(caption.trim());
     (!caption.is_empty()).then_some(caption)
 }
@@ -209,6 +210,21 @@ mod tests {
         let captions = captions_of(concat!(
             "表：甲表\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n",
             "正文。\n\n| c | d |\n| --- | --- |\n| 3 | 4 |\n\n表：乙表\n",
+        ));
+        let mut tables: Vec<_> = captions.tables.values().collect();
+        tables.sort();
+        assert_eq!(
+            tables,
+            vec![&(1, "甲表".to_string()), &(2, "乙表".to_string())]
+        );
+        assert_eq!(captions.caption_paragraphs.len(), 2);
+    }
+
+    #[test]
+    fn bare_fullwidth_colon_caption_pairs_before_and_after_table() {
+        let captions = captions_of(concat!(
+            "：甲表\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n",
+            "| c | d |\n| --- | --- |\n| 3 | 4 |\n\n：乙表\n",
         ));
         let mut tables: Vec<_> = captions.tables.values().collect();
         tables.sort();
