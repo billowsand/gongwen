@@ -30,6 +30,9 @@ pub(super) enum CommandId {
     InsertFlowchart,
     InsertGanttChart,
     InsertPieChart,
+    InsertBodyMarker,
+    InsertAttachmentMarker,
+    InsertAppendixMarker,
     InsertTodo,
     CleanAll,
     Revalidate,
@@ -273,6 +276,33 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "插入",
         "mermaid 饼图 bingtu bt 占比图",
         Icon::Hash,
+        true,
+        true
+    ),
+    spec!(
+        InsertBodyMarker,
+        "插入正文标记（<!-- [正文] -->）",
+        "插入",
+        "标记 区段 正文标记 正文区段 body marker biaoti",
+        Icon::BookmarkCheck,
+        true,
+        true
+    ),
+    spec!(
+        InsertAttachmentMarker,
+        "插入附件标记（<!-- [附件] -->）",
+        "插入",
+        "标记 区段 附件标记 附件区段 attachment fujian",
+        Icon::Paperclip,
+        true,
+        true
+    ),
+    spec!(
+        InsertAppendixMarker,
+        "插入附录标记（<!-- [附录] -->）",
+        "插入",
+        "标记 区段 附录标记 附录区段 appendix fulu",
+        Icon::FileTypeDoc,
         true,
         true
     ),
@@ -683,6 +713,18 @@ pub(super) fn run(app: &mut GongwenApp, id: CommandId, ctx: &egui::Context) {
         CommandId::InsertFlowchart => insert_diagram_by_index(app, ctx, 0),
         CommandId::InsertGanttChart => insert_diagram_by_index(app, ctx, 2),
         CommandId::InsertPieChart => insert_diagram_by_index(app, ctx, 3),
+        CommandId::InsertBodyMarker => {
+            app.draft_page()
+                .insert_section_marker(ctx, "<!-- [正文] -->", "正文标记");
+        }
+        CommandId::InsertAttachmentMarker => {
+            app.draft_page()
+                .insert_section_marker(ctx, "<!-- [附件] -->", "附件标记");
+        }
+        CommandId::InsertAppendixMarker => {
+            app.draft_page()
+                .insert_section_marker(ctx, "<!-- [附录] -->", "附录标记");
+        }
         CommandId::InsertTodo => {
             app.draft_page()
                 .insert_inline(ctx, "【待核实：】", "】".len(), "待核实占位")
@@ -1369,5 +1411,25 @@ mod tests {
                 .unwrap_err()
                 .contains("未启用")
         );
+    }
+
+    #[test]
+    fn marker_commands_insert_section_markers_into_body() {
+        let mut app = crate::app::management_samples::fixture();
+        app.docs[0].generated_markdown = "正文。".into();
+        let ctx = egui::Context::default();
+        for (id, marker) in [
+            (CommandId::InsertBodyMarker, "<!-- [正文] -->"),
+            (CommandId::InsertAttachmentMarker, "<!-- [附件] -->"),
+            (CommandId::InsertAppendixMarker, "<!-- [附录] -->"),
+        ] {
+            assert!(availability(id, &app).is_ok());
+            run(&mut app, id, &ctx);
+            assert!(
+                app.docs[0].generated_markdown.contains(marker),
+                "命令应插入 {marker}：{}",
+                app.docs[0].generated_markdown
+            );
+        }
     }
 }

@@ -627,6 +627,7 @@ impl DraftPage<'_> {
     /// 插入：往光标处放东西。功能区扩容之后最主要的受益者。
     pub(crate) fn ribbon_insert(&mut self, ui: &mut egui::Ui) {
         let editable = !self.doc.read_only() && !self.doc.ai_workspace_open();
+        let research = self.doc.draft.kind.is_research();
         if ui
             .add(theme::icon_text_button(theme::Icon::Quote, "公文引用"))
             .clicked()
@@ -634,7 +635,77 @@ impl DraftPage<'_> {
             self.open_reference_picker(ui.ctx());
         }
         toolbar_separator(ui);
-        // 一、表格新建（改已有表的行列/合并/对齐在「格式 → 表格工具」或表格内右键）
+
+        // 一、区段与附件标记。放在插入分区最前，任何窗宽下都不必横向滚动才能看到；
+        // 公文与研究报告可用的标记都在这里（研报的附录/附件也保留在「研报」分区）。
+        let supports_att = self.doc.draft.kind.supports_attachments();
+        ui.add_enabled_ui(editable, |ui| {
+            if ui
+                .add(theme::icon_text_button(
+                    theme::Icon::BookmarkCheck,
+                    "正文标记",
+                ))
+                .on_hover_text("插入“<!-- [正文] -->”，声明正式标题之后的正文区段起点")
+                .clicked()
+            {
+                self.insert_section_marker(ui.ctx(), "<!-- [正文] -->", "正文标记");
+            }
+            if ui
+                .add(theme::icon_text_button(theme::Icon::Paperclip, "附件标记"))
+                .on_hover_text(if research {
+                    "插入“<!-- [附件] -->”：研报公文格式按公文附件另起页排版；经典/终端模板按附录处理"
+                } else {
+                    "插入“<!-- [附件] -->”，其后用 # 附件正式标题，另起页排入完整附件全文（八种公文文种通用）"
+                })
+                .clicked()
+            {
+                self.insert_section_marker(ui.ctx(), "<!-- [附件] -->", "附件标记");
+            }
+            if ui
+                .add(theme::icon_text_button(
+                    theme::Icon::FileTypeDoc,
+                    "附录标记",
+                ))
+                .on_hover_text(if research {
+                    "插入“<!-- [附录] -->”，把其后内容切换为附录区段。每份附录各插一个，其后紧跟“## 附录标题”"
+                } else {
+                    "插入“<!-- [附录] -->”，公文按附件区段处理；正式附件建议用「附件标记」"
+                })
+                .clicked()
+            {
+                self.insert_section_marker(ui.ctx(), "<!-- [附录] -->", "附录标记");
+            }
+            if !research
+                && supports_att
+                && ui
+                    .add(theme::icon_text_button(
+                        theme::Icon::FileTypeDoc,
+                        "附件说明行",
+                    ))
+                    .on_hover_text("只插一行文字「附件：」，用于提示随附材料但不内嵌全文；已写内嵌附件区段时不要再加")
+                    .clicked()
+            {
+                self.insert_standalone_line(
+                    ui.ctx(),
+                    "附件：",
+                    "附件说明行（在冒号后填附件名，不要手写序号清单）",
+                );
+            }
+            if !research
+                && ui
+                    .add(theme::icon_text_button(
+                        theme::Icon::TriangleAlert,
+                        "待核实占位",
+                    ))
+                    .on_hover_text("插入「【待核实：…】」占位；程序在审校中逐条跟踪，送审前提醒必须补齐")
+                    .clicked()
+            {
+                self.insert_inline(ui.ctx(), "【待核实：】", "】".len(), "待核实占位");
+            }
+        });
+        toolbar_separator(ui);
+
+        // 二、表格新建（改已有表的行列/合并/对齐在「格式 → 表格工具」或表格内右键）
         let mut size = self.doc.table_size;
         let mut insert_table: Option<(usize, usize)> = None;
         let mut insert_numbered = false;
@@ -699,7 +770,7 @@ impl DraftPage<'_> {
         }
         toolbar_separator(ui);
 
-        // 二、图片、现成文档与流程图
+        // 三、图片、现成文档与流程图
         let mut diagram_pick: Option<usize> = None;
         ui.add_enabled_ui(editable, |ui| {
             if ui
@@ -748,60 +819,6 @@ impl DraftPage<'_> {
         if let Some(idx) = diagram_pick {
             let (_, _, source, caption) = super::mermaid_templates::DIAGRAM_TEMPLATES[idx];
             self.insert_diagram_template(ui.ctx(), source, caption);
-        }
-
-        // 三、公文构件（按文种能力显隐附件标记；区分「附件说明行」与「内嵌附件全文」）
-        if !self.doc.draft.kind.is_research() {
-            toolbar_separator(ui);
-            let supports_att = self.doc.draft.kind.supports_attachments();
-            ui.add_enabled_ui(editable, |ui| {
-                if ui
-                    .add(theme::icon_text_button(
-                        theme::Icon::BookmarkCheck,
-                        "正文标记",
-                    ))
-                    .on_hover_text("插入“<!-- [正文] -->”，声明正式标题之后的正文区段起点")
-                    .clicked()
-                {
-                    self.insert_section_marker(ui.ctx(), "<!-- [正文] -->", "正文标记");
-                }
-                if supports_att {
-                    if ui
-                        .add(theme::icon_text_button(
-                            theme::Icon::Paperclip,
-                            "附件标记",
-                        ))
-                        .on_hover_text("插入“<!-- [附件] -->”，其后用 # 附件正式标题，另起页排入完整附件全文（八种公文文种通用）")
-                        .clicked()
-                    {
-                        self.insert_section_marker(ui.ctx(), "<!-- [附件] -->", "附件标记");
-                    }
-                    if ui
-                        .add(theme::icon_text_button(
-                            theme::Icon::FileTypeDoc,
-                            "附件说明行",
-                        ))
-                        .on_hover_text("只插一行文字「附件：」，用于提示随附材料但不内嵌全文；已写内嵌附件区段时不要再加")
-                        .clicked()
-                    {
-                        self.insert_standalone_line(
-                            ui.ctx(),
-                            "附件：",
-                            "附件说明行（在冒号后填附件名，不要手写序号清单）",
-                        );
-                    }
-                }
-                if ui
-                    .add(theme::icon_text_button(
-                        theme::Icon::TriangleAlert,
-                        "待核实占位",
-                    ))
-                    .on_hover_text("插入「【待核实：…】」占位；程序在审校中逐条跟踪，送审前提醒必须补齐")
-                    .clicked()
-                {
-                    self.insert_inline(ui.ctx(), "【待核实：】", "】".len(), "待核实占位");
-                }
-            });
         }
     }
 
@@ -864,6 +881,12 @@ impl DraftPage<'_> {
                         "<!-- [附录] -->",
                         "附录",
                         "插入“<!-- [附录] -->”，把其后内容切换为附录区段。每份附录各插一个，其后紧跟“## 附录标题”",
+                    ),
+                    (
+                        theme::Icon::FileTypeDoc,
+                        "<!-- [附件] -->",
+                        "附件",
+                        "插入“<!-- [附件] -->”：研报公文格式按公文附件另起页排版；经典/终端模板按附录处理",
                     ),
                     (
                         theme::Icon::GitCommit,

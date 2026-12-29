@@ -2524,3 +2524,52 @@ mod tests {
 mod management_samples;
 #[cfg(test)]
 pub(crate) use management_samples::fixture as ui_fixture;
+
+#[cfg(test)]
+mod marker_menu_tests {
+    use super::*;
+    use crate::models::{RibbonTab, TemplateKind};
+    use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn insert_and_research_menus_keep_appendix_and_attachment_markers() {
+        for kind in [TemplateKind::OfficialLetter, TemplateKind::ResearchReport] {
+            let mut app = management_samples::fixture();
+            app.docs[0].draft.kind = kind;
+            app.docs[0].draft.profile = app.config.profile(kind);
+            app.config.ribbon_tab = RibbonTab::Insert;
+            let mut panel = crate::test_support::harness_ui_state(
+                |ui, app: &mut GongwenApp| app.draft_page().ribbon(ui),
+                app,
+            );
+            panel.set_size(egui::vec2(2200.0, 400.0));
+            panel.run();
+            for label in ["正文标记", "附件标记", "附录标记"] {
+                assert!(
+                    panel.query_all_by_label_contains(label).count() > 0,
+                    "{kind:?} 插入分区应提供 {label}"
+                );
+            }
+            if kind == TemplateKind::ResearchReport {
+                let mut app = management_samples::fixture();
+                app.docs[0].draft.kind = kind;
+                app.docs[0].draft.profile = app.config.profile(kind);
+                app.config.ribbon_tab = RibbonTab::Research;
+                let mut panel = crate::test_support::harness_ui_state(
+                    |ui, app: &mut GongwenApp| app.draft_page().ribbon(ui),
+                    app,
+                );
+                panel.set_size(egui::vec2(2200.0, 400.0));
+                panel.run();
+                panel.get_by_label_contains("区段标记").click();
+                panel.run();
+                for label in ["附录", "附件"] {
+                    assert!(
+                        panel.query_all_by_label_contains(label).count() > 0,
+                        "研报区段标记菜单应提供 {label}"
+                    );
+                }
+            }
+        }
+    }
+}
