@@ -36,7 +36,7 @@ env:
   # 加载字体，用户机器不必安装。
   # PDF 由 Typst 在进程内排版：runtime 包里旧有的 tectonic/、texbundle/ 不再随包
   # 分发（package-portable.ps1 按清单复制时跳过），只用其中的字体与许可证。
-  RUNTIME_RELEASE_TAG: v0.8.3
+  RUNTIME_RELEASE_TAG: v0.8.4
   RUNTIME_REPO: billowsand/gongwen-runtime
 
 jobs:

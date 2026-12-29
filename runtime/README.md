@@ -43,6 +43,11 @@ runtime/
     `GWEnclosed*.ttf` subsets (family names `GW Enclosed ...`) containing the
     extended enclosed-number glyphs; Word exports embed only the subsets actually
     used so DOCX files show the same glyphs without the full font installed.
+    The script also syncs every glyph's `hmtx` left side bearing with its `glyf`
+    `xMin` (the merged faces historically carried `lsb = 0`); skrifa-based layout
+    in egui and Typst shifts mismatched outlines by `xMin - lsb`, which made
+    full-width punctuation such as `（` sit at the cell's left edge and look like
+    an extra space before the following Chinese character.
     The five Chinese base fonts are required by every official-document layout
     (`assets/typst/gongwen.typ`), by the research-report layout
     (`assets/typst/research.typ`) and by the on-screen paper preview. Missing

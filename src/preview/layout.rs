@@ -3785,4 +3785,64 @@ mod research_header_preview_tests {
             }
         }
     }
+
+    #[cfg(test)]
+    mod paren_side_bearing_tests {
+        use super::*;
+
+        #[test]
+        fn fullwidth_paren_glyph_keeps_its_left_side_bearing() {
+            if crate::portable_runtime::find_font_dir().is_none() {
+                return;
+            }
+            let ctx = egui::Context::default();
+            theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+            let metrics = Metrics::new(1000.0, Some(1.0));
+            let mut first_job = job(metrics.content);
+            append_numbered_inline(
+                &mut first_job,
+                &metrics,
+                "（中文）",
+                &metrics.body_font(),
+                &[],
+                false,
+            );
+            let galley = ctx.fonts_mut(|fonts| fonts.layout_job(first_job));
+            let row = &galley.rows[0];
+            let open = &row.glyphs[0];
+            assert_eq!(open.chr, '（');
+            assert!(
+                open.uv_rect.offset.x > 2.0,
+                "全角左括号字形应落在字格右半部（保留左侧距），实际 offset.x={}",
+                open.uv_rect.offset.x
+            );
+            let next = &row.glyphs[1];
+            let gap = next.pos.x - (open.pos.x + open.uv_rect.offset.x + open.uv_rect.size.x);
+            assert!(
+                gap < 8.0,
+                "全角左括号与后一个汉字之间不应凭空多出空白，实际 {gap} px"
+            );
+
+            // 正文字体也检查「体系定位」：旧字体把「系」左移后，它在「定」前凭空多出空白。
+            let mut job = job(metrics.content);
+            append_numbered_inline(
+                &mut job,
+                &metrics,
+                "体系定位",
+                &metrics.body_font(),
+                &[],
+                false,
+            );
+            let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
+            let row = &galley.rows[0];
+            let xi = &row.glyphs[1];
+            let ding = &row.glyphs[2];
+            let gap = ding.pos.x + ding.uv_rect.offset.x
+                - (xi.pos.x + xi.uv_rect.offset.x + xi.uv_rect.size.x);
+            assert!(
+                gap < 6.5,
+                "「体系」与「定位」之间字形间距异常偏大，实际 {gap} px"
+            );
+        }
+    }
 }

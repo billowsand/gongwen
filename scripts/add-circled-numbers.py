@@ -12,7 +12,9 @@
 - 11–20、21–35、36–50 圈号写入标准 Unicode U+246A–2473、U+3251–325F、
   U+32B1–32BF，51–99 圈号写入私用区 U+E900–U+E930；
 - 21–99 括号数字没有标准码位，写入私用区 U+E940–U+E98E；
-- 与 src/circled_number.rs 的映射共用同一套口径。
+- 与 src/circled_number.rs 的映射共用同一套口径；
+- 保存前把全部字形的 hmtx 左侧距对齐到 glyf 的 xMin，修正合成字体历史遗留的
+  lsb=0（skrifa 会按 xMin - lsb 平移字形，导致全角括号与汉字之间凭空多出空白）。
 
 补完基础字体后，从五支字体各抽出一支仅含扩展编号（11–99 圈号与 21–99 括号数字）
 的极小子集 GWEnclosed*.ttf（独立家族名），供 DOCX 字体嵌入使用，避免把整支中文大字库
@@ -168,16 +170,19 @@ def install_glyph(
         replay([c[0] for c in contours], transform)
     glyph = pen.glyph()
     glyph.recalcBounds(font["glyf"])
+    # hmtx 的左侧距必须等于 glyf 的 xMin；写成 0 会让 skrifa（egui / Typst）
+    # 把整个字形左移到笔位起点，视觉上像在后一个字前凭空多出空格。
+    lsb = glyph.xMin
     if cp in existing:
         font["glyf"][glyph_name] = glyph
-        font["hmtx"][glyph_name] = (upm, 0)
+        font["hmtx"][glyph_name] = (upm, lsb)
         if "vmtx" in font:
             font["vmtx"][glyph_name] = (upm, 0)
     else:
         glyph_order.append(glyph_name)
         font.setGlyphOrder(glyph_order)
         font["glyf"][glyph_name] = glyph
-        font["hmtx"][glyph_name] = (upm, 0)
+        font["hmtx"][glyph_name] = (upm, lsb)
         if "vmtx" in font:
             font["vmtx"][glyph_name] = (upm, 0)
         font["maxp"].numGlyphs = len(glyph_order)
@@ -195,6 +200,31 @@ def digit_metrics(glyphset, cmap):
         all_y1 = max(all_y1, max(c[4] for c in contours))
         digits[ch] = contours
     return digits, all_y0, all_y1
+
+
+def sync_left_side_bearings(font: TTFont) -> int:
+    """把所有字形的 hmtx 左侧距对齐到 glyf 的 xMin。
+
+    合成字体（GWFangSong / GWKai）历史遗留 hmtx 左侧距为 0，与字形实际 xMin
+    不一致；egui 与 Typst 使用的 skrifa 会按 xMin - lsb 平移字形，导致汉字与全角
+    括号整体左移，括号后凭空出现一大段空白。这里在保存前统一修正。
+    """
+    glyf = font["glyf"]
+    hmtx = font["hmtx"]
+    fixed = 0
+    for name in font.getGlyphOrder():
+        if name not in glyf:
+            continue
+        glyph = glyf[name]
+        glyph.recalcBounds(glyf)
+        x_min = getattr(glyph, "xMin", None)
+        if x_min is None:
+            continue
+        advance, lsb = hmtx[name]
+        if lsb != x_min:
+            hmtx[name] = (advance, x_min)
+            fixed += 1
+    return fixed
 
 
 def add_to_font(path: Path) -> str:
@@ -337,6 +367,9 @@ def add_to_font(path: Path) -> str:
             cells,
         )
 
+    fixed = sync_left_side_bearings(font)
+    if fixed:
+        print(f"{path.name}: 修正 {fixed} 个字形左侧距")
     tmp = path.with_suffix(".ttf.tmp")
     font.save(tmp)
     tmp.replace(path)
@@ -374,6 +407,7 @@ def make_subset(src: Path, dst: Path, family: str, ps_name: str) -> str:
     subsetter = subset.Subsetter(options)
     subsetter.populate(unicodes=codepoints)
     subsetter.subset(font)
+    sync_left_side_bearings(font)
     rename_subset(font, family, ps_name)
     tmp = dst.with_suffix(".ttf.tmp")
     font.save(tmp)
