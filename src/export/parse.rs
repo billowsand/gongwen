@@ -1220,6 +1220,38 @@ fn item_has_inner_period(item: &str) -> bool {
     body[cursor..].contains('。')
 }
 
+/// 列表项末尾是否已有标点：先剥右引号、右括号，看最后一个可见标点。
+fn has_list_terminal_punctuation(item: &str) -> bool {
+    item.trim_end()
+        .trim_end_matches(['”', '’', '」', '』', '）', ')', '】', '》'])
+        .ends_with(terminal_punctuation)
+}
+
+/// 带子列表的父项末尾标点：已有标点原样保留，末尾没有标点则补 `：` 引出子列表。
+/// 花脸稿只看删除之外的新版文字有无标点，与 [`normalize_list_item_to`] 同一口径。
+fn normalize_parent_list_item(item: &str) -> String {
+    let trimmed = item.trim_end();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.contains(super::is_redline_sentinel) {
+        let visible: String = super::redline_chunks(trimmed)
+            .into_iter()
+            .filter(|chunk| chunk.kind != super::RedlineKind::Deleted)
+            .map(|chunk| chunk.text)
+            .collect();
+        if visible.trim().is_empty() || has_list_terminal_punctuation(visible.trim_end()) {
+            return trimmed.to_string();
+        }
+        return format!("{trimmed}：");
+    }
+    if has_list_terminal_punctuation(trimmed) {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}：")
+    }
+}
+
 /// 把一个列表项的末尾统一为 `punctuation`，正文与项内标点不动。
 /// 保留问号/叹号/省略号/破折号结尾、空项与花脸稿删除线规则。
 fn normalize_list_item_to(item: &str, punctuation: char) -> String {
@@ -1275,16 +1307,19 @@ fn normalize_standalone_list_items(items: &[String]) -> Vec<String> {
 
 /// 一组列表（含可选子列表）的末尾标点。
 ///
-/// - 带子列表的父项自身原样保留（末尾冒号等不修订，由审校提示确认）；
-/// - 子列表按段内列表规则：默认中间 `；`、末项 `。`，任一子项正文中间含
-///   `。` 时整组子项都用 `。`；
-/// - 没有子列表的一级项按该组是独立列表还是段内列表处理：
+/// - 多级列表（组内至少一项带子列表）的一级项：
+///   - 带子列表的父项已有标点原样保留，末尾没有标点则补 `：` 引出子列表；
+///   - 没有子列表的一级项一律以 `。` 收尾（段内、独立相同）；
+///   - 子列表按段内列表规则：默认中间 `；`、末项 `。`，任一子项正文中间含
+///     `。` 时整组子项都用 `。`。
+/// - 纯列表（没有子列表）按该组是独立列表还是段内列表处理：
 ///   独立列表每项 `。`；段内列表默认中间 `；`、末项 `。`，组内任一项正文
 ///   中间含 `。` 时整组都用 `。`。
 pub(crate) fn normalize_nested_item_punctuation(
     items: &[NestedItem<String>],
     inline: bool,
 ) -> Vec<NestedItem<String>> {
+    let has_children = items.iter().any(|item| !item.children.is_empty());
     let simple_indices = items
         .iter()
         .enumerate()
@@ -1292,7 +1327,11 @@ pub(crate) fn normalize_nested_item_punctuation(
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     let mut simple_targets: Vec<Option<String>> = vec![None; items.len()];
-    if inline {
+    if has_children {
+        for &index in &simple_indices {
+            simple_targets[index] = Some(normalize_list_item_to(&items[index].head, '。'));
+        }
+    } else if inline {
         let all_period = simple_indices
             .iter()
             .any(|&index| item_has_inner_period(&items[index].head));
@@ -1330,7 +1369,7 @@ pub(crate) fn normalize_nested_item_punctuation(
                 }
             } else {
                 NestedItem {
-                    head: item.head.clone(),
+                    head: normalize_parent_list_item(&item.head),
                     children: normalize_inline_list_items(&item.children),
                 }
             }
@@ -1540,7 +1579,8 @@ fn nested_list_line_indices(lines: &[&str], group: &[SourceListLine]) -> Vec<Nes
 /// 只重写列表项正文，保留用户写下的序号、缩进、空行与换行结尾：
 /// - 独立列表：每项都以 `。` 收尾；
 /// - 段内列表：默认中间 `；`、末项 `。`；任一项正文中间含 `。` 时整组用 `。`；
-/// - 带子列表的父项末尾保持原样（审校提示确认），子列表按段内列表规则。
+/// - 多级列表的一级项：带子列表的父项已有标点原样保留、无标点补 `：`，没有
+///   子列表的一级项一律 `。`；子列表按段内列表规则。
 pub(crate) fn normalize_ordered_list_punctuation(markdown: &str) -> String {
     let lines = markdown.split('\n').collect::<Vec<_>>();
     let mut output = lines
@@ -1580,35 +1620,6 @@ pub(crate) fn normalize_ordered_list_punctuation(markdown: &str) -> String {
         }
     }
     output.join("\n")
-}
-
-/// 带子列表的父项：末尾标点不自动修订，返回父项正文的字节范围供审校提示定位。
-pub(crate) fn nested_list_parent_punctuation_hints(markdown: &str) -> Vec<std::ops::Range<usize>> {
-    let lines = markdown.split('\n').collect::<Vec<_>>();
-    let mut offsets = Vec::with_capacity(lines.len());
-    let mut offset = 0usize;
-    for line in &lines {
-        offsets.push(offset);
-        offset += line.len() + 1;
-    }
-    let mut hints = Vec::new();
-    for (_, group) in source_list_groups(&lines) {
-        let nested = nested_list_line_indices(&lines, &group);
-        for item in nested {
-            if item.children.is_empty() {
-                continue;
-            }
-            let parent = &group[item.head];
-            let start = offsets[parent.line] + parent.content_start;
-            let end = start + parent.content.len();
-            if start <= end && end <= markdown.len() {
-                hints.push(start..end);
-            }
-        }
-    }
-    hints.sort_by_key(|range| range.start);
-    hints.dedup();
-    hints
 }
 
 /// 把每个连续有序列表组里的序号重排成连续自然数。

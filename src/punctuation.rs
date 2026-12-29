@@ -884,7 +884,7 @@ mod tests {
             "要求：\n1. 甲。\n1. 乙。另有说明。\n1. 丙。"
         );
 
-        let nested = normalize_for_save("1. 主要任务：\n   1. 甲\n   2. 乙\n2. 保障措施");
+        let nested = normalize_for_save("1. 主要任务\n   1. 甲\n   2. 乙\n2. 保障措施");
         assert_eq!(
             nested.text,
             "1. 主要任务：\n   1. 甲；\n   2. 乙。\n2. 保障措施。"

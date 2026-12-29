@@ -152,14 +152,16 @@ fn nested_punctuation_keeps_parent_and_uses_inline_rule_for_children() {
         head: head.to_string(),
         children: children.iter().map(|child| child.to_string()).collect(),
     };
-    // 独立列表：带子项的父项末尾原样保留；子项按段内规则（中间分号、末项句号），
-    // 没有子项的一级项每项句号。
+    // 独立列表：带子项的父项有标点原样保留、无标点补冒号；子项按段内规则
+    // （中间分号、末项句号），没有子项的一级项每项句号。
     assert_eq!(
         normalize_nested_item_punctuation(
             &[
                 nested("主要任务：", &["甲，", "乙"]),
                 nested("保障措施；", &[]),
                 nested("要求", &[]),
+                nested("工作安排", &["丙"]),
+                nested("组织领导；", &["丁"]),
             ],
             false
         ),
@@ -167,6 +169,8 @@ fn nested_punctuation_keeps_parent_and_uses_inline_rule_for_children() {
             nested("主要任务：", &["甲；", "乙。"]),
             nested("保障措施。", &[]),
             nested("要求。", &[]),
+            nested("工作安排：", &["丙。"]),
+            nested("组织领导；", &["丁。"]),
         ]
     );
     // 子项正文中间出现句号：整组子项都用句号。
@@ -183,20 +187,23 @@ fn nested_punctuation_keeps_parent_and_uses_inline_rule_for_children() {
             nested("保障措施。", &[]),
         ]
     );
-    // 段内多级列表：没有子项的一级项中间分号、末项句号，父项仍原样保留。
+    // 段内多级列表：没有子项的一级项一律句号（不再落分号）；父项有标点保留、
+    // 无标点补冒号。
     assert_eq!(
         normalize_nested_item_punctuation(
             &[
                 nested("主要任务：", &["甲，", "乙"]),
                 nested("保障措施；", &[]),
                 nested("要求", &[]),
+                nested("工作安排", &["丙"]),
             ],
             true
         ),
         vec![
             nested("主要任务：", &["甲；", "乙。"]),
-            nested("保障措施；", &[]),
+            nested("保障措施。", &[]),
             nested("要求。", &[]),
+            nested("工作安排：", &["丙。"]),
         ]
     );
 }
@@ -239,12 +246,36 @@ fn inline_list_with_any_inner_period_switches_the_whole_group_to_periods() {
 }
 
 #[test]
-fn fenced_code_lists_are_not_touched_and_parent_hints_point_at_parents() {
+fn fenced_code_lists_are_not_touched() {
     let source = "```md\n1。 示例\n1. 示例\n```\n\n1. 父项：\n   1. 子项。\n";
     assert_eq!(normalize_ordered_list_punctuation(source), source);
-    let hints = nested_list_parent_punctuation_hints(source);
-    assert_eq!(hints.len(), 1);
-    assert_eq!(&source[hints[0].clone()], "父项：");
+}
+
+#[test]
+fn inline_multi_level_top_items_follow_parent_and_period_rules() {
+    let source = "请抓好落实：\n1. 主要任务：\n   1. 完善制度，\n   1. 强化督查\n2. 保障措施\n   1. 加强培训，\n   1. 落实经费\n3. 压实责任；\n4. 督导问效";
+    assert_eq!(
+        normalize_ordered_list_punctuation(source),
+        "请抓好落实：\n1. 主要任务：\n   1. 完善制度；\n   1. 强化督查。\n2. 保障措施：\n   1. 加强培训；\n   1. 落实经费。\n3. 压实责任。\n4. 督导问效。"
+    );
+}
+
+#[test]
+fn standalone_multi_level_parent_keeps_punctuation_or_gains_colon() {
+    let source = "1. 主要任务\n   1. 完善制度；\n   1. 强化督查\n2. 保障措施；\n   1. 加强培训\n3. 压实责任；\n4. 督导问效";
+    assert_eq!(
+        normalize_ordered_list_punctuation(source),
+        "1. 主要任务：\n   1. 完善制度；\n   1. 强化督查。\n2. 保障措施；\n   1. 加强培训。\n3. 压实责任。\n4. 督导问效。"
+    );
+}
+
+#[test]
+fn child_inner_period_switches_only_the_child_group_to_periods() {
+    let source = "1. 主要任务：\n   1. 甲。另有说明，\n   1. 乙\n2. 保障措施";
+    assert_eq!(
+        normalize_ordered_list_punctuation(source),
+        "1. 主要任务：\n   1. 甲。另有说明。\n   1. 乙。\n2. 保障措施。"
+    );
 }
 
 #[test]
