@@ -296,7 +296,10 @@ pub(super) fn citation_menu(
             {
                 pick = Some(CitationPick::Insert(state.checked.clone()));
             }
-            if ui.add(egui::Link::new(small("清空"))).clicked() {
+            if ui
+                .add(theme::icon_text_button(theme::Icon::X, "清空").small())
+                .clicked()
+            {
                 state.checked.clear();
             }
             ui.add(

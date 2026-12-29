@@ -5,6 +5,7 @@
 
 use crate::draft_page::{DraftPage, PreviewMode, blank_line_padding, editor_id};
 use crate::export;
+use crate::theme;
 use eframe::egui;
 use std::ops::Range;
 
@@ -935,7 +936,10 @@ impl DraftPage<'_> {
             .map(|undo| undo.label.clone())
             .unwrap_or_else(|| "本次改写".to_string());
         if ui
-            .button(format!("撤销{label}"))
+            .add(theme::icon_text_button(
+                theme::Icon::Undo,
+                &format!("撤销{label}"),
+            ))
             .on_hover_text(
                 "把正文恢复到这次批量改写之前（记为一次独立撤销点，也可再按 Ctrl+Z 反悔）",
             )

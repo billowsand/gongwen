@@ -18,6 +18,16 @@ pub(crate) fn icon_text_button(icon: Icon, label: &str) -> egui::Button<'static>
         .corner_radius(chrome_radius(7))
 }
 
+/// 只显示图形的按钮构建器，供需要外层菜单包装的入口使用。
+///
+/// 图标资源是白色描边，必须跟随按钮文字状态着色，否则在浅色主题下会与底色
+/// 融在一起，看起来像没画图标。
+pub(crate) fn icon_only_button(icon: Icon) -> egui::Button<'static> {
+    egui::Button::image(icon.image())
+        .image_tint_follows_text_color(true)
+        .corner_radius(chrome_radius(7))
+}
+
 /// 菜单中的图文条目。保持按钮 frame 开启，常态仍由 egui 的 menu style 画成
 /// 透明底，但悬停/按下时会铺满整行背景；显式 `.frame(false)` 会连悬停反馈一起
 /// 关掉，菜单看起来像普通文字，也会把可点击范围收窄到内容附近。

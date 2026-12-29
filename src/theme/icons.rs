@@ -19,6 +19,8 @@ pub enum Icon {
     AlignRight,
     Archive,
     ArrowDown,
+    ArrowLeft,
+    ArrowRight,
     ArrowUp,
     ArrowUpDown,
     Bold,
@@ -38,6 +40,7 @@ pub enum Icon {
     Copy,
     CopyExternal,
     Edit,
+    Ellipsis,
     Eraser,
     Expand,
     Eye,
@@ -130,6 +133,14 @@ impl Icon {
                 "arrow-down",
                 include_bytes!("../../assets/icons/arrow-down.svg"),
             ),
+            Self::ArrowLeft => (
+                "arrow-left",
+                include_bytes!("../../assets/icons/arrow-left.svg"),
+            ),
+            Self::ArrowRight => (
+                "arrow-right",
+                include_bytes!("../../assets/icons/arrow-right.svg"),
+            ),
             Self::ArrowUp => (
                 "arrow-up",
                 include_bytes!("../../assets/icons/arrow-up.svg"),
@@ -188,6 +199,10 @@ impl Icon {
                 include_bytes!("../../assets/icons/copy-external.svg"),
             ),
             Self::Edit => ("pencil", include_bytes!("../../assets/icons/pencil.svg")),
+            Self::Ellipsis => (
+                "ellipsis",
+                include_bytes!("../../assets/icons/ellipsis.svg"),
+            ),
             Self::Eraser => ("eraser", include_bytes!("../../assets/icons/eraser.svg")),
             Self::Expand => (
                 "maximize-2",

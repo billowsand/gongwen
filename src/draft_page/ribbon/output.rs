@@ -109,15 +109,19 @@ impl DraftPage<'_> {
         } else {
             "更多：另存为、花脸稿导出与导出附加项"
         };
-        egui::containers::menu::MenuButton::from_button(egui::Button::image(
-            theme::Icon::Settings.image(),
+        egui::containers::menu::MenuButton::from_button(theme::icon_only_button(
+            theme::Icon::Ellipsis,
         ))
         .ui(ui, |ui| {
             ui.set_min_width(250.0);
 
             // 一、另存为（不依赖右键）
             let ready = !self.doc.busy && !self.doc.generated_markdown.trim().is_empty();
-            ui.menu_button("另存为（自选位置）…", |ui| {
+            egui::containers::menu::SubMenuButton::from_button(
+                theme::menu_item(theme::Icon::Save, "另存为（自选位置）…")
+                    .right_text(egui::containers::menu::SubMenuButton::arrow_atom(None)),
+            )
+            .ui(ui, |ui| {
                 ui.set_min_width(190.0);
                 for kind in ExportKind::ALL {
                     if ui
@@ -134,7 +138,11 @@ impl DraftPage<'_> {
 
             ui.separator();
             // 二、花脸稿
-            ui.menu_button("花脸稿（修订对照）", |ui| {
+            egui::containers::menu::SubMenuButton::from_button(
+                theme::menu_item(theme::Icon::Compare, "花脸稿（修订对照）")
+                    .right_text(egui::containers::menu::SubMenuButton::arrow_atom(None)),
+            )
+            .ui(ui, |ui| {
                 ui.set_min_width(240.0);
                 for (icon, label, formats, preview) in [
                     (
