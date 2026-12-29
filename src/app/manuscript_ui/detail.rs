@@ -1044,11 +1044,19 @@ impl GongwenApp {
         };
 
         let raw = self.doc().generated_markdown.clone();
+        let research = self.doc().draft.kind.is_research();
+        let cursor_before = ctx.and_then(|ctx| {
+            crate::draft_page::editor::bind_editor(ctx, self.doc().key);
+            crate::draft_page::editor_cursor(ctx, &raw)
+        });
+        // 光标在文末或没有编辑器上下文时不需要源码坐标映射，省掉一次全文 diff。
+        let need_map = cursor_before.is_some_and(|cursor| cursor < raw.len());
         let corrected = if normalize {
-            crate::punctuation::normalize_for_save_for_kind(
-                &raw,
-                self.doc().draft.kind.is_research(),
-            )
+            if need_map {
+                crate::punctuation::normalize_for_save_for_kind(&raw, research)
+            } else {
+                crate::punctuation::normalize_for_save_for_kind_without_map(&raw, research)
+            }
         } else {
             crate::punctuation::Corrected::unchanged(raw.clone())
         };
@@ -1095,8 +1103,13 @@ impl GongwenApp {
                     if let Some(ctx) = ctx {
                         let key = self.doc().key;
                         crate::draft_page::editor::bind_editor(ctx, key);
-                        let cursor =
-                            crate::draft_page::editor_cursor(ctx, &raw).unwrap_or(raw.len());
+                        let cursor = match cursor_before {
+                            Some(cursor) if cursor < raw.len() => {
+                                let mapped = corrected.map.to_new(cursor..cursor).start;
+                                mapped.min(content.len())
+                            }
+                            _ => content.len(),
+                        };
                         crate::draft_page::replace_with_undo_for_key(
                             ctx,
                             key,

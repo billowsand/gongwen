@@ -694,6 +694,23 @@ impl DraftPage<'_> {
                 self.doc.warnings.push(ReviewNote::from(message));
             }
         }
+        // 带子列表的列表项：保存时末尾标点保留原样，审校里逐项提示确认。
+        if !self.doc.draft.kind.is_research() {
+            for span in
+                crate::export::nested_list_parent_punctuation_hints(&self.doc.generated_markdown)
+            {
+                let message =
+                    "该列表项下有子列表，末尾标点未自动规范，请确认是否合适。".to_string();
+                let already = self
+                    .doc
+                    .warnings
+                    .iter()
+                    .any(|note| note.message == message && note.span.as_ref() == Some(&span));
+                if !already {
+                    self.doc.warnings.push(ReviewNote::located(message, span));
+                }
+            }
+        }
         // 文字校对与要素校验并列：前者管词语用法，后者管必填与互斥。两边的提示
         // 都带 span，抽屉里点一下就能跳到出问题的那几个字。
         // 用合并过用户覆盖层的词表，而不是内置种子——否则词表页上改了不生效。

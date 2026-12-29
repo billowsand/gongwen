@@ -390,9 +390,14 @@ fn convert_punctuation(
             let left = last_visible(&out);
             let right = next_visible(chars, close + 1);
             // 半角左括号配到全角右括号（旧版曾把独立行的半角括号只转了右半边），
-            // 或成对半角括号处于中文语境，都统一转成全角；非中文语境的成对半角
-            // 括号必须两边一起保留，不能让后面的单字符规则再把右括号转成全角。
-            if chars[close] == '）' || in_cjk_context(left, right) {
+            // 成对半角括号处于中文语境，或括号内部含中文（含独立成行的
+            // `(中文说明)`、`API(说明)`），都统一转成全角；纯西文/函数写法
+            // 如 `f(x)`、`API(version)` 保留半角。非中文语境的成对半角括号
+            // 必须两边一起保留，不能让后面的单字符规则再把右括号转成全角。
+            if chars[close] == '）'
+                || in_cjk_context(left, right)
+                || brackets_contain_cjk(chars, protected, index + 1, close)
+            {
                 let mut inner_comment = false;
                 out.push('（');
                 out.push_str(&convert_punctuation(
@@ -494,6 +499,16 @@ pub(crate) fn fullwidth_of(ch: char) -> Option<char> {
         '!' => '！',
         '?' => '？',
         _ => return None,
+    })
+}
+
+/// 一对半角括号内部是否含中文（跳过公式、代码等保护区里的字符）。
+/// 独立成行的 `(中文说明)` 两侧没有语境字符，靠这一条判定转全角；
+/// `f(x)`、`API(version)` 内部没有中文，仍保持半角。
+fn brackets_contain_cjk(chars: &[char], protected: &[bool], start: usize, end: usize) -> bool {
+    (start..end).any(|index| {
+        !protected.get(index).copied().unwrap_or(false)
+            && chars.get(index).is_some_and(|ch| is_cjk_side(*ch))
     })
 }
 
@@ -1694,13 +1709,16 @@ mod tests {
     }
 
     #[test]
-    fn 标点_独立半角括号保持成对且仍识别为括号行() {
+    fn 标点_独立半角括号成对转全角且仍识别为括号行() {
         let raw = "(半角圆括号单独成段，随正文字号排版。)";
         let normalized = normalize_punctuation(raw);
-        assert_eq!(normalized, raw, "行首行尾的半角括号不能被转成半边全角");
+        assert_eq!(
+            normalized, "（半角圆括号单独成段，随正文字号排版。）",
+            "独立成行的中文括号也成对转全角"
+        );
         assert!(
             crate::export::line_is_parenthesized_only(&normalized),
-            "成对半角括号行应继续按独立括号行排版"
+            "成对括号行应继续按独立括号行排版"
         );
         assert_eq!(
             normalize_punctuation("正文(半角说明)"),
@@ -1709,8 +1727,18 @@ mod tests {
         );
         assert_eq!(
             normalize_punctuation("API(说明)"),
-            "API(说明)",
-            "西文语境下成对半角括号保持两边一致"
+            "API（说明）",
+            "括号内内容有中文时也成对转全角"
+        );
+        assert_eq!(
+            normalize_punctuation("函数f(x)的返回值"),
+            "函数f(x)的返回值",
+            "纯西文函数括号保持半角"
+        );
+        assert_eq!(
+            normalize_punctuation("API(version)"),
+            "API(version)",
+            "括号内纯西文时保持半角"
         );
         assert_eq!(
             normalize_punctuation("(旧版混用括号）"),

@@ -191,6 +191,12 @@ pub(crate) fn normalize_for_save_for_kind(markdown: &str, research: bool) -> Cor
     normalize_impl(markdown, research, true, true)
 }
 
+/// 保存时只写回全文、不需要源码坐标映射的入口（无编辑器上下文或光标在文末）：
+/// 规则与 [`normalize_for_save_for_kind`] 相同，省掉全文 Myers diff。
+pub(crate) fn normalize_for_save_for_kind_without_map(markdown: &str, research: bool) -> Corrected {
+    normalize_impl(markdown, research, true, false)
+}
+
 /// 预览与导出用的同一套规范，但不做列表末尾整篇判断（那是保存的事）。
 pub(crate) fn normalize_for_preview(markdown: &str, research: bool) -> Corrected {
     normalize_impl(markdown, research, false, true)
@@ -323,8 +329,13 @@ pub(crate) fn style_chars(chars: &[char], protected: &[bool]) -> Vec<char> {
             .iter()
             .find(|ch| !ch.is_whitespace())
             .copied();
+        let inner_cjk = (open + 1..close).any(|index| {
+            !protected.get(index).copied().unwrap_or(false)
+                && crate::doc_import::clean::is_cjk_side(chars[index])
+        });
         if left.is_some_and(crate::doc_import::clean::is_cjk_side)
             || right.is_some_and(crate::doc_import::clean::is_cjk_side)
+            || inner_cjk
         {
             output[open] = '（';
             output[close] = '）';
@@ -575,27 +586,24 @@ fn merge_ranges(mut ranges: Vec<std::ops::Range<usize>>) -> Vec<std::ops::Range<
 /// 代码围栏与行内代码的字节范围，按位置排序、合并。
 fn code_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
     let mut ranges = Vec::new();
+    let mut tracker = crate::markdown_syntax::FenceTracker::new();
+    let mut fence_start = 0usize;
     let mut line_start = 0usize;
-    let mut fence: Option<(&'static str, usize)> = None;
     for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if let Some((open, start)) = fence {
-            if trimmed.starts_with(open) {
-                ranges.push(start..line_start + line.len());
-                fence = None;
-            }
-            line_start += line.len();
-            continue;
+        let before = tracker.in_fence();
+        tracker.feed(line);
+        let after = tracker.in_fence();
+        let line_end = line_start + line.len();
+        if !before && after {
+            fence_start = line_start;
+        } else if before && !after {
+            // 关闭围栏那一行也属于围栏范围。
+            ranges.push(fence_start..line_end);
         }
-        if trimmed.starts_with("```") {
-            fence = Some(("```", line_start));
-        } else if trimmed.starts_with("~~~") {
-            fence = Some(("~~~", line_start));
-        }
-        line_start += line.len();
+        line_start = line_end;
     }
-    if let Some((_, start)) = fence {
-        ranges.push(start..text.len());
+    if tracker.in_fence() {
+        ranges.push(fence_start..text.len());
     }
 
     // 行内代码：同一行里成对的 1～3 个反引号。
@@ -632,7 +640,12 @@ fn code_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
 /// （数字后直接是句号，但后面紧跟数字时不改）。
 fn normalize_list_markers(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
+    let mut fence = crate::markdown_syntax::FenceTracker::new();
     for line in text.split_inclusive('\n') {
+        if fence.feed(line) {
+            output.push_str(line);
+            continue;
+        }
         let (body, ending) = match line.strip_suffix("\n") {
             Some(body) => (body, "\n"),
             None => (line, ""),
@@ -799,8 +812,12 @@ mod tests {
 
     #[test]
     fn list_tail_is_judged_once_for_the_whole_group() {
-        let corrected = normalize_for_save("1. 第一项，\n1. 第二项。；\n1. 第三项\n");
-        assert_eq!(corrected.text, "1. 第一项；\n1. 第二项；\n1. 第三项。\n");
+        // 段内列表：中间项分号、末项句号；只是末尾原本写句号/分号不算项内句号。
+        let corrected = normalize_for_save("正文：\n1. 第一项，\n1. 第二项。；\n1. 第三项\n");
+        assert_eq!(
+            corrected.text,
+            "正文：\n1. 第一项；\n1. 第二项；\n1. 第三项。\n"
+        );
         assert_eq!(corrected.changes.len(), 1);
     }
 
@@ -851,5 +868,45 @@ mod tests {
         }
         assert!(!corrected.text.contains('\u{E100}'));
         assert!(!corrected.text.contains('\u{E101}'));
+    }
+
+    #[test]
+    fn save_applies_new_list_tail_rules() {
+        let inline = normalize_for_save("要求：\n1. 甲\n1. 乙\n1. 丙");
+        assert_eq!(inline.text, "要求：\n1. 甲；\n1. 乙；\n1. 丙。");
+
+        let standalone = normalize_for_save("1. 甲；\n1. 乙；\n1. 丙");
+        assert_eq!(standalone.text, "1. 甲。\n1. 乙。\n1. 丙。");
+
+        let with_period = normalize_for_save("要求：\n1. 甲\n1. 乙。另有说明\n1. 丙");
+        assert_eq!(
+            with_period.text,
+            "要求：\n1. 甲。\n1. 乙。另有说明。\n1. 丙。"
+        );
+
+        let nested = normalize_for_save("1. 主要任务：\n   1. 甲\n   2. 乙\n2. 保障措施");
+        assert_eq!(
+            nested.text,
+            "1. 主要任务：\n   1. 甲；\n   2. 乙。\n2. 保障措施。"
+        );
+    }
+
+    #[test]
+    fn fenced_code_lists_and_quotes_are_not_touched() {
+        let text =
+            "````md\n```rust\nlet s = \"a,b\";\n```\n1。 示例\n1. 示例\n````\n正文,\"引号\"\n";
+        let corrected = normalize_for_save(text);
+        assert!(
+            corrected.text.contains("let s = \"a,b\";"),
+            "{}",
+            corrected.text
+        );
+        assert!(corrected.text.contains("1。 示例"), "{}", corrected.text);
+        assert!(corrected.text.contains("1. 示例"), "{}", corrected.text);
+        assert!(
+            corrected.text.contains("正文，“引号”"),
+            "{}",
+            corrected.text
+        );
     }
 }

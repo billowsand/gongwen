@@ -147,33 +147,56 @@ fn parent_without_punctuation_keeps_its_text_and_bold_survives() {
 }
 
 #[test]
-fn nested_punctuation_normalization_keeps_the_colon_and_follows_the_parent_style() {
+fn nested_punctuation_keeps_parent_and_uses_inline_rule_for_children() {
     let nested = |head: &str, children: &[&str]| NestedItem {
         head: head.to_string(),
         children: children.iter().map(|child| child.to_string()).collect(),
     };
-    // 父项一级是分号风格（「保障措施；」）：子项中间也用分号，末子项落父项的分号。
+    // 独立列表：带子项的父项末尾原样保留；子项按段内规则（中间分号、末项句号），
+    // 没有子项的一级项每项句号。
     assert_eq!(
-        normalize_nested_item_punctuation(&[
-            nested("主要任务：", &["甲，", "乙"]),
-            nested("保障措施；", &[]),
-            nested("要求", &[]),
-        ]),
+        normalize_nested_item_punctuation(
+            &[
+                nested("主要任务：", &["甲，", "乙"]),
+                nested("保障措施；", &[]),
+                nested("要求", &[]),
+            ],
+            false
+        ),
         vec![
-            nested("主要任务：", &["甲；", "乙；"]),
-            nested("保障措施；", &[]),
+            nested("主要任务：", &["甲；", "乙。"]),
+            nested("保障措施。", &[]),
             nested("要求。", &[]),
         ]
     );
-    // 句号风格：子项与父项都落句号。
+    // 子项正文中间出现句号：整组子项都用句号。
     assert_eq!(
-        normalize_nested_item_punctuation(&[
-            nested("主要任务：", &["甲，", "乙。"]),
-            nested("保障措施；", &[]),
-        ]),
+        normalize_nested_item_punctuation(
+            &[
+                nested("主要任务：", &["甲。另有说明", "乙"]),
+                nested("保障措施；", &[]),
+            ],
+            false
+        ),
         vec![
-            nested("主要任务：", &["甲。", "乙。"]),
+            nested("主要任务：", &["甲。另有说明。", "乙。"]),
             nested("保障措施。", &[]),
+        ]
+    );
+    // 段内多级列表：没有子项的一级项中间分号、末项句号，父项仍原样保留。
+    assert_eq!(
+        normalize_nested_item_punctuation(
+            &[
+                nested("主要任务：", &["甲，", "乙"]),
+                nested("保障措施；", &[]),
+                nested("要求", &[]),
+            ],
+            true
+        ),
+        vec![
+            nested("主要任务：", &["甲；", "乙。"]),
+            nested("保障措施；", &[]),
+            nested("要求。", &[]),
         ]
     );
 }
@@ -183,8 +206,45 @@ fn source_punctuation_follows_the_nested_rule() {
     let source = "1. 主要任务：\n    1. 甲；\n    1. 乙\n2. 保障措施；\n3. 要求\n\n正文：\n1. 引出：\n   1. 子\n   1. 子二\n2. 乙项";
     assert_eq!(
         normalize_ordered_list_punctuation(source),
-        "1. 主要任务：\n    1. 甲；\n    1. 乙；\n2. 保障措施；\n3. 要求。\n\n正文：\n1. 引出：\n   1. 子。\n   1. 子二。\n2. 乙项。"
+        "1. 主要任务：\n    1. 甲；\n    1. 乙。\n2. 保障措施。\n3. 要求。\n\n正文：\n1. 引出：\n   1. 子；\n   1. 子二。\n2. 乙项。"
     );
+}
+
+#[test]
+fn unordered_lists_follow_standalone_and_inline_rules() {
+    let standalone = "- 甲\n- 乙；\n- 丙";
+    assert_eq!(
+        normalize_ordered_list_punctuation(standalone),
+        "- 甲。\n- 乙。\n- 丙。"
+    );
+    let inline = "说明：\n- 甲\n- 乙\n- 丙";
+    assert_eq!(
+        normalize_ordered_list_punctuation(inline),
+        "说明：\n- 甲；\n- 乙；\n- 丙。"
+    );
+    let inline_with_period = "说明：\n- 甲\n- 乙。另有说明\n- 丙";
+    assert_eq!(
+        normalize_ordered_list_punctuation(inline_with_period),
+        "说明：\n- 甲。\n- 乙。另有说明。\n- 丙。"
+    );
+}
+
+#[test]
+fn inline_list_with_any_inner_period_switches_the_whole_group_to_periods() {
+    let source = "说明：\n1. 第一项；\n1. 第二项。另需记录\n1. 第三项";
+    assert_eq!(
+        normalize_ordered_list_punctuation(source),
+        "说明：\n1. 第一项。\n1. 第二项。另需记录。\n1. 第三项。"
+    );
+}
+
+#[test]
+fn fenced_code_lists_are_not_touched_and_parent_hints_point_at_parents() {
+    let source = "```md\n1。 示例\n1. 示例\n```\n\n1. 父项：\n   1. 子项。\n";
+    assert_eq!(normalize_ordered_list_punctuation(source), source);
+    let hints = nested_list_parent_punctuation_hints(source);
+    assert_eq!(hints.len(), 1);
+    assert_eq!(&source[hints[0].clone()], "父项：");
 }
 
 #[test]
