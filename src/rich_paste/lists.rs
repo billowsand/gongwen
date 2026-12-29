@@ -161,7 +161,9 @@ mod tests {
         let items: Vec<(usize, String)> = blocks
             .iter()
             .filter_map(|block| match block {
-                MarkdownBlock::OrderedListItem { number, text } => Some((*number, text.clone())),
+                MarkdownBlock::OrderedListItem { number, text, .. } => {
+                    Some((*number, text.clone()))
+                }
                 _ => None,
             })
             .collect();

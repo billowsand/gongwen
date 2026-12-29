@@ -978,8 +978,13 @@ pub(crate) fn red_build_print_layout(
                     *align,
                 );
             }
-            MarkdownBlock::OrderedListItem { number, text } => {
-                let prefix = export::render_list_number(numbering.list2, *number);
+            MarkdownBlock::OrderedListItem {
+                number,
+                text,
+                reference_list,
+            } => {
+                let prefix =
+                    export::render_list_item_prefix(numbering.list2, *number, *reference_list);
                 let mut segments = red_flow_segments(
                     &format!("{prefix}{text}"),
                     RedTextStyle::List,

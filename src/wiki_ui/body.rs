@@ -288,14 +288,17 @@ impl Document<'_> {
             MarkdownBlock::Paragraph(text) | MarkdownBlock::Subtitle(text) => {
                 self.line(ui, text, Style::Paragraph, "　　", egui::Align::LEFT);
             }
-            MarkdownBlock::OrderedListItem { number, text } => {
-                self.line(
-                    ui,
-                    text,
-                    Style::Paragraph,
-                    &format!("{number}.  "),
-                    egui::Align::LEFT,
-                );
+            MarkdownBlock::OrderedListItem {
+                number,
+                text,
+                reference_list,
+            } => {
+                let prefix = if *reference_list {
+                    export::render_reference_list_number(*number)
+                } else {
+                    format!("{number}.  ")
+                };
+                self.line(ui, text, Style::Paragraph, &prefix, egui::Align::LEFT);
             }
             MarkdownBlock::Aligned { align, text } => {
                 let align = match align {

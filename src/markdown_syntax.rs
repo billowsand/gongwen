@@ -441,7 +441,7 @@ pub(crate) fn parse_heading(line: &str) -> Option<(u8, &str)> {
     Some((hashes as u8, line[hashes..].trim()))
 }
 
-/// Python 口径的官方标记集合（小写英文与中文）：正文/附件、对齐、序号表。
+/// Python 口径的官方标记集合（小写英文与中文）：正文/附件、对齐、序号表、文献列表。
 pub(crate) const OFFICIAL_MARKERS: &[&str] = &[
     "正文",
     "body",
@@ -460,6 +460,11 @@ pub(crate) const OFFICIAL_MARKERS: &[&str] = &[
     "numbered-table",
     "numbered_table",
     "numberedtable",
+    "文献列表",
+    "参考文献列表",
+    "reference-list",
+    "reference_list",
+    "referencelist",
     "副标题",
     "附标题",
     "subtitle",
@@ -484,6 +489,11 @@ pub(crate) const RESEARCH_MARKERS: &[&str] = &[
     "numbered-table",
     "numbered_table",
     "numberedtable",
+    "文献列表",
+    "参考文献列表",
+    "reference-list",
+    "reference_list",
+    "referencelist",
     "副标题",
     "附标题",
     "subtitle",
@@ -551,9 +561,15 @@ pub(crate) fn parse_research_marker(line: &str) -> Option<ResearchSection> {
     }
 }
 
-/// 是否为官方标记集合中的任一标记（含对齐与序号表标记，供行级自检用）。
+/// 是否为官方标记集合中的任一标记（含对齐、序号表与文献列表标记，供行级自检用）。
 pub(crate) fn is_official_marker(line: &str) -> bool {
     marker_name(line).is_some_and(|name| OFFICIAL_MARKERS.contains(&name.as_str()))
+}
+
+/// 识别文献列表标记 `<!-- [文献列表] -->`（含「参考文献列表」与英文变体）。
+/// 只对紧随其后的第一组列表生效，与序号表标记同一套约束。
+pub(crate) fn parse_reference_list_marker(line: &str) -> bool {
+    crate::mdx::common::markers::is_reference_list(line)
 }
 
 #[cfg(test)]
@@ -710,6 +726,12 @@ mod tests {
             Some(ResearchSection::Appendix)
         );
         assert!(is_official_marker("<!-- [序号表] -->"));
+        assert!(is_official_marker("<!-- [文献列表] -->"));
+        assert!(parse_reference_list_marker("<!-- [文献列表] -->"));
+        assert!(parse_reference_list_marker("<!--【参考文献列表】-->"));
+        assert!(parse_reference_list_marker("<!-- [REFERENCE-LIST] -->"));
+        assert!(parse_reference_list_marker("<!--reference_list-->"));
+        assert!(!parse_reference_list_marker("<!-- [参考文献] -->"));
         assert!(is_official_marker("<!-- Center -->"));
         assert!(!is_official_marker("<!-- 摘要 -->"));
         assert!(RESEARCH_MARKERS.contains(&"摘要"));

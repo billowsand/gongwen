@@ -115,6 +115,32 @@ fn every_body_paragraph_is_justified() {
     assert!(!list.contains(r#"w:left="420""#), "{list}");
 }
 
+/// 文献列表标记导出到 Word：紧随的列表用 `[1]`、`[2]`，后一组普通列表不受影响。
+#[test]
+fn reference_list_marker_exports_bracketed_numbers_in_word() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("reference-list.docx");
+    let input = DraftInput::default();
+    write_docx_ok(
+        &path,
+        &input,
+        "# 测试报告\n\n<!-- [文献列表] -->\n\n3. 甲文献\n1. 乙文献\n\n1. 普通列表",
+    )
+    .unwrap();
+    let xml = zip_text(&path, "word/document.xml");
+    for label in ["[1] 甲文献", "[2] 乙文献"] {
+        assert!(
+            xml.contains(&format!(">{label}</w:t>")),
+            "缺 {label}：{xml}"
+        );
+    }
+    assert!(
+        xml.contains(">1.普通列表</w:t>"),
+        "普通列表仍用设置编号：{xml}"
+    );
+    assert!(!xml.contains("[文献列表]"), "标记行不应印到纸上：{xml}");
+}
+
 /// 加粗排法三端同源：默认让 Word 合成粗体，选了专用粗体字体就换字面。
 /// 序号表导出到 Word：分组行整行合并（`w:gridSpan`）且靠左（`w:jc="left"`），
 /// 首列是程序编出来的组内序号。

@@ -256,8 +256,12 @@ pub(crate) fn clickable_content_block(
                     .collect::<Vec<_>>(),
             );
         }
-        MarkdownBlock::OrderedListItem { number, text } => {
-            let prefix = export::render_list_number(numbering.list2, *number);
+        MarkdownBlock::OrderedListItem {
+            number,
+            text,
+            reference_list,
+        } => {
+            let prefix = export::render_list_item_prefix(numbering.list2, *number, *reference_list);
             clickable_text_block(
                 ui,
                 metrics,
@@ -1095,8 +1099,12 @@ pub(crate) fn content_block(
                 body_block(ui, metrics, text, true);
             }
         }
-        MarkdownBlock::OrderedListItem { number, text } => {
-            let prefix = export::render_list_number(numbering.list2, *number);
+        MarkdownBlock::OrderedListItem {
+            number,
+            text,
+            reference_list,
+        } => {
+            let prefix = export::render_list_item_prefix(numbering.list2, *number, *reference_list);
             numbered_body_block(
                 ui,
                 metrics,

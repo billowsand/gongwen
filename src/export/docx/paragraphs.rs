@@ -151,10 +151,11 @@ pub(crate) fn ordered_list_paragraph(
     number: usize,
     text: &str,
     style: ListNumbering,
+    reference_list: bool,
     bold: BoldFont<'_>,
     numbers: &[std::ops::Range<usize>],
 ) -> Paragraph {
-    let prefix = crate::export::render_list_number(style, number);
+    let prefix = crate::export::render_list_item_prefix(style, number, reference_list);
     // 列表项带自动编号，始终算行内：即使正文只有括号也不按「单独成行」缩字号。
     // 前缀与正文拼成同一串排版：前缀区间与 `numbers`（平移前缀长度）都登记为编号，
     // 这样前缀括号不会套楷体小一号，前缀与首段正文也能落在同一个 run 里。

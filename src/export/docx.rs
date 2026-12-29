@@ -648,15 +648,18 @@ pub fn write_docx_with_numbering(
                                     block_numbers(index),
                                 ))
                             }
-                            MarkdownBlock::OrderedListItem { number, text } => {
-                                doc.add_paragraph(paragraphs::ordered_list_paragraph(
-                                    *number,
-                                    text,
-                                    numbering.list2,
-                                    bold,
-                                    block_numbers(index),
-                                ))
-                            }
+                            MarkdownBlock::OrderedListItem {
+                                number,
+                                text,
+                                reference_list,
+                            } => doc.add_paragraph(paragraphs::ordered_list_paragraph(
+                                *number,
+                                text,
+                                numbering.list2,
+                                *reference_list,
+                                bold,
+                                block_numbers(index),
+                            )),
                             _ => add_official_content_block(
                                 doc,
                                 block,
@@ -714,11 +717,16 @@ pub fn write_docx_with_numbering(
                 MarkdownBlock::Aligned { align, text } => {
                     doc = doc.add_paragraph(aligned_paragraph(*align, text, bold));
                 }
-                MarkdownBlock::OrderedListItem { number, text } => {
+                MarkdownBlock::OrderedListItem {
+                    number,
+                    text,
+                    reference_list,
+                } => {
                     doc = doc.add_paragraph(paragraphs::ordered_list_paragraph(
                         *number,
                         text,
                         numbering.list2,
+                        *reference_list,
                         bold,
                         block_numbers(index),
                     ));
@@ -911,11 +919,16 @@ pub fn write_docx_with_numbering(
                         block_numbers(index),
                     ));
                 }
-                MarkdownBlock::OrderedListItem { number, text } => {
+                MarkdownBlock::OrderedListItem {
+                    number,
+                    text,
+                    reference_list,
+                } => {
                     doc = doc.add_paragraph(paragraphs::ordered_list_paragraph(
                         *number,
                         text,
                         numbering.list2,
+                        *reference_list,
                         bold,
                         block_numbers(index),
                     ));

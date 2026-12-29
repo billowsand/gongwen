@@ -45,6 +45,10 @@ pub(crate) struct ParseState {
     list_indents: Vec<(usize, u8)>,
     // 刚读到序号表标记、还在等它的表格。标记只管紧邻的下一张表，中间只许隔空行。
     numbered_pending: bool,
+    // 文献列表标记：pending 等待紧邻的第一组列表，active 在连续列表项里延续；
+    // 中间只许隔空行，空行或别的非空内容结束这一组。
+    reference_list_pending: bool,
+    reference_list_active: bool,
     // 不编号标记与子树状态：标记只管紧邻的下一个标题，子树按标题层级收束。
     unnumbered: markers::UnnumberedState,
 }
@@ -55,6 +59,8 @@ impl ParseState {
     pub(crate) fn note_plain_block(&mut self) {
         self.list_indents.clear();
         self.numbered_pending = false;
+        self.reference_list_pending = false;
+        self.reference_list_active = false;
         self.unnumbered.clear_pending();
     }
 }
@@ -72,6 +78,8 @@ pub(crate) fn parse_with_state(content: &str, state: &mut ParseState) -> Vec<Blo
     let ParseState {
         list_indents,
         numbered_pending,
+        reference_list_pending,
+        reference_list_active,
         unnumbered,
     } = state;
     let mut i = 0;
@@ -87,6 +95,21 @@ pub(crate) fn parse_with_state(content: &str, state: &mut ParseState) -> Vec<Blo
         }
         if !line.is_empty() && !table::is_table_line(line) {
             *numbered_pending = false;
+        }
+
+        // 0) 文献列表标记 `<!-- [文献列表] -->`：本身不落版面，只对紧随的第一组列表生效。
+        if markers::is_reference_list(line) {
+            *reference_list_pending = true;
+            *reference_list_active = false;
+            list_indents.clear();
+            i += 1;
+            continue;
+        }
+        if line.is_empty() {
+            *reference_list_active = false;
+        } else if detect_list(raw).is_none() {
+            *reference_list_pending = false;
+            *reference_list_active = false;
         }
 
         // 0.1) 不编号标记 `<!-- [不编号] -->`：本身不落版面，记下来交给紧随的标题。
@@ -258,10 +281,18 @@ pub(crate) fn parse_with_state(content: &str, state: &mut ParseState) -> Vec<Blo
         // 4) 列表项
         if let Some((ordered, indent, content)) = detect_list(raw) {
             let level = resolve_list_level(list_indents, indent);
+            let reference_list = if *reference_list_pending {
+                *reference_list_pending = false;
+                *reference_list_active = true;
+                true
+            } else {
+                *reference_list_active
+            };
             blocks.push(Block::List {
                 ordered,
                 level,
                 content: inline::parse(&content),
+                reference_list,
             });
             i += 1;
             continue;

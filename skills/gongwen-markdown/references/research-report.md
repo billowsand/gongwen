@@ -82,6 +82,7 @@ YAML frontmatter。
   | `<!-- [附件] -->` | 「公文格式」模板下与普通公文相同：另起一页，「附件」/「附件N」标识、居中附件标题、附件内标题每份从「一、」重新起算；经典 / 研究终端模板下仍同附录 | `attachment`、`attachments` |
   | `<!-- [版本变更记录] -->` | 其后写 `## 版本变更记录` 作为该节标题 | `changelog` |
   | `<!-- [参考文献] -->` | 其后写 `## 参考文献`，文献表由 BibTeX 自动生成，**不要手写文献条目** | `references`、`reference` |
+  | `<!-- [文献列表] -->` | 手写文献条目时写在列表正上方，紧随的第一组列表按 `[1]`、`[2]` 编号 | `reference-list`、`reference_list`、`referencelist`、`参考文献列表` |
   | `<!-- [部分] -->` | 其后每个 `#` 开一个部分（见下节） | `part` |
   | `<!-- [不编号] -->` | 管紧随标题连同其下级（见下节） | `unnumbered`、`nonumber`、`no-number`、`no_number` |
   | `<!-- [序号表] -->` | 紧随的那张表按序号表排（同公文） | `numbered-table`、`numbered_table`、`numberedtable`、`序号表格` |
@@ -200,6 +201,8 @@ YAML frontmatter。
   导出会中止（提示“Bib 文件缺少引用键…”）。**只能引用用户提供的 BibTeX 里确实存在的 key，
   绝不编造。**
 - 没有文献库时不要写任何引用（包括 `@key`）。
+- 没有 BibTeX、需要手写参考文献列表时，在列表正上方写一行 `<!-- [文献列表] -->`，紧随其后的
+  第一组列表按 `[1]`、`[2]` 编号；不加标记的普通列表仍按设置的列表样式编号。
 - 如果任务要求你同时整理文献库，可另外输出一份 `references.bib`（标准 BibTeX），由用户
   粘贴到程序的“文献内容”里。用「从文件夹新建研究报告」导入时，只有**排序第一份** `.md`
   的 YAML frontmatter 里写了 `bibliography: references.bib` 才会读入这份 `.bib`（frontmatter

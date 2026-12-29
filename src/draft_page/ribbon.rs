@@ -900,6 +900,12 @@ impl DraftPage<'_> {
                         "参考文献",
                         "插入“<!-- [参考文献] -->”，声明参考文献区段",
                     ),
+                    (
+                        theme::Icon::List,
+                        "<!-- [文献列表] -->",
+                        "文献列表",
+                        "插入“<!-- [文献列表] -->”：紧随其后的第一组列表按 [1] [2] … 编号（只对顶层条目生效）",
+                    ),
                 ];
                 for (idx, (icon, text, label, tip)) in markers.into_iter().enumerate() {
                     if idx == 0 {

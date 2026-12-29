@@ -41,6 +41,17 @@ pub fn is_numbered_table(line: &str) -> bool {
     })
 }
 
+/// 文献列表标记 `<!-- [文献列表] -->`（含「参考文献列表」与英文变体），只对紧
+/// 随其后的第一组列表生效，中间只许隔空行。
+pub fn is_reference_list(line: &str) -> bool {
+    comment_label(line).is_some_and(|inner| {
+        matches!(
+            inner.to_ascii_lowercase().as_str(),
+            "文献列表" | "参考文献列表" | "reference-list" | "reference_list" | "referencelist"
+        )
+    })
+}
+
 /// 目录标记 `<!-- [目录] -->`（含英文变体）：研究报告只在出现这个标记时才排目录，
 /// 目录排在标记所在的位置，单独一套大写罗马页码（I、II、III）。
 pub fn is_toc(line: &str) -> bool {

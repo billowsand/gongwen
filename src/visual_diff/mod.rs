@@ -272,6 +272,29 @@ mod review_probes {
     }
 
     #[test]
+    fn reference_list_marker_survives_marked_round_trip() {
+        let old = "<!-- [文献列表] -->\n\n1. 甲文献\n2. 乙文献";
+        let new = "<!-- [文献列表] -->\n\n1. 甲文献\n2. 乙文献改";
+        let overlay = diff_documents(
+            &DocumentModel::from_markdown(old),
+            &DocumentModel::from_markdown(new),
+        );
+        let md = to_marked_markdown(&overlay);
+        assert!(md.contains("<!-- [文献列表] -->"), "{md}");
+        let blocks = crate::export::parse_markdown(&md);
+        let flags: Vec<bool> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                crate::export::MarkdownBlock::OrderedListItem { reference_list, .. } => {
+                    Some(*reference_list)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(flags, vec![true, true], "{md}");
+    }
+
+    #[test]
     fn p11_insert_paragraph_first() {
         // 期望：只在最前面插一段时，只有新段加框，后面的段落无移动注记。
         let old = "第一段内容比较长一些用于识别。\n\n第二段内容也比较长用于识别移动。\n\n第三段内容同样足够长可以识别。";
@@ -528,7 +551,7 @@ mod review_probes {
             .into_iter()
             .map(|block| match block {
                 crate::export::MarkdownBlock::Paragraph(text) => format!("P:{}", readable(&text)),
-                crate::export::MarkdownBlock::OrderedListItem { number, text } => {
+                crate::export::MarkdownBlock::OrderedListItem { number, text, .. } => {
                     format!("L{number}:{}", readable(&text))
                 }
                 other => format!("{other:?}"),

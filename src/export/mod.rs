@@ -55,7 +55,8 @@ mod text;
 
 pub(crate) use headings::{
     HeadingCounters, clean_heading_number, official_heading_prefix, official_heading_text,
-    render_heading_number, render_list_number,
+    render_heading_number, render_list_item_prefix, render_list_number,
+    render_reference_list_number,
 };
 #[allow(unused_imports)]
 pub(crate) use parse::{

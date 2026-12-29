@@ -9,7 +9,8 @@ use crate::export::{
 };
 pub(crate) use crate::markdown_syntax::{
     is_table_row, is_table_separator, parse_heading, parse_list_item, parse_ordered_item,
-    parse_research_marker, parse_section_marker, parse_table_cells, parse_table_row,
+    parse_reference_list_marker, parse_research_marker, parse_section_marker, parse_table_cells,
+    parse_table_row,
 };
 use crate::models::{NumberingConfig, StyleMode};
 use std::borrow::Cow;
@@ -41,6 +42,8 @@ pub(crate) enum MarkdownBlock {
     OrderedListItem {
         number: usize,
         text: String,
+        /// 列表前有 `<!-- [文献列表] -->`：条目编号排成 `[1] `，不跟设置里的列表样式走。
+        reference_list: bool,
     },
     /// GFM 表格。`aligns` 是分隔行里写明的列对齐，与列一一对应；
     /// 没写冒号的列是 `Auto`，交给智能列宽按内容判定。
@@ -180,6 +183,7 @@ pub(crate) fn flatten_quotes(blocks: Vec<LocatedBlock>) -> Vec<LocatedBlock> {
                     block: MarkdownBlock::OrderedListItem {
                         number,
                         text: line.text.clone(),
+                        reference_list: false,
                     },
                     range: line.source.clone(),
                     source_segments: Vec::new(),
@@ -583,6 +587,9 @@ fn parse_located(
     // 最近一个序号表标记所在的行号。留给紧邻的表格用，中间隔了非空行就作废
     // （判定在表格分支里按行区间做，这里不需要另行清理）。
     let mut numbered_table_line: Option<usize> = None;
+    // 刚读到文献列表标记、还在等紧随其后的第一组列表。中间只许隔空行；
+    // 遇到别的非空内容就作废。
+    let mut reference_list_pending = false;
     let flush = |paragraph: &mut Vec<ParagraphPart>,
                  range: &mut std::ops::Range<usize>,
                  blocks: &mut Vec<LocatedBlock>,
@@ -619,6 +626,10 @@ fn parse_located(
             }
             index += 1;
             continue;
+        }
+        if !line.is_empty() && !parse_reference_list_marker(line) && parse_list_item(line).is_none()
+        {
+            reference_list_pending = false;
         }
         if line.is_empty() {
             flush(
@@ -915,6 +926,23 @@ fn parse_located(
                 generated_prefixes: Vec::new(),
                 inline_nested_numbers: false,
             });
+        } else if parse_reference_list_marker(line) {
+            // 文献列表的标记行：只对紧随其后的第一组列表生效；本身按 Html
+            // 处理，各版式都跳过，纸面上不会多出一行字。
+            flush(
+                &mut paragraph,
+                &mut paragraph_range,
+                &mut blocks,
+                &mut paragraph_inline_nested,
+            );
+            reference_list_pending = true;
+            blocks.push(LocatedBlock {
+                block: MarkdownBlock::Html(line.to_string()),
+                range: span,
+                source_segments: Vec::new(),
+                generated_prefixes: Vec::new(),
+                inline_nested_numbers: false,
+            });
         } else if line.starts_with("<!--") && line.ends_with("-->") {
             // 不是公文那两种区段标记的 HTML 注释：研究报告的「摘要」「版本变更
             // 记录」「参考文献」都长这样。注释是写给解析器看的，一律不落到纸上，
@@ -989,7 +1017,13 @@ fn parse_located(
             // 连续的列表行作为一组处理：既要统一末尾标点，也要只认首项的起始
             // 序号，后续源码可以像常见 Markdown 写法一样全部写 `1.`。
             // `- ` 与 `1. ` 归在同一组，混着写也只编一串号。
-            let start_number = start_number.unwrap_or(1);
+            let reference_list = std::mem::take(&mut reference_list_pending);
+            // 文献列表从 [1] 起连续编号，不受源码首个数字影响。
+            let start_number = if reference_list {
+                1
+            } else {
+                start_number.unwrap_or(1)
+            };
             let mut group_end = span.end;
             // (源码范围, 缩进列数, 显式序号, 内容)
             let mut items = Vec::new();
@@ -1079,6 +1113,7 @@ fn parse_located(
                             block: MarkdownBlock::OrderedListItem {
                                 number,
                                 text: texts.head,
+                                reference_list,
                             },
                             range: head_source,
                             source_segments: Vec::new(),
@@ -1109,7 +1144,11 @@ fn parse_located(
                     }
                     let (text, _, generated_prefixes) = mapped_paragraph(&parts);
                     blocks.push(LocatedBlock {
-                        block: MarkdownBlock::OrderedListItem { number, text },
+                        block: MarkdownBlock::OrderedListItem {
+                            number,
+                            text,
+                            reference_list,
+                        },
                         range: head_source.start..range_end,
                         source_segments: Vec::new(),
                         generated_prefixes,
@@ -2419,6 +2458,7 @@ mod ordered_list_tests {
             MarkdownBlock::OrderedListItem {
                 number: 1,
                 text: "独立甲，".into(),
+                reference_list: false,
             }
         );
         assert_eq!(
@@ -2426,6 +2466,7 @@ mod ordered_list_tests {
             MarkdownBlock::OrderedListItem {
                 number: 2,
                 text: "独立乙；".into(),
+                reference_list: false,
             }
         );
     }
@@ -2473,6 +2514,59 @@ mod ordered_list_tests {
             &blocks[1],
             MarkdownBlock::OrderedListItem { number: 4, .. }
         ));
+    }
+
+    #[test]
+    fn reference_list_marker_numbers_next_list_group_only() {
+        let blocks = parse_markdown(
+            "<!-- [文献列表] -->\n\n3. 甲文献\n1. 乙文献\n\n1. 普通列表\n\n<!-- [文献列表] -->\n\n正文先出现。\n\n1. 普通二",
+        );
+        assert!(matches!(
+            &blocks[0],
+            MarkdownBlock::Html(line) if line == "<!-- [文献列表] -->"
+        ));
+        let items: Vec<_> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                MarkdownBlock::OrderedListItem {
+                    number,
+                    text,
+                    reference_list,
+                } => Some((*number, text.as_str(), *reference_list)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                (1, "甲文献", true),
+                (2, "乙文献", true),
+                (1, "普通列表", false),
+                (1, "普通二", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn reference_list_marker_accepts_bullets_and_keeps_child_numbering() {
+        let blocks =
+            parse_markdown("<!-- [文献列表] -->\n\n- 甲文献\n- 乙文献：\n  1. 子项一\n  1. 子项二");
+        let items: Vec<_> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                MarkdownBlock::OrderedListItem {
+                    number,
+                    text,
+                    reference_list,
+                } => Some((*number, text.as_str(), *reference_list)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0], (1, "甲文献", true));
+        assert_eq!(items[1].0, 2);
+        assert!(items[1].2);
+        assert!(items[1].1.contains("①子项一"), "{:?}", items[1]);
     }
 }
 
@@ -2657,10 +2751,12 @@ mod research_marker_tests {
                 MarkdownBlock::OrderedListItem {
                     number: 1,
                     text: "甲".into(),
+                    reference_list: false,
                 },
                 MarkdownBlock::OrderedListItem {
                     number: 2,
                     text: "乙".into(),
+                    reference_list: false,
                 },
             ]
         );

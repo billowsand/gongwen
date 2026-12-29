@@ -11,7 +11,7 @@ use crate::export::table::{plain_keep_marks, requires_landscape};
 use crate::export::title::{self, TitlePlan};
 use crate::export::{
     LineAlign, MarkdownBlock, MarkdownSection, attachment_names, official_heading_prefix,
-    plain_text, redline_slice_lines, render_list_number,
+    plain_text, redline_slice_lines, render_list_item_prefix,
 };
 use crate::models::{NumberingConfig, StyleMode};
 
@@ -231,8 +231,12 @@ pub(crate) fn sections(
                     runs: body_runs(text),
                 });
             }
-            MarkdownBlock::OrderedListItem { number, text } => {
-                let prefix = render_list_number(numbering.list2, *number);
+            MarkdownBlock::OrderedListItem {
+                number,
+                text,
+                reference_list,
+            } => {
+                let prefix = render_list_item_prefix(numbering.list2, *number, *reference_list);
                 let mut runs = super::runs::plain_runs(&prefix);
                 // 并进来的子项编号（①②）与段内列表一样，不排括号楷体。
                 runs.extend(numbered_body_runs(text, numbers(index)));

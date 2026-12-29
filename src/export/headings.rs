@@ -41,6 +41,24 @@ pub(crate) fn render_list_number(style: ListNumbering, number: usize) -> String 
     }
 }
 
+/// 文献列表的编号前缀：`[1] `、`[2] `，后接一个半角空格与条目正文分隔。
+pub(crate) fn render_reference_list_number(number: usize) -> String {
+    format!("[{number}] ")
+}
+
+/// 独立列表项最终使用的前缀：文献列表标记下统一用 `[n] `，其余跟设置样式。
+pub(crate) fn render_list_item_prefix(
+    style: ListNumbering,
+    number: usize,
+    reference_list: bool,
+) -> String {
+    if reference_list {
+        render_reference_list_number(number)
+    } else {
+        render_list_number(style, number)
+    }
+}
+
 /// 单字符括号数字「⑴」：1–20 用 U+2474–U+2487，21–99 用随包字体私用区字形；
 /// 超过 99 回退为半角括号数字。
 fn paren_glyph_number(number: usize) -> String {
@@ -269,6 +287,16 @@ mod tests {
         assert_eq!(render_list_number(ListNumbering::HalfParen, 3), "(3)");
         assert_eq!(render_list_number(ListNumbering::FullParen, 3), "（3）");
         assert_eq!(render_list_number(ListNumbering::DecimalDot, 3), "3.");
+        assert_eq!(render_reference_list_number(1), "[1] ");
+        assert_eq!(render_reference_list_number(12), "[12] ");
+        assert_eq!(
+            render_list_item_prefix(ListNumbering::Circled, 2, true),
+            "[2] "
+        );
+        assert_eq!(
+            render_list_item_prefix(ListNumbering::DecimalDot, 2, false),
+            "2."
+        );
     }
 
     #[test]

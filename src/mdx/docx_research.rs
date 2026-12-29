@@ -1023,7 +1023,6 @@ struct MainEmitter {
     subsection: usize,
     subsubsection: usize,
     appendix_idx: usize, // 0..N，对应附录 A..
-    ref_counter: usize,  // 参考文献条目计数器 [1] [2] ...
     list: ListState,
     appendix_saw_h1: bool,
     suppress_next_heading: Option<&'static str>,
@@ -1085,7 +1084,6 @@ impl MainEmitter {
             subsection: 0,
             subsubsection: 0,
             appendix_idx: 0,
-            ref_counter: 0,
             list: ListState::default(),
             appendix_saw_h1: false,
             suppress_next_heading: None,
@@ -1224,10 +1222,10 @@ impl MainEmitter {
                 ordered: _,
                 level,
                 content,
+                reference_list,
             } => {
-                let prefix = if self.mode == Mode::Reference && *level == 1 {
-                    self.ref_counter += 1;
-                    format!("[{}] ", self.ref_counter)
+                let prefix = if *reference_list && *level == 1 {
+                    self.list.next_reference_prefix()
                 } else {
                     self.list.next_prefix(*level)
                 };
@@ -1326,7 +1324,6 @@ impl MainEmitter {
             MarkerKind::Reference => {
                 self.mode = Mode::Reference;
                 self.appendix_idx = 0;
-                self.ref_counter = 0;
             }
             MarkerKind::Changelog => {
                 self.mode = Mode::Body;
@@ -1788,8 +1785,13 @@ impl ChangelogEmitter {
                 ordered: _,
                 level,
                 content,
+                reference_list,
             } => {
-                let prefix = self.list.next_prefix(*level);
+                let prefix = if *reference_list && *level == 1 {
+                    self.list.next_reference_prefix()
+                } else {
+                    self.list.next_prefix(*level)
+                };
                 add_list_paragraph(docx, *level, &prefix, content, &self.image_base_dir)
             }
             Block::Table {
@@ -1848,6 +1850,14 @@ impl ChangelogEmitter {
 impl ListState {
     fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// 文献列表一级条目：`[1] `、`[2] `，从 1 起连续编号。
+    fn next_reference_prefix(&mut self) -> String {
+        self.l1 += 1;
+        self.in_list = true;
+        self.level = 1;
+        format!("[{}] ", self.l1)
     }
 
     fn next_prefix(&mut self, level: u8) -> String {
@@ -3339,7 +3349,7 @@ mod tests {
     #[test]
     fn section_markers_avoid_duplicate_titles_and_support_h1_appendix() {
         let blocks = parser::parse(
-            "<!-- [参考文献] -->\n# 参考文献\n- 条目\n<!-- [附录] -->\n# 数据集\n## 说明\n",
+            "<!-- [参考文献] -->\n# 参考文献\n<!-- [文献列表] -->\n- 条目\n<!-- [附录] -->\n# 数据集\n## 说明\n",
         );
         let mut emitter = MainEmitter::new();
         let docx = emitter.emit_all(Docx::new(), &blocks);

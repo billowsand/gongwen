@@ -276,8 +276,18 @@ pub(crate) fn red_approval_body_metrics(blocks: &[MarkdownBlock]) -> RedApproval
                 let units = title::display_units(&plain_text(text));
                 metrics.lines += units.div_ceil(per_line).max(1);
             }
-            MarkdownBlock::OrderedListItem { number, text } => {
-                let units = title::display_units(&format!("{number}.{}", plain_text(text))) + 4;
+            MarkdownBlock::OrderedListItem {
+                number,
+                text,
+                reference_list,
+            } => {
+                let prefix = super::render_reference_list_number(*number);
+                let label = if *reference_list {
+                    prefix
+                } else {
+                    format!("{number}.")
+                };
+                let units = title::display_units(&format!("{label}{}", plain_text(text))) + 4;
                 metrics.lines += units.div_ceil(per_line).max(1);
             }
             MarkdownBlock::Table { .. }

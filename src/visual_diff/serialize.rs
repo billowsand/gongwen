@@ -139,6 +139,7 @@ pub(crate) fn to_marked_markdown_with_spans(overlay: &RedlineOverlay) -> (String
         let tight_after = !deleted && is_list_item;
         if let Some(last) = chunks.last_mut()
             && last.tight_after
+            && !is_list_item
         {
             // 上一块是列表项、这一块不是：先关掉它的 tight 标记。
             last.tight_after = false;

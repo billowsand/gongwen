@@ -6,6 +6,7 @@ fn item(number: usize, text: &str) -> MarkdownBlock {
     MarkdownBlock::OrderedListItem {
         number,
         text: text.into(),
+        reference_list: false,
     }
 }
 

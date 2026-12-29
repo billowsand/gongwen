@@ -26,6 +26,8 @@ pub enum Block {
         ordered: bool,
         level: u8,
         content: Vec<Inline>,
+        /// 列表前有 `<!-- [文献列表] -->`：一级条目按 `[1] `、`[2] ` 编号。
+        reference_list: bool,
     },
 
     /// 表格。前 `header_rows` 行是表头（分隔行之前的各行，至少 1 行，MultiMarkdown

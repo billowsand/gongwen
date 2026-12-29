@@ -103,15 +103,15 @@ fn check_parse_blocks(numbering: &NumberingConfig, expected: &Expected) {
         &|b| matches!(b, MarkdownBlock::Paragraph(t) if t == "说明事项：")
     ));
     assert!(has_block(
-        &|b| matches!(b, MarkdownBlock::OrderedListItem { number: 1, text } if text == "第一项内容；")
+        &|b| matches!(b, MarkdownBlock::OrderedListItem { number: 1, text, .. } if text == "第一项内容；")
     ));
     assert!(has_block(
-        &|b| matches!(b, MarkdownBlock::OrderedListItem { number: 2, text } if text == "第二项内容。")
+        &|b| matches!(b, MarkdownBlock::OrderedListItem { number: 2, text, .. } if text == "第二项内容。")
     ));
     // 多级独立列表：父项 1 带子项圈号，父项 2 单独一项。
     assert!(
         has_block(
-            &|b| matches!(b, MarkdownBlock::OrderedListItem { number: 1, text }
+            &|b| matches!(b, MarkdownBlock::OrderedListItem { number: 1, text, .. }
                 if format!("{}{text}", render_list_number(numbering.list2, 1))
                     == expected.standalone_nested_head)
         ),
@@ -133,8 +133,13 @@ fn preview_input_of(
             located.generated_prefixes.clone(),
             line_is_parenthesized_only(text),
         ),
-        MarkdownBlock::OrderedListItem { number, text } => {
-            let prefix = render_list_number(numbering.list2, *number);
+        MarkdownBlock::OrderedListItem {
+            number,
+            text,
+            reference_list,
+        } => {
+            let prefix =
+                crate::export::render_list_item_prefix(numbering.list2, *number, *reference_list);
             (
                 format!("{prefix}{text}"),
                 list_item_number_ranges(prefix.chars().count(), &located.generated_prefixes),

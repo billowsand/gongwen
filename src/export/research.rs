@@ -2004,6 +2004,69 @@ mod export_consistency_tests {
     }
 
     #[test]
+    fn research_reference_list_marker_renders_brackets_in_word_and_pdf() {
+        let markdown = concat!(
+            "<!-- [正文] -->\n\n",
+            "## 手动文献列表\n\n",
+            "<!-- [文献列表] -->\n\n",
+            "3. 张某某. 公共数据治理研究[M]. 北京: 某某出版社, 2025.\n",
+            "1. 李某某. 数据授权运营机制[J]. 某某学报, 2024.\n\n",
+            "## 自动文献表\n\n",
+            "正文引用已有文献[@demo]。\n\n",
+            "## 普通列表\n\n",
+            "1. 普通列表项甲\n",
+            "2. 普通列表项乙\n\n",
+            "<!-- [参考文献] -->\n\n",
+            "## 参考文献\n"
+        );
+        for template in [ResearchTemplate::Classic, ResearchTemplate::Official] {
+            let mut input = base_input(template);
+            input.research.bibliography_content =
+                "@article{demo, author={王某}, title={示范文献}, journal={测试学报}, year={2025}}"
+                    .into();
+            let data = pdf_json(&input, markdown);
+            let json = serde_json::to_string(&data).unwrap();
+            assert!(
+                json.contains("\"[1] \""),
+                "{template:?} PDF 数据缺手写文献 [1]：{json}"
+            );
+            assert!(
+                json.contains("\"[2] \""),
+                "{template:?} PDF 数据缺手写文献 [2]：{json}"
+            );
+            assert!(json.contains("张某某"), "{template:?}");
+            assert!(
+                json.contains("\"k\":\"bib\"") || json.contains("\"k\": \"bib\""),
+                "{template:?} PDF 数据应保留自动 BibTeX 文献表：{json}"
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("reference-list.docx");
+            write_docx(&path, &input, markdown, &NumberingConfig::default()).unwrap();
+            let texts = para_texts(&docx_xml(&path));
+            let joined = texts.join("\n");
+            assert!(
+                texts.iter().any(|text| text.starts_with("[1] 张某某")),
+                "{template:?} Word 缺手写文献 [1]：{texts:?}"
+            );
+            assert!(
+                texts.iter().any(|text| text.starts_with("[2] 李某某")),
+                "{template:?} Word 缺手写文献 [2]：{texts:?}"
+            );
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text.contains("普通列表项甲") && !text.contains("[1] 普通")),
+                "{template:?} 标记后第二组列表不应变成文献编号：{texts:?}"
+            );
+            assert!(
+                joined.contains("正文引用已有文献"),
+                "{template:?} 正文段落保留：{texts:?}"
+            );
+        }
+    }
+
+    #[test]
     fn research_word_section_markers_suppress_only_matching_duplicate_heading() {
         for template in [ResearchTemplate::Classic, ResearchTemplate::Official] {
             for hashes in ["#", "##"] {

@@ -229,11 +229,16 @@ pub(crate) fn add_official_content_block(
         MarkdownBlock::Aligned { align, text } => {
             doc = doc.add_paragraph(aligned_paragraph(*align, text, bold));
         }
-        MarkdownBlock::OrderedListItem { number, text } => {
+        MarkdownBlock::OrderedListItem {
+            number,
+            text,
+            reference_list,
+        } => {
             doc = doc.add_paragraph(ordered_list_paragraph(
                 *number,
                 text,
                 numbering.list2,
+                *reference_list,
                 bold,
                 &[],
             ));

@@ -790,8 +790,13 @@ impl Builder {
 
     fn emit_block(&mut self, block: &Block) {
         match block {
-            Block::List { level, content, .. } => {
-                self.list_item(*level, content);
+            Block::List {
+                level,
+                content,
+                reference_list,
+                ..
+            } => {
+                self.list_item(*level, content, *reference_list);
                 return;
             }
             Block::Empty | Block::Label(_) | Block::Unnumbered => {}
@@ -1280,7 +1285,7 @@ impl Builder {
 
     // ---------------- 列表 ----------------
 
-    fn list_item(&mut self, level: u8, content: &[Inline]) {
+    fn list_item(&mut self, level: u8, content: &[Inline], reference_list: bool) {
         let c = runs(content);
         if self.in_abstract {
             let label = self.abstract_prefix(level);
@@ -1312,7 +1317,11 @@ impl Builder {
         };
         self.list.push(ListEntry {
             level,
-            label: list_label(level, count),
+            label: if reference_list && level == 1 {
+                format!("[{count}] ")
+            } else {
+                list_label(level, count)
+            },
             c,
         });
     }

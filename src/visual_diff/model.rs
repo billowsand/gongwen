@@ -312,9 +312,14 @@ fn replace_text(block: &MarkdownBlock, plain: String) -> MarkdownBlock {
         MarkdownBlock::Subtitle(_) => MarkdownBlock::Subtitle(plain),
         MarkdownBlock::Heading(level, _) => MarkdownBlock::Heading(*level, plain),
         MarkdownBlock::Paragraph(_) => MarkdownBlock::Paragraph(plain),
-        MarkdownBlock::OrderedListItem { number, .. } => MarkdownBlock::OrderedListItem {
+        MarkdownBlock::OrderedListItem {
+            number,
+            reference_list,
+            ..
+        } => MarkdownBlock::OrderedListItem {
             number: *number,
             text: plain,
+            reference_list: *reference_list,
         },
         MarkdownBlock::Aligned { align, .. } => MarkdownBlock::Aligned {
             align: *align,

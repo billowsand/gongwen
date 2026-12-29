@@ -443,7 +443,7 @@ fn ordered_items(markdown: &str) -> Vec<(usize, String)> {
     parse_markdown(markdown)
         .into_iter()
         .filter_map(|block| match block {
-            MarkdownBlock::OrderedListItem { number, text } => Some((number, text)),
+            MarkdownBlock::OrderedListItem { number, text, .. } => Some((number, text)),
             _ => None,
         })
         .collect()

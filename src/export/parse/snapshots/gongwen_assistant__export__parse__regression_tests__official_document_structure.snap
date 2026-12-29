@@ -13,10 +13,12 @@ expression: parse_markdown(markdown)
     OrderedListItem {
         number: 1,
         text: "核对资料。",
+        reference_list: false,
     },
     OrderedListItem {
         number: 2,
         text: "汇总情况。",
+        reference_list: false,
     },
     Table {
         rows: [

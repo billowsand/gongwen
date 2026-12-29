@@ -6,7 +6,9 @@
 
 use std::ops::Range;
 
-use crate::export::{MarkdownBlock, parse_markdown_located_with_numbering, render_list_number};
+use crate::export::{
+    MarkdownBlock, parse_markdown_located_with_numbering, render_list_item_prefix,
+};
 use crate::mdx::common::ast::{Block, Inline};
 use crate::mdx::common::{inline, quotes};
 use crate::mdx::parser::{ParseState, is_code_fence_close, parse_with_state};
@@ -68,14 +70,17 @@ pub(crate) fn blocks(markdown: &str, numbering: &NumberingConfig) -> Vec<Block> 
             continue;
         }
         // 表题独立保留：不能被并入前后段落，否则 mdx 无法挂到表格与锚点上。
-        let is_structural = line.starts_with('#')
-            || line.starts_with("```")
-            || line.starts_with("$$")
-            || line.starts_with('<')
-            || line.starts_with("![")
-            || crate::document::quote::strip_marker(line).is_some()
-            || crate::document::table::is_table_line(line)
-            || is_caption(line);
+        // 文献列表标记必须和紧随的列表留在同一普通区，交宿主解析器一起认；
+        // 若把它丢进结构区，标记状态就传不到普通列表上。
+        let is_structural = !crate::mdx::common::markers::is_reference_list(line)
+            && (line.starts_with('#')
+                || line.starts_with("```")
+                || line.starts_with("$$")
+                || line.starts_with('<')
+                || line.starts_with("![")
+                || crate::document::quote::strip_marker(line).is_some()
+                || crate::document::table::is_table_line(line)
+                || is_caption(line));
         if is_structural {
             if !ordinary.is_empty() {
                 if ordinary.trim().is_empty() {
@@ -142,8 +147,12 @@ fn ordinary_blocks(source: &str, numbering: &NumberingConfig) -> Vec<Block> {
                     &located.generated_prefixes,
                 )));
             }
-            MarkdownBlock::OrderedListItem { number, text } => {
-                let prefix = render_list_number(numbering.list2, number);
+            MarkdownBlock::OrderedListItem {
+                number,
+                text,
+                reference_list,
+            } => {
+                let prefix = render_list_item_prefix(numbering.list2, number, reference_list);
                 let prefix_chars = prefix.chars().count();
                 let combined = format!("{prefix}{text}");
                 let labels: Vec<Range<usize>> = std::iter::once(0..prefix_chars)
@@ -156,6 +165,7 @@ fn ordinary_blocks(source: &str, numbering: &NumberingConfig) -> Vec<Block> {
                     .collect();
                 blocks.push(Block::Paragraph(inlines_with_labels(&combined, &labels)));
             }
+            MarkdownBlock::Html(_) => {}
             // 理论上普通区只有段落与列表（标题、表格、代码块等都在上面分流了）；
             // 真出现别的块，按原文交 mdx 解析，不让排版在用户正文上崩掉。
             _other => {
@@ -564,6 +574,41 @@ mod tests {
         // 引号跨标签：闭合引号仍是右引号，不被切片重置成开引号。
         let joined = paragraphs(&blocks).join("\n");
         assert!(joined.contains("”尾"), "闭合引号应配成右引号：{joined}");
+    }
+
+    #[test]
+    fn reference_list_marker_keeps_bracket_labels_for_research_lists() {
+        let source = "<!-- [正文] -->\n\n## 参考文献\n\n<!-- [文献列表] -->\n\n3. 甲文献\n1. 乙文献\n\n1. 普通列表\n";
+        let blocks = blocks(source, &NumberingConfig::default());
+        let texts: Vec<String> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Paragraph(inlines) => Some(
+                    inlines
+                        .iter()
+                        .map(|inline| match inline {
+                            Inline::Text(text) | Inline::ListLabel(text) => text.as_str(),
+                            _ => "",
+                        })
+                        .collect::<String>(),
+                ),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|text| text == "[1] 甲文献"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "[2] 乙文献"), "{texts:?}");
+        assert!(
+            texts.iter().any(|text| text == "1.普通列表"),
+            "标记只对紧跟的一组列表生效：{texts:?}"
+        );
+        assert!(
+            !blocks.iter().any(|block| matches!(
+                block,
+                Block::Paragraph(inlines)
+                    if inlines.iter().any(|i| matches!(i, Inline::Text(t) if t.contains("文献列表")))
+            )),
+            "标记行不落版面：{blocks:?}"
+        );
     }
 
     #[test]

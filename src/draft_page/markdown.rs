@@ -476,8 +476,16 @@ pub(crate) fn body_stats(markdown: &str) -> (usize, usize) {
             export::MarkdownBlock::Title(text)
             | export::MarkdownBlock::Subtitle(text)
             | export::MarkdownBlock::Heading(_, text) => text.clone(),
-            export::MarkdownBlock::OrderedListItem { number, text } => {
-                format!("{number}.{text}")
+            export::MarkdownBlock::OrderedListItem {
+                number,
+                text,
+                reference_list,
+            } => {
+                if *reference_list {
+                    format!("{}{text}", export::render_reference_list_number(*number))
+                } else {
+                    format!("{number}.{text}")
+                }
             }
             export::MarkdownBlock::Paragraph(text)
             | export::MarkdownBlock::Aligned { text, .. } => {
