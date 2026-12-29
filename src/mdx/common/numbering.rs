@@ -38,23 +38,16 @@ pub fn number_to_uppercase_letter(num: usize) -> String {
     result
 }
 
-/// 括号带圈数字 ⑴..⒇，超出 20 退成 `(21)`；研究报告一级列表与文框列表共用。
+/// 单字符括号数字 ⑴..⒇ 及 21–99 扩展字形（21–99 为随包字体私用区码位），
+/// 超出 99 退成 `(100)`；研究报告一级列表与文框列表共用。
 pub fn paren_circled(count: usize) -> String {
-    const GLYPHS: &str = "⑴⑵⑶⑷⑸⑹⑺⑻⑼⑽⑾⑿⒀⒁⒂⒃⒄⒅⒆⒇";
-    circled_glyph(count, GLYPHS)
+    crate::circled_number::paren_label(count)
 }
 
-/// 带圈数字 ①..⑳，超出 20 退成 `(21)`；研究报告二级列表共用。
+/// 带圈数字 ①..⑨⑨（1–50 标准 Unicode，51–99 随包字体私用区字形），
+/// 超出 99 退成 `(100)`；研究报告二级列表共用。
 pub fn circled(count: usize) -> String {
-    const GLYPHS: &str = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳";
-    circled_glyph(count, GLYPHS)
-}
-
-fn circled_glyph(count: usize, glyphs: &str) -> String {
-    glyphs
-        .chars()
-        .nth(count.wrapping_sub(1))
-        .map_or_else(|| format!("({count})"), |ch| ch.to_string())
+    crate::circled_number::label(count)
 }
 
 /// 研究报告正文列表前缀（`md2tex.cls` 的六级循环，不带尾随空格）：
@@ -112,14 +105,25 @@ mod tests {
     #[test]
     fn research_list_levels() {
         assert_eq!(research_list_label(1, 1), "⑴");
-        assert_eq!(research_list_label(1, 21), "(21)");
+        assert_eq!(research_list_label(1, 20), "⒇");
+        assert_eq!(research_list_label(1, 21), "\u{E940}");
+        assert_eq!(research_list_label(1, 99), "\u{E98E}");
+        assert_eq!(research_list_label(1, 100), "(100)");
         assert_eq!(research_list_label(2, 1), "①");
+        assert_eq!(research_list_label(2, 21), "㉑");
+        assert_eq!(research_list_label(2, 50), "㊿");
+        assert_eq!(research_list_label(2, 51), "\u{E900}");
+        assert_eq!(research_list_label(2, 99), "\u{E930}");
+        assert_eq!(research_list_label(2, 100), "(100)");
+        assert_eq!(circled(0), "(0)");
         assert_eq!(research_list_label(3, 1), "(A)");
         assert_eq!(research_list_label(3, 27), "(AA)");
         assert_eq!(research_list_label(4, 1), "(a)");
         assert_eq!(research_list_label(5, 4), "IV.");
         assert_eq!(research_list_label(6, 4), "iv.");
         assert_eq!(quote_list_prefix(1), "⑴ ");
-        assert_eq!(quote_list_prefix(21), "(21) ");
+        assert_eq!(quote_list_prefix(21), "\u{E940} ");
+        assert_eq!(quote_list_prefix(99), "\u{E98E} ");
+        assert_eq!(quote_list_prefix(100), "(100) ");
     }
 }

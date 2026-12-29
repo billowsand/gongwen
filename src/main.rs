@@ -23,6 +23,7 @@ mod ai_services;
 mod api_workbench;
 mod app;
 mod biometric;
+mod circled_number;
 mod cn_num;
 mod content_hash;
 mod crash_log;

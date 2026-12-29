@@ -21,6 +21,8 @@ use std::path::Path;
 
 mod content;
 pub(crate) mod disposal;
+mod embed_fonts;
+pub(crate) use embed_fonts::pack as pack_docx;
 mod header;
 mod minutes;
 mod paragraphs;
@@ -941,11 +943,10 @@ pub fn write_docx_with_numbering(
         doc = minutes::add_record(doc, input, display, elements);
     }
 
-    let mut file = std::io::Cursor::new(Vec::new());
     let mut xml = doc.build();
     xml.document = record::with_record_gap(xml.document);
-    xml.pack(&mut file).context("写入 DOCX 包失败")?;
-    crate::memory_io::write_output(path, &file.into_inner())?;
+    let bytes = embed_fonts::pack(xml)?;
+    crate::memory_io::write_output(path, &bytes)?;
     Ok(())
 }
 

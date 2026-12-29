@@ -494,11 +494,8 @@ pub(crate) fn write_meeting_agenda_docx(
         }
     }
 
-    let mut buffer = std::io::Cursor::new(Vec::new());
-    doc.build()
-        .pack(&mut buffer)
-        .context("生成会议议程 DOCX 失败")?;
-    crate::memory_io::write_output(path, &buffer.into_inner())?;
+    let bytes = super::embed_fonts::pack(doc.build()).context("生成会议议程 DOCX 失败")?;
+    crate::memory_io::write_output(path, &bytes)?;
     Ok(())
 }
 

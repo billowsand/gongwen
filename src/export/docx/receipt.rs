@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use docx_rs::*;
 
 use crate::export::docx::{
@@ -188,11 +188,10 @@ pub(crate) fn write(
         docx = docx.add_paragraph(paragraph);
     }
 
-    let mut file = std::io::Cursor::new(Vec::new());
     let mut xml = docx.build();
     xml.document = with_repeat_header(xml.document);
-    xml.pack(&mut file).context("写入 DOCX 包失败")?;
-    crate::memory_io::write_output(path, &file.into_inner())?;
+    let bytes = super::embed_fonts::pack(xml)?;
+    crate::memory_io::write_output(path, &bytes)?;
     Ok(())
 }
 

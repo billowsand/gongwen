@@ -1438,14 +1438,7 @@ fn keeps_list_terminal(item: &str) -> bool {
 }
 
 pub(crate) fn circled_number(number: usize) -> String {
-    const CIRCLED: [char; 20] = [
-        '①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩', '⑪', '⑫', '⑬', '⑭', '⑮', '⑯', '⑰', '⑱',
-        '⑲', '⑳',
-    ];
-    CIRCLED
-        .get(number.saturating_sub(1))
-        .map(char::to_string)
-        .unwrap_or_else(|| format!("({number})"))
+    crate::circled_number::label(number)
 }
 
 /// 源码里一组连续的有序列表行（任意缩进）：每行的行号、缩进字节数与序号。

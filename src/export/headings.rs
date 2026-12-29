@@ -41,18 +41,10 @@ pub(crate) fn render_list_number(style: ListNumbering, number: usize) -> String 
     }
 }
 
-/// 单字符括号数字「⑴」：1–20 用 U+2474–U+2487（合成仿宋自带全宽字形），
-/// 21 起与圈号一样回退为半角括号数字。
+/// 单字符括号数字「⑴」：1–20 用 U+2474–U+2487，21–99 用随包字体私用区字形；
+/// 超过 99 回退为半角括号数字。
 fn paren_glyph_number(number: usize) -> String {
-    const PAREN_GLYPH: [char; 20] = [
-        '⑴', '⑵', '⑶', '⑷', '⑸', '⑹', '⑺', '⑻', '⑼', '⑽', '⑾', '⑿', '⒀', '⒁', '⒂', '⒃', '⒄', '⒅',
-        '⒆', '⒇',
-    ];
-    number
-        .checked_sub(1)
-        .and_then(|index| PAREN_GLYPH.get(index))
-        .map(char::to_string)
-        .unwrap_or_else(|| format!("({number})"))
+    crate::circled_number::paren_label(number)
 }
 
 /// 公文正文各级标题的编号：默认 一、 →（一）→ 1. →（1）。DOCX 导出与界面预览共用，
@@ -266,6 +258,13 @@ mod tests {
     #[test]
     fn renders_every_list_numbering_style() {
         assert_eq!(render_list_number(ListNumbering::Circled, 3), "③");
+        assert_eq!(render_list_number(ListNumbering::Circled, 10), "⑩");
+        assert_eq!(render_list_number(ListNumbering::Circled, 11), "⑪");
+        assert_eq!(render_list_number(ListNumbering::Circled, 21), "㉑");
+        assert_eq!(render_list_number(ListNumbering::Circled, 50), "㊿");
+        assert_eq!(render_list_number(ListNumbering::Circled, 51), "\u{E900}");
+        assert_eq!(render_list_number(ListNumbering::Circled, 99), "\u{E930}");
+        assert_eq!(render_list_number(ListNumbering::Circled, 100), "(100)");
         assert_eq!(render_list_number(ListNumbering::ParenGlyph, 3), "⑶");
         assert_eq!(render_list_number(ListNumbering::HalfParen, 3), "(3)");
         assert_eq!(render_list_number(ListNumbering::FullParen, 3), "（3）");
@@ -277,7 +276,9 @@ mod tests {
         assert_eq!(render_list_number(ListNumbering::ParenGlyph, 1), "⑴");
         assert_eq!(render_list_number(ListNumbering::ParenGlyph, 10), "⑽");
         assert_eq!(render_list_number(ListNumbering::ParenGlyph, 20), "⒇");
-        assert_eq!(render_list_number(ListNumbering::ParenGlyph, 21), "(21)");
+        assert_eq!(render_list_number(ListNumbering::ParenGlyph, 21), "\u{E940}");
+        assert_eq!(render_list_number(ListNumbering::ParenGlyph, 99), "\u{E98E}");
+        assert_eq!(render_list_number(ListNumbering::ParenGlyph, 100), "(100)");
         assert_eq!(render_list_number(ListNumbering::ParenGlyph, 0), "(0)");
         assert_eq!(ListNumbering::ParenGlyph.label(), "⑴⑵⑶");
         let json = serde_json::to_string(&ListNumbering::ParenGlyph).unwrap();

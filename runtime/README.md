@@ -11,6 +11,11 @@ runtime/
   fonts/FZHei.ttf
   fonts/FZShuSong.ttf
   fonts/XiaoBiaoSong.ttf
+  fonts/GWEnclosedFangSong.ttf
+  fonts/GWEnclosedKai.ttf
+  fonts/GWEnclosedHei.ttf
+  fonts/GWEnclosedSong.ttf
+  fonts/GWEnclosedXiaoBiaoSong.ttf
   fonts/GWSimSunLatin.ttf
   fonts/JetBrainsMono-Regular.ttf
   fonts/texgyretermes-regular.otf
@@ -30,7 +35,15 @@ runtime/
     every non-Han glyph of the GB2312 repertoire (Latin, digits, circled
     numbers, curly quotes, dashes, ellipsis …) from 仿宋_GB2312 / 楷体_GB2312.
     They are renamed by `scripts/rename-merged-fonts.py` so they never collide
-    with an installed Founder font. They are required by every official-document layout
+    with an installed Founder font. All five Chinese fonts are extended by
+    `scripts/add-circled-numbers.py` with circled numbers 11–99 (scheme C:
+    90% digit height, horizontal compression as needed; 11–50 use standard
+    Unicode, 51–99 use private-use U+E900–U+E930) and parenthesized numbers
+    21–99 (private-use U+E940–U+E98E). The same script also produces five tiny
+    `GWEnclosed*.ttf` subsets (family names `GW Enclosed ...`) containing the
+    extended enclosed-number glyphs; Word exports embed only the subsets actually
+    used so DOCX files show the same glyphs without the full font installed.
+    The five Chinese base fonts are required by every official-document layout
     (`assets/typst/gongwen.typ`), by the research-report layout
     (`assets/typst/research.typ`) and by the on-screen paper preview. Missing
     any of them disables PDF output entirely.

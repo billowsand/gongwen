@@ -1837,6 +1837,51 @@ fn table_cell_containing<'a>(xml: &'a str, needle: &str) -> &'a str {
 }
 
 #[test]
+fn extended_circled_labels_embed_enclosed_font_in_docx() {
+    if !crate::portable_runtime::enclosed_fonts_available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("circled-51.docx");
+    let mut input = DraftInput::default();
+    input.kind = TemplateKind::PlainDocument;
+    let markdown = format!(
+        "# 测试\n\n{}",
+        (1..=51)
+            .map(|n| format!("{n}. 第{n}项"))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    );
+    let numbering = NumberingConfig {
+        list1: crate::models::ListNumbering::Circled,
+        list2: crate::models::ListNumbering::Circled,
+        ..NumberingConfig::default()
+    };
+    write_docx_with_numbering(
+        &path,
+        &input,
+        &markdown,
+        &UnitDisplay::new(&[]),
+        &FontConfig::default(),
+        &numbering,
+        &crate::visual_diff::ElementMarks::default(),
+    )
+    .unwrap();
+    let xml = zip_text(&path, "word/document.xml");
+    assert!(xml.contains("GW Enclosed FangSong"), "编号 51 应使用内嵌子集字体：{xml}");
+    assert!(xml.contains(">\u{E900}</w:t>"), "缺少编号 51 的圈号字形");
+    let table = zip_text(&path, "word/fontTable.xml");
+    assert!(table.contains("GW Enclosed FangSong") && table.contains("embedRegular"));
+    let settings = zip_text(&path, "word/settings.xml");
+    assert!(settings.contains("embedTrueTypeFonts"));
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+    assert!(
+        archive.by_name("word/fonts/GWEnclosedFangSong.odttf").is_ok(),
+        "应嵌入 odttf 子集字体"
+    );
+}
+
+#[test]
 fn ordered_lists_use_circles_inline_and_two_char_first_line_indent_when_independent() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("ordered-lists.docx");

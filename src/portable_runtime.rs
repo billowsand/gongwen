@@ -111,6 +111,50 @@ fn runtime_roots() -> Vec<PathBuf> {
     roots
 }
 
+/// 当前 runtime 字体是否已包含 51–99 的圈号字形（U+E900–U+E930）。
+/// 老版 runtime 还没重建时，相关测试跳过，避免把“随包资产未更新”当成代码失败。
+#[cfg(test)]
+pub(crate) fn circled_numbers_available() -> bool {
+    use skrifa::{FontRef, MetadataProvider};
+
+    let Some(dir) = find_font_dir() else {
+        return false;
+    };
+    let data = match std::fs::read(dir.join("GWFangSong.ttf")) {
+        Ok(data) => data,
+        Err(_) => return false,
+    };
+    let Ok(face) = FontRef::new(&data) else {
+        return false;
+    };
+    let charmap = face.charmap();
+    (1..=crate::circled_number::CIRCLED_MAX).all(|number| {
+        charmap
+            .map(crate::circled_number::glyph(number).unwrap())
+            .is_some()
+    }) && (1..=crate::circled_number::PAREN_GLYPH_MAX).all(|number| {
+        charmap
+            .map(crate::circled_number::paren_glyph(number).unwrap())
+            .is_some()
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn enclosed_fonts_available() -> bool {
+    let Some(dir) = find_font_dir() else {
+        return false;
+    };
+    [
+        "GWEnclosedFangSong.ttf",
+        "GWEnclosedKai.ttf",
+        "GWEnclosedHei.ttf",
+        "GWEnclosedSong.ttf",
+        "GWEnclosedXiaoBiaoSong.ttf",
+    ]
+    .iter()
+    .all(|file| std::fs::metadata(dir.join(file)).is_ok_and(|meta| meta.len() > 32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +185,48 @@ mod tests {
         std::fs::remove_file(dir.path().join(OFFICIAL_FONT_FILES[0]))
             .expect("font placeholder must be removable");
         assert!(validate_font_dir(dir.path()).is_err());
+    }
+
+    /// 五支内置中文字体都要覆盖 ①–⑨⑨ 全部圈号字形（含 51–99 的私用区码位），
+    /// 预览与 PDF 才能统一用字体渲染、不退回括号数字或缺字。
+    #[test]
+    fn bundled_chinese_fonts_cover_circled_numbers_to_99() {
+        use skrifa::{FontRef, MetadataProvider};
+
+        let Some(dir) = find_font_dir() else {
+            return; // 精简检出没有 runtime 字体，跳过。
+        };
+        if !circled_numbers_available() {
+            eprintln!("runtime 字体尚未重建出 11–99 圈号，跳过字形覆盖检查");
+            return;
+        }
+        for file in OFFICIAL_FONT_FILES {
+            if *file == SIMSUN_LATIN_SUBSET_FILE {
+                continue;
+            }
+            let path = dir.join(file);
+            let data = std::fs::read(&path).expect("读取随包字体");
+            let face = FontRef::new(&data).expect("解析随包字体");
+            let charmap = face.charmap();
+            for number in 1..=crate::circled_number::CIRCLED_MAX {
+                let ch = crate::circled_number::glyph(number).expect("圈号字形");
+                assert!(
+                    charmap.map(ch).is_some(),
+                    "{} 缺少编号 {number} 的圈号字形（U+{:04X}）",
+                    path.display(),
+                    ch as u32
+                );
+            }
+            for number in 1..=crate::circled_number::PAREN_GLYPH_MAX {
+                let ch = crate::circled_number::paren_glyph(number).expect("括号数字字形");
+                assert!(
+                    charmap.map(ch).is_some(),
+                    "{} 缺少编号 {number} 的单字符括号数字字形（U+{:04X}）",
+                    path.display(),
+                    ch as u32
+                );
+            }
+        }
     }
 
     /// 研究报告字体缺失只能挡住研究报告：公文的排版与预览要照常可用，否则

@@ -71,7 +71,7 @@ if [ ! -f "$RUNTIME_DIR/SHA256SUMS.txt" ]; then
 fi
 if [ ! -f "$RUNTIME_DIR/fonts/GWFangSong.ttf" ]; then
     echo "error: runtime fonts missing: $RUNTIME_DIR/fonts/GWFangSong.ttf" >&2
-    echo "       从 gongwen-runtime v0.8.2 的 runtime.zip 解出 fonts/ 到该目录即可" >&2
+    echo "       从 gongwen-runtime v0.8.3 的 runtime.zip 解出 fonts/ 到该目录即可" >&2
     exit 1
 fi
 

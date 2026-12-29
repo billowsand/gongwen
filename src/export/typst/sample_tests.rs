@@ -1448,15 +1448,55 @@ fn circled_list_numbers_use_the_body_font() {
     );
 }
 
-/// 单字符括号数字「⑴」1–20（含 ⑾、⒇ 等两位括号数字）都出自正文合成仿宋，不缺字回退。
+/// 圈号 1–99 全部由正文字体排出来，不缺字也不落到别的字体。
+#[test]
+fn circled_list_numbers_cover_1_to_99_without_missing_glyphs() {
+    if !crate::portable_runtime::circled_numbers_available() {
+        return; // 精简检出或老版 runtime 尚未包含 11–99 圈号字形
+    }
+    let input = base_input(TemplateKind::PlainDocument);
+    let mut markdown = String::from("# 标题\n\n<!-- [正文] -->\n\n要求如下：\n");
+    for n in 1..=99 {
+        markdown.push_str(&format!("{n}. 第{n}项\n"));
+    }
+    let numbering = NumberingConfig {
+        list1: crate::models::ListNumbering::Circled,
+        list2: crate::models::ListNumbering::Circled,
+        ..NumberingConfig::default()
+    };
+    let (items, set) = text_fonts(&input, &markdown, &numbering);
+    let all: String = items.iter().map(|item| item.text.as_str()).collect();
+    for n in 1..=99 {
+        let glyph = crate::circled_number::glyph(n).unwrap();
+        assert!(all.contains(glyph), "缺少编号 {n} 的圈号字形 {glyph:?}");
+        if n >= 11 {
+            let font = items
+                .iter()
+                .find(|item| item.text.contains(glyph))
+                .unwrap_or_else(|| panic!("未找到编号 {n} 的字体片段"));
+            assert_eq!(font.family, set.families.body, "编号 {n}");
+            assert_eq!(font.missing_glyphs, 0, "编号 {n} 缺字");
+        }
+    }
+    assert!(
+        items.iter().all(|item| item.missing_glyphs == 0),
+        "有文字缺字：{:?}",
+        items
+            .iter()
+            .filter(|item| item.missing_glyphs != 0)
+            .collect::<Vec<_>>()
+    );
+}
+
+/// 单字符括号数字「⑴」1–99（含原有 1–20 与私用区扩展的 21–99）都出自正文字体。
 #[test]
 fn paren_glyph_list_numbers_use_the_body_font() {
-    if crate::portable_runtime::find_font_dir().is_none() {
+    if !crate::portable_runtime::enclosed_fonts_available() {
         return;
     }
     let input = base_input(TemplateKind::PlainDocument);
     let mut markdown = String::from("# 标题\n\n<!-- [正文] -->\n\n要求如下：\n");
-    for n in 1..=20 {
+    for n in 1..=99 {
         markdown.push_str(&format!("{n}. 第{n}项\n"));
     }
     let numbering = NumberingConfig {
@@ -1465,21 +1505,31 @@ fn paren_glyph_list_numbers_use_the_body_font() {
         ..NumberingConfig::default()
     };
     let (items, set) = text_fonts(&input, &markdown, &numbering);
+    let all: String = items.iter().map(|item| item.text.as_str()).collect();
+    for n in 1..=99 {
+        let needle = crate::circled_number::paren_glyph(n).unwrap();
+        assert!(all.contains(needle), "未找到编号 {n} 的括号数字字形 {needle:?}");
+        if n >= 21 {
+            let font = items
+                .iter()
+                .find(|item| item.text.contains(needle))
+                .unwrap_or_else(|| panic!("未找到编号 {n} 的字体片段"));
+            assert_eq!(font.family, set.families.body, "编号 {n}");
+            assert_eq!(font.missing_glyphs, 0, "编号 {n} 缺字");
+        }
+    }
     for needle in ["\u{2474}", "\u{247D}", "\u{247E}", "\u{2487}"] {
         let found: Vec<_> = items
             .iter()
             .filter(|item| item.text.contains(needle))
             .collect();
-        assert!(
-            !found.is_empty(),
-            "未找到编号 {needle}，全部文字片段：{:?}",
-            items.iter().map(|item| &item.text).collect::<Vec<_>>()
-        );
+        assert!(!found.is_empty(), "未找到编号 {needle}");
         assert!(
             found.iter().all(|item| item.family == set.families.body),
             "{needle}: {found:?}"
         );
     }
+    assert!(items.iter().all(|item| item.missing_glyphs == 0));
 }
 
 /// 西文数字的字体配方，逐处查实际落到的字体：仿宋文字（正文、仿宋标题、段内与独立

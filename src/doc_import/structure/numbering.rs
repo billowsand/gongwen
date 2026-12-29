@@ -261,14 +261,9 @@ fn skip_after_marker(text: &str, end: usize) -> usize {
     end
 }
 
-/// 圈号数值：`①`–`⑳` 为 1–20，`㉑`–`㉟` 为 21–35，`㊱`–`㊿` 为 36–50；其余字符不认。
+/// 圈号数值：`①`–`㊿` 为 1–50，随包字体私用区（U+E900–U+E930）为 51–99；其余字符不认。
 pub(super) fn circled_value(ch: char) -> Option<u32> {
-    match ch as u32 {
-        0x2460..=0x2473 => Some(ch as u32 - 0x2460 + 1),
-        0x3251..=0x325F => Some(ch as u32 - 0x3251 + 21),
-        0x32B1..=0x32BF => Some(ch as u32 - 0x32B1 + 36),
-        _ => None,
-    }
+    crate::circled_number::value(ch).map(|number| number as u32)
 }
 
 /// 认段首编号。`from_list` 表示编号来自 Word 自动编号：汉字计数的「一、」会被

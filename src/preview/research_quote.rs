@@ -543,7 +543,7 @@ fn flow_style(
     }
 }
 
-/// 块内第 `n` 个列表项的前缀，与正文一级列表相同（⑴ …… ⒇，再往后 (21)）。
+/// 块内第 `n` 个列表项的前缀，与正文一级列表相同（⑴ …… ⒇，21–99 为扩展字形，再往后 (100)）。
 fn list_label(n: usize) -> String {
     crate::mdx::common::numbering::quote_list_prefix(n)
 }

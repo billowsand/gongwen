@@ -4,7 +4,6 @@ use super::{TABLE_SIZE, TITLE_SIZE, chinese_fonts, table_run_sized, title_run};
 use crate::manuscript::disposal::{FormKind, FormRow};
 use anyhow::{Context, Result};
 use docx_rs::*;
-use std::io::Cursor;
 
 const PAGE_WIDTH: u32 = 11906;
 const PAGE_MARGIN: i32 = 1143;
@@ -67,9 +66,7 @@ pub(crate) fn build_disposal_docx(kind: FormKind, entries: &[FormRow]) -> Result
         .add_table(table)
         .build();
     docx.document = super::receipt::with_repeat_header(docx.document);
-    let mut bytes = Cursor::new(Vec::new());
-    docx.pack(&mut bytes).context("生成审批表 DOCX 失败")?;
-    Ok(bytes.into_inner())
+    super::embed_fonts::pack(docx).context("生成审批表 DOCX 失败")
 }
 
 fn form_row(values: [&str; 5], widths: [usize; 5], header: bool) -> TableRow {
@@ -106,7 +103,7 @@ fn form_row(values: [&str; 5], widths: [usize; 5], header: bool) -> TableRow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
+    use std::io::{Cursor, Read};
 
     #[test]
     fn disposal_docx_uses_requested_columns_and_repeats_header() {

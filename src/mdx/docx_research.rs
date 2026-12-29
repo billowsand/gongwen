@@ -186,11 +186,8 @@ pub fn run_with_block_builder(
 
     let docx = build_docx(&build_blocks(&content), &metadata, image_base_dir);
 
-    let mut buffer = std::io::Cursor::new(Vec::new());
-    docx.build()
-        .pack(&mut buffer)
-        .context("生成内存 DOCX 失败")?;
-    crate::memory_io::write_output(output, &buffer.into_inner())?;
+    let bytes = crate::export::pack_docx(docx.build()).context("生成内存 DOCX 失败")?;
+    crate::memory_io::write_output(output, &bytes)?;
     Ok(())
 }
 

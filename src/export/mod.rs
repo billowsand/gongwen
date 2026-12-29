@@ -29,7 +29,7 @@ pub(crate) use docx::{
     attachment_label_paragraph as attachment_label_paragraph_docx,
 };
 #[allow(unused_imports)]
-pub(crate) use docx::{write_docx, write_docx_with_numbering};
+pub(crate) use docx::{pack_docx, write_docx, write_docx_with_numbering};
 // 花脸稿一致性测试直接驱动两个导出器的正文入口比对 (文字, 类型) 序列。
 #[cfg(test)]
 pub(crate) use docx::body_runs;

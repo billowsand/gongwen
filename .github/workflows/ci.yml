@@ -23,7 +23,7 @@ permissions:
 # 与 release.yml 保持一致：测试作业也要取同一份随包字体，预览 / 稿纸几何断言
 # 依赖真实中文字体度量，缺字体时各平台会落到不同系统字体上而误报。
 env:
-  RUNTIME_RELEASE_TAG: v0.8.2
+  RUNTIME_RELEASE_TAG: v0.8.3
   RUNTIME_REPO: billowsand/gongwen-runtime
 
 concurrency:
