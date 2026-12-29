@@ -350,8 +350,13 @@ fn top_meta(docx: &mut Docx, ctx: &CoverCtx, x_left: f32, x_right: f32, y: f32, 
             docx,
             Paragraph::new()
                 .align(AlignmentType::Left)
-                .line_spacing(exact_line(pt * 1.3))
-                .add_run(run(&ctx.security, FONT_HEAD, pt, "000000")),
+                .line_spacing(exact_line(cover::layout::SECURITY_PT * 1.3))
+                .add_run(run(
+                    &ctx.security,
+                    FONT_HEAD,
+                    cover::layout::SECURITY_PT,
+                    "000000",
+                )),
             x_left,
             y,
             80.0,
@@ -497,6 +502,23 @@ fn whitepaper(docx: &mut Docx, ctx: &CoverCtx) {
         23.0,
         90.0,
     );
+    if !ctx.security.is_empty() {
+        plain_line(
+            docx,
+            Paragraph::new()
+                .align(AlignmentType::Left)
+                .line_spacing(exact_line(cover::layout::SECURITY_PT * 1.3))
+                .add_run(run(
+                    &ctx.security,
+                    FONT_HEAD,
+                    cover::layout::SECURITY_PT,
+                    navy,
+                )),
+            26.0,
+            29.0,
+            80.0,
+        );
+    }
     if !ctx.ident.is_empty() {
         plain_line(
             docx,
@@ -878,8 +900,13 @@ fn blueprint(docx: &mut Docx, ctx: &CoverCtx) {
             docx,
             Paragraph::new()
                 .align(AlignmentType::Right)
-                .line_spacing(exact_line(15.0))
-                .add_run(run(&ctx.security, FONT_HEAD, 10.5, accent)),
+                .line_spacing(exact_line(cover::layout::SECURITY_PT * 1.3))
+                .add_run(run(
+                    &ctx.security,
+                    FONT_HEAD,
+                    cover::layout::SECURITY_PT,
+                    accent,
+                )),
             110.0,
             22.0,
             75.0,
@@ -894,7 +921,7 @@ fn blueprint(docx: &mut Docx, ctx: &CoverCtx) {
                 .line_spacing(exact_line(13.0))
                 .add_run(run(&format!("NO. {raw}"), FONT_HEAD, 9.0, cyan)),
             110.0,
-            28.0,
+            31.0,
             75.0,
         );
     }

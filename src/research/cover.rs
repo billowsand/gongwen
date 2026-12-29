@@ -181,6 +181,9 @@ pub mod layout {
 
     /// 密级（左）与编号（右）行的顶边。
     pub const META_TOP: f32 = 20.0;
+    /// 封面密级字号：三号（16pt）。各款封面统一。
+    pub const SECURITY_PT: f32 = 16.0;
+    /// 封面编号字号（与密级同一行，比密级小一号）。
     pub const META_PT: f32 = 12.0;
 
     /// 文种行的顶边：黑体小二，字距 0.5 字。

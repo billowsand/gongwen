@@ -856,6 +856,8 @@
     box(scale(x: s * 100%, reflow: true, box(width: w, body)))
   }
 }
+// 封面密级统一三号（16pt），各款封面共用。
+#let cover-security-size = 16pt
 // 位置按距页面左上角的毫米数（TikZ 节点 anchor=north：节点顶即字形上缘）。
 // 终端封面沿用文件类型的语义，不虚构摘要、图表、英译名或机构资料。
 #let terminal-cover() = {
@@ -900,7 +902,7 @@
     text(size: 12pt, c.date)
   })
   if c.security != "" {
-    at(-7mm, align(right, text(font: term-font, size: 10pt, fill: accent,
+    at(-7mm, align(right, text(font: term-font, size: cover-security-size, fill: accent,
       c.security + if c.security-years != "" { "★" + c.security-years })))
   }
 }
@@ -925,7 +927,7 @@
   let c = doc.cover
   let rc = if red { rgb(192, 0, 0) } else { black }
   if c.security != "" {
-    c-cat(25mm, 23mm, text(font: c-hei, size: 12.5pt, c-sec(c)))
+    c-cat(25mm, 23mm, text(font: c-hei, size: cover-security-size, c-sec(c)))
   }
   if c.number != "" {
     c-cat(105mm, 23mm, text(font: c-fs, size: 12.5pt, "编号：" + c.number), w: 80mm, anchor: right)
@@ -969,6 +971,9 @@
   let navy = rgb("#1B3A5C")
   c-cp(26mm, 24.2mm, rect(width: 3mm, height: 3mm, fill: navy, stroke: none))
   c-cat(31.5mm, 23mm, text(font: c-hei, size: 12.5pt, fill: navy, c-sp(c.doc-type, 0.25em)))
+  if c.security != "" {
+    c-cat(26mm, 29.0mm, text(font: c-hei, size: cover-security-size, fill: navy, c-sec(c)))
+  }
   if c.ident != "" {
     c-cat(120mm, 23.5mm, text(font: c-song, size: 10.5pt, fill: rgb("#5A6470"), c.ident), w: 64mm, anchor: right)
   }
@@ -1013,7 +1018,7 @@
 #let briefing-cover() = {
   let c = doc.cover
   let red = rgb("#B53D30")
-  if c.security != "" { c-cat(24mm, 20mm, text(font: c-hei, size: 11.5pt, c-sec(c))) }
+  if c.security != "" { c-cat(24mm, 20mm, text(font: c-hei, size: cover-security-size, c-sec(c))) }
   if c.number != "" {
     c-cat(114mm, 20.5mm, text(font: c-fs, size: 11.5pt, "编号：" + c.number), w: 72mm, anchor: right)
   }
@@ -1061,7 +1066,7 @@
   let c = doc.cover
   c-cp(18mm, 18mm, rect(width: 174mm, height: 261mm, fill: none, stroke: 1.2pt + black))
   c-cp(20.6mm, 20.6mm, rect(width: 168.8mm, height: 255.8mm, fill: none, stroke: 0.4pt + black))
-  if c.security != "" { c-cat(31mm, 30.5mm, text(font: c-hei, size: 12pt, c-sec(c))) }
+  if c.security != "" { c-cat(31mm, 30.5mm, text(font: c-hei, size: cover-security-size, c-sec(c))) }
   if c.number != "" {
     c-cat(129mm, 31mm, text(font: c-fs, size: 12pt, "编号：" + c.number), w: 50mm, anchor: right)
   }
@@ -1119,11 +1124,11 @@
 
   c-cat(25mm, 23mm, text(font: c-mono, size: 9.5pt, fill: b-cyan, "RESEARCH / 研究报告"))
   if c.security != "" {
-    c-cat(110mm, 22mm, text(font: c-hei, size: 10.5pt, fill: b-accent, c-sec(c)), w: 75mm, anchor: right)
+    c-cat(110mm, 22mm, text(font: c-hei, size: cover-security-size, fill: b-accent, c-sec(c)), w: 75mm, anchor: right)
   }
   let no = if c.number != "" { c.number } else { "" }
   if no != "" {
-    c-cat(110mm, 28mm, text(font: c-mono, size: 9pt, fill: b-cyan, "NO. " + no), w: 75mm, anchor: right)
+    c-cat(110mm, 31mm, text(font: c-mono, size: 9pt, fill: b-cyan, "NO. " + no), w: 75mm, anchor: right)
   }
   context {
     let badge = rect(fill: b-accent, inset: (x: 4mm, y: 2.2mm),
@@ -1218,7 +1223,7 @@
   if c.security != "" {
     let years = if c.security-years != "" { [★#c.security-years] }
     place(top + left, dx: 25mm - inner-m, dy: 20mm - top-m,
-      heavy(c-hei, size: 12pt, top-edge: "bounds", bottom-edge: "bounds", [#c.security#years]))
+      heavy(c-hei, size: cover-security-size, top-edge: "bounds", bottom-edge: "bounds", [#c.security#years]))
   }
   if c.number != "" {
     place(top + left, dx: 185mm - inner-m - 100mm, dy: 20mm - top-m, box(width: 100mm, align(right,

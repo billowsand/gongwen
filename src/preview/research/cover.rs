@@ -93,7 +93,7 @@ pub(crate) fn cover_sheet(
         // 密级（左）与编号（右）。
         if !security.is_empty() {
             text(
-                CoverText::new(&security, theme::FONT_HEITI, l::META_PT).left(),
+                CoverText::new(&security, theme::FONT_HEITI, l::SECURITY_PT).left(),
                 l::SIDE,
                 l::META_TOP,
             );

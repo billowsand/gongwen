@@ -99,7 +99,6 @@ struct CorrectionCache {
 pub(crate) fn preview_correction_cached(
     ctx: &egui::Context,
     source: &str,
-    research: bool,
 ) -> Option<std::sync::Arc<PreviewCorrection>> {
     let cached = ctx.data(|data| data.get_temp::<CorrectionCache>(correction_cache_id()));
     if let Some(cache) = cached
@@ -107,7 +106,7 @@ pub(crate) fn preview_correction_cached(
     {
         return cache.correction.clone();
     }
-    let corrected = crate::punctuation::normalize_for_preview(source, research);
+    let corrected = crate::punctuation::normalize_for_preview(source);
     let correction = corrected
         .changed()
         .then(|| std::sync::Arc::new(PreviewCorrection::new(source.to_string(), corrected)));

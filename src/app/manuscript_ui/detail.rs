@@ -1044,7 +1044,6 @@ impl GongwenApp {
         };
 
         let raw = self.doc().generated_markdown.clone();
-        let research = self.doc().draft.kind.is_research();
         let cursor_before = ctx.and_then(|ctx| {
             crate::draft_page::editor::bind_editor(ctx, self.doc().key);
             crate::draft_page::editor_cursor(ctx, &raw)
@@ -1053,9 +1052,9 @@ impl GongwenApp {
         let need_map = cursor_before.is_some_and(|cursor| cursor < raw.len());
         let corrected = if normalize {
             if need_map {
-                crate::punctuation::normalize_for_save_for_kind(&raw, research)
+                crate::punctuation::normalize_for_save_for_kind(&raw)
             } else {
-                crate::punctuation::normalize_for_save_for_kind_without_map(&raw, research)
+                crate::punctuation::normalize_for_save_for_kind_without_map(&raw)
             }
         } else {
             crate::punctuation::Corrected::unchanged(raw.clone())
@@ -1287,6 +1286,27 @@ mod tests {
             .unwrap();
         assert_eq!(saved.content_markdown, app.doc().generated_markdown);
         assert!(!app.doc().is_dirty());
+    }
+
+    #[test]
+    fn explicit_research_save_normalizes_punctuation() {
+        let (mut app, id) = saved_manuscript();
+        app.doc_mut().draft.kind = crate::models::TemplateKind::ResearchReport;
+        app.doc_mut().generated_markdown =
+            "研究背景,主要方法;结果:发现(附件)!!他说...\n\n1. 第一项\n2. 第二项\n".into();
+        app.save_to_manuscript_library();
+        assert_eq!(
+            app.doc().generated_markdown,
+            "研究背景，主要方法；结果：发现（附件）！他说……\n\n1. 第一项。\n2. 第二项。\n"
+        );
+        let saved = app
+            .manuscript_store
+            .as_mut()
+            .unwrap()
+            .get_for_editor(id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.content_markdown, app.doc().generated_markdown);
     }
 
     #[test]

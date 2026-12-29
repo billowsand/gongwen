@@ -178,37 +178,37 @@ struct Edit {
     label: String,
 }
 
-/// 保存时对整篇公文正文做一次规范（测试与公文路径使用）。
+/// 保存时对整篇正文做一次规范（测试与保存路径使用）。
 #[cfg(test)]
 pub(crate) fn normalize_for_save(markdown: &str) -> Corrected {
-    normalize_for_save_for_kind(markdown, false)
+    normalize_for_save_for_kind(markdown)
 }
 
-/// 保存时对整篇正文做一次规范；研究报告不套公文列表末尾标点。
+/// 保存时对整篇正文做一次规范，所有文种（含研究报告）同一口径。
 ///
 /// 只在显式保存调用；自动保存、失焦、切标签、复制全文都不调用。
-pub(crate) fn normalize_for_save_for_kind(markdown: &str, research: bool) -> Corrected {
-    normalize_impl(markdown, research, true, true)
+pub(crate) fn normalize_for_save_for_kind(markdown: &str) -> Corrected {
+    normalize_impl(markdown, true, true)
 }
 
 /// 保存时只写回全文、不需要源码坐标映射的入口（无编辑器上下文或光标在文末）：
 /// 规则与 [`normalize_for_save_for_kind`] 相同，省掉全文 Myers diff。
-pub(crate) fn normalize_for_save_for_kind_without_map(markdown: &str, research: bool) -> Corrected {
-    normalize_impl(markdown, research, true, false)
+pub(crate) fn normalize_for_save_for_kind_without_map(markdown: &str) -> Corrected {
+    normalize_impl(markdown, true, false)
 }
 
 /// 预览与导出用的同一套规范，但不做列表末尾整篇判断（那是保存的事）。
-pub(crate) fn normalize_for_preview(markdown: &str, research: bool) -> Corrected {
-    normalize_impl(markdown, research, false, true)
+pub(crate) fn normalize_for_preview(markdown: &str) -> Corrected {
+    normalize_impl(markdown, false, true)
 }
 
 /// 导出与 PDF 预览只需要规整后的文本，不构造仅供源码/预览映射使用的
 /// 字符级 `SourceMap`。同一套规整规则，省掉一次全文 Myers diff。
-pub(crate) fn normalize_for_preview_text(markdown: &str, research: bool) -> String {
-    normalize_impl(markdown, research, false, false).text
+pub(crate) fn normalize_for_preview_text(markdown: &str) -> String {
+    normalize_impl(markdown, false, false).text
 }
 
-fn normalize_impl(markdown: &str, research: bool, list_tail: bool, build_map: bool) -> Corrected {
+fn normalize_impl(markdown: &str, list_tail: bool, build_map: bool) -> Corrected {
     let mut changes = Vec::new();
 
     // 1. 公文引用与发文字号。两边的识别都在原文上做，互不重叠：
@@ -258,9 +258,8 @@ fn normalize_impl(markdown: &str, research: bool, list_tail: bool, build_map: bo
     }
 
     // 6. 有序列表末尾标点：整篇扫一遍，按每个连续列表组判断。
-    //    研究报告不套公文的 `；`/`。` 收尾规则：研报列表常以单位、英文缩写或公式
-    //    结尾，套上去反而是错的（与 `finalize_markdown` 同一口径）。
-    let normalized = if list_tail && !research {
+    //    研究报告与其他文种一样在显式保存时统一收尾标点。
+    let normalized = if list_tail {
         crate::export::normalize_ordered_list_punctuation(&text)
     } else {
         text.clone()
@@ -725,7 +724,7 @@ mod tests {
     #[test]
     fn preview_correction_maps_ranges_back_to_source() {
         let source = "第一项...第二项";
-        let corrected = normalize_for_preview(source, false);
+        let corrected = normalize_for_preview(source);
         assert_eq!(corrected.text, "第一项……第二项");
         let start = source.find("第二项").unwrap();
         let mapped = corrected.map.to_new(start..start + "第二项".len());
@@ -735,7 +734,7 @@ mod tests {
 
     #[test]
     fn preview_does_not_judge_list_tail() {
-        let corrected = normalize_for_preview("1. 甲\n1. 乙\n", false);
+        let corrected = normalize_for_preview("1. 甲\n1. 乙\n");
         assert_eq!(corrected.text, "1. 甲\n1. 乙\n");
     }
 
@@ -805,9 +804,13 @@ mod tests {
     }
 
     #[test]
-    fn research_list_tail_is_not_rewritten() {
-        let corrected = normalize_for_save_for_kind("1. 甲\n1. 乙\n", true);
-        assert_eq!(corrected.text, "1. 甲\n1. 乙\n");
+    fn research_report_save_normalizes_punctuation_and_list_tail() {
+        let corrected =
+            normalize_for_save_for_kind("## 研究背景,问题\n\n1. 第一项\n2. 第二项\n\n引用[@a]。\n");
+        assert_eq!(
+            corrected.text,
+            "## 研究背景，问题\n\n1. 第一项。\n2. 第二项。\n\n引用[@a]。\n"
+        );
     }
 
     #[test]
@@ -840,8 +843,8 @@ mod tests {
     #[test]
     fn text_only_preview_normalization_matches_the_mapped_variant() {
         let source = "见 https://example.com/a,b 和 a@b.com，说明（API）... 3.5万元。";
-        let text = normalize_for_preview_text(source, false);
-        assert_eq!(text, normalize_for_preview(source, false).text);
+        let text = normalize_for_preview_text(source);
+        assert_eq!(text, normalize_for_preview(source).text);
         assert!(text.contains("https://example.com/a,b"));
         assert!(text.contains("a@b.com"));
         assert!(text.contains("3.5万元"));
@@ -855,7 +858,7 @@ mod tests {
                 "值{index} 见 https://example.com/p{index},以及 3.{index}万元；"
             ));
         }
-        let corrected = normalize_for_save_for_kind(&source, false);
+        let corrected = normalize_for_save_for_kind(&source);
         for index in 0..25 {
             assert!(
                 corrected

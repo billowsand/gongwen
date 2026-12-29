@@ -716,7 +716,11 @@ pub(super) fn cover(ui: &mut egui::Ui, metrics: &Metrics, input: &DraftInput, ma
         text(
             -10.0,
             &format!("{security}    {}    {}", meta.file_number, meta.version),
-            9.0,
+            if security.is_empty() {
+                9.0
+            } else {
+                crate::research::cover::layout::SECURITY_PT
+            },
             theme::paper::ink_muted(),
         );
     });

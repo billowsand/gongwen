@@ -1663,11 +1663,7 @@ impl DraftPage<'_> {
                 !range.is_empty() && self.doc.generated_markdown.get(range.clone()).is_some()
             });
         // 预览用更正后的副本排版；源码不动。更正结果按文本缓存，帧间没变就不重算。
-        let correction = preview::preview_correction_cached(
-            ui.ctx(),
-            &self.doc.generated_markdown,
-            self.doc.draft.kind.is_research(),
-        );
+        let correction = preview::preview_correction_cached(ui.ctx(), &self.doc.generated_markdown);
         preview::set_preview_correction(ui.ctx(), correction.clone());
         let preview_markdown = correction
             .as_ref()

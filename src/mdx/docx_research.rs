@@ -524,17 +524,17 @@ fn add_cover_classic(
         )
     };
 
-    // 密级（左）与编号（右）：同一框内用右对齐制表位分开。
+    // 密级（左，三号）与编号（右，小四）：同一框内用右对齐制表位分开。
     let mut meta_line = Paragraph::new()
         .align(AlignmentType::Left)
-        .line_spacing(exact_line(l::META_PT * 1.3))
+        .line_spacing(exact_line(l::SECURITY_PT.max(l::META_PT) * 1.3))
         .add_tab(
             Tab::new()
                 .val(TabValueType::Right)
                 .pos(mm_to_twips(l::TEXT_WIDTH) as usize),
         );
     if !security.is_empty() {
-        meta_line = meta_line.add_run(text_run(&security, FONT_HEAD, l::META_PT));
+        meta_line = meta_line.add_run(text_run(&security, FONT_HEAD, l::SECURITY_PT));
     }
     if let Some(number) = metadata.doc_number.as_deref() {
         meta_line = meta_line.add_run(Run::new().add_tab()).add_run(text_run(
@@ -3189,6 +3189,13 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing {expected:?} in {text:?}");
         }
+        let xml = String::from_utf8(docx.build().document).unwrap();
+        let at = xml.find("机密★5年").expect("密级应进 Word 封面");
+        let run = &xml[xml[..at].rfind("<w:r>").expect("密级应在独立 run")..at];
+        assert!(
+            run.contains("w:val=\"32\""),
+            "封面密级应为三号（16pt = 32 半磅）：{run}"
+        );
     }
 
     #[test]

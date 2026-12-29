@@ -267,7 +267,11 @@ impl Grid<'_> {
         };
         let sec = security_text(meta);
         if !sec.is_empty() {
-            self.text(&Spec::new(&sec, theme::FONT_HEITI, 12.5).left(), 25.0, 23.0);
+            self.text(
+                &Spec::new(&sec, theme::FONT_HEITI, cover::layout::SECURITY_PT).left(),
+                25.0,
+                23.0,
+            );
         }
         let number = meta.file_number.trim();
         if !number.is_empty() {
@@ -361,6 +365,16 @@ impl Grid<'_> {
             31.5,
             23.0,
         );
+        let sec = security_text(meta);
+        if !sec.is_empty() {
+            self.text(
+                &Spec::new(&sec, theme::FONT_HEITI, cover::layout::SECURITY_PT)
+                    .left()
+                    .color(navy),
+                26.0,
+                29.0,
+            );
+        }
         if !meta.ident.trim().is_empty() {
             self.text(
                 &Spec::new(meta.ident.trim(), theme::FONT_SONGTI, 10.5)
@@ -477,7 +491,11 @@ impl Grid<'_> {
         let red = Color32::from_rgb(181, 61, 48);
         let sec = security_text(meta);
         if !sec.is_empty() {
-            self.text(&Spec::new(&sec, theme::FONT_HEITI, 11.5).left(), 24.0, 20.0);
+            self.text(
+                &Spec::new(&sec, theme::FONT_HEITI, cover::layout::SECURITY_PT).left(),
+                24.0,
+                20.0,
+            );
         }
         let number = meta.file_number.trim();
         if !number.is_empty() {
@@ -590,7 +608,11 @@ impl Grid<'_> {
         self.box_outline(20.6, 20.6, 168.8, 255.8, 0.4 * 0.3528, ink);
         let sec = security_text(meta);
         if !sec.is_empty() {
-            self.text(&Spec::new(&sec, theme::FONT_HEITI, 12.0).left(), 31.0, 30.5);
+            self.text(
+                &Spec::new(&sec, theme::FONT_HEITI, cover::layout::SECURITY_PT).left(),
+                31.0,
+                30.5,
+            );
         }
         let number = meta.file_number.trim();
         if !number.is_empty() {
@@ -757,7 +779,7 @@ impl Grid<'_> {
         let sec = security_text(meta);
         if !sec.is_empty() {
             self.text(
-                &Spec::new(&sec, theme::FONT_HEITI, 10.5)
+                &Spec::new(&sec, theme::FONT_HEITI, cover::layout::SECURITY_PT)
                     .right()
                     .wrap(75.0)
                     .color(accent),
@@ -773,7 +795,7 @@ impl Grid<'_> {
                     .wrap(75.0)
                     .color(cyan),
                 185.0,
-                28.0,
+                31.0,
             );
         }
         // 文种徽标 + 右侧课题编号（按徽标实际宽度量出 x，不重叠）。
