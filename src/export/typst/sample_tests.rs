@@ -1508,7 +1508,10 @@ fn paren_glyph_list_numbers_use_the_body_font() {
     let all: String = items.iter().map(|item| item.text.as_str()).collect();
     for n in 1..=99 {
         let needle = crate::circled_number::paren_glyph(n).unwrap();
-        assert!(all.contains(needle), "未找到编号 {n} 的括号数字字形 {needle:?}");
+        assert!(
+            all.contains(needle),
+            "未找到编号 {n} 的括号数字字形 {needle:?}"
+        );
         if n >= 21 {
             let font = items
                 .iter()

@@ -276,8 +276,14 @@ mod tests {
         assert_eq!(render_list_number(ListNumbering::ParenGlyph, 1), "⑴");
         assert_eq!(render_list_number(ListNumbering::ParenGlyph, 10), "⑽");
         assert_eq!(render_list_number(ListNumbering::ParenGlyph, 20), "⒇");
-        assert_eq!(render_list_number(ListNumbering::ParenGlyph, 21), "\u{E940}");
-        assert_eq!(render_list_number(ListNumbering::ParenGlyph, 99), "\u{E98E}");
+        assert_eq!(
+            render_list_number(ListNumbering::ParenGlyph, 21),
+            "\u{E940}"
+        );
+        assert_eq!(
+            render_list_number(ListNumbering::ParenGlyph, 99),
+            "\u{E98E}"
+        );
         assert_eq!(render_list_number(ListNumbering::ParenGlyph, 100), "(100)");
         assert_eq!(render_list_number(ListNumbering::ParenGlyph, 0), "(0)");
         assert_eq!(ListNumbering::ParenGlyph.label(), "⑴⑵⑶");

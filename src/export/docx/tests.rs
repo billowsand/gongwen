@@ -1868,7 +1868,10 @@ fn extended_circled_labels_embed_enclosed_font_in_docx() {
     )
     .unwrap();
     let xml = zip_text(&path, "word/document.xml");
-    assert!(xml.contains("GW Enclosed FangSong"), "编号 51 应使用内嵌子集字体：{xml}");
+    assert!(
+        xml.contains("GW Enclosed FangSong"),
+        "编号 51 应使用内嵌子集字体：{xml}"
+    );
     assert!(xml.contains(">\u{E900}</w:t>"), "缺少编号 51 的圈号字形");
     let table = zip_text(&path, "word/fontTable.xml");
     assert!(table.contains("GW Enclosed FangSong") && table.contains("embedRegular"));
@@ -1876,7 +1879,9 @@ fn extended_circled_labels_embed_enclosed_font_in_docx() {
     assert!(settings.contains("embedTrueTypeFonts"));
     let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
     assert!(
-        archive.by_name("word/fonts/GWEnclosedFangSong.odttf").is_ok(),
+        archive
+            .by_name("word/fonts/GWEnclosedFangSong.odttf")
+            .is_ok(),
         "应嵌入 odttf 子集字体"
     );
 }
