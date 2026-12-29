@@ -1448,6 +1448,40 @@ fn circled_list_numbers_use_the_body_font() {
     );
 }
 
+/// 单字符括号数字「⑴」1–20（含 ⑾、⒇ 等两位括号数字）都出自正文合成仿宋，不缺字回退。
+#[test]
+fn paren_glyph_list_numbers_use_the_body_font() {
+    if crate::portable_runtime::find_font_dir().is_none() {
+        return;
+    }
+    let input = base_input(TemplateKind::PlainDocument);
+    let mut markdown = String::from("# 标题\n\n<!-- [正文] -->\n\n要求如下：\n");
+    for n in 1..=20 {
+        markdown.push_str(&format!("{n}. 第{n}项\n"));
+    }
+    let numbering = NumberingConfig {
+        list1: crate::models::ListNumbering::ParenGlyph,
+        list2: crate::models::ListNumbering::ParenGlyph,
+        ..NumberingConfig::default()
+    };
+    let (items, set) = text_fonts(&input, &markdown, &numbering);
+    for needle in ["\u{2474}", "\u{247D}", "\u{247E}", "\u{2487}"] {
+        let found: Vec<_> = items
+            .iter()
+            .filter(|item| item.text.contains(needle))
+            .collect();
+        assert!(
+            !found.is_empty(),
+            "未找到编号 {needle}，全部文字片段：{:?}",
+            items.iter().map(|item| &item.text).collect::<Vec<_>>()
+        );
+        assert!(
+            found.iter().all(|item| item.family == set.families.body),
+            "{needle}: {found:?}"
+        );
+    }
+}
+
 /// 西文数字的字体配方，逐处查实际落到的字体：仿宋文字（正文、仿宋标题、段内与独立
 /// 列表的编号）出自合成仿宋 GWFangSong（仿宋_GB2312 字面），楷体文字（楷体标题、主送
 /// 机关、括号楷体）出自合成楷体 GWKai（楷体_GB2312 字面）；页码前面挂宋体字面的子集；

@@ -626,7 +626,7 @@ fn typst_samples_compact_pagination() {
     }
 }
 
-/// 四种编号分别覆盖段内、独立列表，以及单数、两位数、圈号上限和长条目折行。
+/// 各编号样式分别覆盖段内、独立列表，以及单数、两位数、圈号上限和长条目折行。
 #[test]
 #[ignore = "依赖本机 runtime，手动运行"]
 fn typst_samples_research_list_numbering() {
@@ -636,6 +636,7 @@ fn typst_samples_research_list_numbering() {
     for style in ListNumbering::ALL {
         let style_name = match style {
             ListNumbering::Circled => "circled",
+            ListNumbering::ParenGlyph => "paren-glyph",
             ListNumbering::HalfParen => "half-paren",
             ListNumbering::FullParen => "full-paren",
             ListNumbering::DecimalDot => "decimal-dot",

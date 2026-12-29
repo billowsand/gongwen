@@ -488,6 +488,8 @@ pub enum ListNumbering {
     /// ①②③
     #[default]
     Circled,
+    /// ⑴⑵⑶（单字符括号数字）
+    ParenGlyph,
     /// (1)(2)(3)
     HalfParen,
     /// （1）（2）（3）
@@ -498,8 +500,9 @@ pub enum ListNumbering {
 
 impl ListNumbering {
     /// 全部可选样式，顺序与设置页下拉展示一致。
-    pub const ALL: [ListNumbering; 4] = [
+    pub const ALL: [ListNumbering; 5] = [
         Self::Circled,
+        Self::ParenGlyph,
         Self::HalfParen,
         Self::FullParen,
         Self::DecimalDot,
@@ -508,6 +511,7 @@ impl ListNumbering {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Circled => "①②③",
+            Self::ParenGlyph => "⑴⑵⑶",
             Self::HalfParen => "(1)(2)(3)",
             Self::FullParen => "（1）（2）（3）",
             Self::DecimalDot => "1. 2. 3.",
