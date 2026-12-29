@@ -6,6 +6,8 @@
 # 编辑器在里面跑 cargo 还会生成一份用不上的 Cargo.lock
 /vendor/anydoc/target/
 /vendor/anydoc/Cargo.lock
+/vendor/mdx/target/
+/vendor/mdx/Cargo.lock
 *.rs.bk
 
 # Generated application output
