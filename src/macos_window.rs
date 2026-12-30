@@ -15,7 +15,13 @@ impl NativeTitlebarMetrics {
         traffic_lights_size: egui::vec2(78.0, 32.0),
     };
 
-    pub(crate) fn reserved_size(self, ctx: &egui::Context) -> egui::Vec2 {
+    /// 顶栏为原生红绿灯与顶部控件预留的尺寸。
+    /// macOS 原生全屏时标题栏与红绿灯都隐藏（红绿灯在独立窗口里），不再预留，
+    /// 左簇直接贴到窗口左侧。
+    pub(crate) fn reserved_size(self, ctx: &egui::Context, fullscreen: bool) -> egui::Vec2 {
+        if fullscreen {
+            return egui::Vec2::ZERO;
+        }
         self.traffic_lights_size / ctx.zoom_factor().max(0.1) + egui::vec2(10.0, 0.0)
     }
 }
@@ -152,3 +158,18 @@ pub(crate) fn perform_titlebar_double_click() {
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn perform_titlebar_double_click() {}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fullscreen_reserves_no_space_for_traffic_lights() {
+        let ctx = egui::Context::default();
+        let metrics = NativeTitlebarMetrics {
+            traffic_lights_size: egui::vec2(78.0, 32.0),
+        };
+        assert_eq!(metrics.reserved_size(&ctx, true), egui::Vec2::ZERO);
+        assert!(metrics.reserved_size(&ctx, false).x > 0.0);
+    }
+}

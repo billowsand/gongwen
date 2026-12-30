@@ -1959,7 +1959,10 @@ fn bare_titlebar(
     native: Option<crate::macos_window::NativeTitlebarMetrics>,
 ) -> egui::Rect {
     let ctx = ui.ctx().clone();
-    let native_size = native.map(|metrics| metrics.reserved_size(&ctx));
+    let fullscreen = ctx
+        .input(|input| input.viewport().fullscreen)
+        .unwrap_or(false);
+    let native_size = native.map(|metrics| metrics.reserved_size(&ctx, fullscreen));
     let height = if let Some(size) = native_size {
         // 与工作区顶栏同高，解锁前后红绿灯与工作区顶栏中线不跳动。
         super::chrome::RAIL_HEIGHT.max(size.y)
@@ -2001,11 +2004,13 @@ fn bare_titlebar(
     };
     let controls_width = buttons.len() as f32 * BTN_W;
 
+    let title_inset = if fullscreen {
+        14.0
+    } else {
+        native_size.map_or(14.0, |size| size.x)
+    };
     let title_rect = egui::Rect::from_min_max(
-        egui::pos2(
-            rect.left() + native_size.map_or(14.0, |size| size.x),
-            rect.top(),
-        ),
+        egui::pos2(rect.left() + title_inset, rect.top()),
         egui::pos2(rect.right() - controls_width, rect.bottom()),
     );
     let mut text_right = title_rect.left();

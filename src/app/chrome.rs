@@ -331,9 +331,12 @@ impl GongwenApp {
     /// 顶栏本身的几何矩形一并返回，供调用方（macOS）把原生红绿灯对齐到这条矩形的中线。
     pub(crate) fn window_titlebar(&mut self, ui: &mut egui::Ui) -> egui::Rect {
         let ctx = ui.ctx().clone();
+        let fullscreen = ctx
+            .input(|input| input.viewport().fullscreen)
+            .unwrap_or(false);
         let native = self
             .macos_titlebar_metrics
-            .map(|metrics| metrics.reserved_size(&ctx));
+            .map(|metrics| metrics.reserved_size(&ctx, fullscreen));
         let height = native.map_or(RAIL_HEIGHT, |size| RAIL_HEIGHT.max(size.y));
         let maximized = ctx
             .input(|input| input.viewport().maximized)
