@@ -33,6 +33,7 @@ pub(super) enum CommandId {
     InsertBodyMarker,
     InsertAttachmentMarker,
     InsertAppendixMarker,
+    InsertTocMarker,
     InsertTodo,
     CleanAll,
     Revalidate,
@@ -303,6 +304,15 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "插入",
         "标记 区段 附录标记 附录区段 appendix fulu",
         Icon::FileTypeDoc,
+        true,
+        true
+    ),
+    spec!(
+        InsertTocMarker,
+        "插入目录标记（<!-- [目录] -->）",
+        "插入",
+        "目录 目录页 目次 目录标记 markdown toc mulu",
+        Icon::List,
         true,
         true
     ),
@@ -607,6 +617,12 @@ pub(super) fn availability(id: CommandId, app: &GongwenApp) -> Result<(), &'stat
             }
         }
     }
+    if id == CommandId::InsertTocMarker
+        && let Some(doc) = target_doc
+        && !doc.draft.kind.is_research()
+    {
+        return Err("目录标记只用于研究报告。");
+    }
     if id == CommandId::Revalidate
         && let Some(doc) = target_doc
         && doc.generated_markdown.trim().is_empty()
@@ -724,6 +740,10 @@ pub(super) fn run(app: &mut GongwenApp, id: CommandId, ctx: &egui::Context) {
         CommandId::InsertAppendixMarker => {
             app.draft_page()
                 .insert_section_marker(ctx, "<!-- [附录] -->", "附录标记");
+        }
+        CommandId::InsertTocMarker => {
+            app.draft_page()
+                .insert_section_marker(ctx, "<!-- [目录] -->", "目录标记");
         }
         CommandId::InsertTodo => {
             app.draft_page()
@@ -1410,6 +1430,35 @@ mod tests {
             availability(CommandId::AiReview, &app)
                 .unwrap_err()
                 .contains("未启用")
+        );
+    }
+
+    #[test]
+    fn toc_marker_command_requires_research_report_and_inserts_once() {
+        let mut app = crate::app::management_samples::fixture();
+        app.docs[0].generated_markdown = "正文。".into();
+        let ctx = egui::Context::default();
+        assert!(
+            availability(CommandId::InsertTocMarker, &app)
+                .unwrap_err()
+                .contains("研究报告")
+        );
+        app.docs[0].draft.kind = TemplateKind::ResearchReport;
+        assert!(availability(CommandId::InsertTocMarker, &app).is_ok());
+        run(&mut app, CommandId::InsertTocMarker, &ctx);
+        assert!(
+            app.docs[0].generated_markdown.contains("<!-- [目录] -->"),
+            "命令应插入目录标记：{}",
+            app.docs[0].generated_markdown
+        );
+        run(&mut app, CommandId::InsertTocMarker, &ctx);
+        assert_eq!(
+            app.docs[0]
+                .generated_markdown
+                .matches("<!-- [目录] -->")
+                .count(),
+            1,
+            "目录标记不得重复插入"
         );
     }
 

@@ -637,9 +637,19 @@ impl DraftPage<'_> {
         toolbar_separator(ui);
 
         // 一、区段与附件标记。放在插入分区最前，任何窗宽下都不必横向滚动才能看到；
-        // 公文与研究报告可用的标记都在这里（研报的附录/附件也保留在「研报」分区）。
+        // 公文与研究报告可用的标记都在这里（研报的目录/附录/附件也保留在「研报」分区）。
         let supports_att = self.doc.draft.kind.supports_attachments();
         ui.add_enabled_ui(editable, |ui| {
+            if research
+                && ui
+                    .add(theme::icon_text_button(theme::Icon::List, "目录标记"))
+                    .on_hover_text(
+                        "插入“<!-- [目录] -->”：研究报告有这个标记才排目录，目录排在标记所在处；已在稿中则不重复插入",
+                    )
+                    .clicked()
+            {
+                self.insert_section_marker(ui.ctx(), "<!-- [目录] -->", "目录标记");
+            }
             if ui
                 .add(theme::icon_text_button(
                     theme::Icon::BookmarkCheck,

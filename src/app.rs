@@ -2550,6 +2550,12 @@ mod marker_menu_tests {
                     "{kind:?} 插入分区应提供 {label}"
                 );
             }
+            let toc_visible = panel.query_all_by_label_contains("目录标记").count() > 0;
+            assert_eq!(
+                toc_visible,
+                kind == TemplateKind::ResearchReport,
+                "{kind:?} 插入分区目录标记只应给研究报告"
+            );
             if kind == TemplateKind::ResearchReport {
                 let mut app = management_samples::fixture();
                 app.docs[0].draft.kind = kind;
@@ -2563,7 +2569,7 @@ mod marker_menu_tests {
                 panel.run();
                 panel.get_by_label_contains("区段标记").click();
                 panel.run();
-                for label in ["附录", "附件"] {
+                for label in ["目录", "附录", "附件"] {
                     assert!(
                         panel.query_all_by_label_contains(label).count() > 0,
                         "研报区段标记菜单应提供 {label}"
