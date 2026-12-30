@@ -109,7 +109,7 @@ impl DraftPage<'_> {
         } else {
             "更多：另存为、花脸稿导出与导出附加项"
         };
-        egui::containers::menu::MenuButton::from_button(theme::icon_only_button(
+        let response = egui::containers::menu::MenuButton::from_button(theme::icon_only_button(
             theme::Icon::Ellipsis,
         ))
         .ui(ui, |ui| {
@@ -164,7 +164,7 @@ impl DraftPage<'_> {
                         false,
                     ),
                     (
-                        theme::Icon::Package,
+                        theme::Icon::Files,
                         "导出花脸稿（PDF + Word）",
                         crate::redline::RedlineFormats {
                             pdf: true,
@@ -173,7 +173,7 @@ impl DraftPage<'_> {
                         false,
                     ),
                     (
-                        theme::Icon::Print,
+                        theme::Icon::Eye,
                         "花脸稿打印预览（不落盘）",
                         crate::redline::RedlineFormats {
                             pdf: true,
@@ -194,7 +194,7 @@ impl DraftPage<'_> {
                 ui.separator();
                 if ui
                     .add(theme::menu_item(
-                        theme::Icon::Columns,
+                        theme::Icon::History,
                         "进入版本对照视图（选基准/逐块还原）",
                     ))
                     .clicked()
@@ -239,8 +239,10 @@ impl DraftPage<'_> {
                 ui.weak("未开启印制追溯码");
             }
         })
-        .0
-        .on_hover_text(tip);
+        .0;
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "更多导出选项"));
+        response.on_hover_text(tip);
     }
 
     /// 打印：在内存里排一份 PDF 再交给打印对话框，不落成品文件。
@@ -277,10 +279,7 @@ impl DraftPage<'_> {
     fn ribbon_pdf_preview(&mut self, ui: &mut egui::Ui) {
         let ready = !self.doc.busy && !self.doc.generated_markdown.trim().is_empty();
         if ui
-            .add_enabled(
-                ready,
-                theme::icon_text_button(theme::Icon::FileTypePdf, "PDF 预览"),
-            )
+            .add_enabled(ready, theme::icon_text_button(theme::Icon::Eye, "PDF 预览"))
             .on_hover_text("在应用内查看当前稿件的实际分页，无需导出")
             .clicked()
         {
@@ -310,7 +309,7 @@ impl DraftPage<'_> {
         let mut open_dir = false;
         response.context_menu(|ui| {
             if ui
-                .add(theme::menu_item(theme::Icon::Folder, "打开输出目录"))
+                .add(theme::menu_item(theme::Icon::FolderOpen, "打开输出目录"))
                 .clicked()
             {
                 open_dir = true;
@@ -373,7 +372,7 @@ impl OutputFormat {
 
     fn icon(self) -> theme::Icon {
         match self {
-            Self::Markdown => theme::Icon::PencilLine,
+            Self::Markdown => theme::Icon::FileCode,
             Self::Artifact(kind) => kind.icon(),
         }
     }

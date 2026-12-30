@@ -168,6 +168,31 @@ impl super::DraftDiffState {
     }
 }
 
+/// 「导出花脸稿」下拉菜单：三处版本对照工具栏共用同一组导出格式项。
+fn redline_export_menu(ui: &mut egui::Ui) -> Option<RedlineFormats> {
+    let mut export = None;
+    egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
+        theme::Icon::FileDown,
+        "导出花脸稿",
+    ))
+    .ui(ui, |ui| {
+        for (icon, label, formats) in [
+            (theme::Icon::FileTypePdf, "导出 PDF", (true, false)),
+            (theme::Icon::FileTypeDoc, "导出 Word", (false, true)),
+            (theme::Icon::Files, "两者都导", (true, true)),
+        ] {
+            if ui.add(theme::menu_item(icon, label)).clicked() {
+                export = Some(RedlineFormats {
+                    pdf: formats.0,
+                    docx: formats.1,
+                });
+                ui.close();
+            }
+        }
+    });
+    export
+}
+
 impl DraftPage<'_> {
     /// 起草页的"版本对照"模式。
     pub(crate) fn version_diff_mode_ui(&mut self, ui: &mut egui::Ui) {
@@ -246,6 +271,7 @@ impl DraftPage<'_> {
         let busy = self.doc.busy;
         let mut actions = Actions::default();
         let total = self.doc.draft_diff.hunks.len();
+        let timeline_expanded = self.doc.draft_diff.timeline.expanded;
 
         // —— 统一导航：F7 下一处、Shift+F7 上一处，两栏一起跳 ——
         // 先认 Shift+F7：egui 的 `consume_key` 按「逻辑上匹配」比修饰键，不带 Shift
@@ -271,6 +297,11 @@ impl DraftPage<'_> {
         };
         let report_total = report.total();
         ui.horizontal_wrapped(|ui| {
+            if !timeline_expanded
+                && theme::icon_button(ui, theme::Icon::PanelOpen, "展开版本时间轴").clicked()
+            {
+                state.timeline.expanded = true;
+            }
             ui.label("基准");
             let label = |row: &crate::manuscript::VersionRow| {
                 format!(
@@ -317,11 +348,10 @@ impl DraftPage<'_> {
                     ))
                     .color(theme::text_muted()),
                 );
-                if theme::icon_button(ui, theme::Icon::ArrowUp, "上一处（Shift+F7）").clicked()
-                {
+                if theme::icon_button(ui, theme::Icon::ChevronUp, "上一处（Shift+F7）").clicked() {
                     step = Some(false);
                 }
-                if theme::icon_button(ui, theme::Icon::ArrowDown, "下一处（F7）").clicked() {
+                if theme::icon_button(ui, theme::Icon::ChevronDown, "下一处（F7）").clicked() {
                     step = Some(true);
                 }
             }
@@ -341,26 +371,14 @@ impl DraftPage<'_> {
                     .as_ref()
                     .is_some_and(|view| !view.doc.is_empty());
                 ui.add_enabled_ui(has_marks && !busy, |ui| {
-                    ui.menu_button("导出花脸稿", |ui| {
-                        for (icon, label, formats) in [
-                            (theme::Icon::FileTypePdf, "导出 PDF", (true, false)),
-                            (theme::Icon::FileTypeDoc, "导出 Word", (false, true)),
-                            (theme::Icon::Package, "两者都导", (true, true)),
-                        ] {
-                            if ui.add(theme::menu_item(icon, label)).clicked() {
-                                actions.export = Some(RedlineFormats {
-                                    pdf: formats.0,
-                                    docx: formats.1,
-                                });
-                                ui.close();
-                            }
-                        }
-                    });
+                    if let Some(formats) = redline_export_menu(ui) {
+                        actions.export = Some(formats);
+                    }
                     if ui
-                        .add(theme::icon_text_button(theme::Icon::Print, "打印预览"))
+                        .add(theme::icon_text_button(theme::Icon::Eye, "打印预览"))
                         .on_hover_text(
-                            "后台真编译一遍 PDF，在内置查看器里看真实纸面；\
-                             左右预览的换行与分页不保证与纸面逐行相同",
+                            "在内置 PDF 查看器中打开（不自动送打印机；需要打印请在预览页点「打印」）；\
+                             后台真编译 PDF，左右预览的换行与分页不保证与纸面逐行相同",
                         )
                         .clicked()
                     {
@@ -649,9 +667,13 @@ impl DraftPage<'_> {
         ui.horizontal(|ui| {
             ui.strong("版本");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::icon_button(ui, theme::Icon::PanelClose, "收起版本时间轴")
-                    .on_hover_text("收起左侧时间轴，扩大对照区")
-                    .clicked()
+                if theme::icon_button_with_tip(
+                    ui,
+                    theme::Icon::PanelClose,
+                    "收起版本时间轴",
+                    "收起左侧时间轴，扩大对照区",
+                )
+                .clicked()
                 {
                     close = true;
                 }
@@ -758,8 +780,14 @@ impl DraftPage<'_> {
                                     select = Some(row.target);
                                 }
                                 ui.weak(format!("基准 v{base} → 当前内容"));
+                                let load_button = egui::Button::image_and_text(
+                                    theme::Icon::Edit.image(),
+                                    "载入编辑",
+                                )
+                                .image_tint_follows_text_color(true)
+                                .small();
                                 if ui
-                                    .add(egui::Button::new("载入编辑").small())
+                                    .add(load_button)
                                     .on_hover_text(
                                         "载回稿件库中的当前内容；有未提交修改时会先问你怎么处置",
                                     )
@@ -802,8 +830,14 @@ impl DraftPage<'_> {
                                     }
                                     let active = self.current_version_target()
                                         == VersionTarget::Version(number);
+                                    let load_button = egui::Button::image_and_text(
+                                        theme::Icon::Edit.image(),
+                                        "载入编辑",
+                                    )
+                                    .image_tint_follows_text_color(true)
+                                    .small();
                                     if ui
-                                        .add_enabled(!active, egui::Button::new("载入编辑").small())
+                                        .add_enabled(!active, load_button)
                                         .on_hover_text(
                                             "把这一版内容载入起草页继续改；\
                                              提交会追加为新版本；有未提交修改时会先问你怎么处置",
@@ -882,30 +916,28 @@ impl DraftPage<'_> {
             .is_some_and(|doc| !doc.is_empty());
         let mut export = None;
         let mut print_preview = false;
+        let timeline_expanded = self.doc.draft_diff.timeline.expanded;
+        let mut open_timeline = false;
         ui.horizontal_wrapped(|ui| {
+            if !timeline_expanded
+                && theme::icon_button(ui, theme::Icon::PanelOpen, "展开版本时间轴").clicked()
+            {
+                open_timeline = true;
+            }
             ui.strong("历史版本对照");
             if row.fixed_baseline_adjusted {
                 ui.weak("固定基准不早于这一版，已退回与上一版比较");
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled_ui(has_marks && !busy, |ui| {
-                    ui.menu_button("导出花脸稿", |ui| {
-                        for (icon, label, formats) in [
-                            (theme::Icon::FileTypePdf, "导出 PDF", (true, false)),
-                            (theme::Icon::FileTypeDoc, "导出 Word", (false, true)),
-                            (theme::Icon::Package, "两者都导", (true, true)),
-                        ] {
-                            if ui.add(theme::menu_item(icon, label)).clicked() {
-                                export = Some(RedlineFormats {
-                                    pdf: formats.0,
-                                    docx: formats.1,
-                                });
-                                ui.close();
-                            }
-                        }
-                    });
+                    if let Some(formats) = redline_export_menu(ui) {
+                        export = Some(formats);
+                    }
                     if ui
-                        .add(theme::icon_text_button(theme::Icon::Print, "打印预览"))
+                        .add(theme::icon_text_button(theme::Icon::Eye, "打印预览"))
+                        .on_hover_text(
+                            "在内置 PDF 查看器中打开（不自动送打印机；需要打印请在预览页点「打印」）",
+                        )
                         .clicked()
                     {
                         print_preview = true;
@@ -913,6 +945,9 @@ impl DraftPage<'_> {
                 });
             });
         });
+        if open_timeline {
+            self.doc.draft_diff.timeline.expanded = true;
+        }
 
         let display = UnitDisplay::new(&self.config.vocabulary);
         // 历史版本的内容与当前正文不对应，双击定位源码没有意义，忽略返回值。
@@ -998,8 +1033,15 @@ impl DraftPage<'_> {
         let mut picked_base = None;
         let mut export = None;
         let mut print_preview = false;
+        let timeline_expanded = self.doc.draft_diff.timeline.expanded;
+        let mut open_timeline = false;
 
         ui.horizontal_wrapped(|ui| {
+            if !timeline_expanded
+                && theme::icon_button(ui, theme::Icon::PanelOpen, "展开版本时间轴").clicked()
+            {
+                open_timeline = true;
+            }
             ui.label("基准");
             let label = |row: &crate::manuscript::VersionRow| {
                 format!(
@@ -1035,25 +1077,17 @@ impl DraftPage<'_> {
                 ui.add_enabled(
                     false,
                     theme::icon_text_button(theme::Icon::RotateCcw, "回退到基准版"),
-                );
+                )
+                .on_disabled_hover_text("只读稿件不能回退覆盖正文");
                 ui.add_enabled_ui(has_marks && !busy, |ui| {
-                    ui.menu_button("导出花脸稿", |ui| {
-                        for (icon, label, formats) in [
-                            (theme::Icon::FileTypePdf, "导出 PDF", (true, false)),
-                            (theme::Icon::FileTypeDoc, "导出 Word", (false, true)),
-                            (theme::Icon::Package, "两者都导", (true, true)),
-                        ] {
-                            if ui.add(theme::menu_item(icon, label)).clicked() {
-                                export = Some(RedlineFormats {
-                                    pdf: formats.0,
-                                    docx: formats.1,
-                                });
-                                ui.close();
-                            }
-                        }
-                    });
+                    if let Some(formats) = redline_export_menu(ui) {
+                        export = Some(formats);
+                    }
                     if ui
-                        .add(theme::icon_text_button(theme::Icon::Print, "打印预览"))
+                        .add(theme::icon_text_button(theme::Icon::Eye, "打印预览"))
+                        .on_hover_text(
+                            "在内置 PDF 查看器中打开（不自动送打印机；需要打印请在预览页点「打印」）",
+                        )
                         .clicked()
                     {
                         print_preview = true;
@@ -1061,6 +1095,9 @@ impl DraftPage<'_> {
                 });
             });
         });
+        if open_timeline {
+            self.doc.draft_diff.timeline.expanded = true;
+        }
 
         let display = UnitDisplay::new(&self.config.vocabulary);
         let jump = state.show(

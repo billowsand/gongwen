@@ -484,7 +484,7 @@ pub(crate) fn show(
                         }
                         if toolbar_button(
                             ui,
-                            theme::Icon::CopyExternal,
+                            theme::Icon::ClipboardCopy,
                             false,
                             "外部复制",
                             &format!(
@@ -539,6 +539,14 @@ fn toolbar_button(
         ui.painter()
             .rect_filled(rect, theme::chrome_radius(6), fill);
     }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            theme::chrome_radius(6),
+            egui::Stroke::new(1.5, theme::accent()),
+            egui::StrokeKind::Inside,
+        );
+    }
     let tint = if active {
         theme::accent()
     } else if hovered || pressed {
@@ -550,7 +558,7 @@ fn toolbar_button(
         ui,
         Rect::from_center_size(rect.center(), Vec2::splat(ICON_SIZE)),
     );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
     response.on_hover_text(tooltip)
 }
 

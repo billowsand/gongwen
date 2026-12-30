@@ -285,7 +285,7 @@ pub(super) fn show(
             .unwrap_or_else(|| "所选材料".into());
         if super::banner(
             ui,
-            theme::Icon::Paperclip,
+            theme::Icon::FileText,
             theme::accent(),
             theme::accent_soft(),
             &format!("只看「{title}」的建议"),
@@ -419,12 +419,18 @@ fn material(
             if !state.extraction_busy
                 && let Some(result) = &state.extraction_result
             {
-                // 与按钮同一行，出现和消失都不改变卡片高度。
-                ui.add(theme::Icon::Check.image_sized(14.0).tint(theme::success()));
+                // 与按钮同一行，出现和消失都不改变卡片高度；没有新增建议时不画成功勾。
+                let has_added = state.extraction_source.is_some();
+                let (icon, color) = if has_added {
+                    (theme::Icon::Check, theme::success())
+                } else {
+                    (theme::Icon::Info, theme::text_soft())
+                };
+                ui.add(icon.image_sized(14.0).tint(color));
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(result)
-                            .color(theme::success())
+                            .color(color)
                             .size(theme::font_sizes::SMALL),
                     )
                     .wrap(),
@@ -554,7 +560,11 @@ fn candidate(
         theme::caption(ui, state_label);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .small_button("原文")
+                .add(
+                    egui::Button::image_and_text(theme::Icon::Eye.image(), "原文")
+                        .image_tint_follows_text_color(true)
+                        .small(),
+                )
                 .on_hover_text("查看这条建议来自的材料快照")
                 .clicked()
             {

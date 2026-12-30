@@ -118,7 +118,7 @@ pub fn manuscript_diff_ui(
                 egui::RichText::new(format!("正文第 {} / {} 处", state.focus + 1, total_body))
                     .color(theme::text_muted()),
             );
-            if theme::icon_button(ui, theme::Icon::ArrowUp, "上一处修改").clicked() {
+            if theme::icon_button(ui, theme::Icon::ChevronUp, "上一处修改").clicked() {
                 state.focus = if state.focus == 0 {
                     total_body - 1
                 } else {
@@ -126,7 +126,7 @@ pub fn manuscript_diff_ui(
                 };
                 state.scroll_to_focus = true;
             }
-            if theme::icon_button(ui, theme::Icon::ArrowDown, "下一处修改").clicked() {
+            if theme::icon_button(ui, theme::Icon::ChevronDown, "下一处修改").clicked() {
                 state.focus = (state.focus + 1) % total_body;
                 state.scroll_to_focus = true;
             }

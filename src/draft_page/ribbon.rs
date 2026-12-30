@@ -183,20 +183,15 @@ impl DraftPage<'_> {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let collapsed = self.config.ribbon_collapsed;
-                    if theme::icon_button(
-                        ui,
-                        if collapsed {
+                    if theme::icon_button_with_tip(ui, if collapsed {
                             theme::Icon::ChevronDown
                         } else {
                             theme::Icon::ChevronUp
-                        },
-                        if collapsed {
+                        }, if collapsed {
                             "展开功能区"
                         } else {
                             "收起功能区"
-                        },
-                    )
-                    .on_hover_text("也可以双击当前分区卡收起或展开")
+                        }, "也可以双击当前分区卡收起或展开")
                     .clicked()
                     {
                         self.config.ribbon_collapsed = !collapsed;
@@ -213,7 +208,7 @@ impl DraftPage<'_> {
                         ),
                         (
                             PreviewMode::Split,
-                            theme::Icon::Compare,
+                            theme::Icon::Columns2,
                             "Markdown 对照",
                             "Markdown 对照：左边编辑源码，右边同步显示打印分页",
                         ),
@@ -225,13 +220,12 @@ impl DraftPage<'_> {
                         ),
                         (
                             PreviewMode::Source,
-                            theme::Icon::PencilLine,
+                            theme::Icon::Code,
                             "Markdown",
                             "Markdown：带语法高亮的源码，导出以此为准",
                         ),
                     ] {
-                        if theme::view_icon_button(ui, self.doc.preview_mode == mode, icon, label)
-                            .on_hover_text(tip)
+                        if theme::view_icon_button_with_tip(ui, self.doc.preview_mode == mode, icon, label, tip)
                             .clicked()
                         {
                             self.switch_preview_mode(mode);
@@ -316,8 +310,8 @@ impl DraftPage<'_> {
 
     /// 功能区视图组旁的「显示」菜单：目录、缩略图、行号、纸面行号、导航刻度集中一处。
     fn ribbon_display_menu(&mut self, ui: &mut egui::Ui) {
-        egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
-            theme::Icon::List,
+        egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
+            theme::Icon::SlidersHorizontal,
             "显示",
         ))
         .ui(ui, |ui| {
@@ -407,24 +401,24 @@ impl DraftPage<'_> {
         let editable = self.doc.can_edit_body();
         let has_draft = !self.doc.generated_markdown.trim().is_empty();
         let ready_export = has_draft && !self.doc.busy;
-        // 九项都保留完整标签。最小窗宽下每项留 7px 水平内边距、彼此留 3px，
-        // 仅本栏收紧 3px 边距与 1px 间隙。按钮按 style 的内边距计算，不能只改 spacing_mut。
-        ui.style_mut().spacing.button_padding.x = 7.0;
+        // 九项都保留完整标签。最小窗宽下每项留 6px 水平内边距（给下拉尖角留位）、彼此留 3px，
+        // 仅本栏收紧边距与间隙。按钮按 style 的内边距计算，不能只改 spacing_mut。
+        ui.style_mut().spacing.button_padding.x = 6.0;
         ui.spacing_mut().item_spacing.x = 3.0;
 
         // 一、撤销与重做：两个独立动作，不合并成带下拉的切换按钮。
         if ui
             .add_enabled(editable, theme::icon_text_button(theme::Icon::Undo, "撤销"))
-            .on_hover_text("撤销上一次修改（也可按 Ctrl+Z；编辑区右键同样有撤销）")
+            .on_hover_text(format!(
+                "撤销上一次修改（也可按 {}；编辑区右键同样有撤销）",
+                theme::primary_shortcut("Z")
+            ))
             .clicked()
         {
             self.editor_undo_redo(ui.ctx(), true);
         }
         if ui
-            .add_enabled(
-                editable,
-                theme::icon_text_button(theme::Icon::RotateCcw, "重做"),
-            )
+            .add_enabled(editable, theme::icon_text_button(theme::Icon::Redo, "重做"))
             .on_hover_text(format!(
                 "重做已撤销的修改（{}）",
                 theme::primary_shortcut("Shift+Z")
@@ -440,7 +434,7 @@ impl DraftPage<'_> {
         let research = self.doc.draft.kind.is_research();
         let mut picked_heading: Option<(u8, String)> = None;
         ui.add_enabled_ui(editable, |ui| {
-            egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
+            egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
                 theme::Icon::Heading,
                 "标题层级",
             ))
@@ -490,15 +484,11 @@ impl DraftPage<'_> {
                     (0, "降为正文（去掉 # 标记）".to_string()),
                 ];
                 for (level, label) in items {
-                    let icon = if level == 0 {
-                        theme::Icon::RemoveFormatting
-                    } else {
-                        theme::Icon::Heading
-                    };
                     if ui
-                        .add(
-                            theme::menu_item(icon, &label).selected(current_heading == Some(level)),
-                        )
+                        .add(theme::menu_selectable_item(
+                            current_heading == Some(level),
+                            &label,
+                        ))
                         .clicked()
                     {
                         picked_heading = Some((level, label));
@@ -529,7 +519,7 @@ impl DraftPage<'_> {
         if ui
             .add_enabled(
                 editable,
-                theme::icon_text_button(theme::Icon::Paperclip, "图片"),
+                theme::icon_text_button(theme::Icon::Image, "图片"),
             )
             .on_hover_text("选择图片或 PDF 插入，随后可填写图注与 PDF 页码")
             .clicked()
@@ -541,7 +531,11 @@ impl DraftPage<'_> {
         // 四、查找。规则校验、结果抽屉与提示徽章仍在审校分区。
         if ui
             .add(theme::icon_text_button(
-                theme::Icon::SearchClear,
+                if editable {
+                    theme::Icon::Replace
+                } else {
+                    theme::Icon::Search
+                },
                 if editable { "查找替换" } else { "查找" },
             ))
             .on_hover_text(format!(
@@ -599,8 +593,8 @@ impl DraftPage<'_> {
         self.doc.result_drawer_open = false;
     }
 
-    /// 校验提示的计数徽章：有提示才出现，点一下开抽屉。放在“重新校验”旁边，
-    /// 免得校验完还要自己去找结果在哪。
+    /// 校验提示的计数徽章：纯文字计数，不重复画警示三角（主按钮已有状态图标）。
+    /// 有提示才出现，点一下开抽屉。
     pub(crate) fn warning_badge(&mut self, ui: &mut egui::Ui) {
         let count = self.doc.warnings.len() + self.doc.revisions.pending_count();
         if count == 0 {
@@ -608,14 +602,10 @@ impl DraftPage<'_> {
         }
         if ui
             .add(
-                egui::Button::image_and_text(
-                    theme::Icon::TriangleAlert.image().tint(warn()),
-                    egui::RichText::new(format!("{count} 条提示")).color(warn()),
-                )
-                .image_tint_follows_text_color(false)
-                .fill(theme::warn_soft())
-                .stroke(egui::Stroke::NONE)
-                .corner_radius(theme::chrome_radius(7)),
+                egui::Button::new(egui::RichText::new(format!("{count} 条提示")).color(warn()))
+                    .fill(theme::warn_soft())
+                    .stroke(egui::Stroke::NONE)
+                    .corner_radius(theme::chrome_radius(7)),
             )
             .on_hover_text("打开审校提示")
             .clicked()
@@ -629,7 +619,7 @@ impl DraftPage<'_> {
         let editable = !self.doc.read_only() && !self.doc.ai_workspace_open();
         let research = self.doc.draft.kind.is_research();
         if ui
-            .add(theme::icon_text_button(theme::Icon::Quote, "公文引用"))
+            .add(theme::icon_text_button(theme::Icon::FileText, "公文引用"))
             .clicked()
         {
             self.open_reference_picker(ui.ctx());
@@ -642,7 +632,10 @@ impl DraftPage<'_> {
         ui.add_enabled_ui(editable, |ui| {
             if research
                 && ui
-                    .add(theme::icon_text_button(theme::Icon::List, "目录标记"))
+                    .add(theme::icon_text_button(
+                        theme::Icon::TableOfContents,
+                        "目录标记",
+                    ))
                     .on_hover_text(
                         "插入“<!-- [目录] -->”：研究报告有这个标记才排目录，目录排在标记所在处；已在稿中则不重复插入",
                     )
@@ -652,7 +645,7 @@ impl DraftPage<'_> {
             }
             if ui
                 .add(theme::icon_text_button(
-                    theme::Icon::BookmarkCheck,
+                    theme::Icon::Pilcrow,
                     "正文标记",
                 ))
                 .on_hover_text("插入“<!-- [正文] -->”，声明正式标题之后的正文区段起点")
@@ -673,7 +666,7 @@ impl DraftPage<'_> {
             }
             if ui
                 .add(theme::icon_text_button(
-                    theme::Icon::FileTypeDoc,
+                    theme::Icon::FileText,
                     "附录标记",
                 ))
                 .on_hover_text(if research {
@@ -689,7 +682,7 @@ impl DraftPage<'_> {
                 && supports_att
                 && ui
                     .add(theme::icon_text_button(
-                        theme::Icon::FileTypeDoc,
+                        theme::Icon::Pilcrow,
                         "附件说明行",
                     ))
                     .on_hover_text("只插一行文字「附件：」，用于提示随附材料但不内嵌全文；已写内嵌附件区段时不要再加")
@@ -721,7 +714,7 @@ impl DraftPage<'_> {
         let mut insert_numbered = false;
         let mut insert_caption = false;
         ui.add_enabled_ui(editable, |ui| {
-            egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
+            egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
                 theme::Icon::Table,
                 "表格",
             ))
@@ -747,7 +740,7 @@ impl DraftPage<'_> {
                 });
                 ui.separator();
                 if ui
-                    .add(theme::menu_item(theme::Icon::WandSparkles, "插入序号表格"))
+                    .add(theme::menu_item(theme::Icon::ListOrdered, "插入序号表格"))
                     .on_hover_text(
                         "首列编号与分组行都由程序生成：首格写标题、其余留空的行整行合并并靠左，\
                          组内序号从 1 重排。列数取上面的「列」",
@@ -784,7 +777,7 @@ impl DraftPage<'_> {
         let mut diagram_pick: Option<usize> = None;
         ui.add_enabled_ui(editable, |ui| {
             if ui
-                .add(theme::icon_text_button(theme::Icon::Paperclip, "图片"))
+                .add(theme::icon_text_button(theme::Icon::Image, "图片"))
                 .on_hover_text(
                     "选择图片（PNG / JPG / WebP / BMP / GIF）或 PDF 文件；选好后可逐张填写图注与 PDF 页码，图注留空则不编号",
                 )
@@ -802,8 +795,8 @@ impl DraftPage<'_> {
             {
                 self.import_document(ui.ctx());
             }
-            egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
-                theme::Icon::ArrowUpDown,
+            egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
+                theme::Icon::Workflow,
                 "流程图",
             ))
             .ui(ui, |ui| {
@@ -849,33 +842,33 @@ impl DraftPage<'_> {
 
         // 一、区段标记收进一个下拉（前置 / 正文与结构 / 附录与后置），不再平铺 8 枚挤占行宽。
         ui.add_enabled_ui(editable, |ui| {
-            egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
-                theme::Icon::BookmarkCheck,
+            egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
+                theme::Icon::Tag,
                 "区段标记",
             ))
             .ui(ui, |ui| {
                 ui.set_min_width(240.0);
                 let markers = [
                     (
-                        theme::Icon::List,
+                        theme::Icon::TableOfContents,
                         "<!-- [目录] -->",
                         "目录",
                         "插入“<!-- [目录] -->”：有这个标记才排目录，目录排在标记所在处，单用大写罗马页码（I、II、III），不占正文页号",
                     ),
                     (
-                        theme::Icon::Book,
+                        theme::Icon::FileText,
                         "<!-- [摘要] -->",
                         "摘要",
                         "插入“<!-- [摘要] -->”，把其后内容切换为摘要区段",
                     ),
                     (
-                        theme::Icon::BookmarkCheck,
+                        theme::Icon::Pilcrow,
                         "<!-- [正文] -->",
                         "正文",
                         "插入“<!-- [正文] -->”，声明摘要之后的正文区段起点",
                     ),
                     (
-                        theme::Icon::Package,
+                        theme::Icon::Layers,
                         "<!-- [部分] -->",
                         "部分",
                         "插入“<!-- [部分] -->”：其后每个“# 部分标题”开一个部分，独占一页、编号“第一部分”由程序生成，章号跨部分连续",
@@ -887,31 +880,31 @@ impl DraftPage<'_> {
                         "插入“<!-- [不编号] -->”：紧跟其后的那个标题连同它的下级标题都不编号，照样进目录；插在标题上一行",
                     ),
                     (
-                        theme::Icon::Paperclip,
+                        theme::Icon::FileText,
                         "<!-- [附录] -->",
                         "附录",
                         "插入“<!-- [附录] -->”，把其后内容切换为附录区段。每份附录各插一个，其后紧跟“## 附录标题”",
                     ),
                     (
-                        theme::Icon::FileTypeDoc,
+                        theme::Icon::Paperclip,
                         "<!-- [附件] -->",
                         "附件",
                         "插入“<!-- [附件] -->”：研报公文格式按公文附件另起页排版；经典/终端模板按附录处理",
                     ),
                     (
-                        theme::Icon::GitCommit,
+                        theme::Icon::History,
                         "<!-- [版本变更记录] -->",
                         "版本变更记录",
                         "插入“<!-- [版本变更记录] -->”，声明版本变更记录区段",
                     ),
                     (
-                        theme::Icon::Library,
+                        theme::Icon::BookMarked,
                         "<!-- [参考文献] -->",
                         "参考文献",
                         "插入“<!-- [参考文献] -->”，声明参考文献区段",
                     ),
                     (
-                        theme::Icon::List,
+                        theme::Icon::ListOrdered,
                         "<!-- [文献列表] -->",
                         "文献列表",
                         "插入“<!-- [文献列表] -->”：紧随其后的第一组列表按 [1] [2] … 编号（只对顶层条目生效）",
@@ -953,8 +946,8 @@ impl DraftPage<'_> {
             {
                 action = Some(MarkupInsert::Label);
             }
-            egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
-                theme::Icon::Open,
+            egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
+                theme::Icon::Link,
                 "交叉引用",
             ))
             // 下拉里要切筛选组，点一下就收起就没法用了；选中目标时再手动关。
@@ -970,7 +963,7 @@ impl DraftPage<'_> {
             })
             .0
             .on_hover_text("插入 {@id} 交叉引用：预览与 PDF 中印成被引对象的编号");
-            egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
+            egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
                 theme::Icon::Quote,
                 "文献引用",
             ))
@@ -1008,7 +1001,7 @@ impl DraftPage<'_> {
                  可搜索作者、题名、年份；勾选几条一起插成 [@a; @b]",
             );
             if ui
-                .add(theme::icon_text_button(theme::Icon::PencilLine, "脚注"))
+                .add(theme::icon_text_button(theme::Icon::Superscript, "脚注"))
                 .on_hover_text(
                     "插入行内脚注 [^id]:(内容)，光标留在 id 处；\
                      冒号与括号写成全角“：（）”也认",
@@ -1021,8 +1014,8 @@ impl DraftPage<'_> {
                     "脚注",
                 ));
             }
-            egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
-                theme::Icon::Type,
+            egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
+                theme::Icon::Sigma,
                 "公式",
             ))
             .ui(ui, |ui| {
@@ -1071,7 +1064,7 @@ impl DraftPage<'_> {
         // 在已有的块里再点一次去掉标记。
         ui.add_enabled_ui(editable, |ui| {
             if ui
-                .add(theme::icon_text_button(theme::Icon::Type, "引文"))
+                .add(theme::icon_text_button(theme::Icon::TextQuote, "引文"))
                 .on_hover_text(
                     "把选中的几行设为引文（行首加“> ”）：楷体、左右各缩进两字，                     “——”开头的一行是出处、靠右排；光标在空行上时插一个模板，                     在引文里再点一次恢复成普通段落",
                 )
@@ -1079,7 +1072,7 @@ impl DraftPage<'_> {
             {
                 action = Some(MarkupInsert::Quote(None));
             }
-            egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
+            egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
                 theme::Icon::Square,
                 "文框",
             ))
@@ -1180,8 +1173,9 @@ impl DraftPage<'_> {
             };
             if ui
                 .add(
-                    theme::icon_text_button(theme::Icon::Heading, "标题")
-                        .selected(current == Some(1)),
+                    egui::Button::new("标题")
+                        .selected(current == Some(1))
+                        .min_size(egui::vec2(40.0, TOOLBAR_CONTROL_HEIGHT)),
                 )
                 .on_hover_text(title_tip)
                 .clicked()
@@ -1206,7 +1200,7 @@ impl DraftPage<'_> {
             for (label, level, tip) in levels {
                 if ui
                     .add(
-                        theme::icon_text_button(theme::Icon::Heading, label)
+                        egui::Button::new(label)
                             .selected(current == Some(level))
                             .min_size(egui::vec2(40.0, TOOLBAR_CONTROL_HEIGHT)),
                     )
@@ -1217,10 +1211,11 @@ impl DraftPage<'_> {
                 }
             }
             if ui
-                .add(theme::icon_text_button(
-                    theme::Icon::RemoveFormatting,
-                    "降为正文",
-                ))
+                .add(
+                    egui::Button::new("降为正文")
+                        .selected(current == Some(0))
+                        .min_size(egui::vec2(40.0, TOOLBAR_CONTROL_HEIGHT)),
+                )
                 .on_hover_text("去掉行首的 # 标记，变回正文段落")
                 .clicked()
             {
@@ -1265,7 +1260,7 @@ impl DraftPage<'_> {
                 .add_enabled(
                     lists_ok,
                     theme::icon_text_button(
-                        theme::Icon::ListOrdered,
+                        theme::Icon::Pilcrow,
                         "段内编号",
                     ),
                 )
@@ -1313,8 +1308,8 @@ impl DraftPage<'_> {
             let in_table_now = self.table_at_cursor(ui.ctx()).is_some();
             let mut table_op: Option<TableOp> = None;
             let mut toggle_numbered = false;
-            egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
-                theme::Icon::Rows,
+            egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
+                theme::Icon::Table,
                 "表格工具",
             ))
             .ui(ui, |ui| {
@@ -1329,12 +1324,8 @@ impl DraftPage<'_> {
                     )
                     .ui(ui, |ui| {
                         for (icon, label, action) in [
-                            (theme::Icon::ArrowUp, "在上方插入行", TableOp::InsertRowAbove),
-                            (
-                                theme::Icon::ArrowDown,
-                                "在下方插入行",
-                                TableOp::InsertRowBelow,
-                            ),
+                            (theme::Icon::Plus, "在上方插入行", TableOp::InsertRowAbove),
+                            (theme::Icon::Plus, "在下方插入行", TableOp::InsertRowBelow),
                             (theme::Icon::Trash, "删除本行", TableOp::DeleteRow),
                         ] {
                             if ui.add(theme::menu_item(icon, label)).clicked() {
@@ -1348,16 +1339,8 @@ impl DraftPage<'_> {
                     )
                     .ui(ui, |ui| {
                         for (icon, label, action) in [
-                            (
-                                theme::Icon::ArrowLeft,
-                                "在左侧插入列",
-                                TableOp::InsertColumnLeft,
-                            ),
-                            (
-                                theme::Icon::ArrowRight,
-                                "在右侧插入列",
-                                TableOp::InsertColumnRight,
-                            ),
+                            (theme::Icon::Plus, "在左侧插入列", TableOp::InsertColumnLeft),
+                            (theme::Icon::Plus, "在右侧插入列", TableOp::InsertColumnRight),
                             (theme::Icon::Trash, "删除本列", TableOp::DeleteColumn),
                         ] {
                             if ui.add(theme::menu_item(icon, label)).clicked() {
@@ -1375,7 +1358,7 @@ impl DraftPage<'_> {
                             (theme::Icon::Columns, "向右合并一格", TableOp::MergeRight),
                             (theme::Icon::Rows, "向下合并一格", TableOp::MergeDown),
                             (
-                                theme::Icon::Expand,
+                                theme::Icon::TableCellsSplit,
                                 "拆分当前单元格",
                                 TableOp::SplitCell,
                             ),
@@ -1391,7 +1374,7 @@ impl DraftPage<'_> {
                     )
                     .ui(ui, |ui| {
                         for (align, icon) in [
-                            (crate::export::ColumnAlign::Auto, theme::Icon::WandSparkles),
+                            (crate::export::ColumnAlign::Auto, theme::Icon::Table),
                             (crate::export::ColumnAlign::Left, theme::Icon::AlignLeft),
                             (crate::export::ColumnAlign::Center, theme::Icon::AlignCenter),
                             (crate::export::ColumnAlign::Right, theme::Icon::AlignRight),
@@ -1407,14 +1390,21 @@ impl DraftPage<'_> {
                     ui.separator();
                     let cur_numbered = self.numbered_table_at_cursor(ui.ctx()).unwrap_or(false);
                     if ui
-                        .add(theme::icon_text_button(
-                            theme::Icon::WandSparkles,
-                            if cur_numbered {
-                                "取消序号表格"
-                            } else {
-                                "设为序号表格"
-                            },
-                        ))
+                        .add(
+                            theme::menu_item(
+                                if cur_numbered {
+                                    theme::Icon::Table
+                                } else {
+                                    theme::Icon::ListOrdered
+                                },
+                                if cur_numbered {
+                                    "取消序号表格"
+                                } else {
+                                    "设为序号表格"
+                                },
+                            )
+                            .selected(cur_numbered),
+                        )
                         .clicked()
                     {
                         toggle_numbered = true;
@@ -1434,8 +1424,8 @@ impl DraftPage<'_> {
             toolbar_separator(ui);
             if !self.doc.draft.kind.is_research() {
                 let kind = self.doc.draft.kind;
-                egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
-                    theme::Icon::Settings,
+                egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
+                    theme::Icon::Sliders,
                     "本稿版式",
                 ))
                 .config(
@@ -1527,7 +1517,7 @@ impl DraftPage<'_> {
             // 一、结构标注：把不合标准的标注改成公文助手认的标注。
             if ui
                 .add(theme::icon_text_button(
-                    theme::Icon::SquareCheck,
+                    theme::Icon::FileCheck,
                     "规范公文标注",
                 ))
                 .on_hover_text(
@@ -1567,7 +1557,7 @@ impl DraftPage<'_> {
 
             // 二、文本格式：都复用导入端同一套清洗函数，不另写一份规则。
             if ui
-                .add(theme::icon_text_button(theme::Icon::Type, "清理空格"))
+                .add(theme::icon_text_button(theme::Icon::Eraser, "清理空格"))
                 .on_hover_text("清理多余空格、汉字之间的空格、全角数字与全角字母")
                 .clicked()
             {
@@ -1588,14 +1578,20 @@ impl DraftPage<'_> {
                 action = Some(CleanAction::NormalizeQuotes);
             }
             if ui
-                .add(theme::icon_text_button(theme::Icon::Trash, "删转换残留"))
+                .add(theme::icon_text_button(
+                    theme::Icon::RemoveFormatting,
+                    "删转换残留",
+                ))
                 .on_hover_text("删掉目录行、链接地址、脚注定义、代码围栏与分隔线，只留文字")
                 .clicked()
             {
                 action = Some(CleanAction::StripConverterNoise);
             }
             if ui
-                .add(theme::icon_text_button(theme::Icon::Eraser, "清理空行"))
+                .add(theme::icon_text_button(
+                    theme::Icon::FoldVertical,
+                    "清理空行",
+                ))
                 .on_hover_text("连续空行压成一行，去掉行尾空格")
                 .clicked()
             {
@@ -1606,7 +1602,7 @@ impl DraftPage<'_> {
             // 三、一键：把上面几步按固定顺序全跑一遍。
             if ui
                 .add(theme::icon_text_button(
-                    theme::Icon::WandSparkles,
+                    theme::Icon::BrushCleaning,
                     "一键规范",
                 ))
                 .on_hover_text(
@@ -1743,10 +1739,18 @@ impl DraftPage<'_> {
             }
         }
         let drawer_open = self.doc.result_drawer_open;
+        let warnings_count = self.doc.warnings.len() + self.doc.revisions.pending_count();
         if ui
             .add(
-                theme::icon_text_button(theme::Icon::TriangleAlert, "校验结果")
-                    .selected(drawer_open),
+                theme::icon_text_button(
+                    if warnings_count > 0 {
+                        theme::Icon::TriangleAlert
+                    } else {
+                        theme::Icon::SquareCheck
+                    },
+                    "校验结果",
+                )
+                .selected(drawer_open),
             )
             .on_hover_text("开关右侧的审校提示抽屉")
             .clicked()
@@ -1758,7 +1762,11 @@ impl DraftPage<'_> {
 
         if ui
             .add(theme::icon_text_button(
-                theme::Icon::SearchClear,
+                if self.doc.can_edit_body() {
+                    theme::Icon::Replace
+                } else {
+                    theme::Icon::Search
+                },
                 if self.doc.can_edit_body() {
                     "查找替换"
                 } else {

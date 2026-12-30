@@ -168,14 +168,18 @@ impl VersionPairViewState {
                     "正文第 {} / {total} 处",
                     view.focus().min(total - 1) + 1
                 ));
-                if crate::theme::icon_button(ui, crate::theme::Icon::ArrowUp, "上一处（Shift+F7）")
-                    .clicked()
+                if crate::theme::icon_button(
+                    ui,
+                    crate::theme::Icon::ChevronUp,
+                    "上一处（Shift+F7）",
+                )
+                .clicked()
                 {
                     view.step(false, total);
                     *preview_scroll = true;
                     *preview_target = None;
                 }
-                if crate::theme::icon_button(ui, crate::theme::Icon::ArrowDown, "下一处（F7）")
+                if crate::theme::icon_button(ui, crate::theme::Icon::ChevronDown, "下一处（F7）")
                     .clicked()
                 {
                     view.step(true, total);

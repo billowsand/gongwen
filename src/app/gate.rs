@@ -151,6 +151,9 @@ struct GateState {
     /// 首帧把焦点放进第一个密码框。
     focused: bool,
     show_password: bool,
+    show_confirm: bool,
+    show_decoy: bool,
+    show_decoy_confirm: bool,
     /// Runtime lock veils the existing window with unreadable abstract layout masses.
     veiled: bool,
     /// 损坏锁设置已清除：等用户重启，不再给别的出路。
@@ -201,6 +204,9 @@ impl GateState {
             environment_block_auto_clear: false,
             focused: false,
             show_password: false,
+            show_confirm: false,
+            show_decoy: false,
+            show_decoy_confirm: false,
             veiled: false,
             cleared: false,
             lock_lost: false,
@@ -1720,7 +1726,7 @@ fn biometric_unlock_card(ui: &mut egui::Ui, state: &UnlockState, time: f64) -> b
 
     if available.height() >= 540.0 {
         let center = available.center();
-        fingerprint_badge(ui.painter(), egui::pos2(center.x, center.y - 212.0), time);
+        fingerprint_badge(ui, egui::pos2(center.x, center.y - 212.0), time);
         ui.painter().text(
             egui::pos2(center.x, center.y - 152.0),
             egui::Align2::CENTER_CENTER,
@@ -1754,8 +1760,9 @@ fn biometric_unlock_card(ui: &mut egui::Ui, state: &UnlockState, time: f64) -> b
     cancel
 }
 
-/// 纯矢量绘制的指纹徽标：同心弧线脊纹 + 主题色呼吸明暗 + 外圈涟漪，不用外部图片资源。
-fn fingerprint_badge(painter: &egui::Painter, center: egui::Pos2, time: f64) {
+/// 指纹徽标：内置指纹图标 + 主题色呼吸明暗 + 外圈涟漪动画。
+fn fingerprint_badge(ui: &egui::Ui, center: egui::Pos2, time: f64) {
+    let painter = ui.painter();
     // 两圈错峰扩散的涟漪。
     for offset in [0.0, 0.5] {
         let phase = ((time * 0.55 + offset) % 1.0) as f32;
@@ -1770,32 +1777,13 @@ fn fingerprint_badge(painter: &egui::Painter, center: egui::Pos2, time: f64) {
         egui::Stroke::new(1.0, theme::accent().gamma_multiply(0.6)),
     );
 
-    // 五条拱形脊纹，亮度随波次起伏模拟扫描感。
-    for i in 0..5u32 {
-        let s = i as f32;
-        let rx = 6.5 + s * 4.4;
-        let ry = 8.0 + s * 5.0;
-        let cy = center.y + 3.0;
-        let tail_y = cy + 6.0 + s * 1.8;
-        let t0 = 0.14;
-        let t1 = 0.86;
-        let sin0 = (std::f32::consts::PI * t0).sin();
-        let end_x = (std::f32::consts::PI * t0).cos() * rx;
-        let mut pts = Vec::with_capacity(22);
-        pts.push(egui::pos2(center.x - end_x, tail_y));
-        for k in 0..=20 {
-            let t = t0 + (t1 - t0) * (k as f32 / 20.0);
-            let angle = t * std::f32::consts::PI;
-            let x = center.x - rx * angle.cos();
-            let y = cy - ry * angle.sin() + ry * sin0 * 0.35;
-            pts.push(egui::pos2(x, y));
-        }
-        pts.push(egui::pos2(center.x + end_x, tail_y));
-        let wave = ((time * 3.0 - s as f64 * 0.7).sin() * 0.5 + 0.5) as f32;
-        let alpha = 0.45 + 0.55 * wave;
-        let stroke = egui::Stroke::new(2.2, theme::accent().gamma_multiply(alpha));
-        painter.add(egui::Shape::line(pts, stroke));
-    }
+    // 内置指纹图标亮度随呼吸节奏轻微起伏，保留等待扫描感。
+    let alpha = 0.8 + 0.2 * ((time * 2.0).sin() * 0.5 + 0.5) as f32;
+    let icon_rect = egui::Rect::from_center_size(center, egui::vec2(64.0, 64.0));
+    theme::Icon::FingerprintPattern
+        .image_sized(64.0)
+        .tint(theme::accent().gamma_multiply(alpha))
+        .paint_at(ui, icon_rect);
 }
 
 fn paint_lock_veil(ctx: &egui::Context, opacity: f32) {
@@ -1893,7 +1881,13 @@ fn paint_environment_lock_status(
                     if ui.button("继续等待").clicked() {
                         action = EnvironmentExitAction::Cancel;
                     }
-                    if ui.button("确认退出并放弃未保存修改").clicked() {
+                    if ui
+                        .add(theme::warning_icon_button(
+                            theme::Icon::TriangleAlert,
+                            "确认退出并放弃未保存修改",
+                        ))
+                        .clicked()
+                    {
                         action = EnvironmentExitAction::Exit;
                     }
                 });
@@ -2122,7 +2116,7 @@ fn bare_titlebar(
             ui.painter().rect_filled(btn_rect, 0.0, fill);
         }
         let icon_color = if is_close && hovered {
-            theme::accent_text()
+            egui::Color32::WHITE
         } else if hovered && theme::smartisan::active() {
             theme::text()
         } else {
@@ -2352,41 +2346,23 @@ fn unlock_form(ui: &mut egui::Ui, gate: &mut GateState, event: &mut Option<GateE
                 ui.add_space(6.0);
             }
             ui.label(egui::RichText::new("访问密码").color(theme::text_soft()));
-            let field_size = egui::vec2(width, 40.0);
-            let (field_rect, _) = ui.allocate_exact_size(field_size, egui::Sense::hover());
             let field = egui::TextEdit::singleline(&mut gate.password)
                 .id(egui::Id::unique("gate_password_primary"))
-                .password(!gate.show_password)
                 .hint_text("输入密码")
                 .align(egui::Align2::LEFT_CENTER)
                 .margin(egui::Margin {
                     left: 10,
-                    right: 38,
+                    right: 36,
                     top: 0,
                     bottom: 0,
-                });
-            crate::ime::exempt(ui.put(field_rect, field));
-            let eye_rect = egui::Rect::from_center_size(
-                egui::pos2(field_rect.right() - 20.0, field_rect.center().y),
-                egui::vec2(30.0, 30.0),
-            );
-            if ui
-                .put(
-                    eye_rect,
-                    theme::Icon::Eye
-                        .image_sized(16.0)
-                        .tint(theme::text_muted())
-                        .sense(egui::Sense::click()),
-                )
-                .on_hover_text(if gate.show_password {
-                    "隐藏密码"
-                } else {
-                    "显示密码"
                 })
-                .clicked()
-            {
-                gate.show_password = !gate.show_password;
-            }
+                .min_size(egui::vec2(width, 40.0));
+            crate::ime::exempt(theme::password_field(
+                ui,
+                field,
+                &mut gate.show_password,
+                width,
+            ));
             if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                 if !gate.password.is_empty() {
                     *event = Some(GateEvent::Submit(GateOutcome::Unlock(
@@ -2401,13 +2377,7 @@ fn unlock_form(ui: &mut egui::Ui, gate: &mut GateState, event: &mut Option<GateE
             let clicked = theme::accent_scope(ui, |ui| {
                 ui.add_sized(
                     [width, 38.0],
-                    egui::Button::new(
-                        egui::RichText::new("解锁")
-                            .color(theme::accent_text())
-                            .strong(),
-                    )
-                    .fill(theme::accent())
-                    .corner_radius(theme::chrome_radius(6)),
+                    theme::primary_button_widget(theme::Icon::Lock, "解锁"),
                 )
             })
             .clicked();
@@ -2421,7 +2391,10 @@ fn unlock_form(ui: &mut egui::Ui, gate: &mut GateState, event: &mut Option<GateE
                 let fingerprint_clicked = ui
                     .add_sized(
                         [width, 38.0],
-                        egui::Button::new(
+                        egui::Button::image_and_text(
+                            theme::Icon::FingerprintPattern
+                                .image()
+                                .tint(theme::accent()),
                             egui::RichText::new("使用指纹解锁").color(theme::accent()),
                         )
                         .stroke(egui::Stroke::new(1.2, theme::accent()))
@@ -2565,7 +2538,12 @@ fn gate_card(ui: &mut egui::Ui, gate: &mut GateState) -> Option<GateOutcome> {
         GateMode::Broken => "锁设置已损坏",
     };
     ui.vertical_centered(|ui| {
-        ui.add(theme::Icon::Shield.image_sized(30.0).tint(theme::accent()));
+        let (icon, icon_color) = if gate.mode == GateMode::Broken {
+            (theme::Icon::TriangleAlert, theme::danger())
+        } else {
+            (theme::Icon::Shield, theme::accent())
+        };
+        ui.add(icon.image_sized(30.0).tint(icon_color));
         ui.add_space(8.0);
         ui.label(
             egui::RichText::new(heading)
@@ -2631,6 +2609,7 @@ fn gate_card(ui: &mut egui::Ui, gate: &mut GateState) -> Option<GateOutcome> {
                 "gate_password_primary",
                 "设置密码（长度大于 10 个字符）",
                 &mut gate.password,
+                &mut gate.show_password,
             );
             ui.add_space(8.0);
             password_field(
@@ -2638,6 +2617,7 @@ fn gate_card(ui: &mut egui::Ui, gate: &mut GateState) -> Option<GateOutcome> {
                 "gate_password_confirm",
                 "再输一遍确认",
                 &mut gate.confirm,
+                &mut gate.show_confirm,
             );
             ui.add_space(10.0);
             ui.checkbox(&mut gate.with_decoy, "设置第二密码：输入它进入的是空白系统")
@@ -2646,13 +2626,20 @@ fn gate_card(ui: &mut egui::Ui, gate: &mut GateState) -> Option<GateOutcome> {
                 );
             if gate.with_decoy {
                 ui.add_space(8.0);
-                password_field(ui, "gate_password_decoy", "第二密码", &mut gate.decoy);
+                password_field(
+                    ui,
+                    "gate_password_decoy",
+                    "第二密码",
+                    &mut gate.decoy,
+                    &mut gate.show_decoy,
+                );
                 ui.add_space(8.0);
                 password_field(
                     ui,
                     "gate_password_decoy_confirm",
                     "再输一遍第二密码",
                     &mut gate.decoy_confirm,
+                    &mut gate.show_decoy_confirm,
                 );
             }
             ui.add_space(14.0);
@@ -2709,7 +2696,10 @@ fn gate_card(ui: &mut egui::Ui, gate: &mut GateState) -> Option<GateOutcome> {
                 );
                 ui.add_space(14.0);
                 if ui
-                    .button("清除锁设置（之后无法打开原有加密数据）")
+                    .add(theme::warning_icon_button(
+                        theme::Icon::TriangleAlert,
+                        "清除锁设置（之后无法打开原有加密数据）",
+                    ))
                     .on_hover_text(
                         "只删除锁文件，不删除任何数据文件；但数据密钥随锁文件一起丢失，原有加密数据将永久无法打开。仅在确认没有加密数据、或已从备份恢复时才这样做。",
                     )
@@ -2731,20 +2721,25 @@ fn gate_card(ui: &mut egui::Ui, gate: &mut GateState) -> Option<GateOutcome> {
     outcome
 }
 
-fn password_field(ui: &mut egui::Ui, id: &str, hint: &str, text: &mut String) {
+fn password_field(ui: &mut egui::Ui, id: &str, hint: &str, text: &mut String, show: &mut bool) {
     // 输入框按控件高度撑开后，TextEdit 默认按左上对齐排字（hint、密码点与光标一起贴在
     // 框的上沿，看着像整体偏上）。这里显式竖直居中，与解锁页的密码框取同一口径。
-    crate::ime::exempt(
-        ui.add_sized(
-            [CARD_WIDTH, GATE_CONTROL_HEIGHT],
-            egui::TextEdit::singleline(text)
-                .id(egui::Id::unique(id))
-                .password(true)
-                .hint_text(hint)
-                .align(egui::Align2::LEFT_CENTER)
-                .margin(egui::Margin::symmetric(10, 0)),
-        ),
-    );
+    crate::ime::exempt(theme::password_field(
+        ui,
+        egui::TextEdit::singleline(text)
+            .id(egui::Id::unique(id))
+            .hint_text(hint)
+            .align(egui::Align2::LEFT_CENTER)
+            .margin(egui::Margin {
+                left: 10,
+                right: 36,
+                top: 0,
+                bottom: 0,
+            })
+            .min_size(egui::vec2(CARD_WIDTH, GATE_CONTROL_HEIGHT)),
+        show,
+        CARD_WIDTH,
+    ));
 }
 
 #[cfg(test)]
@@ -2910,6 +2905,7 @@ mod lifecycle_tests {
         let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 140.0));
         let mut text = String::new();
+        let mut show = false;
         let mut shapes = Vec::new();
         for _ in 0..2 {
             let mut output = ctx.run_ui(
@@ -2919,7 +2915,7 @@ mod lifecycle_tests {
                 },
                 |ui| {
                     egui::CentralPanel::default().show(ui, |ui| {
-                        password_field(ui, "center_probe", "hint text", &mut text);
+                        password_field(ui, "center_probe", "hint text", &mut text, &mut show);
                     });
                 },
             );

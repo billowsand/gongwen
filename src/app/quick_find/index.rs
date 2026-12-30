@@ -30,14 +30,14 @@ impl Entry {
             target: target.clone(),
             icon: match &target {
                 Target::Document(_) | Target::Manuscript(_) | Target::ManuscriptBody { .. } => {
-                    crate::theme::Icon::FileTypeDoc
+                    crate::theme::Icon::FileText
                 }
                 Target::Vocabulary(_) => crate::theme::Icon::Building,
                 Target::Page(page) => page.icon(),
                 Target::NewDocument => crate::theme::Icon::FilePlus,
                 Target::Command(cmd) => cmd.icon(),
                 #[cfg(feature = "task-assistant")]
-                Target::Task(_) => crate::theme::Icon::List,
+                Target::Task(_) => crate::theme::Icon::ListTodo,
             },
             badge: None,
             enabled: true,

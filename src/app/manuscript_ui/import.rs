@@ -149,7 +149,7 @@ pub(crate) fn import_preview_form(
         } else {
             "确认所选处理"
         };
-        if ui.button(confirm).clicked() {
+        if theme::primary_icon_button(ui, theme::Icon::PackageOpen, confirm).clicked() {
             decision = Some(true);
         }
         if ui.button("取消").clicked() {
@@ -236,27 +236,7 @@ pub(crate) fn pending_merge_form(
             }
             if let Ok((snapshot, merged, _)) = proposal.resolve(&dialog.choices) {
                 ui.strong("合并后正文");
-                if let Some(edited) = &mut dialog.markdown_override {
-                    ui.add(
-                        egui::TextEdit::multiline(edited)
-                            .desired_rows(12)
-                            .desired_width(f32::INFINITY),
-                    );
-                    if ui.button("重置为逐项选择的结果").clicked() {
-                        *edited = merged.clone();
-                    }
-                } else {
-                    let mut display = merged.clone();
-                    ui.add(
-                        egui::TextEdit::multiline(&mut display)
-                            .interactive(false)
-                            .desired_rows(12)
-                            .desired_width(f32::INFINITY),
-                    );
-                    if ui.button("手工调整正文").clicked() {
-                        dialog.markdown_override = Some(merged.clone());
-                    }
-                }
+                merge_markdown_editor(ui, &merged, &mut dialog.markdown_override);
                 let candidate = dialog.markdown_override.as_deref().unwrap_or(&merged);
                 let hash = crate::manuscript::sync::payload_hash(&snapshot, candidate, "")
                     .unwrap_or_default();
@@ -276,7 +256,8 @@ pub(crate) fn pending_merge_form(
     dialog_notice(ui, &dialog.notice);
     let mut confirm = false;
     ui.horizontal(|ui| {
-        if ui.button("确认生成合并版本").clicked() {
+        if theme::primary_icon_button(ui, theme::Icon::GitMerge, "确认生成合并版本").clicked()
+        {
             confirm = true;
         }
         if ui.button("稍后处理").clicked() {
@@ -304,13 +285,12 @@ pub(crate) fn zip_password_form(ui: &mut egui::Ui, dialog: &mut ZipPasswordDialo
     ui.horizontal(|ui| {
         ui.label("密码");
         // 密码不走应用内输入法：否则敲的字母会明文出现在候选窗里
-        crate::ime::exempt(
-            ui.add(
-                egui::TextEdit::singleline(&mut dialog.password)
-                    .password(!dialog.show_password)
-                    .desired_width(260.0),
-            ),
-        );
+        crate::ime::exempt(theme::password_field(
+            ui,
+            egui::TextEdit::singleline(&mut dialog.password).margin(theme::password_field_margin()),
+            &mut dialog.show_password,
+            260.0,
+        ));
     });
     ui.horizontal(|ui| {
         let can_remember = matches!(&dialog.purpose, ZipPasswordPurpose::Import(_))
@@ -323,7 +303,6 @@ pub(crate) fn zip_password_form(ui: &mut egui::Ui, dialog: &mut ZipPasswordDialo
             egui::Checkbox::new(&mut dialog.remember, "加密记住密码"),
         )
         .on_hover_text("仅启用应用锁后可用；密码加密保存在本机，下次仍显示确认窗口");
-        ui.checkbox(&mut dialog.show_password, "显示密码");
     });
     if let Some(error) = &dialog.error {
         ui.colored_label(warn(), error);
@@ -334,7 +313,7 @@ pub(crate) fn zip_password_form(ui: &mut egui::Ui, dialog: &mut ZipPasswordDialo
         if ui
             .add_enabled(
                 !dialog.password.is_empty(),
-                theme::icon_text_button(theme::Icon::PackageOpen, "解密并预览"),
+                theme::icon_text_button(theme::Icon::LockOpen, "解密并预览"),
             )
             .clicked()
         {
@@ -485,7 +464,12 @@ pub(crate) fn import_preview_details(
         }
         if relation.relationship == Relationship::Diverged
             && let Some(proposal) = &relation.proposal
-            && ui.button("生成合并版本").clicked()
+            && ui
+                .add(theme::icon_text_button(
+                    theme::Icon::GitMerge,
+                    "生成合并版本",
+                ))
+                .clicked()
         {
             preview.actions[index] = ImportAction::Merge {
                 choices: vec![false; proposal.conflict_count()],
@@ -608,27 +592,7 @@ pub(crate) fn import_preview_details(
         }
         if let Ok((snapshot, merged, _)) = proposal.resolve(choices) {
             ui.strong("合并后正文");
-            if let Some(edited) = markdown_override {
-                ui.add(
-                    egui::TextEdit::multiline(edited)
-                        .desired_rows(12)
-                        .desired_width(f32::INFINITY),
-                );
-                if ui.button("重置为逐项选择的结果").clicked() {
-                    *edited = merged.clone();
-                }
-            } else {
-                let mut display = merged.clone();
-                ui.add(
-                    egui::TextEdit::multiline(&mut display)
-                        .interactive(false)
-                        .desired_rows(12)
-                        .desired_width(f32::INFINITY),
-                );
-                if ui.button("手工调整正文").clicked() {
-                    *markdown_override = Some(merged.clone());
-                }
-            }
+            merge_markdown_editor(ui, &merged, markdown_override);
             let candidate = markdown_override.as_deref().unwrap_or(&merged);
             let hash =
                 crate::manuscript::sync::payload_hash(&snapshot, candidate, "").unwrap_or_default();
@@ -670,6 +634,40 @@ pub(crate) fn build_merge_review(
             .map(|note| format!("{}：{}", note.level.label(), note.message))
             .collect(),
     })
+}
+
+/// 合并后正文的预览 / 编辑框，以及「重置为逐项选择的结果 / 手工调整正文」按钮。
+fn merge_markdown_editor(ui: &mut egui::Ui, merged: &str, markdown_override: &mut Option<String>) {
+    if let Some(edited) = markdown_override.as_mut() {
+        ui.add(
+            egui::TextEdit::multiline(edited)
+                .desired_rows(12)
+                .desired_width(f32::INFINITY),
+        );
+        if ui
+            .add(theme::icon_text_button(
+                theme::Icon::Undo,
+                "重置为逐项选择的结果",
+            ))
+            .clicked()
+        {
+            *edited = merged.to_owned();
+        }
+    } else {
+        let mut display = merged.to_owned();
+        ui.add(
+            egui::TextEdit::multiline(&mut display)
+                .interactive(false)
+                .desired_rows(12)
+                .desired_width(f32::INFINITY),
+        );
+        if ui
+            .add(theme::icon_text_button(theme::Icon::Edit, "手工调整正文"))
+            .clicked()
+        {
+            *markdown_override = Some(merged.to_owned());
+        }
+    }
 }
 
 pub(crate) fn merge_review_ui(ui: &mut egui::Ui, review: &MergeReview) {

@@ -28,37 +28,65 @@ impl Ime {
         ui.horizontal(|ui| {
             ui.heading("输入法词表");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let add = ui.button("＋ 加词");
+                let add = theme::primary_icon_button(ui, theme::Icon::Plus, "加词").on_hover_text(
+                    format!("手动添加个人词条（{}）", theme::primary_shortcut("N")),
+                );
                 if add.clicked() {
                     self.open_add_word("", None);
                     self.position_add_word(add.rect.left_bottom() + egui::vec2(-250.0, 6.0));
                 }
-                ui.menu_button("导出…", |ui| {
-                    if ui.button("当前生效词表 TXT").clicked() {
+                egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
+                    theme::Icon::FileDown,
+                    "导出…",
+                ))
+                .ui(ui, |ui| {
+                    if ui
+                        .add(theme::menu_item(theme::Icon::FileDown, "当前生效词表 TXT"))
+                        .clicked()
+                    {
                         self.export_text(false);
                         ui.close();
                     }
-                    if ui.button("当前筛选结果 TXT").clicked() {
+                    if ui
+                        .add(theme::menu_item(theme::Icon::FileDown, "当前筛选结果 TXT"))
+                        .clicked()
+                    {
                         self.export_text(true);
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button("个人设置备份 JSON").clicked() {
+                    if ui
+                        .add(theme::menu_item(theme::Icon::FileDown, "个人设置备份 JSON"))
+                        .clicked()
+                    {
                         self.export_personal();
                         ui.close();
                     }
                 });
-                ui.menu_button("导入…", |ui| {
-                    if ui.button("公文四码表…").clicked() {
+                egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
+                    theme::Icon::FileUp,
+                    "导入…",
+                ))
+                .ui(ui, |ui| {
+                    if ui
+                        .add(theme::menu_item(theme::Icon::FileUp, "公文四码表…"))
+                        .clicked()
+                    {
                         self.stage_import(true);
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button("更新基础词表…").clicked() {
+                    if ui
+                        .add(theme::menu_item(theme::Icon::FileUp, "更新基础词表…"))
+                        .clicked()
+                    {
                         self.stage_import(false);
                         ui.close();
                     }
-                    if ui.button("恢复个人设置备份…").clicked() {
+                    if ui
+                        .add(theme::menu_item(theme::Icon::FileUp, "恢复个人设置备份…"))
+                        .clicked()
+                    {
                         self.stage_backup();
                         ui.close();
                     }
@@ -327,8 +355,9 @@ impl Ime {
                             }
                             save |= response.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            save |= ui.small_button("保存").clicked();
-                            cancel |= ui.small_button("取消").clicked();
+                            save |=
+                                theme::icon_button(ui, theme::Icon::Check, "保存修改").clicked();
+                            cancel |= theme::icon_button(ui, theme::Icon::X, "取消修改").clicked();
                             cancel |= ui.input(|i| i.key_pressed(egui::Key::Escape));
                         } else {
                             let response = ui.add(
@@ -345,29 +374,64 @@ impl Ime {
                     });
                     row.col(|ui| {
                         if data.position.is_none() {
-                            if ui.small_button("恢复").clicked() {
+                            if theme::icon_button_with_tip(
+                                ui,
+                                theme::Icon::Eye,
+                                "恢复",
+                                "恢复显示（取消屏蔽）",
+                            )
+                            .clicked()
+                            {
                                 restore = Some(entry.clone());
                             }
                         } else {
                             let personal_only = data.sources.iter().all(|s| s == PERSONAL);
-                            if ui
-                                .small_button(if personal_only { "删除" } else { "移除" })
-                                .clicked()
+                            if personal_only {
+                                if theme::danger_icon_button(ui, theme::Icon::Trash, "删除")
+                                    .clicked()
+                                {
+                                    remove = Some(entry.clone());
+                                }
+                            } else if theme::icon_button_with_tip(
+                                ui,
+                                theme::Icon::EyeOff,
+                                "屏蔽",
+                                "从候选中隐藏（屏蔽），可在「已屏蔽」筛选中恢复",
+                            )
+                            .clicked()
                             {
                                 remove = Some(entry.clone());
                             }
                         }
-                        ui.menu_button("…", |ui| {
-                            if ui.button("编辑").clicked() {
+                        let (more, _) = egui::containers::menu::MenuButton::from_button(
+                            theme::icon_only_button(theme::Icon::Ellipsis)
+                                .min_size(egui::vec2(26.0, 26.0)),
+                        )
+                        .ui(ui, |ui| {
+                            if ui
+                                .add(theme::menu_item(theme::Icon::Edit, "编辑"))
+                                .clicked()
+                            {
                                 edit = Some((entry.clone(), false));
                                 ui.close();
                             }
-                            if ui.button("候选顺序与查码").clicked() {
+                            if ui
+                                .add(theme::menu_item(theme::Icon::ListOrdered, "候选顺序与查码"))
+                                .clicked()
+                            {
                                 self.page.selected = Some(entry.clone());
                                 self.page.details_open = true;
                                 ui.close();
                             }
                         });
+                        more.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                ui.is_enabled(),
+                                "更多词条操作",
+                            )
+                        });
+                        more.on_hover_text("更多词条操作");
                     });
                     theme::smartisan::index_row(
                         &ledger_painter,

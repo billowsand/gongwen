@@ -45,7 +45,11 @@ impl GongwenApp {
 
         let detail = self.manuscript_detail.as_ref()?;
         ui.horizontal(|ui| {
-            if single_page && ui.button("← 返回列表").clicked() {
+            if single_page
+                && ui
+                    .add(theme::icon_text_button(theme::Icon::ArrowLeft, "返回列表"))
+                    .clicked()
+            {
                 close = true;
             }
             ui.heading("稿件资料");
@@ -76,7 +80,11 @@ impl GongwenApp {
             {
                 *action = Some(ManuscriptAction::Open(detail_id));
             }
-            ui.menu_button("更多", |ui| {
+            egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
+                theme::Icon::Ellipsis,
+                "更多",
+            ))
+            .ui(ui, |ui| {
                 manuscript_menu(ui, detail_id, detail.status, false, false, action);
             });
         });
@@ -244,6 +252,10 @@ impl GongwenApp {
                 if self.manuscript_versions.is_empty() {
                     ui.weak("暂无已提交版本。");
                 } else {
+                    let editable_status = matches!(
+                        detail.status,
+                        ManuscriptStatus::New | ManuscriptStatus::Draft
+                    );
                     for version in self.manuscript_versions.iter().rev() {
                         theme::card().show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
@@ -263,27 +275,36 @@ impl GongwenApp {
                                 ui.weak(summarize(&version.comment, 50));
                             }
                             ui.horizontal_wrapped(|ui| {
-                                if matches!(
-                                    detail.status,
-                                    ManuscriptStatus::New | ManuscriptStatus::Draft
-                                ) && ui.small_button("载入编辑").clicked()
+                                if editable_status
+                                    && ui
+                                        .add(theme::icon_text_button(theme::Icon::Edit, "载入编辑"))
+                                        .clicked()
                                 {
                                     *action = Some(ManuscriptAction::LoadVersion {
                                         manuscript_id: detail_id,
                                         version_number: version.version_number,
                                     });
                                 }
-                                if matches!(
-                                    detail.status,
-                                    ManuscriptStatus::New | ManuscriptStatus::Draft
-                                ) && ui.small_button("回退至此版").clicked()
+                                if editable_status
+                                    && ui
+                                        .add(theme::icon_text_button(
+                                            theme::Icon::RotateCcw,
+                                            "回退至此版",
+                                        ))
+                                        .clicked()
                                 {
                                     *action = Some(ManuscriptAction::RevertPending {
                                         manuscript_id: detail_id,
                                         version_number: version.version_number,
                                     });
                                 }
-                                if ui.small_button("与上一版对照").clicked() {
+                                if ui
+                                    .add(theme::icon_text_button(
+                                        theme::Icon::Compare,
+                                        "与上一版对照",
+                                    ))
+                                    .clicked()
+                                {
                                     *action = Some(ManuscriptAction::DiffVersion {
                                         manuscript_id: detail_id,
                                         version_number: version.version_number,
@@ -303,7 +324,9 @@ impl GongwenApp {
                         ui.horizontal(|ui| {
                             ui.weak(format!("版本 {}", &head[..8.min(head.len())]));
                             if detail.status != ManuscriptStatus::Archived
-                                && ui.small_button("继续合并").clicked()
+                                && ui
+                                    .add(theme::icon_text_button(theme::Icon::GitMerge, "继续合并"))
+                                    .clicked()
                             {
                                 pending_to_open = Some(head.clone());
                             }
@@ -332,20 +355,27 @@ impl GongwenApp {
                             .on_hover_text(&pdf.file_name);
                         ui.weak(short_date(&pdf.added_at));
                         ui.horizontal_wrapped(|ui| {
-                            if ui.small_button("打开").clicked() {
+                            if theme::icon_button(ui, theme::Icon::Eye, "在应用内查看 PDF")
+                                .clicked()
+                            {
                                 pdf_action = Some(PdfAction::Open(pdf.id));
                             }
-                            if ui.small_button("另存为").clicked() {
+                            if theme::icon_button(ui, theme::Icon::Save, "另存为").clicked() {
                                 pdf_action = Some(PdfAction::SaveAs(pdf.id));
                             }
                             if self.manuscript_detail_delete_pdf == Some(pdf.id) {
-                                if ui.small_button("确认删除").clicked() {
+                                if ui
+                                    .add(theme::warning_icon_button(theme::Icon::Trash, "确认删除"))
+                                    .clicked()
+                                {
                                     delete_pdf = Some(pdf.id);
                                 }
                                 if ui.small_button("取消").clicked() {
                                     self.manuscript_detail_delete_pdf = None;
                                 }
-                            } else if ui.small_button("删除").clicked() {
+                            } else if theme::danger_icon_button(ui, theme::Icon::Trash, "删除附件")
+                                .clicked()
+                            {
                                 self.manuscript_detail_delete_pdf = Some(pdf.id);
                             }
                         });

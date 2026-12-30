@@ -1,6 +1,5 @@
 //! 查找浮层的绘制：主题色、清晰的两行条目、细描边和轻量投影。
 
-use super::Target;
 use super::index::Entry;
 use crate::theme;
 use eframe::egui::{self, Color32, FontId, Rect, Stroke, TextFormat};
@@ -11,13 +10,11 @@ pub(super) fn secondary_text() -> Color32 {
 }
 
 pub(super) fn search_icon(ui: &egui::Ui, center: egui::Pos2, color: Color32) {
-    let stroke = Stroke::new(1.8, color);
-    ui.painter()
-        .circle_stroke(center - egui::vec2(2.0, 2.0), 7.0, stroke);
-    ui.painter().line_segment(
-        [center + egui::vec2(3.0, 3.0), center + egui::vec2(9.0, 9.0)],
-        stroke,
-    );
+    let rect = Rect::from_center_size(center, egui::Vec2::splat(20.0));
+    theme::Icon::Search
+        .image_sized(20.0)
+        .tint(color)
+        .paint_at(ui, rect);
 }
 
 pub(super) fn keycap(ui: &egui::Ui, rect: Rect, text: &str, hovered: bool) {
@@ -58,28 +55,6 @@ fn enter_icon(ui: &egui::Ui, center: egui::Pos2, color: Color32) {
         ],
         stroke,
     );
-}
-
-fn document_icon(ui: &egui::Ui, rect: Rect, color: Color32) {
-    let point = |x, y| rect.min + egui::vec2(x, y);
-    let stroke = Stroke::new(1.6, color);
-    ui.painter().line(
-        vec![
-            point(14.0, 2.0),
-            point(4.0, 2.0),
-            point(4.0, 22.0),
-            point(20.0, 22.0),
-            point(20.0, 8.0),
-            point(14.0, 2.0),
-            point(14.0, 8.0),
-            point(20.0, 8.0),
-        ],
-        stroke,
-    );
-    for y in [12.0, 16.0] {
-        ui.painter()
-            .line_segment([point(8.0, y), point(16.0, y)], stroke);
-    }
 }
 
 pub(super) fn divider(ui: &mut egui::Ui) {
@@ -137,18 +112,11 @@ pub(super) fn result_row(
     } else {
         theme::text_soft()
     };
-    if matches!(
-        &entry.target,
-        Target::Document(_) | Target::Manuscript(_) | Target::ManuscriptBody { .. }
-    ) {
-        document_icon(ui, icon_rect, icon_color);
-    } else {
-        entry
-            .icon
-            .image_sized(24.0)
-            .tint(icon_color)
-            .paint_at(ui, icon_rect);
-    }
+    entry
+        .icon
+        .image_sized(24.0)
+        .tint(icon_color)
+        .paint_at(ui, icon_rect);
     let arrow_width = if selected { 24.0 } else { 0.0 };
     let mut right = rect.right() - 12.0 - arrow_width;
     if let Some(badge) = entry.badge.filter(|_| rect.width() >= 300.0) {

@@ -287,7 +287,7 @@ pub(super) fn field_card_ui(
             if adoptable
                 && ui
                     .add(theme::secondary_icon_button(
-                        theme::Icon::SquareCheck,
+                        theme::Icon::CheckCheck,
                         "全部采纳",
                     ))
                     .on_hover_text("采纳所有不冲突的建议；与表单不一致的要逐条点")
@@ -357,12 +357,18 @@ pub(super) fn field_card_ui(
                             } else {
                                 "采纳"
                             };
-                            if ui.button(label).clicked() {
+                            if ui
+                                .add(theme::icon_text_button(theme::Icon::Check, label))
+                                .clicked()
+                            {
                                 *action = Some(CardAction::AdoptField(turn_id, index, stale));
                             }
                         }
                         FieldCardState::Adopted => {
-                            if ui.small_button("撤销").clicked() {
+                            if ui
+                                .add(theme::icon_text_button(theme::Icon::Undo, "撤销"))
+                                .clicked()
+                            {
                                 *action = Some(CardAction::UndoField(turn_id, index));
                             }
                             theme::chip(ui, "已采纳", theme::success(), theme::success_soft());

@@ -123,13 +123,21 @@ impl DraftPage<'_> {
                         ui.scope_id().with("research_file_type_presets"),
                         egui::Sense::click(),
                     )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                let icon = egui::Rect::from_center_size(arrow_rect.center(), egui::vec2(9.0, 6.0));
-                ui.painter().add(egui::Shape::convex_polygon(
-                    vec![icon.left_top(), icon.right_top(), icon.center_bottom()],
-                    ui.style().interact(&arrow).fg_stroke.color,
-                    egui::Stroke::NONE,
-                ));
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("选择常用文件类型（也可直接输入）");
+                arrow.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Button,
+                        ui.is_enabled(),
+                        "选择常用文件类型（也可直接输入）",
+                    )
+                });
+                let icon_rect =
+                    egui::Rect::from_center_size(arrow_rect.center(), egui::vec2(12.0, 12.0));
+                theme::Icon::ChevronDown
+                    .image_sized(12.0)
+                    .tint(ui.style().interact(&arrow).fg_stroke.color)
+                    .paint_at(ui, icon_rect);
                 egui::Popup::menu(&arrow)
                     .anchor(text.rect)
                     .align(egui::RectAlign::BOTTOM_START)
@@ -257,9 +265,9 @@ impl DraftPage<'_> {
                 );
                 ui.horizontal(|ui| {
                     let label = if self.doc.draft.research.bibliography_name.is_empty() {
-                        "选择 .bib 文件"
+                        "选择 .bib 文件…"
                     } else {
-                        self.doc.draft.research.bibliography_name.as_str()
+                        "更换 .bib…"
                     };
                     if ui
                         .add(theme::icon_text_button(theme::Icon::FileUp, label))
@@ -270,16 +278,43 @@ impl DraftPage<'_> {
                     }
                     if let Some(path) = &self.doc.bibliography_source
                         && ui
-                            .small_button("重新读入")
+                            .add(theme::icon_text_button(
+                                theme::Icon::Refresh,
+                                "重新读入",
+                            ))
                             .on_hover_text(format!("从 {} 再读一遍", path.display()))
                             .clicked()
                     {
                         reload_bibliography = Some(path.clone());
                     }
                     if !self.doc.draft.research.bibliography_content.is_empty()
-                        && ui.small_button("移除").clicked()
+                        && ui
+                            .button("移除")
+                            .on_hover_text(
+                                "从本稿移除文献库（不删除磁盘上的 .bib 文件）",
+                            )
+                            .clicked()
                     {
                         clear_bibliography = true;
+                    }
+                    if !self.doc.draft.research.bibliography_name.is_empty() {
+                        let name = self.doc.draft.research.bibliography_name.as_str();
+                        let full_tip = self
+                            .doc
+                            .bibliography_source
+                            .as_ref()
+                            .map_or_else(
+                                || name.to_owned(),
+                                |path| path.display().to_string(),
+                            );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(name).color(theme::text_muted()),
+                            )
+                            .truncate()
+                            .show_tooltip_when_elided(false),
+                        )
+                        .on_hover_text(full_tip);
                     }
                 });
                 ui.end_row();

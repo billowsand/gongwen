@@ -31,20 +31,29 @@ pub(crate) struct VaultPageState {
     /// 启用表单：主密码与确认。
     enable_real: String,
     enable_real_confirm: String,
+    show_enable_real: bool,
+    show_enable_real_confirm: bool,
     /// 启用表单：要不要同时设第二密码。
     with_decoy: bool,
     enable_decoy: String,
     enable_decoy_confirm: String,
+    show_enable_decoy: bool,
+    show_enable_decoy_confirm: bool,
     /// 已启用后的修改表单。
     change_real: String,
     change_real_confirm: String,
+    show_change_real: bool,
+    show_change_real_confirm: bool,
     decoy_new: String,
     decoy_new_confirm: String,
+    show_decoy_new: bool,
+    show_decoy_new_confirm: bool,
     /// 停用 / 清除第二密码的行内二次确认。
     disable_confirm: bool,
     clear_decoy_confirm: bool,
     /// 指纹解锁开启表单（当前仅 Windows 展示）与后台任务。
     bio_password: String,
+    show_bio_password: bool,
     bio_confirm_no_decoy: bool,
     bio_task: Option<BioEnrollTask>,
     /// 刚开启成功：给「立即锁定体验」一键直达按钮，免掉用户去菜单找锁定的步骤。
@@ -94,23 +103,23 @@ impl GongwenApp {
             "主密码",
             Some(crate::password_policy::LOCK_HINT),
             |ui| {
-                crate::ime::exempt(
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.vault_page.enable_real)
-                            .password(true)
-                            .desired_width(220.0),
-                    ),
-                );
+                crate::ime::exempt(theme::password_field(
+                    ui,
+                    egui::TextEdit::singleline(&mut self.vault_page.enable_real)
+                        .margin(theme::password_field_margin()),
+                    &mut self.vault_page.show_enable_real,
+                    220.0,
+                ));
             },
         );
         setting_row(ui, "确认主密码", None, |ui| {
-            crate::ime::exempt(
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.vault_page.enable_real_confirm)
-                        .password(true)
-                        .desired_width(220.0),
-                ),
-            );
+            crate::ime::exempt(theme::password_field(
+                ui,
+                egui::TextEdit::singleline(&mut self.vault_page.enable_real_confirm)
+                    .margin(theme::password_field_margin()),
+                &mut self.vault_page.show_enable_real_confirm,
+                220.0,
+            ));
         });
         ui.add_space(4.0);
         setting_row(
@@ -126,30 +135,29 @@ impl GongwenApp {
         );
         if self.vault_page.with_decoy {
             setting_row(ui, "第二密码", None, |ui| {
-                crate::ime::exempt(
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.vault_page.enable_decoy)
-                            .password(true)
-                            .desired_width(220.0),
-                    ),
-                );
+                crate::ime::exempt(theme::password_field(
+                    ui,
+                    egui::TextEdit::singleline(&mut self.vault_page.enable_decoy)
+                        .margin(theme::password_field_margin()),
+                    &mut self.vault_page.show_enable_decoy,
+                    220.0,
+                ));
             });
             setting_row(ui, "确认第二密码", None, |ui| {
-                crate::ime::exempt(
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.vault_page.enable_decoy_confirm)
-                            .password(true)
-                            .desired_width(220.0),
-                    ),
-                );
+                crate::ime::exempt(theme::password_field(
+                    ui,
+                    egui::TextEdit::singleline(&mut self.vault_page.enable_decoy_confirm)
+                        .margin(theme::password_field_margin()),
+                    &mut self.vault_page.show_enable_decoy_confirm,
+                    220.0,
+                ));
             });
         }
         ui.add_space(8.0);
         self.vault_notice(ui);
         ui.add_space(4.0);
         setting_row(ui, "", None, |ui| {
-            if ui
-                .button("启用密码保护")
+            if theme::primary_icon_button(ui, theme::Icon::Lock, "启用密码保护")
                 .on_hover_text("启用后立即迁移加密现有数据，启动与闲置超时都要输入密码。")
                 .clicked()
             {
@@ -216,26 +224,29 @@ impl GongwenApp {
             "修改主密码",
             Some("立即生效；忘记密码无法恢复数据。"),
             |ui| {
-                crate::ime::exempt(
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.vault_page.change_real)
-                            .password(true)
-                            .hint_text("新主密码")
-                            .desired_width(200.0),
-                    ),
-                );
+                crate::ime::exempt(theme::password_field(
+                    ui,
+                    egui::TextEdit::singleline(&mut self.vault_page.change_real)
+                        .hint_text("新主密码")
+                        .margin(theme::password_field_margin()),
+                    &mut self.vault_page.show_change_real,
+                    200.0,
+                ));
             },
         );
         setting_row(ui, "", None, |ui| {
-            crate::ime::exempt(
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.vault_page.change_real_confirm)
-                        .password(true)
-                        .hint_text("再输一遍")
-                        .desired_width(200.0),
-                ),
-            );
-            if ui.button("修改主密码").clicked() {
+            crate::ime::exempt(theme::password_field(
+                ui,
+                egui::TextEdit::singleline(&mut self.vault_page.change_real_confirm)
+                    .hint_text("再输一遍")
+                    .margin(theme::password_field_margin()),
+                &mut self.vault_page.show_change_real_confirm,
+                200.0,
+            ));
+            if ui
+                .add(theme::icon_text_button(theme::Icon::Lock, "修改主密码"))
+                .clicked()
+            {
                 self.vault_apply_change_real();
             }
         });
@@ -248,27 +259,27 @@ impl GongwenApp {
             "第二密码",
             Some("输入第二密码进入的是空白系统；这里看不出当前是否已设置。"),
             |ui| {
-                crate::ime::exempt(
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.vault_page.decoy_new)
-                            .password(true)
-                            .hint_text("新第二密码")
-                            .desired_width(200.0),
-                    ),
-                );
+                crate::ime::exempt(theme::password_field(
+                    ui,
+                    egui::TextEdit::singleline(&mut self.vault_page.decoy_new)
+                        .hint_text("新第二密码")
+                        .margin(theme::password_field_margin()),
+                    &mut self.vault_page.show_decoy_new,
+                    200.0,
+                ));
             },
         );
         setting_row(ui, "", None, |ui| {
-            crate::ime::exempt(
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.vault_page.decoy_new_confirm)
-                        .password(true)
-                        .hint_text("再输一遍")
-                        .desired_width(200.0),
-                ),
-            );
+            crate::ime::exempt(theme::password_field(
+                ui,
+                egui::TextEdit::singleline(&mut self.vault_page.decoy_new_confirm)
+                    .hint_text("再输一遍")
+                    .margin(theme::password_field_margin()),
+                &mut self.vault_page.show_decoy_new_confirm,
+                200.0,
+            ));
             if ui
-                .button("设置第二密码")
+                .add(theme::icon_text_button(theme::Icon::Lock, "设置第二密码"))
                 .on_hover_text("设置或覆盖；与主密码不能相同。会重置第二密码系统的数据。")
                 .clicked()
             {
@@ -278,7 +289,7 @@ impl GongwenApp {
         setting_row(ui, "", None, |ui| {
             if self.vault_page.clear_decoy_confirm {
                 if ui
-                    .button("确认清除")
+                    .add(theme::warning_icon_button(theme::Icon::Trash, "确认清除"))
                     .on_hover_text("清除后该密码立即失效，第二密码系统的数据一并删除。")
                     .clicked()
                 {
@@ -313,7 +324,13 @@ impl GongwenApp {
                         theme::danger(),
                         "停用会一次性解除所有数据的加密；如有第二密码系统，必须先清除第二密码。",
                     );
-                    if ui.button("确认停用").clicked() {
+                    if ui
+                        .add(theme::warning_icon_button(
+                            theme::Icon::TriangleAlert,
+                            "确认停用",
+                        ))
+                        .clicked()
+                    {
                         self.vault_apply_disable();
                     }
                     if ui.button("取消").clicked() {
@@ -540,7 +557,7 @@ impl GongwenApp {
                 ),
                 |ui| {
                     if ui
-                        .button("立即锁定体验")
+                        .add(theme::icon_text_button(theme::Icon::Lock, "立即锁定体验"))
                         .on_hover_text("立即保存并锁定工作区，随即弹出指纹验证")
                         .clicked()
                     {
@@ -574,14 +591,14 @@ impl GongwenApp {
                 "用笔记本指纹通过 Windows Hello 解锁，不用每次输入长密码。仅限未设置第二密码时开启。",
             ),
             |ui| {
-                crate::ime::exempt(
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.vault_page.bio_password)
-                            .password(true)
-                            .hint_text("输入当前主密码确认")
-                            .desired_width(220.0),
-                    ),
-                );
+                crate::ime::exempt(theme::password_field(
+                    ui,
+                    egui::TextEdit::singleline(&mut self.vault_page.bio_password)
+                        .hint_text("输入当前主密码确认")
+                        .margin(theme::password_field_margin()),
+                    &mut self.vault_page.show_bio_password,
+                    220.0,
+                ));
             },
         );
         setting_row(ui, "", None, |ui| {

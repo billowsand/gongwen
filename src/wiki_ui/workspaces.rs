@@ -90,14 +90,26 @@ fn toolbar(app: &mut GongwenApp, ui: &mut egui::Ui) {
                             .unwrap_or_default()
                     };
                 }
-                if ui.button("框架管理").clicked() {
+                if ui
+                    .add(theme::icon_text_button(theme::Icon::FolderTree, "框架管理"))
+                    .clicked()
+                {
                     app.wiki.route = Route::Frame;
                 }
-                if ui.button("缺口清单").clicked() {
+                if ui
+                    .add(theme::icon_text_button(theme::Icon::Unlink, "缺口清单"))
+                    .clicked()
+                {
                     app.wiki.gap_open = true;
                 }
                 let pending = app.wiki.review.as_ref().map_or(0, pending_count);
-                if ui.button(format!("待审收件箱 {pending}")).clicked() {
+                if ui
+                    .add(theme::icon_text_button(
+                        theme::Icon::Inbox,
+                        &format!("待审收件箱 {pending}"),
+                    ))
+                    .clicked()
+                {
                     app.wiki.open_inbox();
                 }
             }
@@ -109,7 +121,10 @@ fn toolbar(app: &mut GongwenApp, ui: &mut egui::Ui) {
                     Route::History => ("知识库", "版本历史", Route::Browse),
                     Route::Browse => unreachable!(),
                 };
-                if ui.button(format!("‹ {back}")).clicked() {
+                if ui
+                    .add(theme::icon_text_button(theme::Icon::ArrowLeft, back))
+                    .clicked()
+                {
                     app.wiki.route = destination;
                 }
                 ui.heading(label);
@@ -130,7 +145,12 @@ fn toolbar(app: &mut GongwenApp, ui: &mut egui::Ui) {
         }
         if app.wiki.route == Route::Browse
             && app.wiki.rail_hidden
-            && ui.small_button("引用与依据").clicked()
+            && ui
+                .add(theme::icon_text_button(
+                    theme::Icon::PanelRightOpen,
+                    "引用与依据",
+                ))
+                .clicked()
         {
             app.wiki.rail_hidden = false;
             app.wiki.job_tab = false;
@@ -279,7 +299,9 @@ fn frame_proposal(app: &mut GongwenApp, ui: &mut egui::Ui) {
             "确认框架",
         )
         .clicked();
-        discard = ui.button("丢弃提案").clicked();
+        discard = ui
+            .add(theme::icon_text_button(theme::Icon::Undo, "丢弃提案"))
+            .clicked();
     });
     ui.separator();
     let proposal = app.wiki.frame_proposal.as_mut().expect("存在框架提案");
@@ -303,7 +325,10 @@ fn frame_proposal(app: &mut GongwenApp, ui: &mut egui::Ui) {
     });
     framework::detail_pane(ui, "wiki_proposal_detail", |ui| {
         ui.weak("同名节点已有的分类口径会沿用；可在「现有框架」修改。");
-        if ui.button("新增主题").clicked() {
+        if ui
+            .add(theme::icon_text_button(theme::Icon::Plus, "新增主题"))
+            .clicked()
+        {
             *selection = Some((proposal.themes.len(), None));
             proposal.themes.push(FrameTheme {
                 name: String::new(),
@@ -387,7 +412,10 @@ fn frame_proposal(app: &mut GongwenApp, ui: &mut egui::Ui) {
                     open_doc = Some(*id);
                 }
             }
-            if ui.button("移除分类").clicked() {
+            if ui
+                .add(theme::icon_text_button(theme::Icon::X, "移除分类"))
+                .clicked()
+            {
                 theme.categories.remove(child);
                 *selection = Some((index, None));
             } else if parent != index {
@@ -398,7 +426,10 @@ fn frame_proposal(app: &mut GongwenApp, ui: &mut egui::Ui) {
             }
         } else {
             framework::definition_fields(ui, "主题名称", &mut theme.name, &mut theme.guidance);
-            if ui.button("新增分类").clicked() {
+            if ui
+                .add(theme::icon_text_button(theme::Icon::Plus, "新增分类"))
+                .clicked()
+            {
                 *selection = Some((index, Some(theme.categories.len())));
                 theme.categories.push(FrameCategory {
                     name: String::new(),
@@ -406,7 +437,10 @@ fn frame_proposal(app: &mut GongwenApp, ui: &mut egui::Ui) {
                     doc_ids: Vec::new(),
                 });
             }
-            if ui.button("移除主题").clicked() {
+            if ui
+                .add(theme::icon_text_button(theme::Icon::X, "移除主题"))
+                .clicked()
+            {
                 proposal.themes.remove(index);
                 *selection = None;
             }
@@ -450,12 +484,13 @@ fn frame_import(app: &mut GongwenApp, ui: &mut egui::Ui) {
     ui.strong("Markdown 大纲");
     ui.weak("用一级标题表示主题、二级标题表示分类，也可粘贴两级列表。节点后的 > 行可写分类口径。");
     let parsed = crate::wiki::parse_frame_outline(&app.wiki.import_text);
-    if ui
-        .add_enabled(
-            parsed.is_ok() && !app.wiki.busy(),
-            egui::Button::new("确认导入"),
-        )
-        .clicked()
+    if theme::primary_icon_button_enabled(
+        ui,
+        parsed.is_ok() && !app.wiki.busy(),
+        theme::Icon::Check,
+        "确认导入",
+    )
+    .clicked()
         && let Ok(themes) = crate::wiki::parse_frame_outline(&app.wiki.import_text)
         && let Some(store) = &app.wiki_store
     {
@@ -541,10 +576,18 @@ fn inbox(app: &mut GongwenApp, ui: &mut egui::Ui) {
             }
             ui.heading(&batch.title);
             for (title, accepted) in &batch.pages {
-                ui.label(format!(
-                    "{title}  ·  {}",
-                    if *accepted { "已采纳" } else { "已退回" }
-                ));
+                ui.horizontal(|ui| {
+                    let (icon, color) = if *accepted {
+                        (theme::Icon::Check, theme::success())
+                    } else {
+                        (theme::Icon::X, theme::text_muted())
+                    };
+                    ui.add(icon.image_sized(14.0).tint(color));
+                    ui.label(format!(
+                        "{title}  ·  {}",
+                        if *accepted { "已采纳" } else { "已退回" }
+                    ));
+                });
             }
         } else {
             ui.weak("本次会话暂无已处理批次");
@@ -616,7 +659,7 @@ fn inbox(app: &mut GongwenApp, ui: &mut egui::Ui) {
             if !page.change_note.is_empty() {
                 ui.label(&page.change_note);
             }
-            if theme::primary_icon_button(ui, theme::Icon::PencilLine, "打开审核台").clicked()
+            if theme::primary_icon_button(ui, theme::Icon::SquareCheck, "打开审核台").clicked()
             {
                 app.wiki.route = Route::Review;
                 app.wiki.job_tab = false;
@@ -635,10 +678,15 @@ fn review(app: &mut GongwenApp, ui: &mut egui::Ui) {
     let previous = (0..selected).rev().find(|&index| !state.done[index]);
     let next = (selected + 1..state.done.len()).find(|&index| !state.done[index]);
     ui.horizontal_wrapped(|ui| {
-        ui.selectable_value(&mut app.wiki.review_diff, false, "版式对照");
-        ui.selectable_value(&mut app.wiki.review_diff, true, "变更对比");
+        theme::segmented(ui, |ui| {
+            ui.selectable_value(&mut app.wiki.review_diff, false, "版式对照");
+            ui.selectable_value(&mut app.wiki.review_diff, true, "变更对比");
+        });
         if ui
-            .add_enabled(previous.is_some(), egui::Button::new("‹ 上一篇"))
+            .add_enabled(
+                previous.is_some(),
+                theme::icon_text_button(theme::Icon::ChevronLeft, "上一篇"),
+            )
             .clicked()
             && let Some(index) = previous
         {
@@ -646,7 +694,10 @@ fn review(app: &mut GongwenApp, ui: &mut egui::Ui) {
         }
         ui.weak(format!("{} / {}", state.selected + 1, state.done.len()));
         if ui
-            .add_enabled(next.is_some(), egui::Button::new("下一篇 ›"))
+            .add_enabled(
+                next.is_some(),
+                theme::icon_text_button(theme::Icon::ChevronRight, "下一篇"),
+            )
             .clicked()
             && let Some(index) = next
         {
@@ -696,9 +747,18 @@ fn review(app: &mut GongwenApp, ui: &mut egui::Ui) {
                         "采纳并入库",
                     )
                     .clicked();
-                    reject = ui.button("退回").clicked();
-                    ui.menu_button("更多", |ui| {
-                        if ui.button("全部退回").clicked() {
+                    reject = ui
+                        .add(theme::icon_text_button(theme::Icon::X, "退回"))
+                        .clicked();
+                    egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
+                        theme::Icon::Ellipsis,
+                        "更多",
+                    ))
+                    .ui(ui, |ui| {
+                        if ui
+                            .add(theme::menu_danger_item(theme::Icon::X, "全部退回"))
+                            .clicked()
+                        {
                             reject_all = true;
                             ui.close();
                         }
@@ -911,8 +971,10 @@ fn history(app: &mut GongwenApp, ui: &mut egui::Ui) {
         version_picker(ui, "wiki_history_a", &mut chosen_a, &cache.versions);
         ui.label("→");
         version_picker(ui, "wiki_history_b", &mut chosen_b, &cache.versions);
-        ui.selectable_value(&mut app.wiki.history_full, false, "变更");
-        ui.selectable_value(&mut app.wiki.history_full, true, "全文");
+        theme::segmented(ui, |ui| {
+            ui.selectable_value(&mut app.wiki.history_full, false, "变更");
+            ui.selectable_value(&mut app.wiki.history_full, true, "全文");
+        });
     });
     if (chosen_a, chosen_b) != (a, b) {
         app.wiki.history_a = Some(chosen_a);
@@ -1106,10 +1168,13 @@ fn evidence(app: &mut GongwenApp, ui: &mut egui::Ui, refs: &[(i64, String)]) {
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.strong("原文开头");
-            if ui.link("版式预览").clicked() {
+            if ui
+                .add(theme::icon_text_button(theme::Icon::Eye, "版式预览"))
+                .clicked()
+            {
                 paper = Some(*id);
             }
-            close = ui.small_button("关闭").clicked();
+            close = theme::icon_button(ui, theme::Icon::X, "关闭").clicked();
         });
         ui.strong(title);
         egui::ScrollArea::vertical()

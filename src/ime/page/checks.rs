@@ -128,7 +128,10 @@ impl Ime {
     pub(super) fn health_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.strong("检查结果");
-            if ui.button("重新检查").clicked() {
+            if ui
+                .add(theme::icon_text_button(theme::Icon::Refresh, "重新检查"))
+                .clicked()
+            {
                 self.page.health = None;
                 self.page.health_checked.clear();
             }
@@ -186,7 +189,10 @@ impl Ime {
                 .iter()
                 .any(|row| self.page.health_checked.contains(&row.key()) && row.actionable());
             if ui
-                .add_enabled(actionable, egui::Button::new("处理所选建议"))
+                .add_enabled(
+                    actionable,
+                    theme::icon_text_button(theme::Icon::Check, "处理所选建议"),
+                )
                 .clicked()
             {
                 fix.extend(rows.iter().copied().filter(|row| {
@@ -276,7 +282,8 @@ impl Ime {
                                     response.request_focus();
                                     self.page.health_edit_focus = false;
                                 }
-                                save |= ui.small_button("保存").clicked()
+                                save |= theme::icon_button(ui, theme::Icon::Check, "保存")
+                                    .clicked()
                                     || (response.lost_focus()
                                         && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                                 cancel |= ui.input(|i| i.key_pressed(egui::Key::Escape));

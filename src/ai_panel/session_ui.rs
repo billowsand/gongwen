@@ -363,7 +363,8 @@ impl DraftPage<'_> {
                                 .insert_temp(editing_id, (record.id.clone(), record.title.clone()))
                         });
                     }
-                    if theme::icon_button(ui, theme::Icon::Trash, "删除这个会话").clicked() {
+                    if theme::danger_icon_button(ui, theme::Icon::Trash, "删除这个会话").clicked()
+                    {
                         delete = Some(record.id.clone());
                     }
                 });

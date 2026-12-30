@@ -474,15 +474,30 @@ impl PiSkillsPage {
                     self.copy_source = None;
                     self.create_open = true;
                 }
-                ui.menu_button("导入技能", |ui| {
-                    if ui.button("导入标准技能包…").clicked() {
-                        ui.close();
-                        self.dialog_request = Some(PiSkillDialog::ImportPackage);
-                    }
-                    if ui.button("导入技能文件夹…").clicked() {
-                        ui.close();
-                        self.dialog_request = Some(PiSkillDialog::ImportFolder);
-                    }
+                // 菜单触发按钮放在本页 surface() 底色覆写之外，避免盖住菜单弹层的常态透明底。
+                ui.scope(|ui| {
+                    ui.style_mut().visuals.widgets.inactive.bg_fill = theme::surface_sunk();
+                    ui.style_mut().visuals.widgets.inactive.weak_bg_fill = theme::surface_sunk();
+                    egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
+                        theme::Icon::FileUp,
+                        "导入技能",
+                    ))
+                    .ui(ui, |ui| {
+                        if ui
+                            .add(theme::menu_item(theme::Icon::FileUp, "导入标准技能包…"))
+                            .clicked()
+                        {
+                            ui.close();
+                            self.dialog_request = Some(PiSkillDialog::ImportPackage);
+                        }
+                        if ui
+                            .add(theme::menu_item(theme::Icon::Folder, "导入技能文件夹…"))
+                            .clicked()
+                        {
+                            ui.close();
+                            self.dialog_request = Some(PiSkillDialog::ImportFolder);
+                        }
+                    });
                 });
                 if ui
                     .add(theme::icon_text_button(theme::Icon::Refresh, "刷新"))
@@ -500,7 +515,7 @@ impl PiSkillsPage {
         if let Some((ok, text)) = self.message.clone() {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(if ok { theme::success() } else { theme::warn() }, text);
-                if ui.small_button("×").clicked() {
+                if theme::icon_button(ui, theme::Icon::X, "关闭提示").clicked() {
                     self.message = None;
                 }
             });
@@ -533,9 +548,11 @@ impl PiSkillsPage {
             if self.selected.is_some() {
                 if ui
                     .add(
-                        egui::Button::new(
-                            egui::RichText::new("← 返回技能列表").color(theme::accent()),
+                        egui::Button::image_and_text(
+                            theme::Icon::ArrowLeft.image(),
+                            "返回技能列表",
                         )
+                        .image_tint_follows_text_color(true)
                         .frame_when_inactive(false),
                     )
                     .clicked()
@@ -616,18 +633,29 @@ impl PiSkillsPage {
                             theme::accent(),
                         );
                     }
-                    let color = if entry.error.is_some() {
-                        theme::warn()
-                    } else if entry.enabled {
-                        theme::success()
+                    if entry.error.is_some() {
+                        theme::Icon::TriangleAlert
+                            .image_sized(14.0)
+                            .tint(theme::warn())
+                            .paint_at(
+                                ui,
+                                egui::Rect::from_center_size(
+                                    egui::pos2(rect.right() - 14.0, rect.top() + 18.0),
+                                    egui::Vec2::splat(14.0),
+                                ),
+                            );
                     } else {
-                        theme::text_muted()
-                    };
-                    ui.painter().circle_filled(
-                        egui::pos2(rect.right() - 12.0, rect.top() + 18.0),
-                        3.0,
-                        color,
-                    );
+                        let color = if entry.enabled {
+                            theme::success()
+                        } else {
+                            theme::text_muted()
+                        };
+                        ui.painter().circle_filled(
+                            egui::pos2(rect.right() - 12.0, rect.top() + 18.0),
+                            3.0,
+                            color,
+                        );
+                    }
                     let text_rect = rect.shrink2(egui::vec2(12.0, 7.0));
                     ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
                         ui.set_width((width - 30.0).max(0.0));
@@ -648,10 +676,7 @@ impl PiSkillsPage {
                                 .selectable(false),
                             );
                             if self.dirty(&entry.name) {
-                                ui.add(
-                                    egui::Label::new(egui::RichText::new("●").color(theme::warn()))
-                                        .selectable(false),
-                                );
+                                theme::dot(ui, theme::warn());
                             }
                         });
                         let detail = if let Some(error) = &entry.error {
@@ -772,14 +797,14 @@ impl PiSkillsPage {
             }
             if entry.overridden()
                 && ui
-                    .add(theme::icon_text_button(theme::Icon::Undo, "恢复内置"))
+                    .add(theme::icon_text_button(theme::Icon::RotateCcw, "恢复内置"))
                     .clicked()
             {
                 self.restore_builtin(&entry.name);
             }
             if entry.user
                 && ui
-                    .add(theme::icon_text_button(theme::Icon::Trash, "删除"))
+                    .add(theme::warning_icon_button(theme::Icon::Trash, "删除"))
                     .clicked()
             {
                 self.confirm_delete = true;
@@ -806,7 +831,10 @@ impl PiSkillsPage {
                         }
                     ),
                 );
-                if ui.button("确认删除").clicked() {
+                if ui
+                    .add(theme::warning_icon_button(theme::Icon::Trash, "确认删除"))
+                    .clicked()
+                {
                     self.delete(&entry.name);
                 }
                 if ui.button("取消").clicked() {
@@ -854,7 +882,8 @@ impl PiSkillsPage {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add(
-                    egui::Button::new(egui::RichText::new("← 返回概览").color(theme::accent()))
+                    egui::Button::image_and_text(theme::Icon::ArrowLeft.image(), "返回概览")
+                        .image_tint_follows_text_color(true)
                         .frame_when_inactive(false),
                 )
                 .clicked()

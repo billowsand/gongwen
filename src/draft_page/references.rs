@@ -640,7 +640,7 @@ fn reference_picker_contents(
         View::Browse => browse_ui(ui, picker, actions),
         View::Manual | View::EditRegistry(_) => {
             if picker.view == View::Manual {
-                if ui.add(egui::Link::new(small("← 从列表选择"))).clicked() {
+                if ui.add(egui::Link::new(small("从列表选择"))).clicked() {
                     picker.browse();
                 }
                 ui.add_space(8.0);
@@ -899,9 +899,9 @@ fn footer_ui(
     let (primary, icon) = if registry {
         ("保存登记", theme::Icon::Save)
     } else if picker.selection.is_empty() {
-        ("插入", theme::Icon::Quote)
+        ("插入", theme::Icon::FileText)
     } else {
-        ("替换选中文字", theme::Icon::Quote)
+        ("替换选中文字", theme::Icon::Replace)
     };
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1030,11 +1030,12 @@ fn current_row(
         ui.add_space(6.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            if editable && theme::icon_button(ui, theme::Icon::Quote, "在光标处再次插入").clicked()
+            if editable
+                && theme::icon_button(ui, theme::Icon::FileText, "在光标处再次插入").clicked()
             {
                 actions.push(Action::Insert(text.clone()));
             }
-            if theme::icon_button(ui, theme::Icon::Reveal, "定位到正文").clicked() {
+            if theme::icon_button(ui, theme::Icon::TextSearch, "定位到正文").clicked() {
                 actions.push(Action::Locate(
                     group
                         .ranges

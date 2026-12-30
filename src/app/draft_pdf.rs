@@ -109,7 +109,9 @@ struct PreviewChrome<'a> {
 
 impl ReadingChrome for PreviewChrome<'_> {
     fn toolbar(&mut self, ui: &mut egui::Ui) {
-        *self.back = ui.button("返回稿件").clicked();
+        *self.back = ui
+            .add(theme::icon_text_button(theme::Icon::ArrowLeft, "返回稿件"))
+            .clicked();
         *self.refresh = ui
             .add_enabled(
                 self.can_refresh,

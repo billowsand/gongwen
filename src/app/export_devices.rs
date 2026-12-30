@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+use crate::theme;
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -121,7 +122,10 @@ impl DeviceSettings {
         let scan_due = self
             .last_scan
             .is_none_or(|last| last.elapsed() >= SCAN_INTERVAL);
-        let refresh = ui.add_enabled(self.scan.is_none(), egui::Button::new("重新检测"));
+        let refresh = ui.add_enabled(
+            self.scan.is_none(),
+            theme::icon_text_button(theme::Icon::Refresh, "重新检测"),
+        );
         if self.scan.is_none() && (scan_due || refresh.clicked()) {
             self.start_scan(ui.ctx(), Scan::Refresh);
         }
@@ -160,7 +164,7 @@ impl DeviceSettings {
                     if ui
                         .add_enabled(
                             allow_change && self.scan.is_none(),
-                            egui::Button::new("认证此设备"),
+                            theme::icon_text_button(theme::Icon::ShieldCheck, "认证此设备"),
                         )
                         .clicked()
                     {
@@ -181,7 +185,10 @@ impl DeviceSettings {
                     identity.serial, identity.revision
                 ));
                 if ui
-                    .add_enabled(allow_change, egui::Button::new("撤销认证"))
+                    .add_enabled(
+                        allow_change,
+                        theme::icon_text_button(theme::Icon::X, "撤销认证"),
+                    )
                     .clicked()
                 {
                     revoke = Some(identity.clone());

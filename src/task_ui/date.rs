@@ -51,11 +51,11 @@ fn calendar(ui: &mut egui::Ui, id_salt: &str, value: &mut Option<String>) {
         .unwrap_or_else(|| first_of_month(picked.unwrap_or(today)));
     ui.set_min_width(230.0);
     ui.horizontal(|ui| {
-        if ui.small_button("‹").on_hover_text("上个月").clicked() {
+        if theme::icon_button(ui, theme::Icon::ChevronLeft, "上个月").clicked() {
             month = first_of_month(month - Duration::days(1));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("›").on_hover_text("下个月").clicked() {
+            if theme::icon_button(ui, theme::Icon::ChevronRight, "下个月").clicked() {
                 month = first_of_month(month + Duration::days(32));
             }
             ui.with_layout(

@@ -801,7 +801,10 @@ pub(crate) fn responsible_editor(
             changed = true;
         }
         let full = max_rows.is_some_and(|max| entries.len() >= max);
-        let response = ui.add_enabled(!full, egui::Button::new("＋ 添加一行"));
+        let response = ui.add_enabled(
+            !full,
+            theme::icon_text_button(theme::Icon::Plus, "添加一行"),
+        );
         if full && let Some(max) = max_rows {
             let reason = if kind == TemplateKind::RedHeadApproval {
                 "首页承办区放不下更多"

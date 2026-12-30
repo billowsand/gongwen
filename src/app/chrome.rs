@@ -174,6 +174,8 @@ fn status_icon_button(
             theme::accent_text(),
         );
     }
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label));
     response.on_hover_text(label)
 }
 
@@ -509,12 +511,18 @@ impl GongwenApp {
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
         );
         tool_button_scope(&mut tools, |ui| {
-            egui::containers::menu::MenuButton::from_button(tool_button(theme::Icon::Shirt))
-                .ui(ui, |ui| self.theme_menu(ui))
-                .0
-                .on_hover_text("外观主题");
-            if ui
-                .add(tool_button(theme::Icon::Search))
+            let theme_menu_button =
+                egui::containers::menu::MenuButton::from_button(tool_button(theme::Icon::Palette));
+            let (theme_response, _) = theme_menu_button.ui(ui, |ui| self.theme_menu(ui));
+            theme_response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, theme_response.enabled(), "外观主题")
+            });
+            theme_response.on_hover_text("外观主题");
+            let search_response = ui.add(tool_button(theme::Icon::Search));
+            search_response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, search_response.enabled(), "快捷查找")
+            });
+            if search_response
                 .on_hover_text(format!(
                     "快捷查找与命令：稿件、单位人员、页面，或直接执行命令（{}）",
                     theme::primary_shortcut("K")
@@ -933,7 +941,16 @@ impl GongwenApp {
             self.new_blank_manuscript();
             ui.close();
         }
-        ui.menu_button("按文种新建（9 种）", |ui| {
+        let kind_menu_label = format!(
+            "按文种新建（{} 种）",
+            crate::models::TemplateKind::ALL.len()
+        );
+        egui::containers::menu::SubMenuButton::from_button(
+            theme::menu_item(theme::Icon::LayoutTemplate, &kind_menu_label)
+                .right_text(egui::containers::menu::SubMenuButton::arrow_atom(None)),
+        )
+        .ui(ui, |ui| {
+            compact_menu(ui);
             ui.set_min_width(210.0);
             for kind in crate::models::TemplateKind::ALL {
                 if ui
@@ -980,8 +997,14 @@ impl GongwenApp {
         compact_menu(ui);
         ui.set_min_width(148.0);
         let follow = self.config.theme_follows_system;
+        let mut follow_item = theme::menu_selectable_item(follow, "明暗跟随系统");
+        if follow {
+            follow_item = follow_item
+                .right_text(theme::Icon::Check.image_sized(14.0))
+                .image_tint_follows_text_color(true);
+        }
         if ui
-            .add(theme::menu_selectable_item(follow, "明暗跟随系统"))
+            .add(follow_item)
             .on_hover_text("随桌面深浅模式在月白与北欧之间切换；点下面的主题改为手动选择")
             .clicked()
         {
@@ -1245,22 +1268,45 @@ impl GongwenApp {
             .filter(|tab| !shown.contains(tab))
             .collect();
         if !hidden.is_empty() {
-            egui::ComboBox::from_id_salt("tab_overflow")
-                .selected_text(format!("»{}", hidden.len()))
-                .width(46.0)
-                .show_ui(ui, |ui| {
-                    for tab in hidden {
-                        let (mark, title) = self.tab_label(tab);
-                        if ui
-                            .selectable_label(false, format!("{mark}{title}"))
-                            .clicked()
-                        {
-                            select = Some(tab);
+            let overflow_text = hidden.len().to_string();
+            let overflow_button = theme::menu_item(theme::Icon::Ellipsis, &overflow_text)
+                .min_size(egui::vec2(46.0, TOOLBAR_CONTROL_HEIGHT))
+                .frame_when_inactive(false);
+            let overflow_menu = egui::containers::menu::MenuButton::from_button(overflow_button);
+            let (response, _) = overflow_menu.ui(ui, |ui| {
+                compact_menu(ui);
+                ui.set_min_width(180.0);
+                for &tab in &hidden {
+                    let (mark, title) = self.tab_label(tab);
+                    let icon = match self.tabs.get(tab) {
+                        Some(TabRef::Page(page)) => page.icon(),
+                        Some(TabRef::Pdf(_)) | Some(TabRef::DraftPdf(_)) => {
+                            theme::Icon::FileTypePdf
                         }
+                        Some(TabRef::Doc(_)) | None => theme::Icon::FileText,
+                    };
+                    let item_response = ui.add(theme::menu_item(icon, &title));
+                    let item_response = if mark == "●" {
+                        item_response.on_hover_text(format!("{title}\n有未保存到稿件库的改动"))
+                    } else if mark == "○" {
+                        item_response.on_hover_text(format!("{title}\n已存库，尚未提交新版本"))
+                    } else {
+                        item_response
+                    };
+                    if item_response.clicked() {
+                        select = Some(tab);
+                        ui.close();
                     }
-                })
-                .response
-                .on_hover_text("切换到其余已打开的标签");
+                }
+            });
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::Button,
+                    response.enabled(),
+                    format!("还有 {} 个标签未显示", hidden.len()),
+                )
+            });
+            response.on_hover_text("切换到其余已打开的标签");
         }
         // 加号和浏览器一样单击就新开一篇空白稿；从文件、文件夹新建放在右键菜单
         // 和左上角主菜单里，不让最常用的操作多点一层。
@@ -1273,8 +1319,11 @@ impl GongwenApp {
                 ui.visuals_mut().widgets.active.bg_stroke = egui::Stroke::NONE;
             }
             ui.add(button)
-        })
-        .on_hover_text(format!(
+        });
+        new_tab.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, new_tab.enabled(), "新建标签")
+        });
+        let new_tab = new_tab.on_hover_text(format!(
             "新建空白文档（{}）\n右键可从文件或文件夹新建",
             theme::primary_shortcut("N")
         ));
@@ -1435,7 +1484,7 @@ impl GongwenApp {
         width: f32,
     ) -> (bool, bool, egui::Rect, Option<TabMenuAction>) {
         let selected = tab == self.active_tab;
-        let (icon, busy) = match self.tabs[tab] {
+        let (icon, busy, slot_tip) = match self.tabs[tab] {
             TabRef::Doc(key) => match self.doc_index_of_key(key) {
                 Some(index) => {
                     let doc = &self.docs[index];
@@ -1443,21 +1492,54 @@ impl GongwenApp {
                     let icon = match doc.record_status {
                         _ if !doc.read_only() => None,
                         ManuscriptStatus::Archived => Some(theme::Icon::Archive),
-                        _ => Some(theme::Icon::Publish),
+                        _ => Some(theme::Icon::Lock),
                     };
-                    (icon, doc.busy)
+                    let slot_tip = if doc.busy {
+                        Some("正在处理，请稍候")
+                    } else if doc.read_only() {
+                        Some(match doc.record_status {
+                            ManuscriptStatus::Archived => "已归档（只读）",
+                            _ => "只读稿件",
+                        })
+                    } else if mark == "●" {
+                        Some("有未保存到稿件库的改动")
+                    } else if mark == "○" {
+                        Some("已存库，尚未提交新版本")
+                    } else {
+                        None
+                    };
+                    (icon, doc.busy, slot_tip)
                 }
-                None => (None, false),
+                None => (None, false, None),
             },
-            TabRef::Page(page) => (Some(page.icon()), false),
+            TabRef::Page(page) => (Some(page.icon()), false, None),
             TabRef::Pdf(key) => match self.pdf_index_of_key(key) {
-                Some(index) => (Some(theme::Icon::FileTypePdf), self.pdfs[index].busy()),
-                None => (Some(theme::Icon::FileTypePdf), false),
+                Some(index) => {
+                    let busy = self.pdfs[index].busy();
+                    (
+                        Some(theme::Icon::FileTypePdf),
+                        busy,
+                        if busy {
+                            Some("正在处理，请稍候")
+                        } else {
+                            None
+                        },
+                    )
+                }
+                None => (Some(theme::Icon::FileTypePdf), false, None),
             },
-            TabRef::DraftPdf(key) => (
-                Some(theme::Icon::FileTypePdf),
-                self.draft_pdfs.is_compiling(key),
-            ),
+            TabRef::DraftPdf(key) => {
+                let busy = self.draft_pdfs.is_compiling(key);
+                (
+                    Some(theme::Icon::FileTypePdf),
+                    busy,
+                    if busy {
+                        Some("正在处理，请稍候")
+                    } else {
+                        None
+                    },
+                )
+            }
         };
 
         // 先占位拿到交互状态，才能在同一帧内驱动颜色动画。
@@ -1591,29 +1673,43 @@ impl GongwenApp {
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         content.spacing_mut().item_spacing.x = 4.0;
-        if busy {
-            // 尺寸咬死 14px，与下面的图标一样大：忙碌时转圈只是顶替图标的位置，
-            // 不会把这行撑高（egui 自带 spinner 按 interact_size 取 30px，会把
-            // 圆圈顶出胶囊、同时把标题挤得往下掉）。颜色跟着文字走，选中态的
-            // 主题色胶囊上自动变白。
-            theme::spinner(&mut content, 14.0, text_color);
-        } else if !mark.is_empty() {
-            // 跟背景/文字同步插值，别用 sel_t > 0.5 那种硬阈值，否则动画中途会跳一下。
-            content.colored_label(
-                if theme::smartisan::active() {
+        // 左槽固定 14px 宽：干净可编辑稿也留空占位，忙碌/脏标记/只读状态切换时
+        // 标题不再左右抖动。页标签与 PDF 标签仍在槽内画各自的类型图标。
+        // 尺寸咬死 14px，忙碌转圈也不会把 20px 高的内容行撑高。
+        let slot_response = if busy {
+            theme::spinner(&mut content, 14.0, text_color)
+        } else {
+            let (slot_rect, slot_response) =
+                content.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+            if let Some(icon) = icon {
+                // Lucide 图标用 currentColor 描边，这里跟随文字色渐变。
+                icon.image_sized(14.0)
+                    .tint(text_color)
+                    .paint_at(&content, slot_rect);
+            } else if mark == "●" {
+                // 实心圆＝有未写库的改动：与顶栏保存键脏点同色（强调色）。
+                let color = if theme::smartisan::active() {
                     text_color
                 } else {
                     theme::accent().lerp_to_gamma(selected_text, sel_t)
-                },
-                mark,
-            );
-        } else if let Some(icon) = icon {
-            // Lucide 图标用 currentColor 描边，这里跟随文字色渐变。
-            content.add(
-                icon.image()
-                    .tint(text_color)
-                    .fit_to_exact_size(egui::vec2(14.0, 14.0)),
-            );
+                };
+                let center = slot_rect.center();
+                content.painter().circle_filled(center, 3.5, color);
+            } else if mark == "○" {
+                // 空心圆＝已存库但未提交新版本：用弱化描边色与实心脏点区分。
+                let color = if theme::smartisan::active() {
+                    text_color
+                } else {
+                    theme::text_muted().lerp_to_gamma(selected_text, sel_t)
+                };
+                let center = slot_rect.center();
+                let stroke = egui::Stroke::new(1.4, color);
+                content.painter().circle_stroke(center, 3.5, stroke);
+            }
+            slot_response
+        };
+        if let Some(tip) = slot_tip {
+            slot_response.on_hover_text(tip);
         }
         let label_width = (content.available_width() - CLOSE_HIT - CLOSE_GAP).max(24.0);
         let label_text = egui::RichText::new(truncate_middle(title, self.tab_title_chars(tab)))
@@ -1624,6 +1720,14 @@ impl GongwenApp {
                 .truncate()
                 .sense(egui::Sense::click()),
         );
+        label_response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::Role::Button,
+                label_response.enabled(),
+                selected,
+                title,
+            )
+        });
         // 点击标签空白处也选中；中键关闭是浏览器/编辑器的习惯，任意位置都认。
         if label_response.clicked() || response.clicked() {
             clicked = true;
@@ -1660,6 +1764,13 @@ impl GongwenApp {
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text("关闭这个标签");
+        close_response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                close_response.enabled(),
+                format!("关闭标签：{title}"),
+            )
+        });
         let close_hover_t = ctx.animate_bool_with_time(
             egui::Id::unique("tab_close_hover").with(tab),
             close_response.hovered(),
@@ -1774,7 +1885,7 @@ impl GongwenApp {
                 if ui
                     .add_enabled(
                         can_close_others,
-                        theme::menu_text_item("关闭其他已保存的稿件标签"),
+                        theme::menu_item(theme::Icon::X, "关闭其他已保存的稿件标签"),
                     )
                     .on_disabled_hover_text(
                         "其他稿件标签要么未打开，要么有未保存修改或正在运行任务（已保留）",
@@ -1790,7 +1901,7 @@ impl GongwenApp {
                     let mid = info.and_then(|(_, id, _, _)| id);
                     let export_ready = info.is_some_and(|(_, _, r, _)| r);
                     if ui
-                        .add_enabled(!read_only, theme::menu_text_item("保存"))
+                        .add_enabled(!read_only, theme::menu_item(theme::Icon::Save, "保存"))
                         .clicked()
                     {
                         choice = Some(3);
@@ -1799,7 +1910,7 @@ impl GongwenApp {
                     if ui
                         .add_enabled(
                             mid.is_some() && !read_only,
-                            theme::menu_text_item("提交版本…"),
+                            theme::menu_item(theme::Icon::GitCommit, "提交版本…"),
                         )
                         .on_disabled_hover_text("未保存到稿件库或稿件只读时不可提交")
                         .clicked()
@@ -1808,14 +1919,20 @@ impl GongwenApp {
                         ui.close();
                     }
                     if ui
-                        .add_enabled(export_ready, theme::menu_text_item("导出 PDF 并打开"))
+                        .add_enabled(
+                            export_ready,
+                            theme::menu_item(theme::Icon::FileTypePdf, "导出 PDF 并打开"),
+                        )
                         .clicked()
                     {
                         choice = Some(5);
                         ui.close();
                     }
                     if ui
-                        .add_enabled(mid.is_some(), theme::menu_text_item("在稿件管理中定位"))
+                        .add_enabled(
+                            mid.is_some(),
+                            theme::menu_item(theme::Icon::Files, "在稿件管理中定位"),
+                        )
                         .on_disabled_hover_text("这篇稿件尚未入库；先保存后可在稿件管理中查看")
                         .clicked()
                     {
@@ -1996,10 +2113,15 @@ impl GongwenApp {
                         } else {
                             theme::success()
                         };
+                        let review_icon = if warnings_count > 0 {
+                            theme::Icon::TriangleAlert
+                        } else {
+                            theme::Icon::SquareCheck
+                        };
                         if status_icon_button(
                             ui,
                             result_open,
-                            theme::Icon::SquareCheck,
+                            review_icon,
                             &review_tip,
                             Some(review_tint),
                             Some(warnings_count),
@@ -2017,12 +2139,12 @@ impl GongwenApp {
                             }
                         }
                         // 候选区入口：只在源码 / 分栏模式且已有条目时显示，与编辑区底
-                        // 部的面板同步。图标方向随当前状态翻转，点一下切换展开。
+                        // 部的面板同步。图标与底部候选区折叠条一致，点一下切换展开。
                         if candidates_visible {
                             let candidate_icon = if candidates_open {
-                                theme::Icon::PanelClose
+                                theme::Icon::ChevronDown
                             } else {
-                                theme::Icon::PanelOpen
+                                theme::Icon::ChevronUp
                             };
                             let candidate_tip = if candidates_open {
                                 format!("收起候选区（{candidates_count} 条）")
@@ -2360,23 +2482,26 @@ fn chrome_window_buttons(
             ),
             egui::vec2(RAIL_CONTROL_WIDTH, rect.height()),
         );
+        let tip = match kind {
+            TitlebarBtn::Minimize => "最小化",
+            TitlebarBtn::Maximize => {
+                if maximized {
+                    "还原"
+                } else {
+                    "最大化"
+                }
+            }
+            TitlebarBtn::Close => "关闭",
+        };
         let response = ui
             .interact(
                 btn_rect,
                 ui.scope_id().with(("titlebar_btn", index)),
                 egui::Sense::click(),
             )
-            .on_hover_text(match kind {
-                TitlebarBtn::Minimize => "最小化",
-                TitlebarBtn::Maximize => {
-                    if maximized {
-                        "还原"
-                    } else {
-                        "最大化"
-                    }
-                }
-                TitlebarBtn::Close => "关闭",
-            });
+            .on_hover_text(tip);
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), tip));
         let is_close = kind == TitlebarBtn::Close;
         let hovered = response.hovered();
         let pressed = response.is_pointer_button_down_on();
@@ -2401,7 +2526,7 @@ fn chrome_window_buttons(
         }
         // 关闭键悬停用白字（Windows 惯例），其余按钮保持文字色。
         let icon_color = if is_close && hovered {
-            theme::accent_text()
+            egui::Color32::WHITE
         } else if hovered && theme::smartisan::active() {
             theme::text()
         } else {

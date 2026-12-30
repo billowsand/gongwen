@@ -79,14 +79,15 @@ impl GongwenApp {
         let idle = !self.any_busy();
         ui.add_enabled_ui(idle, |ui| {
             setting_row(ui, "导出备份", None, |ui| {
-                export = theme::primary_icon_button(ui, theme::Icon::Archive, "导出备份…")
-                    .on_hover_text(export_tip)
-                    .clicked();
+                export =
+                    theme::primary_icon_button(ui, theme::Icon::HardDriveDownload, "导出备份…")
+                        .on_hover_text(export_tip)
+                        .clicked();
             });
             setting_row(ui, "恢复备份", None, |ui| {
                 inspect = ui
                     .add(theme::secondary_icon_button(
-                        theme::Icon::RotateCcw,
+                        theme::Icon::HardDriveUpload,
                         "恢复备份…",
                     ))
                     .on_hover_text(restore_tip)
@@ -510,7 +511,12 @@ impl GongwenApp {
                 ui.weak("恢复完成后需要重启应用。");
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if theme::primary_icon_button(ui, theme::Icon::RotateCcw, "确认恢复").clicked()
+                    if ui
+                        .add(theme::warning_icon_button(
+                            theme::Icon::HardDriveUpload,
+                            "确认恢复",
+                        ))
+                        .clicked()
                     {
                         confirm = true;
                     }
@@ -579,7 +585,10 @@ impl GongwenApp {
                 ui.add_space(6.0);
                 ui.label("为避免当前运行中的数据覆盖恢复结果，请立即退出后重新打开。");
                 ui.add_space(8.0);
-                if theme::primary_icon_button(ui, theme::Icon::X, "立即退出").clicked() {
+                if ui
+                    .add(theme::warning_icon_button(theme::Icon::Power, "立即退出"))
+                    .clicked()
+                {
                     exit = true;
                 }
             },
@@ -836,7 +845,14 @@ fn crash_report_dialog(ctx: &egui::Context, pending: &mut Option<PathBuf>) -> Op
                 });
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if can_open_directory && ui.button("打开日志目录").clicked() {
+                if can_open_directory
+                    && ui
+                        .add(theme::icon_text_button(
+                            theme::Icon::FolderOpen,
+                            "打开日志目录",
+                        ))
+                        .clicked()
+                {
                     open_dir = true;
                 }
                 if ui.button("知道了").clicked() {

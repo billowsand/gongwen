@@ -60,9 +60,13 @@ impl DraftPage<'_> {
                     ui.horizontal(|ui| {
                         ui.strong("文档要素");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::icon_button(ui, theme::Icon::PanelClose, "收起文档要素填报区")
-                                .on_hover_text("收起左侧填报区，扩大审校稿空间")
-                                .clicked()
+                            if theme::icon_button_with_tip(
+                                ui,
+                                theme::Icon::PanelClose,
+                                "收起文档要素填报区",
+                                "收起左侧填报区，扩大审校稿空间",
+                            )
+                            .clicked()
                             {
                                 self.doc.form_collapsed = true;
                             }
@@ -222,7 +226,7 @@ impl DraftPage<'_> {
             if published
                 && let Some(id) = self.doc.manuscript_id
                 && ui
-                    .add(theme::icon_text_button(theme::Icon::Undo, "退回草稿并编辑"))
+                    .add(theme::icon_text_button(theme::Icon::Edit, "退回草稿并编辑"))
                     .clicked()
             {
                 self.actions.push(DraftAction::RevertToDraft(id));

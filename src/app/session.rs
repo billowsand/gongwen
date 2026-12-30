@@ -309,7 +309,7 @@ impl GongwenApp {
                         save = Some(true);
                     }
                     if ui
-                        .add(theme::secondary_icon_button(theme::Icon::Trash, "不保存"))
+                        .add(theme::secondary_icon_button(theme::Icon::X, "不保存"))
                         .clicked()
                     {
                         save = Some(false);

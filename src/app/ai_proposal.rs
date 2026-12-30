@@ -175,7 +175,7 @@ impl GongwenApp {
                     if theme::primary_icon_button_enabled(
                         ui,
                         can_accept,
-                        theme::Icon::SquareCheck,
+                        theme::Icon::Check,
                         &label,
                     )
                     .on_disabled_hover_text(if nothing_to_accept {
@@ -193,7 +193,8 @@ impl GongwenApp {
                     {
                         discard = true;
                     }
-                    if ui.button("稍后处理").clicked() {
+                    let later_button = ui.add(egui::Button::new("稍后处理").frame(false));
+                    if later_button.clicked() {
                         proposal.open = false;
                     }
                 });

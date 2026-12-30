@@ -26,6 +26,7 @@ use crate::export::protection::{
 };
 use crate::manuscript_io;
 use crate::modal::{self, Dismiss};
+use crate::theme;
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -215,6 +216,7 @@ struct PasswordEditor {
     password: Zeroizing<String>,
     confirm: Zeroizing<String>,
     show: bool,
+    show_confirm: bool,
     save_to_settings: bool,
     notice: String,
     checking: Option<mpsc::Receiver<anyhow::Result<()>>>,
@@ -226,6 +228,7 @@ impl Default for PasswordEditor {
             password: Zeroizing::new(String::new()),
             confirm: Zeroizing::new(String::new()),
             show: false,
+            show_confirm: false,
             save_to_settings: true,
             notice: String::new(),
             checking: None,
@@ -635,23 +638,26 @@ impl GongwenApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label("密码");
-                    crate::ime::exempt(
-                        ui.add(
-                            egui::TextEdit::singleline(&mut *pending.password)
-                                .password(!pending.show)
-                                .desired_width(260.0),
-                        ),
-                    );
-                    ui.checkbox(&mut pending.show, "显示");
+                    crate::ime::exempt(theme::password_field(
+                        ui,
+                        egui::TextEdit::singleline(&mut *pending.password)
+                            .margin(theme::password_field_margin()),
+                        &mut pending.show,
+                        260.0,
+                    ));
                 });
                 if let Some(notice) = &pending.notice {
                     ui.colored_label(crate::theme::danger(), notice);
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ok = ui
-                        .add_enabled(!pending.password.is_empty(), egui::Button::new("确认"))
-                        .clicked();
+                    ok = theme::primary_icon_button_enabled(
+                        ui,
+                        !pending.password.is_empty(),
+                        theme::Icon::LockOpen,
+                        "确认",
+                    )
+                    .clicked();
                     cancel = ui.button("取消").clicked();
                 });
             },
@@ -746,7 +752,12 @@ impl GongwenApp {
                 }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    ok = ui.button("确认并继续").clicked();
+                    ok = ui
+                        .add(theme::warning_icon_button(
+                            theme::Icon::TriangleAlert,
+                            "确认并继续",
+                        ))
+                        .clicked();
                     cancel = ui.button("取消").clicked();
                 });
             },
@@ -1765,12 +1776,13 @@ fn render_configure(
                 } else {
                     "下一步：加密导出"
                 };
-                if ui
-                    .add_enabled(
-                        !checking && !session.picking_path,
-                        egui::Button::new(primary_label),
-                    )
-                    .clicked()
+                if theme::primary_icon_button_enabled(
+                    ui,
+                    !checking && !session.picking_path,
+                    theme::Icon::ArrowRight,
+                    primary_label,
+                )
+                .clicked()
                 {
                     action = SessionUiAction::Primary;
                 }
@@ -1843,7 +1855,13 @@ fn render_media_picker(
             ui.weak(notice);
         }
     }
-    if ui.button("重新检测介质").clicked() {
+    if ui
+        .add(theme::icon_text_button(
+            theme::Icon::Refresh,
+            "重新检测介质",
+        ))
+        .clicked()
+    {
         *action = SessionUiAction::Rescan;
     }
 }
@@ -1858,30 +1876,30 @@ fn render_password_fields(
     ui.add_enabled_ui(!checking, |ui| {
         ui.horizontal(|ui| {
             ui.label(if backup { "备份密码" } else { "新密码" });
-            crate::ime::exempt(
-                ui.add(
-                    egui::TextEdit::singleline(&mut *session.pw.password)
-                        .password(!session.pw.show)
-                        .desired_width(220.0),
-                ),
-            );
+            crate::ime::exempt(theme::password_field(
+                ui,
+                egui::TextEdit::singleline(&mut *session.pw.password)
+                    .margin(theme::password_field_margin()),
+                &mut session.pw.show,
+                220.0,
+            ));
             if ui.button("随机生成").clicked() {
                 session.pw.password =
                     Zeroizing::new(crate::export::protection::generated_password());
                 session.pw.confirm = Zeroizing::new(session.pw.password.to_string());
                 session.pw.show = true;
+                session.pw.show_confirm = true;
             }
         });
         ui.horizontal(|ui| {
             ui.label("确认密码");
-            crate::ime::exempt(
-                ui.add(
-                    egui::TextEdit::singleline(&mut *session.pw.confirm)
-                        .password(!session.pw.show)
-                        .desired_width(220.0),
-                ),
-            );
-            ui.checkbox(&mut session.pw.show, "显示密码");
+            crate::ime::exempt(theme::password_field(
+                ui,
+                egui::TextEdit::singleline(&mut *session.pw.confirm)
+                    .margin(theme::password_field_margin()),
+                &mut session.pw.show_confirm,
+                220.0,
+            ));
         });
         ui.weak(crate::password_policy::EXPORT_HINT);
         if allow_save {
@@ -1933,7 +1951,13 @@ fn render_risk(
             ui.weak("本次确认只对当前这次导出有效；取消不会创建目录、打开文件框或写任何文件。");
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.button("确认风险并继续").clicked() {
+                if ui
+                    .add(theme::warning_icon_button(
+                        theme::Icon::TriangleAlert,
+                        "确认风险并继续",
+                    ))
+                    .clicked()
+                {
                     action = SessionUiAction::ConfirmRisk;
                 }
                 if ui.button("返回修改").clicked() {

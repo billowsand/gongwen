@@ -81,7 +81,7 @@ impl GongwenApp {
                     self.persist();
                 }
                 if ui
-                    .add(theme::icon_text_button(theme::Icon::FilePlus, "新建词条"))
+                    .add(theme::icon_text_button(theme::Icon::Plus, "新建词条"))
                     .on_hover_text("新增一条本单位自己的校对规则")
                     .clicked()
                 {
@@ -438,7 +438,10 @@ impl GongwenApp {
                 || !self.proofread_page.group.is_empty()
                 || self.proofread_page.level.is_some())
                 && ui
-                    .add(theme::icon_text_button(theme::Icon::RotateCcw, "清除筛选"))
+                    .add(theme::icon_text_button(
+                        theme::Icon::SearchClear,
+                        "清除筛选",
+                    ))
                     .clicked()
             {
                 self.proofread_page.filter.clear();
@@ -456,16 +459,13 @@ impl GongwenApp {
                     .map(|entry| entry.id.clone())
                     .collect();
                 if ui
-                    .add(theme::icon_text_button(
-                        theme::Icon::SquareCheck,
-                        "整组启用",
-                    ))
+                    .add(theme::icon_text_button(theme::Icon::Power, "整组启用"))
                     .clicked()
                 {
                     self.set_proofread_enabled(&ids, true);
                 }
                 if ui
-                    .add(theme::icon_text_button(theme::Icon::Square, "整组停用"))
+                    .add(theme::icon_text_button(theme::Icon::PowerOff, "整组停用"))
                     .clicked()
                 {
                     self.set_proofread_enabled(&ids, false);
@@ -997,7 +997,13 @@ fn condition_editor_ui(ui: &mut egui::Ui, id: &str, current: &str) -> Option<Str
             ui.weak(format!("当前条件：{composed}"));
         }
         Err(error) => {
-            ui.colored_label(theme::danger(), format!("⚠ {error}"));
+            theme::notice(
+                ui,
+                theme::Icon::TriangleAlert,
+                theme::danger(),
+                theme::danger_soft(),
+                error,
+            );
             // 不合法就不往外报改动，免得把坏规则写进配置。
             return None;
         }

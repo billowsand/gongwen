@@ -364,7 +364,7 @@ impl DraftPage<'_> {
             if theme::icon_button_enabled(
                 ui,
                 !matches.is_empty(),
-                theme::Icon::ArrowUp,
+                theme::Icon::ChevronUp,
                 "上一个匹配（Shift+Enter）",
             )
             .clicked()
@@ -374,7 +374,7 @@ impl DraftPage<'_> {
             if theme::icon_button_enabled(
                 ui,
                 !matches.is_empty(),
-                theme::Icon::ArrowDown,
+                theme::Icon::ChevronDown,
                 "下一个匹配（Enter）",
             )
             .clicked()
@@ -384,8 +384,8 @@ impl DraftPage<'_> {
             let case_response = ui
                 .add(
                     egui::Button::new("Aa")
-                        .small()
-                        .selected(self.doc.markdown_find.case_sensitive),
+                        .selected(self.doc.markdown_find.case_sensitive)
+                        .min_size(egui::vec2(28.0, 26.0)),
                 )
                 .on_hover_text("区分大小写");
             if case_response.clicked() {
@@ -395,8 +395,8 @@ impl DraftPage<'_> {
             let regex_response = ui
                 .add(
                     egui::Button::new(".*")
-                        .small()
-                        .selected(self.doc.markdown_find.regex),
+                        .selected(self.doc.markdown_find.regex)
+                        .min_size(egui::vec2(28.0, 26.0)),
                 )
                 .on_hover_text("使用正则表达式；替换内容支持 $1 和 $name 捕获组");
             if regex_response.clicked() {

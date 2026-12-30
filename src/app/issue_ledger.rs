@@ -928,7 +928,7 @@ impl IssueLedgerState {
                 if ui
                     .add_enabled(
                         !self.syncing,
-                        theme::icon_text_button(theme::Icon::Refresh, sync_label),
+                        theme::icon_text_button(theme::Icon::Import, sync_label),
                     )
                     .on_hover_text(
                         "把稿件库里所有有文号的公函/呈批件/纪要同步进来；手工补录的行不动",
@@ -945,7 +945,7 @@ impl IssueLedgerState {
                     *action = Some(LedgerAction::Export);
                 }
                 if ui
-                    .add(theme::icon_text_button(theme::Icon::RotateCcw, "刷新"))
+                    .add(theme::icon_text_button(theme::Icon::Refresh, "刷新"))
                     .on_hover_text("重新读台账，不重建自动行")
                     .clicked()
                 {
@@ -1264,7 +1264,7 @@ impl IssueLedgerState {
                 ui.weak(entry.number_label());
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("关闭").clicked() {
+                if theme::icon_button(ui, theme::Icon::X, "关闭").clicked() {
                     if close_selected {
                         self.selected = None;
                     } else {
@@ -1314,19 +1314,17 @@ impl IssueLedgerState {
                 ui.end_row();
                 ui.weak("状态");
                 ui.horizontal(|ui| {
-                    for (value, label) in [("used", "已用"), ("reserved", "占号"), ("void", "废号")]
-                    {
-                        let text = if entry.status == value {
-                            format!("✓ {label}")
-                        } else {
-                            label.to_string()
-                        };
-                        if ui.selectable_label(entry.status == value, text).clicked()
-                            && entry.status != value
+                    theme::segmented(ui, |ui| {
+                        for (value, label) in
+                            [("used", "已用"), ("reserved", "占号"), ("void", "废号")]
                         {
-                            action = Some(LedgerAction::SetStatus { id, status: value });
+                            if ui.selectable_label(entry.status == value, label).clicked()
+                                && entry.status != value
+                            {
+                                action = Some(LedgerAction::SetStatus { id, status: value });
+                            }
                         }
-                    }
+                    });
                 });
                 ui.end_row();
             });
@@ -1351,7 +1349,7 @@ impl IssueLedgerState {
         ui.horizontal_wrapped(|ui| {
             if let Some(manuscript_id) = entry.manuscript_id
                 && ui
-                    .add(theme::icon_text_button(theme::Icon::Open, "打开稿件"))
+                    .add(theme::icon_text_button(theme::Icon::Eye, "打开稿件"))
                     .clicked()
             {
                 action = Some(LedgerAction::OpenManuscript(manuscript_id));
@@ -1462,9 +1460,7 @@ impl IssueLedgerState {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .add(egui::Button::new(
-                            egui::RichText::new("删除").color(theme::danger()),
-                        ))
+                        .add(theme::warning_icon_button(theme::Icon::Trash, "删除"))
                         .clicked()
                     {
                         action = Some(LedgerAction::Delete(entry.id));

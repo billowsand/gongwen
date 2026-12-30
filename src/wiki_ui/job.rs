@@ -228,7 +228,10 @@ pub(super) fn recoverable_job_buttons(app: &mut GongwenApp, ui: &mut egui::Ui, f
     ui.horizontal_wrapped(|ui| {
         for (kind, label) in found {
             if ui
-                .button(format!("继续未完成的{label}"))
+                .add(theme::icon_text_button(
+                    theme::Icon::Play,
+                    &format!("继续未完成的{label}"),
+                ))
                 .on_hover_text(
                     "接着上次中断或失败的本类作业继续；上次已落盘的结果会直接交回，不重跑模型。",
                 )
@@ -260,7 +263,10 @@ fn render_run(app: &mut GongwenApp, ui: &mut egui::Ui, run: Option<WikiRun>) {
     match run.finished.map(|(_, outcome)| outcome) {
         None => {
             if ui
-                .add_enabled(!stopping, egui::Button::new("停止"))
+                .add_enabled(
+                    !stopping,
+                    theme::icon_text_button(theme::Icon::CircleStop, "停止"),
+                )
                 .clicked()
             {
                 if frame {
@@ -271,19 +277,31 @@ fn render_run(app: &mut GongwenApp, ui: &mut egui::Ui, run: Option<WikiRun>) {
             }
         }
         Some(Outcome::Delivered) if frame && app.wiki.frame_proposal.is_some() => {
-            if ui.button("查看框架提案").clicked() {
+            if ui
+                .add(theme::icon_text_button(theme::Icon::Eye, "查看框架提案"))
+                .clicked()
+            {
                 app.wiki.open_frame_proposal();
                 app.open_page(crate::app::NavPage::Wiki);
             }
         }
         Some(Outcome::Delivered) if !frame && app.wiki.review.is_some() => {
-            if ui.button("打开待审批次").clicked() {
+            if ui
+                .add(theme::icon_text_button(
+                    theme::Icon::SquareCheck,
+                    "打开待审批次",
+                ))
+                .clicked()
+            {
                 app.wiki.open_inbox();
                 app.open_page(crate::app::NavPage::Wiki);
             }
         }
         Some(Outcome::Failed | Outcome::Stopped)
-            if !app.wiki.busy() && ui.button("重新发起").clicked() =>
+            if !app.wiki.busy()
+                && ui
+                    .add(theme::icon_text_button(theme::Icon::Refresh, "重新发起"))
+                    .clicked() =>
         {
             run.request.retry(app);
         }
@@ -309,7 +327,7 @@ pub(super) fn show_run(ui: &mut egui::Ui, run: &WikiRun, stopping: bool, error: 
     ui.strong(run.request.title());
     ui.horizontal(|ui| {
         if run.active() {
-            ui.spinner();
+            theme::spinner(ui, 14.0, theme::accent());
         }
         ui.label(status);
         ui.weak(format!("{:02}:{:02}", elapsed / 60, elapsed % 60));

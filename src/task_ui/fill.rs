@@ -331,7 +331,10 @@ fn card(ui: &mut egui::Ui, draft: &mut Task, state: &mut State) {
                         state.fill_suggestions.len()
                     ),
                 );
-                if ui.small_button("全部撤销").clicked() {
+                if ui
+                    .add(theme::icon_text_button(theme::Icon::Undo, "全部撤销").small())
+                    .clicked()
+                {
                     undo_fill(state, draft);
                 }
             });

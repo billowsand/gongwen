@@ -49,13 +49,22 @@ pub(super) fn examples_bar(ui: &mut egui::Ui, page: &mut ApisPage, index: usize)
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
         theme::caption(ui, "用例");
         for (at, example) in endpoint.examples.iter().enumerate() {
-            let mark = match page.detail.run_results.get(at).and_then(Option::as_ref) {
-                Some((_, Ok(()))) => "✓ ",
-                Some(_) => "✗ ",
-                None => "",
-            };
+            let result = page.detail.run_results.get(at).and_then(Option::as_ref);
             let selected = page.detail.example == Some(at);
-            let mut response = ui.selectable_label(selected, format!("{mark}{}", example.name));
+            let mut response = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if let Some((_, verdict)) = result {
+                        let (icon, color) = if verdict.is_ok() {
+                            (theme::Icon::Check, theme::success())
+                        } else {
+                            (theme::Icon::X, theme::danger())
+                        };
+                        ui.add(icon.image_sized(12.0).tint(color));
+                    }
+                    ui.selectable_label(selected, example.name.as_str())
+                })
+                .inner;
             let mut hover = example.note.clone();
             if let Some((_, Err(reason))) = page.detail.run_results.get(at).and_then(Option::as_ref)
             {
@@ -84,7 +93,7 @@ pub(super) fn examples_bar(ui: &mut egui::Ui, page: &mut ApisPage, index: usize)
                     page.dirty |= ui
                         .add(egui::TextEdit::singleline(&mut example.name).desired_width(160.0))
                         .changed();
-                    if ui.small_button("删除这条").clicked() {
+                    if theme::danger_icon_button(ui, theme::Icon::Trash, "删除这条").clicked() {
                         remove = Some(at);
                     }
                 });
@@ -119,7 +128,7 @@ fn expect_editor(ui: &mut egui::Ui, page: &mut ApisPage, index: usize, at: usize
     {
         ui.horizontal(|ui| {
             ui.label(format!("· {}", expect.label()));
-            if theme::icon_button(ui, theme::Icon::Trash, "删掉这条期望").clicked() {
+            if theme::danger_icon_button(ui, theme::Icon::Trash, "删掉这条期望").clicked() {
                 remove = Some(i);
             }
         });
@@ -153,7 +162,10 @@ fn expect_editor(ui: &mut egui::Ui, page: &mut ApisPage, index: usize, at: usize
                     .desired_width(90.0),
             );
         }
-        if ui.small_button("加上").clicked() {
+        if ui
+            .add(theme::icon_text_button(theme::Icon::Plus, "加上"))
+            .clicked()
+        {
             match form.kind.build(&form.pointer, &form.value) {
                 Ok(expect) => added = Some(expect),
                 Err(error) => form.error = Some(error),
@@ -182,7 +194,7 @@ fn expect_editor(ui: &mut egui::Ui, page: &mut ApisPage, index: usize, at: usize
             theme::caption(ui, "按这次的返回建议：");
             for expect in suggestions {
                 if ui
-                    .small_button(format!("＋ {}", expect.label()))
+                    .add(theme::icon_text_button(theme::Icon::Plus, &expect.label()))
                     .on_hover_text("点一下加进这条用例的期望")
                     .clicked()
                 {
@@ -286,7 +298,7 @@ pub(super) fn request_box(
         "请求",
         None,
         |ui| {
-            if theme::primary_icon_button_enabled(ui, !running, theme::Icon::PlugZap, "发送请求")
+            if theme::primary_icon_button_enabled(ui, !running, theme::Icon::Send, "发送请求")
                 .on_hover_text("使用当前参数与配置发送，无需先保存")
                 .clicked()
             {
@@ -332,24 +344,23 @@ pub(super) fn request_box(
                 ui.add_space(6.0);
             }
             let names = endpoint.secret_names();
+            let missing = page.secrets.missing(&endpoint);
+            let key_icon_color = if missing.is_empty() {
+                theme::text_muted()
+            } else {
+                theme::warn()
+            };
             ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    theme::Icon::Shield
-                        .image_sized(13.0)
-                        .tint(theme::text_muted()),
-                );
+                ui.add(theme::Icon::KeyRound.image_sized(13.0).tint(key_icon_color));
                 if names.is_empty() {
                     theme::caption(ui, "不带密钥");
+                } else if missing.is_empty() {
+                    theme::caption(ui, &format!("自动带上密钥 {}（已填）", names.join("、")));
                 } else {
-                    let missing = page.secrets.missing(&endpoint);
-                    if missing.is_empty() {
-                        theme::caption(ui, &format!("自动带上密钥 {}（已填）", names.join("、")));
-                    } else {
-                        ui.colored_label(
-                            theme::warn(),
-                            format!("密钥 {} 还没填，请求会被拒绝", missing.join("、")),
-                        );
-                    }
+                    ui.colored_label(
+                        theme::warn(),
+                        format!("密钥 {} 还没填，请求会被拒绝", missing.join("、")),
+                    );
                 }
             });
             let problems = endpoint.problems().len();
@@ -373,7 +384,7 @@ pub(super) fn request_box(
                         .add_enabled(
                             !running_all,
                             theme::secondary_icon_button(
-                                theme::Icon::ListOrdered,
+                                theme::Icon::Play,
                                 &format!("全部 {examples_count} 条用例跑一遍"),
                             ),
                         )
@@ -541,7 +552,12 @@ fn confirm_send_ui(ui: &mut egui::Ui, page: &mut ApisPage, index: usize) {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if request.is_ok()
-                    && theme::danger_icon_button(ui, theme::Icon::PlugZap, "确认发送").clicked()
+                    && ui
+                        .add(theme::danger_icon_text_button(
+                            theme::Icon::Send,
+                            "确认发送",
+                        ))
+                        .clicked()
                 {
                     confirmed = true;
                 }
@@ -580,9 +596,9 @@ pub(super) fn response_box(ui: &mut egui::Ui, page: &mut ApisPage, index: usize)
                         ui.weak("请求中…");
                     } else {
                         ui.add(
-                            theme::Icon::PlugZap
+                            theme::Icon::Inbox
                                 .image_sized(30.0)
-                                .tint(theme::border_strong()),
+                                .tint(theme::text_muted()),
                         );
                         theme::caption(ui, "填好左边的条件，点「发送请求」，结果显示在这里。");
                     }
@@ -605,7 +621,7 @@ pub(super) fn response_box(ui: &mut egui::Ui, page: &mut ApisPage, index: usize)
                     ui.add_space(4.0);
                     theme::notice(
                         ui,
-                        theme::Icon::Shield,
+                        theme::Icon::TriangleAlert,
                         theme::warn(),
                         theme::warn_soft(),
                         if auth::has_auth(&page.store.endpoints[index]) {
@@ -756,14 +772,14 @@ pub(super) fn mapping_suggestion(
     strip(ui, Tone::Ok, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.add(
-                theme::Icon::WandSparkles
+                theme::Icon::ArrowLeftRight
                     .image_sized(15.0)
                     .tint(theme::accent()),
             );
             ui.label(format!("返回映射里「{}」还空着", filled.join("、")));
             if ui
                 .add(theme::secondary_icon_button(
-                    theme::Icon::WandSparkles,
+                    theme::Icon::ArrowLeftRight,
                     "按这次的返回补全",
                 ))
                 .clicked()

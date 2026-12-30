@@ -40,7 +40,7 @@ pub(super) fn service_ui(ui: &mut egui::Ui, page: &mut ApisPage, host: &str) {
     let state = key_state(page, &members);
     ui.horizontal(|ui| {
         ui.add(
-            theme::Icon::Globe
+            theme::Icon::Server
                 .image_sized(18.0)
                 .tint(theme::text_muted()),
         );
@@ -86,7 +86,7 @@ fn keys_panel(ui: &mut egui::Ui, page: &mut ApisPage, members: &[usize]) {
     let mut added = None;
     panel(
         ui,
-        theme::Icon::Shield,
+        theme::Icon::KeyRound,
         "密钥",
         None,
         |_| {},
@@ -144,7 +144,7 @@ fn keys_panel(ui: &mut egui::Ui, page: &mut ApisPage, members: &[usize]) {
                 );
                 setting_row(ui, "Key", None, |ui| {
                     let value = page.secrets.secrets.entry(name.clone()).or_default();
-                    let response = key_field(ui, value);
+                    let response = key_field(ui, value, &format!("service:{name}"));
                     let filled = !value.trim().is_empty();
                     if response.changed() {
                         page.dirty = true;
@@ -250,7 +250,7 @@ fn endpoints_panel(ui: &mut egui::Ui, page: &mut ApisPage, members: &[usize]) {
                 theme::caption(ui, "重测中…");
             } else if ui
                 .add(theme::secondary_icon_button(
-                    theme::Icon::PlugZap,
+                    theme::Icon::Refresh,
                     "全部重测",
                 ))
                 .on_hover_text("每个接口用样例值各调一次")

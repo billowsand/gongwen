@@ -7,6 +7,7 @@ use super::{
     session::Ime,
     table::{self, BaseDiff, Entry, OverlayReport, Parsed},
 };
+use crate::theme;
 use eframe::egui;
 
 enum RulesAction {
@@ -58,23 +59,53 @@ impl Ime {
     /// 导入、升级与备份。
     pub(super) fn import_section(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            if ui.button("导入 / 升级基础表").clicked() {
+            if ui
+                .add(theme::icon_text_button(
+                    theme::Icon::FileUp,
+                    "导入 / 升级基础表",
+                ))
+                .clicked()
+            {
                 self.stage_import(false);
             }
-            if ui.button("导入公文四码表").clicked() {
+            if ui
+                .add(theme::icon_text_button(
+                    theme::Icon::FileUp,
+                    "导入公文四码表",
+                ))
+                .clicked()
+            {
                 self.stage_import(true);
             }
-            if ui.button("导出最终词表").clicked() {
+            if ui
+                .add(theme::icon_text_button(
+                    theme::Icon::FileDown,
+                    "导出最终词表",
+                ))
+                .clicked()
+            {
                 self.page.request = Some(PageAction::ExportFinalWordTable);
             }
-            if ui.button("导出个人备份").clicked() {
+            if ui
+                .add(theme::icon_text_button(
+                    theme::Icon::FileDown,
+                    "导出个人备份",
+                ))
+                .clicked()
+            {
                 self.page.request = Some(PageAction::ExportPersonalBackup);
             }
-            if ui.button("恢复个人备份").clicked() {
+            if ui
+                .add(theme::icon_text_button(theme::Icon::FileUp, "恢复个人备份"))
+                .clicked()
+            {
                 self.stage_backup();
             }
             if ui
-                .button("撤销上次基础表升级")
+                .add(theme::icon_text_button(
+                    theme::Icon::Undo,
+                    "撤销上次基础表升级",
+                ))
                 .on_hover_text("换回 base.previous.txt；个人层不受影响")
                 .clicked()
             {
@@ -147,16 +178,12 @@ impl Ime {
                 }
             });
             ui.horizontal(|ui| {
-                confirm = ui
-                    .add_enabled(
-                        !parsed.entries.is_empty(),
-                        egui::Button::new(if *base {
-                            "确认替换基础表"
-                        } else {
-                            "导入有效词条"
-                        }),
-                    )
-                    .clicked();
+                let button = if *base {
+                    theme::warning_icon_button(theme::Icon::TriangleAlert, "确认替换基础表")
+                } else {
+                    theme::icon_text_button(theme::Icon::FileUp, "导入有效词条")
+                };
+                confirm = ui.add_enabled(!parsed.entries.is_empty(), button).clicked();
                 cancel = ui.button("取消").clicked();
             });
         });
@@ -208,7 +235,9 @@ impl Ime {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut checked, &name);
                 ui.weak(format!("{count} 条"));
-                remove = ui.button("撤销导入").clicked();
+                remove = ui
+                    .add(theme::warning_icon_button(theme::Icon::Trash, "撤销导入"))
+                    .clicked();
             });
             if checked != enabled || remove {
                 let result = self.update_batch(&id, (!remove).then_some(checked));
@@ -236,7 +265,9 @@ impl Ime {
                         ui.monospace(&record.time);
                         ui.label(&record.label);
                         if ui
-                            .small_button("回到此前")
+                            .add(
+                                theme::icon_text_button(theme::Icon::RotateCcw, "回到此前").small(),
+                            )
                             .on_hover_text("个人层回到这次修改之前；回退本身也会记一笔")
                             .clicked()
                         {
@@ -258,10 +289,19 @@ impl Ime {
         match &mut self.manager.rules_edit {
             None => {
                 ui.horizontal(|ui| {
-                    if ui.small_button("改写规则…").clicked() {
+                    if ui
+                        .add(theme::icon_text_button(theme::Icon::Edit, "改写规则…").small())
+                        .clicked()
+                    {
                         action = Some(RulesAction::Edit);
                     }
-                    if self.encoder.overridden && ui.small_button("恢复按基础表推算").clicked()
+                    if self.encoder.overridden
+                        && ui
+                            .add(
+                                theme::icon_text_button(theme::Icon::RotateCcw, "恢复按基础表推算")
+                                    .small(),
+                            )
+                            .clicked()
                     {
                         action = Some(RulesAction::Reset);
                     }
@@ -279,7 +319,10 @@ impl Ime {
                             ),
                         );
                     }
-                    if ui.button("保存规则").clicked() {
+                    if ui
+                        .add(theme::icon_text_button(theme::Icon::Save, "保存规则"))
+                        .clicked()
+                    {
                         action = Some(RulesAction::Save);
                     }
                     if ui.button("取消").clicked() {
@@ -434,7 +477,12 @@ impl Ime {
                 ));
                 ui.weak("屏蔽、候选排序和构词规则也会覆盖；基础表不变。恢复前会保留当前设置。");
                 ui.horizontal(|ui| {
-                    confirm = ui.button("确认恢复").clicked();
+                    confirm = ui
+                        .add(theme::warning_icon_button(
+                            theme::Icon::TriangleAlert,
+                            "确认恢复",
+                        ))
+                        .clicked();
                     cancel = ui.button("取消").clicked();
                 });
             });

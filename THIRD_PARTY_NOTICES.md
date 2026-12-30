@@ -178,9 +178,11 @@ segmentation, revision and CLI/GUI layers of that project are not used.
 
 ## Lucide Icons
 
-Most SVG interface icons under `assets/icons/` are from Lucide 1.28.0.
-The file-type icons (`file-type-doc`, `file-type-pdf`) and their WPS/OFD
-variants follow Tabler Icons, listed below.
+Most SVG interface icons under `assets/icons/` are official files from
+`lucide-static` 1.28.0 (unmodified geometry; `stroke="currentColor"` normalized to
+`stroke="#ffffff"` so egui button tint can recolor them at runtime).
+The two file-type icons (`file-type-doc`, `file-type-pdf`) follow Tabler Icons,
+listed below.
 
 - Source: <https://lucide.dev/>
 - License: ISC
@@ -208,9 +210,8 @@ PERFORMANCE OF THIS SOFTWARE.
 
 ## Tabler Icons
 
-`assets/icons/file-type-doc.svg` and `file-type-pdf.svg` are from Tabler Icons
-3.46.0. The dedicated `file-type-wps.svg` and `file-type-ofd.svg` reuse Tabler's
-file-type drawing style with project-drawn letters.
+Only `assets/icons/file-type-doc.svg` and `assets/icons/file-type-pdf.svg` are from
+Tabler Icons 3.46.0.
 
 - Source: <https://tabler.io/icons>
 - License: MIT

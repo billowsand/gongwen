@@ -189,7 +189,7 @@ pub(super) fn import_ui(ui: &mut egui::Ui, page: &mut ApisPage, config: &AppConf
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .add(theme::secondary_icon_button(theme::Icon::X, "收起"))
+                .add(theme::secondary_icon_button(theme::Icon::ChevronUp, "收起"))
                 .on_hover_text("识别结果会留着：再点「添加 → 从文档识别」回来接着做")
                 .clicked()
             {
@@ -353,7 +353,7 @@ fn body_ui(
             if !assist.running()
                 && ui
                     .add(theme::secondary_icon_button(
-                        theme::Icon::WandSparkles,
+                        theme::Icon::Sparkles,
                         "重新试调",
                     ))
                     .clicked()
@@ -367,7 +367,7 @@ fn body_ui(
         .any(|candidate| !candidate.trial.as_ref().is_some_and(Trial::ok))
         && ui
             .add(theme::secondary_icon_button(
-                theme::Icon::WandSparkles,
+                theme::Icon::Sparkles,
                 "让助手试调",
             ))
             .clicked()
@@ -470,7 +470,7 @@ fn input_ui(
         if ui
             .add_enabled(
                 !busy,
-                theme::secondary_icon_button(theme::Icon::Open, "选文件…"),
+                theme::secondary_icon_button(theme::Icon::FileUp, "选文件…"),
             )
             .on_hover_text("文本、Markdown、JSON、YAML、Word、PDF 等")
             .clicked()
@@ -482,8 +482,7 @@ fn input_ui(
             theme::caption(ui, &format!("已读入 {file}"));
         }
         let ready = !flow.text.trim().is_empty() && !busy;
-        if theme::primary_icon_button_enabled(ui, ready, theme::Icon::WandSparkles, "识别")
-            .clicked()
+        if theme::primary_icon_button_enabled(ui, ready, theme::Icon::Sparkles, "识别").clicked()
         {
             start(flow, config, store);
         }
@@ -494,7 +493,10 @@ fn input_ui(
             } else {
                 "识别中…"
             });
-            if ui.button("停止").clicked() {
+            if ui
+                .add(theme::icon_text_button(theme::Icon::CircleStop, "停止"))
+                .clicked()
+            {
                 running.cancel.store(true, Ordering::Relaxed);
             }
         }
@@ -783,7 +785,7 @@ fn auth_panel_ui(ui: &mut egui::Ui, outcome: &mut Outcome, secrets: &mut ApiSecr
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("密钥「{name}」"));
             let value = secrets.secrets.entry(name.clone()).or_default();
-            let response = key_field(ui, value);
+            let response = key_field(ui, value, &format!("import:{name}"));
             let filled = !value.trim().is_empty();
             panel.typing |= response.has_focus();
             if response.changed() && !outcome.edited.contains(name) {
@@ -870,7 +872,7 @@ fn candidate_ui(ui: &mut egui::Ui, index: usize, candidate: &mut Candidate, secr
         candidate.chosen = false;
         theme::notice(
             ui,
-            theme::Icon::Shield,
+            theme::Icon::TriangleAlert,
             theme::danger(),
             theme::danger_soft(),
             format!(
@@ -942,16 +944,13 @@ fn candidate_ui(ui: &mut egui::Ui, index: usize, candidate: &mut Candidate, secr
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         let can_test = candidate.can_test(secrets);
-        let label = if candidate.trial.is_some() {
-            "重新测试"
+        let (icon, label) = if candidate.trial.is_some() {
+            (theme::Icon::Refresh, "重新测试")
         } else {
-            "测试"
+            (theme::Icon::Play, "测试")
         };
         if ui
-            .add_enabled(
-                can_test,
-                theme::secondary_icon_button(theme::Icon::PlugZap, label),
-            )
+            .add_enabled(can_test, theme::secondary_icon_button(icon, label))
             .on_disabled_hover_text("先补齐上面的缺项，并确认只查询")
             .clicked()
         {

@@ -387,7 +387,7 @@ fn revision_card(ui: &mut egui::Ui, item: &Revision, editable: bool) -> Option<R
                     if theme::primary_icon_button_enabled(
                         ui,
                         item.is_actionable() && editable,
-                        theme::Icon::SquareCheck,
+                        theme::Icon::Check,
                         "采纳",
                     )
                     .on_disabled_hover_text(if editable {
@@ -407,7 +407,10 @@ fn revision_card(ui: &mut egui::Ui, item: &Revision, editable: bool) -> Option<R
                 // 失效条目的 span 是上一次校验留下的旧坐标，跳过去多半落在别的
                 // 地方——比不给跳更糟，所以一并禁用。
                 if ui
-                    .add_enabled(!stale, theme::icon_text_button(theme::Icon::Reveal, "定位"))
+                    .add_enabled(
+                        !stale,
+                        theme::icon_text_button(theme::Icon::TextSearch, "定位"),
+                    )
                     .on_hover_text("跳到正文中的这一处")
                     .on_disabled_hover_text("正文已改动，位置不再准确，请重新校验")
                     .clicked()
@@ -422,7 +425,7 @@ fn revision_card(ui: &mut egui::Ui, item: &Revision, editable: bool) -> Option<R
                     action = Some(ReviseAction::Ignore(item.id));
                 }
                 if ui
-                    .add(theme::icon_text_button(theme::Icon::Eraser, "不再提示"))
+                    .add(theme::icon_text_button(theme::Icon::BellOff, "不再提示"))
                     .on_hover_text("这类写法以后都不再提示，记在本机配置里")
                     .clicked()
                 {

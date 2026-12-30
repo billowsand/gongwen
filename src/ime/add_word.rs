@@ -204,7 +204,12 @@ impl Ime {
                     if self.add_word.auto {
                         ui.weak("自动");
                     } else if self.add_word.suggestions.is_ok()
-                        && ui.small_button("按规则重新出码").clicked()
+                        && ui
+                            .add(
+                                theme::icon_text_button(theme::Icon::Refresh, "按规则重新出码")
+                                    .small(),
+                            )
+                            .clicked()
                     {
                         self.add_word.auto = true;
                         self.add_word.computed_for = None;
@@ -219,11 +224,11 @@ impl Ime {
             ui.checkbox(&mut self.add_word.first, "设为该码首选");
         });
         ui.horizontal(|ui| {
-            if ui.button("添加").clicked() {
+            if theme::primary_icon_button(ui, theme::Icon::Plus, "添加").clicked() {
                 close = self.save_add_word(false);
             }
             if ui
-                .button("连续添加")
+                .add(theme::icon_text_button(theme::Icon::Plus, "连续添加"))
                 .on_hover_text("保存后清空，接着加下一个词")
                 .clicked()
             {

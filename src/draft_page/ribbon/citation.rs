@@ -297,7 +297,8 @@ pub(super) fn citation_menu(
                 pick = Some(CitationPick::Insert(state.checked.clone()));
             }
             if ui
-                .add(theme::icon_text_button(theme::Icon::X, "清空").small())
+                .add(theme::icon_text_button(theme::Icon::X, "清空勾选"))
+                .on_hover_text("清空已勾选的文献（不影响文献库）")
                 .clicked()
             {
                 state.checked.clear();

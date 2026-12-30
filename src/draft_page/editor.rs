@@ -946,11 +946,13 @@ impl DraftPage<'_> {
                 // 提示常要贴给别人或贴进聊天里问，逐条右键复制之外再给一个整份复制。
                 let copyable = self.doc.export_error.is_some() || !self.doc.warnings.is_empty();
                 if copyable
-                    && theme::icon_button(ui, theme::Icon::Copy, "复制全部审校提示")
-                        .on_hover_text(
-                            "复制到系统剪贴板，方便粘贴到外部聊天或文档（外发前按安全策略确认）",
-                        )
-                        .clicked()
+                    && theme::icon_button_with_tip(
+                        ui,
+                        theme::Icon::ClipboardCopy,
+                        "复制全部审校提示",
+                        "复制到系统剪贴板，方便粘贴到外部聊天或文档（外发前按安全策略确认）",
+                    )
+                    .clicked()
                 {
                     copy_all = true;
                 }
@@ -980,12 +982,14 @@ impl DraftPage<'_> {
                                     .color(theme::danger())
                                     .strong(),
                             );
-                            let response = ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(error).color(theme::text_soft()),
+                            let response = ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new(error).color(theme::text_soft()),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Wrap),
                                 )
-                                .wrap_mode(egui::TextWrapMode::Wrap),
-                            );
+                                .on_hover_text("右键可复制错误详情");
                             copy_menu(&response, error, self.status);
                         });
                     ui.add_space(8.0);
@@ -1859,7 +1863,7 @@ impl DraftPage<'_> {
 fn copy_menu(response: &egui::Response, text: &str, status: &mut String) {
     response.context_menu(|ui| {
         if ui
-            .button("复制到系统剪贴板")
+            .add(theme::menu_text_item("复制到系统剪贴板"))
             .on_hover_text("复制后可粘贴到外部程序；外发前按安全策略确认风险")
             .clicked()
         {

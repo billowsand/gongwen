@@ -53,14 +53,14 @@ impl View {
         match self {
             Self::Today => theme::Icon::Calendar,
             Self::Active => theme::Icon::List,
-            Self::Waiting => theme::Icon::History,
-            Self::Review => theme::Icon::TriangleAlert,
+            Self::Waiting => theme::Icon::Clock,
+            Self::Review => theme::Icon::ClipboardCheck,
             #[cfg(feature = "ai-workbench")]
-            Self::Inbox => theme::Icon::Sparkles,
+            Self::Inbox => theme::Icon::Inbox,
             #[cfg(feature = "ai-workbench")]
-            Self::Materials => theme::Icon::Paperclip,
+            Self::Materials => theme::Icon::FileText,
             Self::Done => theme::Icon::SquareCheck,
-            Self::Cancelled => theme::Icon::X,
+            Self::Cancelled => theme::Icon::Ban,
             Self::Archived => theme::Icon::Archive,
             Self::Deleted => theme::Icon::Trash,
         }
@@ -187,6 +187,7 @@ pub(super) fn row(
     let size = egui::vec2(ui.available_width(), 28.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
+    let mut elided = false;
     if ui.is_rect_visible(rect) {
         let fill = if selected {
             Some(theme::accent_soft())
@@ -224,19 +225,28 @@ pub(super) fn row(
             );
             right -= 6.0;
         }
-        let text = ui.painter().layout(
+        let mut job = egui::text::LayoutJob::simple_singleline(
             label.to_owned(),
             egui::FontId::proportional(theme::font_sizes::BODY),
             ink,
-            (right - rect.left() - 30.0).max(10.0),
         );
+        job.wrap.max_width = (right - rect.left() - 30.0).max(10.0);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        let text = ui.painter().layout_job(job);
+        elided = text.elided;
         ui.painter().galley(
             egui::pos2(rect.left() + 30.0, rect.center().y - text.size().y / 2.0),
             text,
             ink,
         );
     }
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if elided {
+        response.on_hover_text(label)
+    } else {
+        response
+    }
 }
 
 /// 窄窗口里视图栏收成一个下拉框，分类另起一个下拉框。
@@ -272,7 +282,7 @@ pub(super) fn dropdown(ui: &mut egui::Ui, state: &mut State, data: &Snapshot) {
         // 窄窗口没有侧栏，分类的新增 / 改名 / 迁移删除收进弹窗，入口常驻在下拉旁。
         if ui
             .add(theme::secondary_icon_button(
-                theme::Icon::Settings,
+                theme::Icon::Folder,
                 "管理分类…",
             ))
             .on_hover_text("新增、重命名分类，或删除分类并迁移其中的任务")

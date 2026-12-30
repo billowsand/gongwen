@@ -104,7 +104,7 @@ pub(super) fn show(
             }
         }
         if ui
-            .add(theme::secondary_icon_button(theme::Icon::X, "放弃"))
+            .add(theme::secondary_icon_button(theme::Icon::Undo, "放弃"))
             .clicked()
         {
             state.close_draft();
@@ -413,8 +413,11 @@ fn prerequisites(ui: &mut egui::Ui, d: &mut Task, state: &mut State, data: &Snap
     for t in matches {
         if ui
             .add(
-                egui::Button::new(format!("＋ {} · {}", t.name, t.status.as_str()))
-                    .frame_when_inactive(false),
+                theme::icon_text_button(
+                    theme::Icon::Plus,
+                    &format!("{} · {}", t.name, t.status.as_str()),
+                )
+                .frame_when_inactive(false),
             )
             .clicked()
         {

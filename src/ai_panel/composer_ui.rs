@@ -23,7 +23,16 @@ const POPUP_ROWS: usize = 8;
 const GROUP_LIMIT: usize = 30;
 /// 底栏上可去掉的标签（选区、引用的文章）：与技能标签同一字号，右端一个 ×。
 fn removable_pill(label: &str) -> egui::Button<'static> {
-    egui::Button::new(egui::RichText::new(label.to_owned()).small())
+    removable_pill_with_icon(label, None)
+}
+
+fn removable_pill_with_icon(label: &str, icon: Option<theme::Icon>) -> egui::Button<'static> {
+    let text = egui::RichText::new(label.to_owned()).small();
+    let button = match icon {
+        Some(icon) => egui::Button::image_and_text(icon.image_sized(12.0), text),
+        None => egui::Button::new(text),
+    };
+    button
         .right_text(theme::Icon::X.image_sized(10.0))
         .image_tint_follows_text_color(true)
         .frame_when_inactive(true)
@@ -321,21 +330,22 @@ impl DraftPage<'_> {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let plus = ui
                                 .add(
-                                    egui::Button::image(theme::Icon::Plus.image_sized(14.0))
+                                    egui::Button::image(theme::Icon::Plus.image_sized(16.0))
                                         .image_tint_follows_text_color(true)
+                                        .min_size(egui::vec2(26.0, 24.0))
                                         .corner_radius(theme::chrome_radius(255))
                                         .frame_when_inactive(false),
                                 )
                                 .on_hover_text("引用文章、选技能、用当前选区");
                             egui::Popup::menu(&plus).show(|ui| {
                                 if ui
-                                    .add(theme::menu_item(theme::Icon::Quote, "引用文章（@）"))
+                                    .add(theme::menu_item(theme::Icon::AtSign, "引用文章（@）"))
                                     .clicked()
                                 {
                                     actions.insert = Some('@');
                                 }
                                 if ui
-                                    .add(theme::menu_item(theme::Icon::WandSparkles, "选技能（/）"))
+                                    .add(theme::menu_item(theme::Icon::Puzzle, "选技能（/）"))
                                     .clicked()
                                 {
                                     actions.insert = Some('/');
@@ -343,7 +353,7 @@ impl DraftPage<'_> {
                                 if ui
                                     .add_enabled(
                                         can_pick_selection,
-                                        theme::menu_item(theme::Icon::Edit, "用当前选区"),
+                                        theme::menu_item(theme::Icon::TextSelect, "用当前选区"),
                                     )
                                     .on_disabled_hover_text("先在编辑器里选中一段")
                                     .clicked()
@@ -391,7 +401,12 @@ impl DraftPage<'_> {
                                     format!("Pi · {}{suffix}", catalog.label_for(name))
                                 },
                             );
-                            let skill = ui.add(pill(&label, composer.pi_skill.is_some()))
+                            let skill = ui
+                                .add(pill(
+                                    &label,
+                                    composer.pi_skill.is_some(),
+                                    Some(theme::Icon::Puzzle),
+                                ))
                                 .on_hover_text("发送只使用 Pi；自动按任务选择技能，知识库由 Pi 按需检索");
                             egui::Popup::menu(&skill).show(|ui| {
                                 if ui.add(theme::menu_selectable_item(composer.pi_skill.is_none(), "自动")).clicked() {
@@ -413,7 +428,7 @@ impl DraftPage<'_> {
                                 let toggle = ui
                                     .add(
                                         egui::Button::image_and_text(
-                                            theme::Icon::Edit.image_sized(12.0),
+                                            theme::Icon::PencilLine.image_sized(12.0),
                                             egui::RichText::new("改提案").small(),
                                         )
                                         .image_tint_follows_text_color(true)
@@ -441,7 +456,14 @@ impl DraftPage<'_> {
                             } else {
                                 if can_pick_selection {
                                     if ui
-                                        .small_button("用当前选区")
+                                        .add(
+                                            egui::Button::image_and_text(
+                                                theme::Icon::TextSelect.image_sized(12.0),
+                                                "用当前选区",
+                                            )
+                                            .image_tint_follows_text_color(true)
+                                            .small(),
+                                        )
                                         .on_hover_text("只改编辑器里选中的那段")
                                         .clicked()
                                     {
@@ -457,8 +479,13 @@ impl DraftPage<'_> {
                             }
 
                             for reference in &composer.refs {
+                                let source_icon = match reference.source {
+                                    RefSource::Manuscript => theme::Icon::FileText,
+                                    RefSource::Knowledge => theme::Icon::Library,
+                                };
+                                let ref_title = format!("《{}》", reference.title);
                                 if ui
-                                    .add(removable_pill(&format!("《{}》", reference.title)))
+                                    .add(removable_pill_with_icon(&ref_title, Some(source_icon)))
                                     .on_hover_text(format!(
                                         "引用{}的这篇；点 × 取消引用",
                                         reference.source.label()
@@ -469,7 +496,7 @@ impl DraftPage<'_> {
                                 }
                                 let role = composer.ref_role(reference.source, reference.id);
                                 let key = (reference.source.label().to_string(), reference.id);
-                                egui::Popup::menu(&ui.add(pill(role.label(), role != crate::pi_agent::MaterialRole::Fact)))
+                                egui::Popup::menu(&ui.add(pill(role.label(), role != crate::pi_agent::MaterialRole::Fact, None)))
                                     .show(|ui| {
                                         for role in MaterialRole::ALL {
                                             if ui.add(theme::menu_selectable_item(role == composer.ref_role(reference.source, reference.id), role.label())).clicked() {
@@ -494,7 +521,7 @@ impl DraftPage<'_> {
                                     actions.remove_material = Some(index);
                                 }
                                 let role = composer.material_role(index);
-                                egui::Popup::menu(&ui.add(pill(role.label(), role != crate::pi_agent::MaterialRole::Fact)))
+                                egui::Popup::menu(&ui.add(pill(role.label(), role != crate::pi_agent::MaterialRole::Fact, None)))
                                     .show(|ui| {
                                         for candidate in MaterialRole::ALL {
                                             if ui.add(theme::menu_selectable_item(candidate == composer.material_role(index), candidate.label())).clicked() {
@@ -766,8 +793,7 @@ impl DraftPage<'_> {
                         choice = Some(Choice::Review);
                     }
                 } else {
-                    if theme::primary_icon_button(ui, theme::Icon::SquareCheck, "接受提案")
-                        .clicked()
+                    if theme::primary_icon_button(ui, theme::Icon::Check, "接受提案").clicked()
                     {
                         choice = Some(Choice::Accept);
                     }
@@ -781,7 +807,8 @@ impl DraftPage<'_> {
                         choice = Some(Choice::Review);
                     }
                 }
-                if ui.button("算了").clicked() {
+                let cancel_button = ui.add(egui::Button::new("算了").frame(false));
+                if cancel_button.clicked() {
                     choice = Some(Choice::Cancel);
                 }
             });
@@ -866,8 +893,13 @@ fn insert_trigger(ctx: &egui::Context, id: egui::Id, text: &mut String, symbol: 
 }
 
 /// 底栏上的圆角标签按钮（带下拉箭头）。`active` 表示用户指定过，常显淡底。
-fn pill(label: &str, active: bool) -> egui::Button<'static> {
-    egui::Button::new(egui::RichText::new(label.to_owned()).small())
+fn pill(label: &str, active: bool, icon: Option<theme::Icon>) -> egui::Button<'static> {
+    let text = egui::RichText::new(label.to_owned()).small();
+    let button = match icon {
+        Some(icon) => egui::Button::image_and_text(icon.image_sized(12.0), text),
+        None => egui::Button::new(text),
+    };
+    button
         .right_text(theme::Icon::ChevronDown.image_sized(10.0))
         .image_tint_follows_text_color(true)
         .selected(active)
@@ -875,30 +907,48 @@ fn pill(label: &str, active: bool) -> egui::Button<'static> {
         .corner_radius(theme::chrome_radius(255))
 }
 
-/// 圆形发送按钮：主色底自适应箭头；运行中换成停止方块。
+/// 圆形发送按钮：主色底自适应箭头；运行中画高对比停止图标。
 fn send_button(ui: &mut egui::Ui, running: bool) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(SEND_SIZE, SEND_SIZE), egui::Sense::click());
-    let fill = if running {
-        theme::text_soft()
-    } else if response.is_pointer_button_down_on() {
-        theme::accent_active()
-    } else if response.hovered() {
-        theme::accent_hover()
+    if running {
+        if response.is_pointer_button_down_on() || response.hovered() {
+            ui.painter()
+                .circle_filled(rect.center(), SEND_SIZE / 2.0, theme::danger_soft());
+        }
+        theme::Icon::CircleStop
+            .image_sized(22.0)
+            .tint(theme::danger())
+            .paint_at(
+                ui,
+                egui::Rect::from_center_size(rect.center(), egui::vec2(22.0, 22.0)),
+            );
     } else {
-        theme::accent()
-    };
-    ui.painter()
-        .circle_filled(rect.center(), SEND_SIZE / 2.0, fill);
-    let icon = if running {
-        theme::Icon::Square
-    } else {
+        let fill = if response.is_pointer_button_down_on() {
+            theme::accent_active()
+        } else if response.hovered() {
+            theme::accent_hover()
+        } else {
+            theme::accent()
+        };
+        ui.painter()
+            .circle_filled(rect.center(), SEND_SIZE / 2.0, fill);
         theme::Icon::ArrowUp
-    };
-    icon.image_sized(16.0).tint(theme::accent_text()).paint_at(
-        ui,
-        egui::Rect::from_center_size(rect.center(), egui::vec2(16.0, 16.0)),
-    );
+            .image_sized(16.0)
+            .tint(theme::accent_text())
+            .paint_at(
+                ui,
+                egui::Rect::from_center_size(rect.center(), egui::vec2(16.0, 16.0)),
+            );
+    }
+    let enabled = ui.is_enabled();
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            enabled,
+            if running { "停止" } else { "发送" },
+        )
+    });
     let tip = if running {
         "停止".to_string()
     } else {
@@ -1089,11 +1139,23 @@ fn popup_row(ui: &mut egui::Ui, row: &Row, highlighted: bool) -> egui::Response 
     {
         let ui = &mut frame.content_ui;
         ui.set_width((width - 16.0).max(1.0));
-        ui.add(
-            egui::Label::new(egui::RichText::new(&row.title).color(title_color))
-                .truncate()
-                .selectable(false),
-        );
+        if matches!(row.pick, Pick::Skill(_)) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add(theme::Icon::Puzzle.image_sized(14.0).tint(title_color));
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&row.title).color(title_color))
+                        .truncate()
+                        .selectable(false),
+                );
+            });
+        } else {
+            ui.add(
+                egui::Label::new(egui::RichText::new(&row.title).color(title_color))
+                    .truncate()
+                    .selectable(false),
+            );
+        }
         if !row.detail.is_empty() {
             ui.add(
                 egui::Label::new(

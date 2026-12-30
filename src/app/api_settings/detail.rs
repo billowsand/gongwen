@@ -519,7 +519,7 @@ fn tab_bar(ui: &mut egui::Ui, tab: &mut Tab, problems: usize) {
             ui.spacing_mut().item_spacing.x = 2.0;
             for (value, icon, label) in [
                 (Tab::Doc, theme::Icon::Book, "接口说明"),
-                (Tab::Try, theme::Icon::PlugZap, "试一下"),
+                (Tab::Try, theme::Icon::FlaskConical, "试一下"),
                 (Tab::Config, theme::Icon::Settings, "技术配置"),
             ] {
                 let selected = *tab == value;

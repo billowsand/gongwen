@@ -224,25 +224,15 @@ fn outline_row_ui(
         theme::text_soft()
     };
     if node.has_children {
-        let center = arrow_rect.center();
-        let points = if collapsed {
-            vec![
-                egui::pos2(center.x - 2.0, center.y - 4.0),
-                egui::pos2(center.x + 2.0, center.y),
-                egui::pos2(center.x - 2.0, center.y + 4.0),
-            ]
+        let icon = if collapsed {
+            theme::Icon::ChevronRight
         } else {
-            vec![
-                egui::pos2(center.x - 4.0, center.y - 2.0),
-                egui::pos2(center.x + 4.0, center.y - 2.0),
-                egui::pos2(center.x, center.y + 2.0),
-            ]
+            theme::Icon::ChevronDown
         };
-        painter.add(egui::Shape::convex_polygon(
-            points,
-            color,
-            egui::Stroke::NONE,
-        ));
+        icon.image_sized(12.0).tint(color).paint_at(
+            ui,
+            egui::Rect::from_center_size(arrow_rect.center(), egui::vec2(12.0, 12.0)),
+        );
     }
     let label = navigator::label_text(entry);
     let text_x = arrow_rect.right() + 2.0;
@@ -764,14 +754,12 @@ impl DraftPage<'_> {
         ui.horizontal(|ui| {
             ui.label("目录");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::image(theme::Icon::PanelClose.image())
-                            .image_tint_follows_text_color(true)
-                            .frame_when_inactive(false),
-                    )
-                    .on_hover_text("收起目录，可在视图中重新打开")
-                    .clicked()
+                if theme::icon_button(
+                    ui,
+                    theme::Icon::PanelClose,
+                    "收起源码目录（可在右上「显示」菜单重新勾选「源码目录」）",
+                )
+                .clicked()
                 {
                     self.config.show_source_outline = false;
                 }

@@ -250,7 +250,9 @@ pub(crate) fn section_header_ui(
     if response.clicked() {
         *open = !*open;
     }
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("点击展开/收起「{}」要素", section.label()))
 }
 
 /// 必填字段的标签：名称后跟一个红星。必填与否是填表时最想先知道的事，

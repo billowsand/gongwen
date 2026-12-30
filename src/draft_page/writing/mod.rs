@@ -695,15 +695,40 @@ impl DraftPage<'_> {
     pub(crate) fn writing_header(&mut self, ui: &mut egui::Ui) {
         let was_open = self.doc.writing.open;
         ui.horizontal(|ui| {
-            if ui.button("← 返回正文").clicked() {
+            if ui
+                .add(crate::theme::icon_text_button(
+                    crate::theme::Icon::ArrowLeft,
+                    "返回正文",
+                ))
+                .clicked()
+            {
                 self.doc.writing.open = false;
             }
             ui.strong("旧分阶段写作（历史）");
             ui.weak("第五阶段起新任务统一走右侧「智能写作」；这里只查看、导出与迁移旧任务。");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.doc.writing.open {
-                    if ui.button("公文要素").clicked() {
-                        self.doc.form_collapsed = !self.doc.form_collapsed;
+                    let form_collapsed = self.doc.form_collapsed;
+                    let form_icon = if form_collapsed {
+                        crate::theme::Icon::PanelOpen
+                    } else {
+                        crate::theme::Icon::PanelClose
+                    };
+                    if ui
+                        .add(
+                            egui::Button::image_and_text(form_icon.image(), "公文要素")
+                                .image_tint_follows_text_color(true)
+                                .selected(!form_collapsed)
+                                .frame_when_inactive(!form_collapsed),
+                        )
+                        .on_hover_text(if form_collapsed {
+                            "展开公文要素"
+                        } else {
+                            "收起公文要素"
+                        })
+                        .clicked()
+                    {
+                        self.doc.form_collapsed = !form_collapsed;
                     }
                     ui.checkbox(&mut self.doc.writing.evidence_open, "写作依据");
                     if let Some(error) = &self.doc.writing.save_error {
@@ -1089,10 +1114,22 @@ fn history_artifact(
         .id_salt(name)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("复制 Markdown").clicked() {
+                if ui
+                    .add(crate::theme::icon_text_button(
+                        crate::theme::Icon::Copy,
+                        "复制 Markdown",
+                    ))
+                    .clicked()
+                {
                     ui.ctx().copy_text(text.to_string());
                 }
-                if ui.button("导出 Markdown…").clicked() {
+                if ui
+                    .add(crate::theme::icon_text_button(
+                        crate::theme::Icon::FileDown,
+                        "导出 Markdown…",
+                    ))
+                    .clicked()
+                {
                     actions.push(crate::app::DraftAction::ExportWritingArtifact {
                         key,
                         name: name.to_string(),

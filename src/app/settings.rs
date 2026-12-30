@@ -153,13 +153,13 @@ impl SettingsSection {
             SettingsSection::Font => theme::Icon::Type,
             SettingsSection::Numbering => theme::Icon::ListOrdered,
             SettingsSection::Export => theme::Icon::FileDown,
-            SettingsSection::Transmit => theme::Icon::Package,
+            SettingsSection::Transmit => theme::Icon::Send,
             SettingsSection::Persistence => theme::Icon::Save,
             SettingsSection::Backup => theme::Icon::Archive,
             SettingsSection::Security => theme::Icon::Shield,
             SettingsSection::Vault => theme::Icon::Lock,
-            SettingsSection::Environment => theme::Icon::Shield,
-            SettingsSection::Input => theme::Icon::Edit,
+            SettingsSection::Environment => theme::Icon::Usb,
+            SettingsSection::Input => theme::Icon::Keyboard,
         }
     }
 
@@ -464,7 +464,7 @@ fn font_choice_row(
                     }
                 });
             });
-        if theme::icon_button(ui, theme::Icon::Folder, "浏览字体文件").clicked() {
+        if theme::icon_button(ui, theme::Icon::FileUp, "浏览字体文件").clicked() {
             outcome = FontRowOutcome::Browse;
         }
         if choice.is_set()
@@ -729,11 +729,25 @@ impl GongwenApp {
                 egui::Color32::from_rgb(0x22, 0x22, 0x22),
             );
             if selected {
-                painter.text(
-                    egui::pos2(rect.right() - 12.0, rect.bottom() - 10.0),
-                    egui::Align2::RIGHT_BOTTOM,
-                    "✓ 当前",
+                let galley = painter.layout_no_wrap(
+                    "当前".to_owned(),
                     egui::FontId::proportional(12.0),
+                    theme::accent(),
+                );
+                let text_size = galley.size();
+                let bottom = rect.bottom() - 10.0;
+                let text_left = rect.right() - 12.0 - text_size.x;
+                let icon_rect = egui::Rect::from_center_size(
+                    egui::pos2(text_left - 4.0 - 6.0, bottom - text_size.y * 0.5),
+                    egui::vec2(12.0, 12.0),
+                );
+                theme::Icon::Check
+                    .image_sized(12.0)
+                    .tint(theme::accent())
+                    .paint_at(ui, icon_rect);
+                painter.galley(
+                    egui::pos2(text_left, bottom - text_size.y),
+                    galley,
                     theme::accent(),
                 );
             }
@@ -1249,7 +1263,7 @@ impl GongwenApp {
                         if settings_menu_item(
                             ui,
                             false,
-                            theme::Icon::WandSparkles,
+                            theme::Icon::Bot,
                             "AI 设置在「AI 管理」",
                         )
                         .on_hover_text(
@@ -1473,7 +1487,7 @@ impl GongwenApp {
                     app.config.output_dir = path.display().to_string();
                 });
             }
-            if theme::icon_button(ui, theme::Icon::Open, "打开输出目录").clicked() {
+            if theme::icon_button(ui, theme::Icon::FolderOpen, "打开输出目录").clicked() {
                 // 设置页没有起草会话，不能借 draft_page（空列表会越界崩溃）。
                 self.open_output_dir();
             }
@@ -1522,7 +1536,9 @@ impl GongwenApp {
 
     fn transmit_tasks_editor(&mut self, ui: &mut egui::Ui) {
         let state_id = ui.make_persistent_id("transmit_tasks_editor");
-        let open = ui.button("管理题名…").clicked();
+        let open = ui
+            .add(theme::icon_text_button(theme::Icon::List, "管理题名…"))
+            .clicked();
         let ctx = ui.ctx();
         let mut editor = ctx.data_mut(|data| data.get_temp::<TransmitTasksEditor>(state_id));
         if open {
@@ -1554,7 +1570,9 @@ impl GongwenApp {
                         for (index, task) in tasks.iter().enumerate() {
                             ui.horizontal(|ui| {
                                 ui.add_enabled_ui(editor.edit.is_none(), |ui| {
-                                    if ui.small_button("编辑").clicked() {
+                                    if theme::icon_button(ui, theme::Icon::Edit, "编辑题名")
+                                        .clicked()
+                                    {
                                         editor.edit = Some(TransmitTitleEdit {
                                             index: Some(index),
                                             title: task.clone(),
@@ -1629,7 +1647,10 @@ impl GongwenApp {
                     false
                 } else {
                     ui.horizontal(|ui| {
-                        if ui.button("＋ 添加题名").clicked() {
+                        if ui
+                            .add(theme::icon_text_button(theme::Icon::Plus, "添加题名"))
+                            .clicked()
+                        {
                             editor.edit = Some(TransmitTitleEdit {
                                 index: None,
                                 title: String::new(),
@@ -2044,7 +2065,7 @@ mod tests {
         harness.run();
         harness.get_by_label("管理题名…").click();
         harness.run();
-        harness.get_by_label("编辑").click();
+        harness.get_by_label("编辑题名").click();
         harness.run();
         harness.key_press(egui::Key::End);
         harness.event(egui::Event::Text("修订".into()));
@@ -2061,7 +2082,7 @@ mod tests {
         let restored: crate::models::AppConfig = serde_json::from_str(&config).unwrap();
         assert!(restored.transmit_tasks.is_empty());
 
-        harness.get_by_label("＋ 添加题名").click();
+        harness.get_by_label("添加题名").click();
         harness.run();
         harness.event(egui::Event::Text("新增题名".into()));
         harness.run();

@@ -63,7 +63,12 @@ pub(super) fn welcome(ui: &mut egui::Ui, has_text: bool, can_fill: bool) -> Opti
             });
             ui.add_space(26.0);
             for (icon, label, prompt, needs_text) in [
-                (theme::Icon::Edit, "起草一份通知", "起草一份通知：", false),
+                (
+                    theme::Icon::FilePlus,
+                    "起草一份通知",
+                    "起草一份通知：",
+                    false,
+                ),
                 (
                     theme::Icon::WandSparkles,
                     "润色当前文稿",
@@ -71,7 +76,7 @@ pub(super) fn welcome(ui: &mut egui::Ui, has_text: bool, can_fill: bool) -> Opti
                     true,
                 ),
                 (
-                    theme::Icon::Search,
+                    theme::Icon::Building,
                     "按职能安排分工",
                     "结合标准词库里的单位职能，为当前文稿安排牵头和配合分工。",
                     true,

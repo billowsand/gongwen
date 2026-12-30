@@ -353,7 +353,7 @@ enum DiffLine {
     Del(String),
 }
 
-/// 渲染行级 diff 小结 + 清单：删除行红色、新增行主题强调色、相同行弱色。
+/// 渲染行级 diff 小结 + 清单：删除行警示红、新增行成功色、相同行弱色。
 fn diff_view(ui: &mut egui::Ui, title: &str, lines: &[DiffLine], max_height: f32) {
     ui.weak(format!(
         "{title}：− 删除 {} 行，+ 新增 {} 行",
@@ -376,12 +376,10 @@ fn diff_view(ui: &mut egui::Ui, title: &str, lines: &[DiffLine], max_height: f32
                         ui.weak(format!("  {text}"));
                     }
                     DiffLine::Del(text) => {
-                        ui.label(egui::RichText::new(format!("− {text}")).color(theme::warn()));
+                        ui.label(egui::RichText::new(format!("− {text}")).color(theme::danger()));
                     }
                     DiffLine::Add(text) => {
-                        ui.label(
-                            egui::RichText::new(format!("+ {text}")).color(theme::accent_text()),
-                        );
+                        ui.label(egui::RichText::new(format!("+ {text}")).color(theme::success()));
                     }
                 }
             }
@@ -487,7 +485,9 @@ fn gap_window(app: &mut GongwenApp, ctx: &egui::Context) {
                                     format!("{theme} / {category}")
                                 };
                                 ui.label(label);
-                                if ui.button("整编导览").clicked()
+                                if ui
+                                    .add(theme::icon_text_button(theme::Icon::Sparkles, "整编导览"))
+                                    .clicked()
                                     && app.start_wiki_write(*id, Vec::new())
                                 {
                                     app.wiki.gap_open = false;
@@ -509,7 +509,10 @@ fn gap_window(app: &mut GongwenApp, ctx: &egui::Context) {
                                     .join("、");
                                 ui.weak(format!("被 {} 页引用", gap.refs.len()))
                                     .on_hover_text(format!("引用来源：{sources}"));
-                                if ui.button("建此页").clicked() {
+                                if ui
+                                    .add(theme::icon_text_button(theme::Icon::FilePlus, "建此页"))
+                                    .clicked()
+                                {
                                     app.wiki.create_open = true;
                                     app.wiki.create_title = gap.title.clone();
                                     app.wiki.create_node = None;
@@ -525,7 +528,12 @@ fn gap_window(app: &mut GongwenApp, ctx: &egui::Context) {
                         for (theme, category, id) in &empty {
                             ui.horizontal(|ui| {
                                 ui.label(format!("{theme} / {category}"));
-                                if ui.button("整编此分类").clicked()
+                                if ui
+                                    .add(theme::icon_text_button(
+                                        theme::Icon::Sparkles,
+                                        "整编此分类",
+                                    ))
+                                    .clicked()
                                     && app.start_wiki_write(*id, Vec::new())
                                 {
                                     app.wiki.gap_open = false;
@@ -604,9 +612,13 @@ fn create_page_window(app: &mut GongwenApp, ctx: &egui::Context) {
                 ui.colored_label(theme::warn(), error);
             }
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(app.wiki.create_node.is_some(), egui::Button::new("创建"))
-                    .clicked()
+                if theme::primary_icon_button_enabled(
+                    ui,
+                    app.wiki.create_node.is_some(),
+                    theme::Icon::Plus,
+                    "创建",
+                )
+                .clicked()
                 {
                     create = true;
                 }
@@ -681,14 +693,14 @@ fn page_op_window(app: &mut GongwenApp, ctx: &egui::Context) {
                 if ui
                     .add_enabled(
                         !app.wiki.page_op_rename.trim().is_empty(),
-                        egui::Button::new("改名"),
+                        theme::icon_text_button(theme::Icon::Edit, "改名"),
                     )
                     .clicked()
                 {
                     rename = true;
                 }
                 if ui
-                    .button(egui::RichText::new("删除本页").color(theme::warn()))
+                    .add(theme::warning_icon_button(theme::Icon::Trash, "删除本页"))
                     .clicked()
                 {
                     app.wiki.page_op_confirm_delete = true;
@@ -705,7 +717,7 @@ fn page_op_window(app: &mut GongwenApp, ctx: &egui::Context) {
                 );
                 ui.horizontal(|ui| {
                     if ui
-                        .button(egui::RichText::new("确认删除").color(theme::warn()))
+                        .add(theme::warning_icon_button(theme::Icon::Trash, "确认删除"))
                         .clicked()
                     {
                         delete = true;
@@ -1077,10 +1089,11 @@ fn node_row(
         selected,
     );
     if response.clicked() {
-        let arrow_right = response.rect.left() + 24.0 + indent as f32 * 14.0;
+        // 与 `outline_row` 的展开箭头槽一致：16px 槽宽（内画 14px 图标），右侧留给节点文字。
+        let arrow_left = response.rect.left() + 8.0 + indent as f32 * 14.0;
         let arrow_clicked = response
             .interact_pointer_pos()
-            .is_some_and(|pos| pos.x < arrow_right);
+            .is_some_and(|pos| pos.x >= arrow_left && pos.x < arrow_left + 16.0);
         if expandable && (!manage || arrow_clicked) {
             expanded = !expanded;
             node_expansion.insert(node.id, expanded);
@@ -1145,21 +1158,20 @@ fn outline_row(
     };
     let x = rect.left() + 8.0 + depth as f32 * 14.0;
     if let Some(expanded) = expanded {
-        let center = egui::pos2(x + 4.0, rect.center().y);
-        let offsets = if expanded {
-            [(-3.5, -1.5), (0.0, 2.0), (3.5, -1.5)]
+        let icon = if expanded {
+            theme::Icon::ChevronDown
         } else {
-            [(-1.5, -3.5), (2.0, 0.0), (-1.5, 3.5)]
+            theme::Icon::ChevronRight
         };
-        painter.add(egui::Shape::line(
-            offsets
-                .into_iter()
-                .map(|(x, y)| center + egui::vec2(x, y))
-                .collect(),
-            egui::Stroke::new(1.2, theme::text_muted()),
-        ));
+        icon.image_sized(14.0).tint(theme::text_muted()).paint_at(
+            ui,
+            egui::Rect::from_center_size(
+                egui::pos2(x + 7.0, rect.center().y),
+                egui::Vec2::splat(14.0),
+            ),
+        );
     }
-    let left = x + 14.0;
+    let left = x + 18.0;
     let font = egui::FontId::proportional(if depth == 0 { 14.0 } else { 13.0 });
     let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), font, color);
     job.wrap.max_width = (rect.right() - left - 4.0).max(1.0);
@@ -1219,7 +1231,7 @@ fn reader(app: &mut GongwenApp, ui: &mut egui::Ui, nav: &mut Option<String>) {
                 }
                 ui.weak(format!("v{}", page.meta.current_version));
                 if ui
-                    .small_button("改名")
+                    .add(theme::icon_text_button(theme::Icon::Edit, "改名"))
                     .on_hover_text("页面身份按 UUID 保存，改名后所有链接仍指本页，不产生新版本")
                     .clicked()
                 {
@@ -1230,7 +1242,10 @@ fn reader(app: &mut GongwenApp, ui: &mut egui::Ui, nav: &mut Option<String>) {
                     app.wiki.page_op_error = None;
                 }
                 let refs = app.wiki.backlinks.len();
-                let delete = ui.add_enabled(refs == 0, egui::Button::new("删除").small());
+                let delete = ui.add_enabled(
+                    refs == 0,
+                    theme::warning_icon_button(theme::Icon::Trash, "删除"),
+                );
                 if refs > 0 {
                     delete.on_hover_text(format!(
                         "被 {refs} 个页面引用，先解除引用才能删除（删除保护）"
@@ -1247,7 +1262,10 @@ fn reader(app: &mut GongwenApp, ui: &mut egui::Ui, nav: &mut Option<String>) {
                 }
                 let busy = app.wiki.busy();
                 if ui
-                    .add_enabled(!busy, theme::icon_text_button(theme::Icon::Refresh, "更新"))
+                    .add_enabled(
+                        !busy,
+                        theme::icon_text_button(theme::Icon::Sparkles, "更新"),
+                    )
                     .on_hover_text(
                         "让 AI 按资料库新内容更新本页；提案经 diff 审核（可编辑）后才产生新版本",
                     )
@@ -1268,21 +1286,31 @@ fn reader(app: &mut GongwenApp, ui: &mut egui::Ui, nav: &mut Option<String>) {
                     app.wiki.history_error = None;
                     app.wiki.rail_hidden = false;
                 }
-                let icon = if !app.wiki.rail_hidden {
-                    theme::Icon::PanelClose
+                let icon = if app.wiki.rail_hidden {
+                    theme::Icon::PanelRightOpen
                 } else {
-                    theme::Icon::PanelOpen
+                    theme::Icon::PanelRightClose
                 };
-                if ui.add(theme::icon_text_button(icon, "被引用")).clicked() {
+                if ui
+                    .add(theme::icon_text_button(icon, "被引用"))
+                    .on_hover_text(if app.wiki.rail_hidden {
+                        "展开引用与依据栏"
+                    } else {
+                        "收起引用与依据栏"
+                    })
+                    .clicked()
+                {
                     app.wiki.rail_hidden = !app.wiki.rail_hidden;
                 }
-                for (mode, label) in [
-                    (ReaderMode::Preview, "版式预览"),
-                    (ReaderMode::Source, "Markdown 源码"),
-                    (ReaderMode::Split, "双栏对照"),
-                ] {
-                    ui.selectable_value(&mut app.wiki.reader_mode, mode, label);
-                }
+                theme::segmented(ui, |ui| {
+                    for (mode, label) in [
+                        (ReaderMode::Preview, "版式预览"),
+                        (ReaderMode::Source, "Markdown 源码"),
+                        (ReaderMode::Split, "双栏对照"),
+                    ] {
+                        ui.selectable_value(&mut app.wiki.reader_mode, mode, label);
+                    }
+                });
             });
             if app.wiki.missing_sources {
                 ui.colored_label(theme::warn(), "部分依据已删除或替换，请复核本页。");
@@ -1361,18 +1389,8 @@ fn follow_body_target(app: &mut GongwenApp, target: BodyTarget) {
 }
 
 fn backlinks_pane(app: &mut GongwenApp, ui: &mut egui::Ui, nav: &mut Option<String>) {
-    ui.horizontal(|ui| {
-        ui.heading("被引用");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add(theme::icon_text_button(theme::Icon::PanelClose, ""))
-                .clicked()
-            {
-                app.wiki.rail_hidden = true;
-            }
-        });
-    });
-    ui.add_space(4.0);
+    // 栏内不再重复画「被引用」标题与收起开关：上方页签行保留栏目标识，
+    // 阅读器页头与工具栏提供统一的右侧栏开合入口。
     if app.wiki.backlinks.is_empty() {
         ui.weak("还没有其他页面引用当前页。");
         return;

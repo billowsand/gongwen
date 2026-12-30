@@ -15,7 +15,11 @@ pub(super) fn existing(app: &mut GongwenApp, ui: &mut egui::Ui) {
             ui.strong("分类框架");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled_ui(!busy, |ui| {
-                    ui.menu_button("＋ 主题", |ui| {
+                    egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
+                        theme::Icon::Plus,
+                        "新增主题",
+                    ))
+                    .ui(ui, |ui| {
                         if let Some(name) = new_name(ui, &mut app.wiki.new_node_name, "新主题名称")
                         {
                             create(app, None, &name);
@@ -115,7 +119,7 @@ fn detail(app: &mut GongwenApp, ui: &mut egui::Ui, busy: bool) {
                     && changed
                     && !draft.name.trim().is_empty()
                     && crate::wiki::validate_frame_guidance(draft.guidance.trim()).is_ok(),
-                egui::Button::new("保存定义"),
+                theme::icon_text_button(theme::Icon::Save, "保存定义"),
             )
             .clicked();
         if can_compile {
@@ -136,15 +140,30 @@ fn detail(app: &mut GongwenApp, ui: &mut egui::Ui, busy: bool) {
         }
         ui.add_enabled_ui(!busy, |ui| {
             if parent.is_none() {
-                ui.menu_button("＋ 分类", |ui| {
+                egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
+                    theme::Icon::Plus,
+                    "新增分类",
+                ))
+                .ui(ui, |ui| {
                     add_child = new_name(ui, &mut app.wiki.new_category_name, "新分类名称");
                 });
             }
-            ui.menu_button("更多", |ui| {
+            egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
+                theme::Icon::Ellipsis,
+                "更多",
+            ))
+            .ui(ui, |ui| {
                 if let Some(current) = node.parent_id {
-                    ui.menu_button("移动到主题", |ui| {
+                    egui::containers::menu::SubMenuButton::from_button(
+                        theme::menu_item(theme::Icon::Folder, "移动到主题")
+                            .right_text(egui::containers::menu::SubMenuButton::arrow_atom(None)),
+                    )
+                    .ui(ui, |ui| {
                         for branch in &app.wiki.tree {
-                            if branch.theme.id != current && ui.button(&branch.theme.name).clicked()
+                            if branch.theme.id != current
+                                && ui
+                                    .add(theme::menu_item(theme::Icon::Folder, &branch.theme.name))
+                                    .clicked()
                             {
                                 move_to = Some(branch.theme.id);
                                 ui.close();
@@ -153,7 +172,7 @@ fn detail(app: &mut GongwenApp, ui: &mut egui::Ui, busy: bool) {
                     });
                 }
                 remove = ui
-                    .button(egui::RichText::new("删除节点").color(theme::warn()))
+                    .add(theme::menu_danger_item(theme::Icon::Trash, "删除节点"))
                     .clicked();
                 if remove {
                     ui.close();
@@ -277,7 +296,9 @@ fn new_name(ui: &mut egui::Ui, edit: &mut String, hint: &str) -> Option<String> 
         );
         let text = edit.trim();
         if !text.is_empty()
-            && (ui.button("添加").clicked()
+            && (ui
+                .add(theme::icon_text_button(theme::Icon::Plus, "添加"))
+                .clicked()
                 || (field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))))
         {
             name = Some(text.to_owned());

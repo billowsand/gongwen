@@ -55,7 +55,7 @@ pub(super) fn show(ui: &mut egui::Ui, store: &mut Store, state: &mut State, data
         ui.add_space(6.0);
         if banner(
             ui,
-            theme::Icon::TriangleAlert,
+            theme::Icon::ClipboardCheck,
             theme::warn(),
             theme::warn_soft(),
             &format!("待核对：{reason}"),
@@ -130,17 +130,17 @@ fn header_actions(
     let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
     ui.horizontal_wrapped(|ui| {
         if readonly {
-            let (label, action) = if t.deleted {
-                ("在回收站 · 只读", "从回收站恢复")
+            let (label, action, unarchive) = if t.deleted {
+                ("在回收站 · 只读", "从回收站恢复", false)
             } else {
-                ("已归档 · 只读", "移出归档")
+                ("已归档 · 只读", "移出归档", true)
             };
             if rtl {
-                restore_button(ui, store, state, t, action);
+                restore_button(ui, store, state, t, action, unarchive);
                 theme::chip(ui, label, theme::text_soft(), theme::surface_sunk());
             } else {
                 theme::chip(ui, label, theme::text_soft(), theme::surface_sunk());
-                restore_button(ui, store, state, t, action);
+                restore_button(ui, store, state, t, action, unarchive);
             }
             return;
         }
@@ -156,11 +156,20 @@ fn header_actions(
     });
 }
 
-fn restore_button(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &Task, action: &str) {
-    if ui
-        .add(theme::secondary_icon_button(theme::Icon::RotateCcw, action))
-        .clicked()
-    {
+fn restore_button(
+    ui: &mut egui::Ui,
+    store: &mut Store,
+    state: &mut State,
+    t: &Task,
+    action: &str,
+    unarchive: bool,
+) {
+    let icon = if unarchive {
+        theme::Icon::ArchiveRestore
+    } else {
+        theme::Icon::RotateCcw
+    };
+    if ui.add(theme::secondary_icon_button(icon, action)).clicked() {
         match store.restore_task(&t.id) {
             Ok(()) => {
                 state.ok("任务已恢复，原有关系请重新核对");
@@ -213,7 +222,11 @@ fn edit_button(ui: &mut egui::Ui, state: &mut State, t: &Task, data: &Snapshot) 
 }
 
 fn more_menu(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &Task) {
-    ui.menu_button("更多", |ui| {
+    egui::containers::menu::MenuButton::from_button(theme::secondary_icon_button(
+        theme::Icon::Ellipsis,
+        "更多",
+    ))
+    .ui(ui, |ui| {
         let archive = ui
             .add_enabled(
                 t.status.terminal(),
@@ -230,13 +243,7 @@ fn more_menu(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &Task) 
             ui.close();
         }
         if ui
-            .add(
-                egui::Button::image_and_text(
-                    theme::Icon::Trash.image().tint(theme::danger()),
-                    egui::RichText::new("移入回收站…").color(theme::danger()),
-                )
-                .min_size(egui::vec2(0.0, 26.0)),
-            )
+            .add(theme::menu_danger_item(theme::Icon::Trash, "移入回收站…"))
             .clicked()
         {
             state.delete_confirm = Some(t.id.clone());
@@ -256,7 +263,10 @@ fn status_feedback(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &
                 (ui.available_width() - 160.0).max(160.0),
             ));
             if ui
-                .add(theme::warning_icon_button(theme::Icon::X, "确认取消"))
+                .add(theme::warning_icon_button(
+                    theme::Icon::Ban,
+                    "确认标记已取消",
+                ))
                 .clicked()
             {
                 let mut update = t.clone();
@@ -628,7 +638,11 @@ fn history(ui: &mut egui::Ui, store: &mut Store, state: &mut State, t: &Task) {
                         ui.label(egui::RichText::new(&action).strong());
                         if let Some(source) = &source
                             && ui
-                                .small_button("原文")
+                                .add(
+                                    egui::Button::image_and_text(theme::Icon::Eye.image(), "原文")
+                                        .image_tint_follows_text_color(true)
+                                        .small(),
+                                )
                                 .on_hover_text("查看当时依据的材料快照")
                                 .clicked()
                         {

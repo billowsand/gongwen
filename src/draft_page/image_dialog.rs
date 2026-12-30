@@ -171,10 +171,22 @@ impl DraftPage<'_> {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                if ui.small_button("移除").clicked() {
+                                                if ui
+                                                    .small_button("移除")
+                                                    .on_hover_text(
+                                                        "从本次插入列表移除（不删除磁盘上的原图文件）",
+                                                    )
+                                                    .clicked()
+                                                {
                                                     remove_idx = Some(idx);
                                                 }
-                                                if ui.small_button("用文件名").clicked() {
+                                                if ui
+                                                    .small_button("用文件名")
+                                                    .on_hover_text(
+                                                        "将图注设为文件名（不含扩展名）",
+                                                    )
+                                                    .clicked()
+                                                {
                                                     row.caption = file_stem_of(&row.path);
                                                 }
                                             },
@@ -204,12 +216,13 @@ impl DraftPage<'_> {
                 ui.separator();
                 ui.horizontal(|ui| {
                     let count = self.doc.image_insert.as_ref().map_or(0, |s| s.rows.len());
-                    if ui
-                        .add_enabled(
-                            count > 0,
-                            egui::Button::new(format!("插入 {count} 项")),
-                        )
-                        .clicked()
+                    if theme::primary_icon_button_enabled(
+                        ui,
+                        count > 0,
+                        theme::Icon::Image,
+                        &format!("插入 {count} 项"),
+                    )
+                    .clicked()
                     {
                         confirm = true;
                     }
@@ -361,7 +374,7 @@ impl DraftPage<'_> {
                 }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("确定").clicked() {
+                    if theme::primary_icon_button(ui, theme::Icon::Check, "确定").clicked() {
                         confirm = true;
                         ui.close();
                     }

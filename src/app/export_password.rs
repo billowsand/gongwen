@@ -1,5 +1,6 @@
 //! 设置页独立导出密码；不写配置历史，不保存明文，不复用登录口令。
 use super::settings::{setting_continuation, setting_row};
+use crate::theme;
 use eframe::egui;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -17,6 +18,7 @@ pub(super) struct PasswordSettings {
     password: Zeroizing<String>,
     confirm: Zeroizing<String>,
     show: bool,
+    show_confirm: bool,
     notice: String,
     saving: Option<std::sync::mpsc::Receiver<anyhow::Result<()>>>,
     /// 「重置损坏的导出设置」需要点两次，避免误删还能用的密码文件。
@@ -129,13 +131,13 @@ impl PasswordSettings {
                 "接收方可用导出密码打开文件，登录本应用仍需登录密码。",
             );
             setting_row(ui, "新导出密码", Some(crate::password_policy::EXPORT_HINT), |ui| {
-                crate::ime::exempt(
-                    ui.add(
-                        egui::TextEdit::singleline(&mut *self.password)
-                            .password(!self.show)
-                            .desired_width(260.0),
-                    ),
-                )
+                crate::ime::exempt(theme::password_field(
+                    ui,
+                    egui::TextEdit::singleline(&mut *self.password)
+                        .margin(theme::password_field_margin()),
+                    &mut self.show,
+                    260.0,
+                ))
                 .on_hover_text(crate::password_policy::EXPORT_HINT);
                 if ui
                     .button("随机生成")
@@ -145,15 +147,17 @@ impl PasswordSettings {
                     *self.password = crate::export::protection::generated_password();
                     *self.confirm = self.password.to_string();
                     self.show = true;
+                    self.show_confirm = true;
                 }
             });
             setting_row(ui, "确认密码", Some("再次输入新导出密码。"), |ui| {
-                crate::ime::exempt(ui.add(
+                crate::ime::exempt(theme::password_field(
+                    ui,
                     egui::TextEdit::singleline(&mut *self.confirm)
-                        .password(!self.show)
-                        .desired_width(260.0),
+                        .margin(theme::password_field_margin()),
+                    &mut self.show_confirm,
+                    260.0,
                 ));
-                ui.checkbox(&mut self.show, "显示输入");
             });
             let save = setting_continuation(ui, |ui| {
                 let save = ui.button("保存导出密码").on_hover_text(password_tip).clicked();
@@ -178,6 +182,7 @@ impl PasswordSettings {
                     let password = Zeroizing::new(std::mem::take(&mut *self.password));
                     self.confirm.zeroize();
                     self.show = false;
+                    self.show_confirm = false;
                     let (tx, rx) = std::sync::mpsc::channel();
                     self.saving = Some(rx);
                     self.notice = "正在校验并保存…".into();
@@ -210,13 +215,15 @@ impl PasswordSettings {
                         .selectable(true),
                 )
                 .on_hover_text("选中后复制会先确认系统剪贴板风险。");
-                if ui.button("复制").clicked() {
+                if theme::icon_button(ui, theme::Icon::Copy, "复制密码").clicked() {
                     copy = Some(revealed.password.to_string());
                 }
-                if ui.button("隐藏").clicked() {
+                if theme::icon_button(ui, theme::Icon::EyeOff, "隐藏").clicked() {
                     hide = true;
                 }
-            } else if ui.button("查看已保存的密码").on_hover_text(tip).clicked() {
+            } else if theme::icon_button_with_tip(ui, theme::Icon::Eye, "查看已保存的密码", tip)
+                .clicked()
+            {
                 self.reveal(ui.input(|input| input.time));
             }
             if hide {

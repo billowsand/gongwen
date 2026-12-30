@@ -208,14 +208,23 @@ fn cases_bar(ui: &mut egui::Ui, page: &mut ApisPage, index: usize) -> Option<usi
         theme::caption(ui, "AI 用例");
         for (at, case) in endpoint.ai_cases.iter().enumerate() {
             let result = page.detail.ai.run_results.get(at).and_then(Option::as_ref);
-            let mark = match result {
-                Some(Ok(())) => "✓ ",
-                Some(Err(_)) => "✗ ",
-                None => "",
-            };
             let label = crate::ai_services::text::short(&case.question, 16);
-            let mut response =
-                ui.selectable_label(page.detail.ai.case == Some(at), format!("{mark}{label}"));
+            let selected = page.detail.ai.case == Some(at);
+            let mut response = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    match result {
+                        Some(Ok(())) => {
+                            ui.add(theme::Icon::Check.image_sized(12.0).tint(theme::success()));
+                        }
+                        Some(Err(_)) => {
+                            ui.add(theme::Icon::X.image_sized(12.0).tint(theme::danger()));
+                        }
+                        None => {}
+                    }
+                    ui.selectable_label(selected, label)
+                })
+                .inner;
             let mut hover = case.question.clone();
             if let Some(Err(reason)) = result {
                 hover.push('\n');
@@ -243,7 +252,7 @@ fn cases_bar(ui: &mut egui::Ui, page: &mut ApisPage, index: usize) -> Option<usi
                 format!("期望：调这个接口，{}", expected.join("，"))
             },
         );
-        if ui.small_button("删除这条 AI 用例").clicked() {
+        if theme::danger_icon_button(ui, theme::Icon::Trash, "删除这条 AI 用例").clicked() {
             remove = Some(at);
         }
     }
@@ -280,7 +289,7 @@ fn ask_box(ui: &mut egui::Ui, page: &mut ApisPage, index: usize, config: &AppCon
             if !tooling::usable(&endpoint) {
                 theme::notice(
                     ui,
-                    theme::Icon::Shield,
+                    theme::Icon::TriangleAlert,
                     theme::warn(),
                     theme::warn_soft(),
                     "这个接口不给 AI 用（会改数据、没开放给 AI，或者现在发不了），没法让 AI 试。",
@@ -349,7 +358,7 @@ fn ask_box(ui: &mut egui::Ui, page: &mut ApisPage, index: usize, config: &AppCon
                         .add_enabled(
                             !running,
                             theme::secondary_icon_button(
-                                theme::Icon::ListOrdered,
+                                theme::Icon::Play,
                                 &format!("全部 {count} 条 AI 用例跑一遍"),
                             ),
                         )

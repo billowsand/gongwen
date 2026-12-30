@@ -200,7 +200,15 @@ impl Ime {
                                 if browsing {
                                     code_strip(ui, &preedit, look);
                                 } else {
-                                    header(ui, &preedit, empty, page, pages, rows_width, look);
+                                    header(
+                                        ui,
+                                        &preedit,
+                                        empty,
+                                        (page, pages),
+                                        rows_width,
+                                        look,
+                                        self.settings.page_keys,
+                                    );
                                 }
                                 if can_browse {
                                     // 箭头顶到右边：按上一帧量到的候选区宽度算空档。
@@ -347,11 +355,12 @@ fn header(
     ui: &mut egui::Ui,
     preedit: &Preedit,
     empty: bool,
-    page: usize,
-    pages: usize,
+    page_of_pages: (usize, usize),
     rows_width: f32,
     look: Look,
+    page_keys: (char, char),
 ) {
+    let (page, pages) = page_of_pages;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
         code_strip(ui, preedit, look);
@@ -380,7 +389,11 @@ fn header(
                 .family(egui::FontFamily::Name(theme::IME_FONT_FAMILY.into()))
                 .size(look.small())
                 .color(theme::text_muted()),
-        );
+        )
+        .on_hover_text(format!(
+            "按翻页键翻页（{} / {} 或 PageUp / PageDown）",
+            page_keys.0, page_keys.1
+        ));
     });
 }
 
@@ -424,14 +437,14 @@ fn pick_actions(
     }
     let menu = response.context_menu(|ui| {
         let items = [
-            ("置顶", Pick::Top),
-            ("上移", Pick::Up),
-            ("下移", Pick::Down),
-            ("屏蔽", Pick::Block),
-            ("查编码", Pick::Lookup),
+            ("置顶", Pick::Top, Icon::ArrowUpToLine),
+            ("上移", Pick::Up, Icon::ArrowUp),
+            ("下移", Pick::Down, Icon::ArrowDown),
+            ("屏蔽", Pick::Block, Icon::EyeOff),
+            ("查编码", Pick::Lookup, Icon::Search),
         ];
-        for (label, pick) in items {
-            if ui.button(label).clicked() {
+        for (label, pick, icon) in items {
+            if ui.add(theme::menu_item(icon, label)).clicked() {
                 *picked = Some((row.absolute, pick));
                 ui.close();
             }
@@ -733,24 +746,50 @@ fn corner_text(hint: &Hint) -> String {
 }
 
 /// 表头右侧的展开 / 收起箭头：只有图形，`label` 作悬停说明与无障碍名称。
+/// 热区至少 20×20，按固定尺寸分配，宽度与 [`chevron_width`] 严格一致。
 fn chevron(ui: &mut egui::Ui, icon: Icon, label: &str, look: Look) -> egui::Response {
-    ui.spacing_mut().button_padding = egui::vec2(2.0, 0.0);
-    let response = ui.add(
-        egui::Button::image(icon.image_sized(chevron_size(look)))
-            .image_tint_follows_text_color(true)
-            .frame(false)
-            .small(),
-    );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    response.on_hover_text(label)
+    let hit = chevron_hit_size(look);
+    let (rect, response) = ui.allocate_exact_size(hit, egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+    if ui.is_rect_visible(rect) {
+        let fill = if response.is_pointer_button_down_on() {
+            Some(theme::surface_active())
+        } else if response.hovered() {
+            Some(theme::surface_hover())
+        } else {
+            None
+        };
+        if let Some(fill) = fill {
+            ui.painter()
+                .rect_filled(rect, theme::chrome_radius(4), fill);
+        }
+        let icon_size = chevron_size(look);
+        let icon_rect =
+            egui::Rect::from_center_size(rect.center(), egui::vec2(icon_size, icon_size));
+        icon.image_sized(icon_size)
+            .tint(if response.hovered() {
+                theme::text()
+            } else {
+                theme::text_soft()
+            })
+            .paint_at(ui, icon_rect);
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label)
 }
 
 fn chevron_size(look: Look) -> f32 {
     look.small() + 2.0
 }
 
+fn chevron_hit_size(look: Look) -> egui::Vec2 {
+    let size = chevron_size(look);
+    egui::vec2((size + 6.0).max(20.0), (size + 4.0).max(20.0))
+}
+
 fn chevron_width(look: Look) -> f32 {
-    chevron_size(look) + 4.0
+    chevron_hit_size(look).x
 }
 
 /// 编码串：光标位置用一条竖线标出来。字号比候选小一档、颜色弱一档，

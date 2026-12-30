@@ -127,7 +127,10 @@ pub(super) fn auth_form_ui(ui: &mut egui::Ui, form: &mut AuthForm) -> Option<Aut
             value: String::new(),
         };
         if ui
-            .add_enabled(spec.valid_name(), egui::Button::new("加上"))
+            .add_enabled(
+                spec.valid_name(),
+                theme::icon_text_button(theme::Icon::Plus, "加上"),
+            )
             .on_disabled_hover_text(
                 "名字用英文字母开头，只能有字母、数字、下划线（请求头还可以有短横线）",
             )
@@ -165,16 +168,20 @@ fn path_of(url: &str) -> &str {
     }
 }
 
-/// 密钥输入框：打码，提示把 Key 粘进来。
-pub(super) fn key_field(ui: &mut egui::Ui, value: &mut String) -> egui::Response {
-    crate::ime::exempt(
-        ui.add(
-            egui::TextEdit::singleline(value)
-                .password(true)
-                .hint_text("把 Key 粘到这里")
-                .desired_width(260.0),
-        ),
-    )
+/// 密钥输入框：默认打码、右侧可切换显隐（显隐状态按 `salt` 各自独立记忆），提示把 Key 粘进来。
+pub(super) fn key_field(ui: &mut egui::Ui, value: &mut String, salt: &str) -> egui::Response {
+    let state_id = ui.make_persistent_id(("api_key_show", salt));
+    let mut show = ui.data_mut(|data| data.get_temp::<bool>(state_id).unwrap_or(false));
+    let response = crate::ime::exempt(theme::password_field(
+        ui,
+        egui::TextEdit::singleline(value)
+            .hint_text("把 Key 粘到这里")
+            .margin(theme::password_field_margin()),
+        &mut show,
+        260.0,
+    ));
+    ui.data_mut(|data| data.insert_temp(state_id, show));
+    response
 }
 
 impl ApisPage {
@@ -618,13 +625,16 @@ fn list_column(ui: &mut egui::Ui, page: &mut ApisPage) {
                     let selected = page.view == View::Endpoint(index);
                     let response = endpoint_row(ui, page, index, selected);
                     response.context_menu(|ui| {
-                        if ui.button("打开接口").clicked() {
+                        if ui
+                            .add(theme::menu_item(theme::Icon::Eye, "打开接口"))
+                            .clicked()
+                        {
                             open = Some(index);
                             ui.close();
                         }
                         ui.separator();
                         if ui
-                            .add(theme::menu_item(theme::Icon::Trash, "删除接口…"))
+                            .add(theme::menu_danger_item(theme::Icon::Trash, "删除接口…"))
                             .clicked()
                         {
                             page.open(index);
@@ -656,7 +666,7 @@ fn list_toolbar(ui: &mut egui::Ui, page: &mut ApisPage) {
         let add = theme::primary_icon_button(ui, theme::Icon::Plus, "添加");
         egui::Popup::menu(&add).show(|ui| {
             if ui
-                .add(theme::menu_item(theme::Icon::WandSparkles, "从文档识别…"))
+                .add(theme::menu_item(theme::Icon::Sparkles, "从文档识别…"))
                 .on_hover_text("粘贴接口文档、cURL 或选文件，程序自动填好并试调")
                 .clicked()
             {
@@ -670,12 +680,11 @@ fn list_toolbar(ui: &mut egui::Ui, page: &mut ApisPage) {
             }
         });
         let more = ui
-            .add(
-                egui::Button::image(theme::Icon::Menu.image_sized(16.0))
-                    .image_tint_follows_text_color(true)
-                    .frame_when_inactive(false),
-            )
+            .add(theme::icon_only_button(theme::Icon::Ellipsis))
             .on_hover_text("导入 / 导出接口配置");
+        more.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "导入 / 导出接口配置")
+        });
         egui::Popup::menu(&more).show(|ui| {
             if ui
                 .add(theme::menu_item(theme::Icon::FileUp, "导入接口文件…"))
@@ -884,21 +893,21 @@ fn key_chip(ui: &mut egui::Ui, state: &KeyState) -> egui::Response {
         KeyState::None => small_chip(ui, None, "无需鉴权", theme::text_muted(), None),
         KeyState::Missing => small_chip(
             ui,
-            Some(theme::Icon::Shield),
+            Some(theme::Icon::KeyRound),
             "缺 Key",
             theme::warn(),
             Some(theme::warn_soft()),
         ),
         KeyState::Rejected => small_chip(
             ui,
-            Some(theme::Icon::Shield),
+            Some(theme::Icon::TriangleAlert),
             "Key 被拒",
             theme::danger(),
             Some(theme::danger_soft()),
         ),
         KeyState::Ok(names) => small_chip(
             ui,
-            Some(theme::Icon::Shield),
+            Some(theme::Icon::KeyRound),
             "已配置",
             theme::success(),
             Some(theme::success_soft()),
@@ -979,7 +988,7 @@ fn group_header(
         |ui| {
             ui.horizontal(|ui| {
                 ui.add(
-                    theme::Icon::Globe
+                    theme::Icon::Server
                         .image_sized(12.0)
                         .tint(theme::text_muted()),
                 );
@@ -1232,8 +1241,7 @@ fn welcome_ui(ui: &mut egui::Ui, page: &mut ApisPage) {
             // 两个按钮居中：先量出总宽再留左边距。
             let total = 250.0;
             ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
-            if theme::primary_icon_button(ui, theme::Icon::WandSparkles, "从文档添加").clicked()
-            {
+            if theme::primary_icon_button(ui, theme::Icon::Sparkles, "从文档添加").clicked() {
                 page.start_import();
             }
             if ui
@@ -1252,7 +1260,7 @@ fn welcome_ui(ui: &mut egui::Ui, page: &mut ApisPage) {
 pub(super) fn auth_hint(ui: &mut egui::Ui, has_auth: bool) {
     theme::notice(
         ui,
-        theme::Icon::Shield,
+        theme::Icon::TriangleAlert,
         theme::warn(),
         theme::warn_soft(),
         if has_auth {

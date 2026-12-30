@@ -72,10 +72,12 @@ pub(super) fn doc_ui(ui: &mut egui::Ui, page: &mut ApisPage, index: usize) {
                         ui.horizontal_wrapped(|ui| {
                             match case {
                                 Some(case) if case.ok => {
-                                    ui.colored_label(theme::success(), "✓");
+                                    ui.add(
+                                        theme::Icon::Check.image_sized(14.0).tint(theme::success()),
+                                    );
                                 }
                                 Some(case) => {
-                                    ui.colored_label(theme::danger(), "✗")
+                                    ui.add(theme::Icon::X.image_sized(14.0).tint(theme::danger()))
                                         .on_hover_text(&case.reason);
                                 }
                                 None => {}
@@ -134,10 +136,12 @@ pub(super) fn doc_ui(ui: &mut egui::Ui, page: &mut ApisPage, index: usize) {
                         ui.horizontal_wrapped(|ui| {
                             match result {
                                 Some(result) if result.ok => {
-                                    ui.colored_label(theme::success(), "✓");
+                                    ui.add(
+                                        theme::Icon::Check.image_sized(14.0).tint(theme::success()),
+                                    );
                                 }
                                 Some(result) => {
-                                    ui.colored_label(theme::danger(), "✗")
+                                    ui.add(theme::Icon::X.image_sized(14.0).tint(theme::danger()))
                                         .on_hover_text(&result.reason);
                                 }
                                 None => {}

@@ -253,8 +253,13 @@ impl GongwenApp {
                 ui.add_space(10.0);
                 let mut submit = false;
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(has_changes, egui::Button::new("提交"))
+                    let submit_button = theme::primary_icon_button_enabled(
+                        ui,
+                        has_changes,
+                        theme::Icon::GitCommit,
+                        "提交",
+                    );
+                    if submit_button
                         .on_hover_text("提交后固化为一个新版本，追加在版本链末尾")
                         .clicked()
                     {
@@ -622,8 +627,9 @@ impl GongwenApp {
                         );
                         ui.horizontal(|ui| {
                             if ui
-                                .add(egui::Button::new(
-                                    egui::RichText::new("确认应用").color(warn()),
+                                .add(theme::warning_icon_button(
+                                    theme::Icon::RotateCcw,
+                                    "确认应用",
                                 ))
                                 .clicked()
                             {

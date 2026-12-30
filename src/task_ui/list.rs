@@ -194,7 +194,7 @@ fn empty(ui: &mut egui::Ui, state: &mut State, data: &Snapshot, searching: bool)
             #[cfg(feature = "ai-workbench")]
             if ui
                 .add(theme::secondary_icon_button(
-                    theme::Icon::Paperclip,
+                    theme::Icon::ClipboardPaste,
                     "去粘贴材料",
                 ))
                 .clicked()

@@ -39,6 +39,16 @@ const ZOOM_STEP: f32 = 0.25;
 /// PDF 标签里打开打印对话框。
 const PRINT_SHORTCUT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::P);
+/// 复制到应用内剪贴板（⌘C / Ctrl+C，egui 报成 `Event::Copy`）。
+const COPY_SHORTCUT: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::C);
+/// 复制到系统剪贴板（⌘⇧C / Ctrl+Shift+C，见 `app::clipboard` 的 `shortcut` 判定）。
+fn system_copy_shortcut() -> egui::KeyboardShortcut {
+    egui::KeyboardShortcut::new(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::C,
+    )
+}
 /// 单页光栅化宽度上限。再往上收益全被显存吃掉：2400px 宽的 A4 单页纹理已经
 /// 33MiB，8192px 是 380MiB。超出部分交给 GPU 放大采样更划算。
 const MAX_RENDER_WIDTH: u16 = 2400;
@@ -675,12 +685,19 @@ impl PdfSession {
         ui.horizontal(|ui| {
             chrome.toolbar(ui);
             let count = self.page_count();
+            let multi_page = self.mode == ViewMode::SinglePage && self.per_view > 1;
             let previous = self.step_target(false);
-            if theme::icon_button_enabled(
+            let previous_tip = if multi_page {
+                "上一屏（PageUp / ←）"
+            } else {
+                "上一页（PageUp / ←）"
+            };
+            if theme::icon_button_enabled_with_tip(
                 ui,
                 previous.is_some(),
-                theme::Icon::ChevronUp,
+                theme::Icon::ChevronLeft,
                 "上一页",
+                previous_tip,
             )
             .clicked()
             {
@@ -688,8 +705,19 @@ impl PdfSession {
             }
 
             let next = self.step_target(true);
-            if theme::icon_button_enabled(ui, next.is_some(), theme::Icon::ChevronDown, "下一页")
-                .clicked()
+            let next_tip = if multi_page {
+                "下一屏（PageDown / →）"
+            } else {
+                "下一页（PageDown / →）"
+            };
+            if theme::icon_button_enabled_with_tip(
+                ui,
+                next.is_some(),
+                theme::Icon::ChevronRight,
+                "下一页",
+                next_tip,
+            )
+            .clicked()
             {
                 self.scroll_to = next;
             }
@@ -735,27 +763,45 @@ impl PdfSession {
 
             ui.separator();
             let scale = self.shown_scale;
-            if theme::icon_button_enabled(ui, scale > MIN_ZOOM, theme::Icon::ZoomOut, "缩小")
-                .on_hover_text("缩小（也可按住 Ctrl 滚动滚轮）")
-                .clicked()
+            let mod_key = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
+            if theme::icon_button_enabled_with_tip(
+                ui,
+                scale > MIN_ZOOM,
+                theme::Icon::ZoomOut,
+                "缩小",
+                format!("缩小（也可按住 {mod_key} 滚动滚轮）"),
+            )
+            .clicked()
             {
                 self.set_zoom(zoom_step_down(scale));
             }
-            if theme::icon_button_enabled(ui, scale < MAX_ZOOM, theme::Icon::ZoomIn, "放大")
-                .on_hover_text("放大（也可按住 Ctrl 滚动滚轮）")
-                .clicked()
-            {
-                self.set_zoom(zoom_step_up(scale));
-            }
-            ui.label(format!("{:.0}%", scale * 100.0));
             if ui
-                .selectable_label(self.fit == Fit::Zoom && self.zoom == 1.0, "100%")
+                .add(
+                    egui::Button::new(format!("{:.0}%", scale * 100.0))
+                        .selected(self.fit == Fit::Zoom && self.zoom == 1.0),
+                )
+                .on_hover_text("恢复 100% 原尺寸显示")
                 .clicked()
             {
                 self.set_zoom(1.0);
             }
+            if theme::icon_button_enabled_with_tip(
+                ui,
+                scale < MAX_ZOOM,
+                theme::Icon::ZoomIn,
+                "放大",
+                format!("放大（也可按住 {mod_key} 滚动滚轮）"),
+            )
+            .clicked()
+            {
+                self.set_zoom(zoom_step_up(scale));
+            }
             if ui
-                .selectable_label(self.fit == Fit::Width, "适合宽度")
+                .add(
+                    theme::icon_text_button(theme::Icon::FitWidth, "适合宽度")
+                        .selected(self.fit == Fit::Width),
+                )
+                .on_hover_text("按当前窗口宽度缩放页面")
                 .clicked()
                 && self.fit != Fit::Width
             {
@@ -765,6 +811,7 @@ impl PdfSession {
             }
             if ui
                 .selectable_label(self.fit == Fit::Page, "适合页面")
+                .on_hover_text("整页缩放放进当前视口（适应宽度则铺满窗口宽度）")
                 .clicked()
                 && self.fit != Fit::Page
             {
@@ -799,11 +846,26 @@ impl PdfSession {
                 actions.push(self.print_action());
             }
 
-            if ui
-                .add(theme::icon_text_button(theme::Icon::Open, if self.is_memory() { "另存并系统打开" } else { "系统打开" }))
-                .on_hover_text("遇到复杂或加密 PDF 时使用系统程序打开")
-                .clicked()
-            {
+            let external_button = ui.add(theme::icon_text_button(
+                if self.is_memory() {
+                    theme::Icon::FileDown
+                } else {
+                    theme::Icon::ExternalLink
+                },
+                if self.is_memory() {
+                    "另存并系统打开"
+                } else {
+                    "系统打开"
+                },
+            ));
+            let external_button = if self.is_memory() {
+                external_button.on_hover_text(
+                    "先选择保存位置与封装格式，再用系统程序打开；选择加密 7z 时在文件管理器中定位",
+                )
+            } else {
+                external_button.on_hover_text("遇到复杂或加密 PDF 时使用系统程序打开")
+            };
+            if external_button.clicked() {
                 if let Some(bytes) = &self.memory {
                     actions.push(PdfAction::ReleaseMemory {
                         bytes: Arc::clone(bytes),
@@ -1472,17 +1534,29 @@ fn select_text(
 
     let range = selection.range();
     response.context_menu(|ui| {
-        let copy = ui.add_enabled(range.is_some(), egui::Button::new("复制"));
+        let copy_shortcut = ui.ctx().format_shortcut(&COPY_SHORTCUT);
+        let copy = ui.add_enabled(
+            range.is_some(),
+            theme::menu_item(theme::Icon::Copy, "复制到应用内剪贴板").shortcut_text(copy_shortcut),
+        );
+        copy.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, range.is_some(), "复制到应用内剪贴板")
+        });
         if copy.clicked() {
             if let Some(range) = range {
                 ui.ctx().copy_text(selected_text(slots, range));
             }
             ui.close();
         }
+        let system_copy_shortcut = ui.ctx().format_shortcut(&system_copy_shortcut());
         let export = ui.add_enabled(
             range.is_some(),
-            egui::Button::new("复制到系统剪贴板").shortcut_text(theme::primary_shortcut("Shift+C")),
+            theme::menu_item(theme::Icon::ClipboardCopy, "复制到系统剪贴板")
+                .shortcut_text(system_copy_shortcut),
         );
+        export.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, range.is_some(), "复制到系统剪贴板")
+        });
         if export.clicked() {
             if let Some(range) = range {
                 crate::app::clipboard::request_system_copy(ui.ctx(), selected_text(slots, range));

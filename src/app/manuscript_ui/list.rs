@@ -211,7 +211,11 @@ impl GongwenApp {
                     format!("筛选（{advanced_count}）")
                 };
                 let filter_button = ui
-                    .button(filter_label)
+                    .add(
+                        egui::Button::image_and_text(theme::Icon::Funnel.image(), filter_label)
+                            .image_tint_follows_text_color(true)
+                            .right_text(theme::Icon::ChevronDown.image_sized(12.0)),
+                    )
                     .on_hover_text("按状态、文档类型与成文日期筛选");
                 egui::Popup::menu(&filter_button)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -311,21 +315,33 @@ impl GongwenApp {
                 let active = self.manuscript_rows.iter()
                     .find(|row| Some(row.id) == self.manuscript_active_row);
                 ui.add_enabled_ui(active.is_some(), |ui| {
-                    if ui.button("查看资料").clicked() && let Some(row) = active {
+                    if ui
+                        .add(theme::icon_text_button(theme::Icon::FileText, "查看资料"))
+                        .clicked()
+                        && let Some(row) = active
+                    {
                         *action = Some(ManuscriptAction::ShowDetail(row.id));
                     }
-                    ui.menu_button("更多", |ui| {
+                    egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
+                        theme::Icon::Ellipsis,
+                        "更多",
+                    ))
+                    .ui(ui, |ui| {
                         if let Some(row) = active {
                             manuscript_menu(ui, row.id, row.status, true, true, action);
                         }
                     });
                 });
                 let selected = self.manuscript_selected.len();
-                ui.menu_button("批量操作", |ui| {
+                egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
+                    theme::Icon::List,
+                    "批量操作",
+                ))
+                .ui(ui, |ui| {
                     ui.label(format!("已选 {selected} 篇"));
                     ui.add_enabled_ui(selected > 0, |ui| {
                         if ui
-                            .add(theme::icon_text_button(theme::Icon::Package, "导出所选"))
+                            .add(theme::menu_item(theme::Icon::Package, "导出所选"))
                             .on_hover_text("仅导出列表中已勾选的稿件及其 PDF 附件")
                             .clicked()
                         {
@@ -333,10 +349,7 @@ impl GongwenApp {
                             ui.close();
                         }
                         if ui
-                            .add(theme::icon_text_button(
-                                theme::Icon::FileTypeDoc,
-                                "合并为一篇 PDF",
-                            ))
+                            .add(theme::menu_item(theme::Icon::Merge, "合并为一篇 PDF"))
                             .on_hover_text("按列表顺序合并勾选稿件，打开后可打印")
                             .clicked()
                         {
@@ -346,7 +359,7 @@ impl GongwenApp {
                         if ui
                             .add_enabled(
                                 !self.manuscript_pdf_export_busy,
-                                theme::icon_text_button(theme::Icon::FileDown, "导出 PDF"),
+                                theme::menu_item(theme::Icon::FileTypePdf, "导出 PDF"),
                             )
                             .on_hover_text(
                                 "把勾选的稿件导出为 PDF：可导出加密 7z 到本机，或刻录到光盘 / IS903（可选加密或不加密）",
@@ -361,10 +374,7 @@ impl GongwenApp {
                             .add_enabled(
                                 !self.manuscript_pdf_export_busy
                                     && crate::vault::key_handle().is_some(),
-                                theme::icon_text_button(
-                                    theme::Icon::FileDown,
-                                    "导出到光盘 / IS903…",
-                                ),
+                                theme::menu_item(theme::Icon::Disc, "导出到光盘 / IS903…"),
                             )
                             .on_hover_text("把勾选稿件的 PDF 刻录到已认证 IS903 或实体光盘，可选择是否加密")
                             .on_disabled_hover_text(
@@ -379,7 +389,7 @@ impl GongwenApp {
                         if ui
                             .add_enabled(
                                 self.manuscript_disposal.is_none(),
-                                theme::icon_text_button(theme::Icon::FileDown, "导出销毁审批表"),
+                                theme::menu_item(theme::Icon::FileTypeDoc, "导出销毁审批表"),
                             )
                             .clicked()
                         {
@@ -388,10 +398,7 @@ impl GongwenApp {
                         }
                         #[cfg(feature = "ai-workbench")]
                         if ui
-                            .add(theme::icon_text_button(
-                                theme::Icon::PackageOpen,
-                                "导入到知识库",
-                            ))
+                            .add(theme::menu_item(theme::Icon::Library, "导入到知识库"))
                             .on_hover_text("把勾选的稿件加入知识库；再到知识库页点「建立索引」，起草时就能检索参考")
                             .clicked()
                         {
@@ -405,7 +412,7 @@ impl GongwenApp {
                         if ui
                             .add_enabled(
                                 deletable,
-                                theme::warning_icon_button(theme::Icon::Trash, "批量删除"),
+                                theme::menu_danger_item(theme::Icon::Trash, "批量删除"),
                             )
                             .on_hover_text("归档稿件和已归档呈批件的送批材料不会被删除")
                             .clicked()
@@ -413,7 +420,10 @@ impl GongwenApp {
                             self.manuscript_batch_delete = Some(self.prepare_batch_delete());
                             ui.close();
                         }
-                        if theme::icon_button(ui, theme::Icon::X, "清空选择").clicked() {
+                        if ui
+                            .add(theme::menu_item(theme::Icon::X, "清空选择"))
+                            .clicked()
+                        {
                             self.manuscript_selected.clear();
                             ui.close();
                         }
@@ -531,7 +541,8 @@ impl GongwenApp {
                     ui.label(format!("《{}》", summarize(title, 80)));
                     ui.label("发布后稿件为只读；需要修改时先在稿件管理页退回草稿。");
                     ui.horizontal(|ui| {
-                        let confirm = ui.button("确认发布").clicked();
+                        let confirm =
+                            theme::primary_icon_button(ui, theme::Icon::Send, "确认发布").clicked();
                         if ui.button("取消").clicked() {
                             ui.close();
                         }
@@ -946,11 +957,27 @@ pub(super) fn manuscript_menu(
     action: &mut Option<ManuscriptAction>,
 ) {
     if include_navigation {
-        for (label, item) in [
-            (open_manuscript_label(status), ManuscriptAction::Open(id)),
-            ("查看资料", ManuscriptAction::ShowDetail(id)),
+        let open_icon = if matches!(
+            status,
+            ManuscriptStatus::Published | ManuscriptStatus::Archived
+        ) {
+            theme::Icon::Eye
+        } else {
+            theme::Icon::Edit
+        };
+        for (icon, label, item) in [
+            (
+                open_icon,
+                open_manuscript_label(status),
+                ManuscriptAction::Open(id),
+            ),
+            (
+                theme::Icon::FileText,
+                "查看资料",
+                ManuscriptAction::ShowDetail(id),
+            ),
         ] {
-            if ui.button(label).clicked() {
+            if ui.add(theme::menu_item(icon, label)).clicked() {
                 *action = Some(item);
                 ui.close();
             }
@@ -961,7 +988,12 @@ pub(super) fn manuscript_menu(
         if !include_copy && matches!(item, ManuscriptAction::CreateFromExisting(_)) {
             continue;
         }
-        if ui.add(theme::icon_text_button(icon, label)).clicked() {
+        let button = if matches!(item, ManuscriptAction::DeletePending(_)) {
+            theme::menu_danger_item(icon, label)
+        } else {
+            theme::menu_item(icon, label)
+        };
+        if ui.add(button).clicked() {
             *action = Some(item);
             ui.close();
         }
@@ -977,13 +1009,13 @@ fn manuscript_row_commands(
     let archived = status == ManuscriptStatus::Archived;
     [
         Some((
-            Icon::Copy,
+            Icon::FilePlus,
             "基于此公文新建",
             ManuscriptAction::CreateFromExisting(id),
         )),
-        draft.then_some((Icon::Publish, "发布", ManuscriptAction::PublishPending(id))),
+        draft.then_some((Icon::Send, "发布", ManuscriptAction::PublishPending(id))),
         (status == ManuscriptStatus::Published).then_some((
-            Icon::Undo,
+            Icon::Edit,
             "退回草稿",
             ManuscriptAction::RevertToDraft(id),
         )),
@@ -1148,7 +1180,7 @@ mod tests {
                     modifiers: egui::Modifiers::NONE,
                 }]);
             } else {
-                page.click(text_pos(&output, "← 返回列表").unwrap());
+                page.click(text_pos(&output, "返回列表").unwrap());
             }
             let output = page.frame(Vec::new());
             assert!(page.app.manuscript_detail.is_none());

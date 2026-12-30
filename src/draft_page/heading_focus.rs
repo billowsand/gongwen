@@ -1021,7 +1021,7 @@ fn heading_focus_footer(
             if theme::primary_icon_button_enabled(
                 ui,
                 changed && !focus.has_empty(),
-                theme::Icon::SquareCheck,
+                theme::Icon::Check,
                 "写回正文",
             )
             .on_hover_text(format!("把改过的标题与调整后的顺序一次写回源码（{enter}）"))

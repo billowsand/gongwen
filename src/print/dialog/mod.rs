@@ -533,19 +533,38 @@ impl PrintDialog {
         if total > 0 {
             // 在「要打的页」里翻，不是按 PDF 的页码翻。
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(self.preview_index > 0, egui::Button::new("◀"))
-                    .clicked()
+                if theme::icon_button_enabled(
+                    ui,
+                    self.preview_index > 0,
+                    theme::Icon::ChevronLeft,
+                    "上一张要打印的页",
+                )
+                .clicked()
                 {
                     self.preview_index -= 1;
                 }
+                let page_tip = match numbers.get(self.preview_index) {
+                    Some(pdf_page) => format!(
+                        "本次打印页序列中的第 {} / {total} 张，对应 PDF 第 {pdf_page} 页",
+                        self.preview_index + 1
+                    ),
+                    None => format!(
+                        "本次打印页序列中的第 {} / {total} 张",
+                        self.preview_index + 1
+                    ),
+                };
                 ui.label(
                     egui::RichText::new(format!("{} / {total}", self.preview_index + 1))
                         .color(theme::text_soft()),
-                );
-                if ui
-                    .add_enabled(self.preview_index + 1 < total, egui::Button::new("▶"))
-                    .clicked()
+                )
+                .on_hover_text(page_tip);
+                if theme::icon_button_enabled(
+                    ui,
+                    self.preview_index + 1 < total,
+                    theme::Icon::ChevronRight,
+                    "下一张要打印的页",
+                )
+                .clicked()
                 {
                     self.preview_index += 1;
                 }
@@ -672,7 +691,10 @@ impl PrintDialog {
                 if HAS_DRIVER_PREFERENCES {
                     let can_open = self.selected.is_some() && !self.preferences_pending;
                     if ui
-                        .add_enabled(can_open, egui::Button::new("打印机首选项…"))
+                        .add_enabled(
+                            can_open,
+                            theme::icon_text_button(theme::Icon::Sliders, "打印机首选项…"),
+                        )
                         .on_hover_text("打开驱动自己的设置窗口，可设装订、打孔等驱动独有选项")
                         .clicked()
                     {
@@ -745,7 +767,20 @@ impl PrintDialog {
                                 .color(theme::text_soft()),
                         );
                         // 首选项窗口只有 Windows 有，非 Windows 上这个状态走不到。
-                        if HAS_DRIVER_PREFERENCES && ui.small_button("恢复").clicked() {
+                        let reset_button = egui::Button::image_and_text(
+                            theme::Icon::Undo.image(),
+                            "恢复",
+                        )
+                        .image_tint_follows_text_color(true)
+                        .small();
+                        if HAS_DRIVER_PREFERENCES
+                            && ui
+                                .add(reset_button)
+                                .on_hover_text(
+                                    "清除打印机首选项窗口保存的覆盖，重新使用本页的双面/颜色/纸张等设置（不修改驱动默认值）",
+                                )
+                                .clicked()
+                        {
                             self.reset_preferences();
                         }
                     });
@@ -1127,7 +1162,13 @@ impl PrintDialog {
                     }
                     ui.add_enabled(false, egui::Button::new("正在取消…"));
                 } else {
-                    if ui.button("取消").clicked() {
+                    if ui
+                        .add(theme::warning_icon_button(
+                            theme::Icon::CircleStop,
+                            "取消打印任务",
+                        ))
+                        .clicked()
+                    {
                         self.request_cancel();
                     }
                     // 手动双面还要回来等翻面，不能转后台。

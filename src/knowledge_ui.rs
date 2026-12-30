@@ -106,7 +106,10 @@ fn wiki_new_doc_tip_strip(app: &mut GongwenApp, ui: &mut egui::Ui) {
             tip.doc_title
         ));
         if ui
-            .button("按新资料更新")
+            .add(theme::icon_text_button(
+                theme::Icon::Sparkles,
+                "按新资料更新",
+            ))
             .on_hover_text("发起维基页面更新：AI 读这篇资料，对关联页出 diff 提案，审核后才写库")
             .clicked()
             && app.start_wiki_update(tip.hits.clone(), Some(tip.doc_id))
@@ -157,7 +160,7 @@ fn wiki_circle_scope(app: &mut GongwenApp, ui: &mut egui::Ui) {
             start = ui
                 .add_enabled(
                     state.category.is_some() && !app.wiki.busy(),
-                    egui::Button::new("发起整编"),
+                    theme::icon_text_button(theme::Icon::Sparkles, "发起整编"),
                 )
                 .clicked();
             close = ui.button("取消").clicked();
@@ -270,7 +273,7 @@ fn toolbar(app: &mut GongwenApp, ui: &mut egui::Ui) {
             if ui
                 .add_enabled(
                     !busy && pending > 0,
-                    theme::icon_text_button(theme::Icon::Sparkles, &label),
+                    theme::icon_text_button(theme::Icon::Database, &label),
                 )
                 .on_hover_text("为已导入、还没建立索引的文档切块、嵌入；建好索引才能被检索与问答用到")
                 .clicked()
@@ -471,7 +474,10 @@ fn doc_list_bar(app: &mut GongwenApp, ui: &mut egui::Ui, visible_ids: &[i64]) {
             if ui
                 .add_enabled(
                     !app.wiki.busy(),
-                    egui::Button::new(format!("圈选整编（{}）", selected.len())),
+                    theme::icon_text_button(
+                        theme::Icon::Sparkles,
+                        &format!("圈选整编（{}）", selected.len()),
+                    ),
                 )
                 .on_hover_text("把勾选的资料交给维基：选一个分类，AI 优先读这些资料整编页面")
                 .clicked()
@@ -678,8 +684,7 @@ fn doc_table(
                 });
                 row.col(|ui| {
                     // 索引任务会回写同一篇的 embed_model，与改名交错会把「待重建」冲掉。
-                    if theme::icon_button_enabled(ui, !busy, theme::Icon::PencilLine, "改标题")
-                        .clicked()
+                    if theme::icon_button_enabled(ui, !busy, theme::Icon::Edit, "改标题").clicked()
                     {
                         action = Some(DocAction::Rename(doc.id, doc.title.clone()));
                     }
@@ -740,12 +745,12 @@ fn search_panel(app: &mut GongwenApp, ui: &mut egui::Ui) {
             KnowledgeMode::Search => (
                 "例如：关于开展安全生产检查的通知",
                 "全文检索",
-                theme::Icon::Reveal,
+                theme::Icon::Search,
             ),
             KnowledgeMode::Qa => (
                 "向资料库提问，例如：安全检查多久开展一次？",
                 "提问",
-                theme::Icon::Sparkles,
+                theme::Icon::Send,
             ),
         };
         ui.horizontal(|ui| {
@@ -777,7 +782,10 @@ fn search_panel(app: &mut GongwenApp, ui: &mut egui::Ui) {
             }
             if app.knowledge_mode == KnowledgeMode::Search
                 && ui
-                    .add_enabled(!app.knowledge_busy, egui::Button::new("语义检索（需模型）"))
+                    .add_enabled(
+                        !app.knowledge_busy,
+                        theme::icon_text_button(theme::Icon::Sparkles, "语义检索（需模型）"),
+                    )
                     .clicked()
             {
                 app.knowledge_test_search();
@@ -854,10 +862,19 @@ fn search_results(app: &mut GongwenApp, ui: &mut egui::Ui) {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.small_button("复制片段").clicked() {
+                                    if ui
+                                        .add(theme::icon_text_button(theme::Icon::Copy, "复制片段"))
+                                        .clicked()
+                                    {
                                         ui.ctx().copy_text(hit.excerpt.clone());
                                     }
-                                    if ui.small_button("查看原文").clicked() {
+                                    if ui
+                                        .add(theme::icon_text_button(
+                                            theme::Icon::FileText,
+                                            "查看原文",
+                                        ))
+                                        .clicked()
+                                    {
                                         match app
                                             .knowledge_store
                                             .as_mut()
@@ -896,7 +913,10 @@ fn search_results(app: &mut GongwenApp, ui: &mut egui::Ui) {
                                             }
                                         }
                                     }
-                                    if ui.small_button("版式预览").clicked() {
+                                    if ui
+                                        .add(theme::icon_text_button(theme::Icon::Eye, "版式预览"))
+                                        .clicked()
+                                    {
                                         app.knowledge_open_preview(hit.doc_id);
                                     }
                                 },
@@ -952,7 +972,13 @@ fn local_original_window(ctx: &egui::Context) {
         .open(&mut open)
         .default_size([760.0, 620.0])
         .show(ctx, |ui| {
-            if ui.button("回到命中处").clicked() {
+            if ui
+                .add(theme::icon_text_button(
+                    theme::Icon::TextSearch,
+                    "回到命中处",
+                ))
+                .clicked()
+            {
                 original.jump = true;
             }
             let text_id = key.with(original.doc_id);
@@ -1038,7 +1064,7 @@ fn qa_chat(app: &mut GongwenApp, ui: &mut egui::Ui) {
             ui.label(egui::RichText::new("对话").strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add(theme::icon_text_button(theme::Icon::RotateCcw, "清空对话"))
+                    .add(theme::warning_icon_button(theme::Icon::Trash, "清空对话"))
                     .on_hover_text("清除全部问答历史，不影响资料库文档")
                     .clicked()
                 {
@@ -1255,7 +1281,7 @@ fn import_dialog(app: &mut GongwenApp, ui: &mut egui::Ui) {
             ui.add_space(10.0);
             let mut start = false;
             ui.horizontal(|ui| {
-                if ui.button("开始导入").clicked() {
+                if theme::primary_icon_button(ui, theme::Icon::FileUp, "开始导入").clicked() {
                     start = true;
                 }
                 if ui.button("取消").clicked() {
@@ -1348,7 +1374,9 @@ fn rename_dialog(app: &mut GongwenApp, ui: &mut egui::Ui) {
             let valid = !title.trim().is_empty();
             let mut save = enter && valid;
             ui.horizontal(|ui| {
-                if ui.add_enabled(valid, egui::Button::new("保存")).clicked() {
+                if theme::primary_icon_button_enabled(ui, valid, theme::Icon::Save, "保存")
+                    .clicked()
+                {
                     save = true;
                 }
                 if ui.button("取消").clicked() {

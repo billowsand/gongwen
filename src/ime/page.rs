@@ -167,15 +167,33 @@ impl Ime {
                             self.page.tab = tab;
                         }
                     }
-                    ui.menu_button("更多", |ui| {
-                        for tab in [Tab::Lookup, Tab::Sources, Tab::History] {
-                            if ui.button(tab.label()).clicked() {
+                    let more_active =
+                        matches!(self.page.tab, Tab::Lookup | Tab::Sources | Tab::History);
+                    egui::containers::menu::MenuButton::from_button(
+                        egui::Button::new("更多")
+                            .selected(more_active)
+                            .frame_when_inactive(more_active),
+                    )
+                    .ui(ui, |ui| {
+                        for (tab, icon) in [
+                            (Tab::Lookup, theme::Icon::Search),
+                            (Tab::Sources, theme::Icon::FileUp),
+                            (Tab::History, theme::Icon::History),
+                        ] {
+                            let selected = self.page.tab == tab;
+                            if ui
+                                .add(theme::menu_item(icon, tab.label()).selected(selected))
+                                .clicked()
+                            {
                                 self.page.tab = tab;
                                 ui.close();
                             }
                         }
                         ui.separator();
-                        if ui.button("同步公文词表").clicked() {
+                        if ui
+                            .add(theme::menu_item(theme::Icon::Refresh, "同步公文词表"))
+                            .clicked()
+                        {
                             action = Some(PageAction::SyncLexicon);
                             ui.close();
                         }
@@ -464,13 +482,13 @@ impl Ime {
                         "顺序已保存。",
                     ));
                 }
-                if ui.small_button("↑").clicked() {
+                if theme::icon_button(ui, theme::Icon::ArrowUp, "上移一位").clicked() {
                     result = Some((
                         self.move_word(&entry.code, &candidate.text, -1),
                         "顺序已保存。",
                     ));
                 }
-                if ui.small_button("↓").clicked() {
+                if theme::icon_button(ui, theme::Icon::ArrowDown, "下移一位").clicked() {
                     result = Some((
                         self.move_word(&entry.code, &candidate.text, 1),
                         "顺序已保存。",
@@ -478,7 +496,11 @@ impl Ime {
                 }
             });
         }
-        if ordered && ui.small_button("恢复默认顺序").clicked() {
+        if ordered
+            && ui
+                .add(theme::icon_text_button(theme::Icon::RotateCcw, "恢复默认顺序").small())
+                .clicked()
+        {
             result = Some((self.reset_order(&entry.code), "已恢复默认顺序。"));
         }
 
@@ -508,7 +530,15 @@ impl Ime {
 
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.button(if hidden { "恢复" } else { "屏蔽" }).clicked() {
+            let (toggle_icon, toggle_label) = if hidden {
+                (theme::Icon::Eye, "恢复")
+            } else {
+                (theme::Icon::EyeOff, "屏蔽")
+            };
+            if ui
+                .add(theme::icon_text_button(toggle_icon, toggle_label))
+                .clicked()
+            {
                 result = Some((
                     self.set_hidden(&entry, !hidden),
                     if hidden {
@@ -518,11 +548,20 @@ impl Ime {
                     },
                 ));
             }
-            if current.sources.iter().any(|s| s == PERSONAL) && ui.button("删除个人词条").clicked()
+            if current.sources.iter().any(|s| s == PERSONAL)
+                && ui
+                    .add(theme::warning_icon_button(
+                        theme::Icon::Trash,
+                        "删除个人词条",
+                    ))
+                    .clicked()
             {
                 result = Some((self.remove_personal(&entry), "个人词条已删除。"));
             }
-            if ui.button("查码").clicked() {
+            if ui
+                .add(theme::icon_text_button(theme::Icon::Search, "查码"))
+                .clicked()
+            {
                 self.show_lookup_tab(&entry.text);
             }
         });

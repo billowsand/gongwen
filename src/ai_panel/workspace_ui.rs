@@ -310,7 +310,14 @@ impl DraftPage<'_> {
                 if workspace_unmerged(&view.state) {
                     proof_stamp_ui(ui);
                 }
-                if view.state.running() && ui.button("停止生成").clicked() {
+                if view.state.running()
+                    && ui
+                        .add(crate::theme::icon_text_button(
+                            crate::theme::Icon::CircleStop,
+                            "停止生成",
+                        ))
+                        .clicked()
+                {
                     action = Some(CardAction::Stop);
                 }
             });
@@ -318,7 +325,14 @@ impl DraftPage<'_> {
         if let TurnState::Proposed(summary) = &view.state {
             ui.add_space(4.0);
             proposal_actions(ui, summary, self.doc.ai_proposal.as_mut(), &mut action);
-            if self.doc.ai_panel.workspace_compare && ui.button("查看 Markdown").clicked() {
+            if self.doc.ai_panel.workspace_compare
+                && ui
+                    .add(crate::theme::icon_text_button(
+                        crate::theme::Icon::Code,
+                        "查看 Markdown",
+                    ))
+                    .clicked()
+            {
                 self.doc.ai_panel.workspace_compare = false;
             }
         } else if let TurnState::Failed(error) = &view.state {
@@ -335,11 +349,24 @@ impl DraftPage<'_> {
     ) {
         if let TurnState::Proposed(summary) = state {
             proposal_actions(ui, summary, self.doc.ai_proposal.as_mut(), action);
-            if self.doc.ai_panel.workspace_compare && ui.button("查看 Markdown").clicked() {
+            if self.doc.ai_panel.workspace_compare
+                && ui
+                    .add(crate::theme::icon_text_button(
+                        crate::theme::Icon::Code,
+                        "查看 Markdown",
+                    ))
+                    .clicked()
+            {
                 self.doc.ai_panel.workspace_compare = false;
             }
         } else if state.running() {
-            if ui.button("停止生成").clicked() {
+            if ui
+                .add(crate::theme::icon_text_button(
+                    crate::theme::Icon::CircleStop,
+                    "停止生成",
+                ))
+                .clicked()
+            {
                 *action = Some(CardAction::Stop);
             }
         } else if let TurnState::Failed(error) = state {

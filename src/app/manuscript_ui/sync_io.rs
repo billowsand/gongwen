@@ -1921,7 +1921,7 @@ fn paint_document_drop_hint(ctx: &egui::Context, names: &[String], opacity: f32)
             let center_x = card.center().x;
             let mut y = card.top() + padding_top;
 
-            // 图标徽章：强调色淡底圆角方块 + FilePlus 线稿图标。
+            // 图标徽章：强调色淡底圆角方块 + FileUp 线稿图标。
             let badge = egui::Rect::from_min_size(
                 egui::pos2(center_x - badge_size / 2.0, y),
                 egui::vec2(badge_size, badge_size),
@@ -1938,7 +1938,7 @@ fn paint_document_drop_hint(ctx: &egui::Context, names: &[String], opacity: f32)
                 egui::StrokeKind::Inside,
             );
             let icon_size = 34.0;
-            theme::Icon::FilePlus
+            theme::Icon::FileUp
                 .image_sized(icon_size)
                 .tint(accent_color)
                 .paint_at(
@@ -2040,28 +2040,69 @@ fn truncate_file_name(name: &str, max_chars: usize) -> String {
     format!("{head}…{tail}")
 }
 
-/// 拖着稿件包悬停在窗口上时的整窗提示：半透明遮罩 + 居中一句话。
+/// 拖着稿件包悬停在窗口上时的整窗提示：半透明遮罩 + 居中包图标徽章卡片。
 fn paint_drop_hint(ctx: &egui::Context) {
-    let painter = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
-        egui::Id::unique("gw-package-drop-hint"),
-    ));
     let screen = ctx.content_rect();
-    painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(96));
-    let text = painter.layout_no_wrap(
-        "松开即导入稿件包".to_owned(),
-        egui::FontId::proportional(18.0),
-        theme::text(),
-    );
-    let card = egui::Rect::from_center_size(screen.center(), text.size() + egui::vec2(48.0, 28.0));
-    painter.rect_filled(card, 8.0, theme::surface());
-    painter.rect_stroke(
-        card,
-        8.0,
-        egui::Stroke::new(1.5, theme::accent()),
-        egui::StrokeKind::Inside,
-    );
-    painter.galley(card.center() - text.size() / 2.0, text, theme::text());
+    if screen.width() < 80.0 || screen.height() < 80.0 {
+        return;
+    }
+    let accent = theme::accent();
+    egui::Area::new(egui::Id::unique("gw-package-drop-hint"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .interactable(false)
+        .show(ctx, |ui| {
+            ui.set_min_size(screen.size());
+            let painter = ui.painter();
+            painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(96));
+
+            let text = painter.layout_no_wrap(
+                "松开即导入稿件包".to_owned(),
+                egui::FontId::proportional(18.0),
+                theme::text(),
+            );
+            let badge_size = 56.0;
+            let icon_size = 30.0;
+            let padding_top = 22.0;
+            let gap = 12.0;
+            let padding_bottom = 20.0;
+            let card_w = (text.size().x + 96.0).max(280.0);
+            let card_h = padding_top + badge_size + gap + text.size().y + padding_bottom;
+            let card = egui::Rect::from_center_size(screen.center(), egui::vec2(card_w, card_h));
+            let radius = theme::chrome_radius(14);
+            painter.rect_filled(card, radius, theme::surface());
+            painter.rect_stroke(
+                card,
+                radius,
+                egui::Stroke::new(1.5, accent),
+                egui::StrokeKind::Inside,
+            );
+
+            // 圆角徽章：强调色淡底方块 + PackageOpen 官方线稿图标。
+            let badge = egui::Rect::from_center_size(
+                egui::pos2(card.center().x, card.top() + padding_top + badge_size / 2.0),
+                egui::vec2(badge_size, badge_size),
+            );
+            painter.rect_filled(badge, theme::chrome_radius(16), theme::accent_soft());
+            painter.rect_stroke(
+                badge,
+                theme::chrome_radius(16),
+                egui::Stroke::new(1.0, with_alpha(accent, 115)),
+                egui::StrokeKind::Inside,
+            );
+            theme::Icon::PackageOpen
+                .image_sized(icon_size)
+                .tint(accent)
+                .paint_at(
+                    ui,
+                    egui::Rect::from_center_size(badge.center(), egui::vec2(icon_size, icon_size)),
+                );
+            painter.galley(
+                egui::pos2(card.center().x - text.size().x / 2.0, badge.bottom() + gap),
+                text,
+                theme::text(),
+            );
+        });
 }
 
 #[cfg(test)]

@@ -112,20 +112,20 @@ impl NavPage {
 
     pub(crate) fn icon(self) -> theme::Icon {
         match self {
-            Self::Manuscript => theme::Icon::Library,
+            Self::Manuscript => theme::Icon::Files,
             Self::IssueLedger => theme::Icon::ListOrdered,
             #[cfg(feature = "task-assistant")]
-            Self::TaskAssistant => theme::Icon::List,
-            Self::Vocabulary => theme::Icon::Book,
-            Self::Proofread => theme::Icon::SquareCheck,
-            Self::Lexicon => theme::Icon::Type,
-            Self::ImeTable => theme::Icon::Hash,
+            Self::TaskAssistant => theme::Icon::ListTodo,
+            Self::Vocabulary => theme::Icon::BookUser,
+            Self::Proofread => theme::Icon::SpellCheck,
+            Self::Lexicon => theme::Icon::WholeWord,
+            Self::ImeTable => theme::Icon::Keyboard,
             #[cfg(feature = "ai-workbench")]
-            Self::AiPrompts => theme::Icon::WandSparkles,
+            Self::AiPrompts => theme::Icon::Bot,
             #[cfg(feature = "ai-workbench")]
-            Self::Knowledge => theme::Icon::PackageOpen,
+            Self::Knowledge => theme::Icon::Library,
             #[cfg(feature = "ai-workbench")]
-            Self::Wiki => theme::Icon::BookmarkCheck,
+            Self::Wiki => theme::Icon::BookOpenText,
             Self::Settings => theme::Icon::Settings,
         }
     }

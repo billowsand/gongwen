@@ -354,12 +354,13 @@ impl GongwenApp {
                 )
                 .with_icon(match entry.category {
                     crate::models::VocabularyCategory::Unit => crate::theme::Icon::Building,
-                    crate::models::VocabularyCategory::Person => crate::theme::Icon::UserPlus,
+                    crate::models::VocabularyCategory::Person => crate::theme::Icon::User,
                 }),
             );
         }
         for page in [
             NavPage::Manuscript,
+            NavPage::IssueLedger,
             NavPage::Vocabulary,
             NavPage::Proofread,
             NavPage::Lexicon,

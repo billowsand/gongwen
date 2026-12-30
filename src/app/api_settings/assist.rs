@@ -239,7 +239,10 @@ impl Assist {
                 } else {
                     ui.weak("正在试调、修配置…");
                 }
-                if ui.button("停止").clicked() {
+                if ui
+                    .add(theme::icon_text_button(theme::Icon::CircleStop, "停止"))
+                    .clicked()
+                {
                     self.stop();
                 }
             }
@@ -321,7 +324,11 @@ fn questions_ui(
             }
             ui.add_enabled_ui(!pending.skip[index], |ui| match &question.ask {
                 Ask::Secret { .. } => {
-                    key_field(ui, &mut pending.values[index]);
+                    key_field(
+                        ui,
+                        &mut pending.values[index],
+                        &format!("assist:{}:{index}", question.id),
+                    );
                 }
                 Ask::Text { hint } => {
                     ui.add(
@@ -356,7 +363,7 @@ fn questions_ui(
         ui.add_space(6.0);
         let ready = (0..pending.questions.len()).all(|i| pending.answered(i));
         ui.horizontal(|ui| {
-            if theme::primary_icon_button_enabled(ui, ready, theme::Icon::Check, "继续").clicked()
+            if theme::primary_icon_button_enabled(ui, ready, theme::Icon::Play, "继续").clicked()
             {
                 let answers = pending.answers();
                 for question in &pending.questions {

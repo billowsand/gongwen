@@ -182,7 +182,7 @@ impl DraftPage<'_> {
         }
         let mut open = false;
         ui.horizontal_wrapped(|ui| {
-            ui.add(theme::Icon::Braces.image_sized(14.0).tint(theme::warn()));
+            ui.add(theme::Icon::ListTodo.image_sized(14.0).tint(theme::warn()));
             ui.label(
                 egui::RichText::new(format!("正文里还有 {count} 处待核实"))
                     .small()
@@ -212,11 +212,7 @@ impl DraftPage<'_> {
 
     fn ai_panel_header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.add(
-                theme::Icon::Sparkles
-                    .image_sized(16.0)
-                    .tint(theme::accent()),
-            );
+            ui.add(theme::Icon::Bot.image_sized(16.0).tint(theme::accent()));
             ui.label(egui::RichText::new("智能写作").strong());
             let title = self.doc.ai_panel.session_title();
             if !self.doc.ai_panel.turns.is_empty() {
@@ -241,13 +237,13 @@ impl DraftPage<'_> {
                         ui.set_min_width(300.0);
                         self.ai_sessions_menu(ui);
                     });
-                if super::appearance::header_button(ui, theme::Icon::Plus, "新会话：从空白开始，追问不带之前的轮次")
+                if super::appearance::header_button(ui, theme::Icon::MessageSquarePlus, "新会话：从空白开始，追问不带之前的轮次")
                     .clicked()
                 {
                     self.new_ai_session();
                 }
                 let options =
-                    super::appearance::header_button(ui, theme::Icon::Settings, "会话管理");
+                    super::appearance::header_button(ui, theme::Icon::Ellipsis, "会话管理");
                 egui::Popup::menu(&options).show(|ui| {
                     let can_compact = !self.doc.busy
                         && self.doc.ai_panel.turns.iter().all(|turn| turn.pi_run.is_none() && !turn.title.starts_with("智能写作（Pi"))
@@ -262,7 +258,7 @@ impl DraftPage<'_> {
                     if ui
                         .add_enabled(
                             can_compact,
-                            theme::menu_item(theme::Icon::Archive, "压缩旧会话"),
+                            theme::menu_item(theme::Icon::ListCollapse, "压缩旧会话"),
                         )
                         .on_hover_text(
                             "最近 3 轮之前的并成一段摘要，后面的追问只带摘要；原始记录仍可翻看。只用于旧流程会话；Pi 上下文由其运行时管理",
@@ -280,7 +276,7 @@ impl DraftPage<'_> {
                         .iter()
                         .any(|turn| !turn.state.running());
                     if ui
-                        .add_enabled(can_clear, theme::menu_item(theme::Icon::Eraser, "清空记录"))
+                        .add_enabled(can_clear, theme::menu_item(theme::Icon::Trash, "清空记录"))
                         .clicked()
                     {
                         self.doc.ai_panel.clear_history();
@@ -794,7 +790,7 @@ fn turn_card(
     for note in &turn.notes {
         ui.horizontal_wrapped(|ui| {
             ui.add(
-                theme::Icon::Book
+                theme::Icon::Info
                     .image_sized(12.0)
                     .tint(theme::text_muted()),
             );
@@ -869,7 +865,10 @@ fn turn_card(
     }
 
     if turn.is_workspace {
-        if ui.button("查看工作稿").clicked() {
+        if ui
+            .add(theme::icon_text_button(theme::Icon::Eye, "查看工作稿"))
+            .clicked()
+        {
             *action = Some(CardAction::Workspace(turn.id));
         }
     } else if !turn.content.is_empty() {
@@ -896,7 +895,10 @@ fn turn_card(
             }
             ui.add_space(6.0);
             if ui
-                .add(theme::secondary_icon_button(theme::Icon::Square, "停止"))
+                .add(theme::secondary_icon_button(
+                    theme::Icon::CircleStop,
+                    "停止",
+                ))
                 .clicked()
             {
                 *action = Some(CardAction::Stop);
@@ -1003,10 +1005,7 @@ fn turn_card(
     if let Some(label) = copy_label.filter(|_| !turn.state.running()) {
         ui.add_space(4.0);
         if ui
-            .add(theme::secondary_icon_button(
-                theme::Icon::WandSparkles,
-                label,
-            ))
+            .add(theme::secondary_icon_button(theme::Icon::Copy, label))
             .on_hover_text(if label == "复制回输入区" {
                 "把这一轮的要求、材料（按当时逐篇用途）与策略搬回输入区，改完再发就是新的一轮；原运行记录保留。"
             } else {
@@ -1077,7 +1076,7 @@ fn pi_pending_actions(ui: &mut egui::Ui, turn: &super::AiTurn, action: &mut Opti
     }
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
-        if theme::primary_icon_button(ui, theme::Icon::SquareCheck, "取回 AI 成品")
+        if theme::primary_icon_button(ui, theme::Icon::FileInput, "取回 AI 成品")
             .on_hover_text("写进当前正文，并留下可撤销的记录；当前正文会先被保存为撤销版本")
             .clicked()
         {
@@ -1090,10 +1089,7 @@ fn pi_pending_actions(ui: &mut egui::Ui, turn: &super::AiTurn, action: &mut Opti
             *action = Some(CardAction::DiscardPiPending(turn.id));
         }
         if ui
-            .add(theme::secondary_icon_button(
-                theme::Icon::Compare,
-                "查看成品",
-            ))
+            .add(theme::secondary_icon_button(theme::Icon::Eye, "查看成品"))
             .clicked()
         {
             *action = Some(CardAction::Workspace(turn.id));
@@ -1150,7 +1146,17 @@ fn findings_ui(
     ui.horizontal_wrapped(|ui| {
         if fixes > 0 {
             ui.weak(format!("{fixes} 条有改法的已放进审校抽屉，逐条采纳。"));
-            if ui.small_button("打开审校抽屉").clicked() {
+            if ui
+                .add(
+                    egui::Button::image_and_text(
+                        theme::Icon::SquareCheck.image_sized(12.0),
+                        "打开审校抽屉",
+                    )
+                    .image_tint_follows_text_color(true)
+                    .small(),
+                )
+                .clicked()
+            {
                 *action = Some(CardAction::OpenDrawer);
             }
         } else {
@@ -1500,7 +1506,7 @@ fn questions_ui(
     }
     ui.add_space(10.0);
     ui.horizontal_wrapped(|ui| {
-        if theme::primary_icon_button(ui, theme::Icon::SquareCheck, submit).clicked() {
+        if theme::primary_icon_button(ui, theme::Icon::Check, submit).clicked() {
             *action = Some(CardAction::Answer(*turn_id));
         }
         if !asking {
@@ -1573,8 +1579,7 @@ fn compare_ui(ui: &mut egui::Ui, turn: &mut super::AiTurn, action: &mut Option<C
     ui.add_space(8.0);
     let ready = reply.choice.is_some() || !reply.custom.trim().is_empty();
     ui.add_enabled_ui(ready, |ui| {
-        if theme::primary_icon_button(ui, theme::Icon::SquareCheck, "用这个，继续").clicked()
-        {
+        if theme::primary_icon_button(ui, theme::Icon::Play, "用这个，继续").clicked() {
             *action = Some(CardAction::Answer(*id));
         }
     });
@@ -1642,7 +1647,7 @@ fn pick_ui(
         if ui.small_button("全不选").clicked() {
             reply.picked.clear();
         }
-        if theme::primary_icon_button(ui, theme::Icon::SquareCheck, &list.submit).clicked() {
+        if theme::primary_icon_button(ui, theme::Icon::Check, &list.submit).clicked() {
             *action = Some(CardAction::Answer(*id));
         }
     });
@@ -1721,14 +1726,17 @@ fn list_ui(ui: &mut egui::Ui, turn: &mut super::AiTurn, action: &mut Option<Card
             && ui
                 .add_enabled(
                     !running && has_items && !reply.revise_instruction.trim().is_empty(),
-                    theme::secondary_icon_button(theme::Icon::Sparkles, &format!("优化{label}")),
+                    theme::secondary_icon_button(
+                        theme::Icon::WandSparkles,
+                        &format!("优化{label}"),
+                    ),
                 )
                 .clicked()
         {
             *action = Some(CardAction::ReviseList(turn.id));
         }
         ui.add_enabled_ui(!running && has_items, |ui| {
-            if theme::primary_icon_button(ui, theme::Icon::SquareCheck, &list.submit).clicked() {
+            if theme::primary_icon_button(ui, theme::Icon::Check, &list.submit).clicked() {
                 *action = Some(CardAction::Answer(turn.id));
             }
         });
@@ -1768,27 +1776,47 @@ fn ledger_ui(
         for gap in &research.ledger.gaps {
             let (mark, color, status) = match &gap.status {
                 GapStatus::Resolved(ids) => (
-                    "✓",
+                    theme::Icon::Check,
                     theme::success(),
                     format!(
                         "已补全，来源 {}",
                         ids.iter().map(source_of).collect::<Vec<_>>().join("、")
                     ),
                 ),
-                GapStatus::Answered(value) => ("✓", theme::success(), format!("你填了：{value}")),
-                GapStatus::Kept => ("✓", theme::success(), "你确认保留原文".into()),
-                GapStatus::Skipped => ("·", theme::text_muted(), "保留待核实".into()),
-                GapStatus::Dropped => ("·", theme::text_muted(), "你选了删去".into()),
+                GapStatus::Answered(value) => (
+                    theme::Icon::Check,
+                    theme::success(),
+                    format!("你填了：{value}"),
+                ),
+                GapStatus::Kept => (
+                    theme::Icon::BookmarkCheck,
+                    theme::success(),
+                    "你确认保留原文".into(),
+                ),
+                GapStatus::Skipped => (
+                    theme::Icon::Clock,
+                    theme::text_soft(),
+                    "保留待核实".to_owned(),
+                ),
+                GapStatus::Dropped => (theme::Icon::X, theme::text_muted(), "你选了删去".into()),
                 GapStatus::Generalized(_) => (
-                    "~",
+                    theme::Icon::PencilLine,
                     theme::accent(),
                     format!("知识库查不到，AI 写成了概括表述：{}", gap.sentence.trim()),
                 ),
-                GapStatus::NoAnswer => ("?", theme::warn(), "知识库里没找到".into()),
-                GapStatus::Open => ("?", theme::warn(), "等你提供".into()),
+                GapStatus::NoAnswer => (
+                    theme::Icon::Search,
+                    theme::warn(),
+                    "知识库里没找到".into(),
+                ),
+                GapStatus::Open => (
+                    theme::Icon::TriangleAlert,
+                    theme::warn(),
+                    "等你提供".to_owned(),
+                ),
             };
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(color, mark);
+                ui.add(mark.image_sized(14.0).tint(color));
                 ui.label(
                     egui::RichText::new(format!("{}「{}」", gap.kind.label(), gap.hint)).small(),
                 );
@@ -1846,14 +1874,17 @@ fn pi_recovery_actions(
             .color(theme::text_muted()),
     );
     ui.horizontal_wrapped(|ui| {
-        if theme::primary_icon_button(ui, theme::Icon::SquareCheck, "接着写")
+        if theme::primary_icon_button(ui, theme::Icon::Play, "接着写")
             .on_hover_text("重新打开原工作区与 Durable 库，用同一份输入标识找回原来的提交")
             .clicked()
         {
             *action = Some(CardAction::PiResume(turn_id, false));
         }
         if ui
-            .add(theme::secondary_icon_button(theme::Icon::Refresh, "从头写"))
+            .add(theme::secondary_icon_button(
+                theme::Icon::RotateCcw,
+                "从头写",
+            ))
             .on_hover_text("用原要求与材料开一份新工作区，正文以当前正式稿为基线")
             .clicked()
         {
@@ -1891,14 +1922,14 @@ fn resume_actions(
     }
     let label = turn.resumable.as_deref().unwrap_or_default();
     ui.horizontal_wrapped(|ui| {
-        if theme::primary_icon_button(ui, theme::Icon::SquareCheck, "接着跑")
+        if theme::primary_icon_button(ui, theme::Icon::Play, "接着跑")
             .on_hover_text(format!("把这一轮旧运行从最近一步接着做完（{label}）"))
             .clicked()
         {
             *action = Some(CardAction::Resume(turn.id));
         }
         if ui
-            .add(theme::secondary_icon_button(theme::Icon::Eraser, "丢弃"))
+            .add(theme::secondary_icon_button(theme::Icon::Trash, "丢弃"))
             .on_hover_text("删掉这一轮的检查点，不再能接着跑")
             .clicked()
         {
@@ -1947,7 +1978,17 @@ fn rerun_from_list(
                 if stored.partial {
                     theme::chip(ui, "证据已省略", theme::warn(), theme::warn_soft());
                 }
-                if ui.small_button("重跑").clicked() {
+                if ui
+                    .add(
+                        egui::Button::image_and_text(
+                            theme::Icon::RotateCcw.image_sized(12.0),
+                            "重跑",
+                        )
+                        .image_tint_follows_text_color(true)
+                        .small(),
+                    )
+                    .clicked()
+                {
                     *action = Some(CardAction::RerunFrom(turn_id, stored.seq));
                 }
             });
@@ -2041,7 +2082,7 @@ pub(super) fn proposal_actions(
             (true, n) => format!("采用为正文（排除 {n} 处）"),
             (false, n) => format!("接受提案（排除 {n} 处）"),
         };
-        if theme::primary_icon_button_enabled(ui, can_accept, theme::Icon::SquareCheck, &label)
+        if theme::primary_icon_button_enabled(ui, can_accept, theme::Icon::Check, &label)
             .on_disabled_hover_text("请先核对并勾选关键事实变化")
             .clicked()
         {

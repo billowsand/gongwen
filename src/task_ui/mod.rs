@@ -586,7 +586,7 @@ fn single_column(
     if state.draft.is_some() || showing {
         if state.draft.is_none()
             && ui
-                .add(theme::icon_text_button(theme::Icon::Undo, "返回列表"))
+                .add(theme::icon_text_button(theme::Icon::ArrowLeft, "返回列表"))
                 .clicked()
         {
             #[cfg(feature = "ai-workbench")]
@@ -646,7 +646,7 @@ fn top_bar(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             #[cfg(feature = "ai-workbench")]
             egui::containers::menu::MenuButton::from_button(theme::secondary_icon_button(
-                theme::Icon::Menu,
+                theme::Icon::Ellipsis,
                 "更多",
             ))
             .ui(ui, |ui| more_menu(ui, store, state));
@@ -656,7 +656,7 @@ fn top_bar(
             #[cfg(feature = "ai-workbench")]
             if ui
                 .add(theme::secondary_icon_button(
-                    theme::Icon::Paperclip,
+                    theme::Icon::ClipboardPaste,
                     "粘贴材料",
                 ))
                 .on_hover_text("把通知、纪要、周报贴进来，AI 拆成待核对的建议")
@@ -774,6 +774,7 @@ fn toast(ui: &mut egui::Ui, state: &mut State, page: egui::Rect) {
                 .response
                 .interact(egui::Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("点击关闭提示")
                 .clicked()
         })
         .inner;
@@ -859,7 +860,7 @@ fn dialogs(ui: &mut egui::Ui, store: &mut Store, state: &mut State, data: &Snaps
                 ui.label("放弃正在编辑的内容，打开新的表单？");
                 ui.horizontal(|ui| {
                     if ui
-                        .add(theme::warning_icon_button(theme::Icon::X, "放弃并继续"))
+                        .add(theme::warning_icon_button(theme::Icon::Undo, "放弃并继续"))
                         .clicked()
                     {
                         state.replace_draft = None;

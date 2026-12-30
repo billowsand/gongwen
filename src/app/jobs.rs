@@ -1546,15 +1546,19 @@ impl GongwenApp {
                 // 顶部一行：缩放控件 + 关闭按钮。
                 ui.horizontal(|ui| {
                     let current = preview.zoom.unwrap_or(preview.fit_scale);
-                    if theme::icon_button(ui, theme::Icon::ZoomIn, "放大").clicked() {
-                        preview.zoom = Some((current + 0.1).min(2.0));
+                    if theme::icon_button_enabled(ui, current > 0.4, theme::Icon::ZoomOut, "缩小")
+                        .clicked()
+                    {
+                        preview.zoom = Some((current - 0.1).max(0.4));
                     }
                     ui.label(
                         egui::RichText::new(format!("{:.0}%", current * 100.0))
                             .color(theme::text_muted()),
                     );
-                    if theme::icon_button(ui, theme::Icon::ZoomOut, "缩小").clicked() {
-                        preview.zoom = Some((current - 0.1).max(0.4));
+                    if theme::icon_button_enabled(ui, current < 2.0, theme::Icon::ZoomIn, "放大")
+                        .clicked()
+                    {
+                        preview.zoom = Some((current + 0.1).min(2.0));
                     }
                     if theme::icon_button_enabled(
                         ui,
@@ -1570,6 +1574,7 @@ impl GongwenApp {
                         if ui.button("关闭").clicked() {
                             close_clicked = true;
                         }
+                        ui.separator();
                     });
                 });
                 ui.separator();

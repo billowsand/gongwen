@@ -243,7 +243,12 @@ impl GongwenApp {
             {
                 file_request = Some(PageAction::ChooseImportFile);
             }
-            if theme::icon_button(ui, theme::Icon::FileDown, "导出全部风格档案…").clicked()
+            if ui
+                .add(theme::secondary_icon_button(
+                    theme::Icon::FileDown,
+                    "导出全部风格档案…",
+                ))
+                .clicked()
             {
                 file_request = Some(PageAction::ChooseExportFile);
             }
@@ -265,7 +270,10 @@ impl GongwenApp {
                 crate::pi_agent::job_spec::PiJobKind::StyleLearn,
             )
             && ui
-                .button("继续上次未完成的风格学习")
+                .add(theme::icon_text_button(
+                    theme::Icon::Play,
+                    "继续上次未完成的风格学习",
+                ))
                 .on_hover_text("接着上次中断或失败的风格学习继续；结果仍只进编辑器，保存后才生效")
                 .clicked()
         {
@@ -274,7 +282,10 @@ impl GongwenApp {
         if page.learning.is_some() {
             ui.horizontal(|ui| {
                 theme::spinner(ui, 14.0, theme::accent());
-                if ui.button("停止学习").clicked() {
+                if ui
+                    .add(theme::icon_text_button(theme::Icon::CircleStop, "停止学习"))
+                    .clicked()
+                {
                     if let Some(cancel) = &page.cancel {
                         cancel.store(true, Ordering::Relaxed);
                     }
@@ -293,7 +304,10 @@ impl GongwenApp {
         let can_pick = page.learning.is_none();
         if let Some(picker) = page.picker.as_mut() {
             if ui
-                .add_enabled(can_pick, egui::Button::new("上传样稿文件…"))
+                .add_enabled(
+                    can_pick,
+                    theme::icon_text_button(theme::Icon::FileUp, "上传样稿文件…"),
+                )
                 .clicked()
             {
                 file_request = Some(PageAction::ChooseSamples);
@@ -367,7 +381,9 @@ impl GongwenApp {
                         if ui.button("取消").clicked() {
                             page.confirm_remove = None;
                         }
-                        if theme::danger_icon_button(ui, theme::Icon::Trash, "确认删除").clicked()
+                        if ui
+                            .add(theme::warning_icon_button(theme::Icon::Trash, "确认删除"))
+                            .clicked()
                         {
                             action = Some(PageAction::Remove(profile.id.clone()));
                         }
@@ -946,7 +962,10 @@ fn picker_ui(ui: &mut egui::Ui, picker: &mut Picker) -> Option<bool> {
     for (index, path) in picker.files.iter().enumerate() {
         ui.horizontal(|ui| {
             ui.label(format!("上传样稿：{}", crate::doc_import::file_label(path)));
-            if ui.small_button("移除").clicked() {
+            if ui
+                .add(theme::icon_text_button(theme::Icon::X, "移除"))
+                .clicked()
+            {
                 remove = Some(index);
             }
         });
@@ -1110,7 +1129,10 @@ fn editor_ui(ui: &mut egui::Ui, editor: &mut Editor, busy: bool) -> Option<Edito
     if let Some(index) = drop {
         profile.examples.remove(index);
     }
-    if ui.small_button("加一段范例").clicked() {
+    if ui
+        .add(theme::icon_text_button(theme::Icon::Plus, "加一段范例"))
+        .clicked()
+    {
         profile.examples.push(StyleExample {
             role: "正文".into(),
             ..StyleExample::default()
@@ -1140,7 +1162,7 @@ fn editor_ui(ui: &mut egui::Ui, editor: &mut Editor, busy: bool) -> Option<Edito
             && ui
                 .add_enabled(
                     !busy,
-                    theme::secondary_icon_button(theme::Icon::Refresh, "重新学习"),
+                    theme::secondary_icon_button(theme::Icon::Sparkles, "重新学习"),
                 )
                 .on_hover_text("照原来的样稿再学一次；名称、文种、场合这些你定的保留")
                 .clicked()

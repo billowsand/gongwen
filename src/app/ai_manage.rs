@@ -76,12 +76,12 @@ impl AiSection {
 
     fn icon(self) -> theme::Icon {
         match self {
-            AiSection::Providers => theme::Icon::Globe,
-            AiSection::ModelService => theme::Icon::PlugZap,
-            AiSection::Skills => theme::Icon::WandSparkles,
+            AiSection::Providers => theme::Icon::Server,
+            AiSection::ModelService => theme::Icon::Cpu,
+            AiSection::Skills => theme::Icon::Puzzle,
             AiSection::SkillPack => theme::Icon::Package,
             AiSection::DataApis => theme::Icon::Braces,
-            AiSection::Styles => theme::Icon::Quote,
+            AiSection::Styles => theme::Icon::Feather,
         }
     }
 
@@ -117,16 +117,6 @@ impl AiSection {
 
 /// 分区标题：图标 + 名称，下面一行小字说明，再一道分隔线。
 fn section_header_ui(ui: &mut egui::Ui, section: AiSection) {
-    if section == AiSection::DataApis {
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("数据接口").strong());
-            ui.weak("接入与测试").on_hover_text(section.description());
-        });
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
-        return;
-    }
     ui.horizontal(|ui| {
         ui.add(
             section
@@ -633,7 +623,10 @@ impl GongwenApp {
                     if ui
                         .add_enabled(
                             !self.rerank_verify_busy,
-                            theme::icon_text_button(theme::Icon::PlugZap, "验证重排是否真的生效"),
+                            theme::icon_text_button(
+                                theme::Icon::FlaskConical,
+                                "验证重排是否真的生效",
+                            ),
                         )
                         .on_hover_text(
                             "真跑一次重排。只测“连接”是不够的：服务遇到不认识的端点路径\n\
@@ -701,13 +694,22 @@ impl GongwenApp {
             |ui| {
                 ui.label(egui::RichText::new(&self.pi_calibration_note).color(theme::text_muted()));
                 if self.pi_calibration_rx.is_some() {
-                    if ui.button("停止测试").clicked() {
+                    if ui
+                        .add(theme::icon_text_button(theme::Icon::CircleStop, "停止测试"))
+                        .clicked()
+                    {
                         if let Some(cancel) = &self.pi_calibration_cancel {
                             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                         self.pi_calibration_note = "正在停止合成能力测试…".into();
                     }
-                } else if ui.button("测试写作能力").clicked() {
+                } else if ui
+                    .add(theme::icon_text_button(
+                        theme::Icon::Sparkles,
+                        "测试写作能力",
+                    ))
+                    .clicked()
+                {
                     self.start_pi_calibration();
                 }
             },
@@ -732,7 +734,10 @@ impl GongwenApp {
             |ui| {
                 ui.label(egui::RichText::new(&usage).color(theme::text_muted()));
                 if ui
-                    .add_enabled(!busy, egui::Button::new("清理旧工作区"))
+                    .add_enabled(
+                        !busy,
+                        theme::warning_icon_button(theme::Icon::Trash, "清理旧工作区"),
+                    )
                     .on_disabled_hover_text("正在统计或清理，请稍等")
                     .clicked()
                 {

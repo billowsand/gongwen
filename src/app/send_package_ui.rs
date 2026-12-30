@@ -577,7 +577,7 @@ impl GongwenApp {
                                 if picking {
                                     theme::Icon::ChevronUp
                                 } else {
-                                    theme::Icon::FilePlus
+                                    theme::Icon::ChevronDown
                                 },
                                 if picking { "收起" } else { "添加稿件…" },
                             ))
@@ -585,7 +585,12 @@ impl GongwenApp {
                     {
                         action = Some(PanelAction::TogglePicker);
                     }
-                    if !archived && panel.sort_undo.is_some() && ui.small_button("撤销排序").clicked() {
+                    if !archived
+                        && panel.sort_undo.is_some()
+                        && ui
+                            .add(theme::icon_text_button(theme::Icon::Undo, "撤销排序"))
+                            .clicked()
+                    {
                         action = Some(PanelAction::UndoSort);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1061,13 +1066,13 @@ fn row_card(
                     return;
                 }
                 if matches!(role, RowRole::Item { editable: true, .. })
-                    && theme::danger_icon_button(ui, theme::Icon::Trash, "移出清单（不删除稿件）")
+                    && theme::icon_button(ui, theme::Icon::ListX, "移出清单（不删除稿件）")
                         .clicked()
                 {
                     *action = Some(PanelAction::Remove(row.item_uuid.clone()));
                 }
                 if let Some(brief) = &row.brief
-                    && theme::icon_button(ui, theme::Icon::Open, "在公文标签中打开").clicked()
+                    && theme::icon_button(ui, theme::Icon::Eye, "在公文标签中打开").clicked()
                 {
                     *action = Some(PanelAction::Open(brief.id));
                 }
@@ -1150,7 +1155,10 @@ fn row_card(
                         theme::chip(ui, "导出后有新版本", theme::warn(), theme::warn_soft())
                             .on_hover_text(format!("上次导出用的是 v{exported}"));
                         if ui
-                            .small_button(format!("对照 v{exported} → v{}", latest.visible_number))
+                            .add(theme::icon_text_button(
+                                theme::Icon::Compare,
+                                &format!("对照 v{exported} → v{}", latest.visible_number),
+                            ))
                             .on_hover_text("用版本对照（花脸稿）看这期间改了什么")
                             .clicked()
                         {
@@ -1302,7 +1310,9 @@ fn picker_ui(ui: &mut egui::Ui, picker: &mut Picker, action: &mut Option<PanelAc
                 for (row, block) in &picker.rows {
                     ui.horizontal(|ui| {
                         let added = ui
-                            .add_enabled_ui(block.is_none(), |ui| ui.small_button("添加"))
+                            .add_enabled_ui(block.is_none(), |ui| {
+                                theme::icon_button(ui, theme::Icon::Plus, "添加")
+                            })
                             .inner;
                         let added = match block {
                             Some(block) => added.on_disabled_hover_text(block.reason()),

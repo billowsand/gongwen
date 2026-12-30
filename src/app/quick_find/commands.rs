@@ -140,7 +140,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "重做",
         "编辑",
         "redo chongzuo 恢复下一步",
-        Icon::RotateCcw,
+        Icon::Redo,
         true,
         true
     ),
@@ -213,7 +213,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "插入序号表格",
         "插入",
         "table 序号表 分组表 自动编号表",
-        Icon::Table,
+        Icon::ListOrdered,
         true,
         true
     ),
@@ -231,7 +231,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "插入图片 / PDF 插图",
         "插入",
         "image picture tupian tp pdf插图 插图",
-        Icon::Paperclip,
+        Icon::Image,
         true,
         true
     ),
@@ -249,7 +249,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "插入或核对公文引用",
         "插入",
         "引用 来文 文号引用 公文引用",
-        Icon::Quote,
+        Icon::FileText,
         true,
         false
     ),
@@ -258,7 +258,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "插入流程图模板（Mermaid）",
         "插入",
         "mermaid liuchengtu lct 流程图 框图",
-        Icon::ArrowUpDown,
+        Icon::Workflow,
         true,
         true
     ),
@@ -267,7 +267,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "插入甘特图模板（Mermaid）",
         "插入",
         "mermaid 甘特图 gantt 进度图 横道图",
-        Icon::Calendar,
+        Icon::ChartGantt,
         true,
         true
     ),
@@ -276,7 +276,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "插入饼图模板（Mermaid）",
         "插入",
         "mermaid 饼图 bingtu bt 占比图",
-        Icon::Hash,
+        Icon::ChartPie,
         true,
         true
     ),
@@ -285,7 +285,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "插入正文标记（<!-- [正文] -->）",
         "插入",
         "标记 区段 正文标记 正文区段 body marker biaoti",
-        Icon::BookmarkCheck,
+        Icon::Pilcrow,
         true,
         true
     ),
@@ -303,7 +303,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "插入附录标记（<!-- [附录] -->）",
         "插入",
         "标记 区段 附录标记 附录区段 appendix fulu",
-        Icon::FileTypeDoc,
+        Icon::FileText,
         true,
         true
     ),
@@ -312,7 +312,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "插入目录标记（<!-- [目录] -->）",
         "插入",
         "目录 目录页 目次 目录标记 markdown toc mulu",
-        Icon::List,
+        Icon::TableOfContents,
         true,
         true
     ),
@@ -331,7 +331,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "一键规范清洗正文",
         "清洗",
         "清洗 一键规范 格式化正文 规范markdown qygf",
-        Icon::WandSparkles,
+        Icon::BrushCleaning,
         true,
         true
     ),
@@ -359,7 +359,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "打开查找与替换",
         "审校",
         "find replace 搜索正文 替换 查找",
-        Icon::SearchClear,
+        Icon::Replace,
         true,
         false
     ),
@@ -378,7 +378,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "切换到 Markdown 源码视图",
         "视图",
         "源码 markdown 编辑视图 markdown",
-        Icon::PencilLine,
+        Icon::Code,
         true,
         false
     ),
@@ -396,7 +396,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "切换到 Markdown 对照视图",
         "视图",
         "分栏 对照 左右对照 duizhao",
-        Icon::Columns,
+        Icon::Columns2,
         true,
         false
     ),
@@ -433,7 +433,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "导出 Markdown 源码包",
         "输出",
         "markdown 源码包 md zip 源码",
-        Icon::PencilLine,
+        Icon::FileCode,
         true,
         false
     ),
@@ -488,7 +488,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "旧分阶段写作（历史）…",
         "输出",
         "旧分阶段写作 历史 ai写作 旧任务",
-        Icon::FilePlus,
+        Icon::History,
         true,
         false
     ),
@@ -497,7 +497,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "打开本篇发文登记簿",
         "输出",
         "发文登记簿 文号台账 取号登记",
-        Icon::Book,
+        Icon::ListOrdered,
         true,
         false
     ),

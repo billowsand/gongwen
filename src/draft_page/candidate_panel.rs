@@ -100,7 +100,7 @@ impl DraftPage<'_> {
             };
             let toggle = egui::Button::image_and_text(icon.image(), label)
                 .image_tint_follows_text_color(true)
-                .frame(false);
+                .frame_when_inactive(false);
             if ui.add(toggle).on_hover_text(hover).clicked() {
                 actions.push(PanelAction::Toggle);
             }
@@ -112,11 +112,11 @@ impl DraftPage<'_> {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if state.open && count > 0 && editable {
-                    ui.menu_button("清空", |ui| {
+                    ui.menu_button("清空…", |ui| {
                         ui.label(format!("清空本篇全部 {count} 条候选？"));
                         ui.weak("清空后可以在折叠条上撤销。");
                         if ui
-                            .add(theme::warning_icon_button(theme::Icon::Trash, "清空"))
+                            .add(theme::warning_icon_button(theme::Icon::Trash, "确认清空"))
                             .clicked()
                         {
                             actions.push(PanelAction::Clear);
@@ -129,7 +129,11 @@ impl DraftPage<'_> {
                     .as_ref()
                     .filter(|undo| undo.valid_for(&self.doc.generated_markdown))
                 {
-                    if ui.link("撤销").clicked() {
+                    if ui
+                        .link("撤销")
+                        .on_hover_text("撤销上一次候选区移入 / 删除 / 清空")
+                        .clicked()
+                    {
                         actions.push(PanelAction::Undo);
                     }
                     ui.colored_label(theme::success(), undo.label);
@@ -306,7 +310,7 @@ impl DraftPage<'_> {
                     && theme::icon_button_enabled(
                         ui,
                         selection.is_some(),
-                        theme::Icon::Eraser,
+                        theme::Icon::Delete,
                         "从候选里删去选中的部分",
                     )
                     .clicked()

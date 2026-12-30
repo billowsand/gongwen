@@ -23,7 +23,10 @@ pub(super) fn header_ui(ui: &mut egui::Ui, page: &mut ApisPage, index: usize) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let more = ui.button("管理").on_hover_text("鉴权、复制与删除当前接口");
                 egui::Popup::menu(&more).show(|ui| {
-                    if ui.button("鉴权与密钥…").clicked() {
+                    if ui
+                        .add(theme::menu_item(theme::Icon::KeyRound, "鉴权与密钥…"))
+                        .clicked()
+                    {
                         manage_auth = true;
                     }
                     if ui
@@ -40,7 +43,7 @@ pub(super) fn header_ui(ui: &mut egui::Ui, page: &mut ApisPage, index: usize) {
                     }
                     ui.separator();
                     if ui
-                        .add(theme::menu_item(theme::Icon::Trash, "删除接口…"))
+                        .add(theme::menu_danger_item(theme::Icon::Trash, "删除接口…"))
                         .clicked()
                     {
                         remove = true;
@@ -136,7 +139,7 @@ pub(super) fn key_badge(ui: &mut egui::Ui, tone: Tone) {
         .corner_radius(theme::chrome_radius(6))
         .inner_margin(egui::Margin::same(5))
         .show(ui, |ui| {
-            ui.add(theme::Icon::Shield.image_sized(15.0).tint(fg));
+            ui.add(theme::Icon::KeyRound.image_sized(15.0).tint(fg));
         });
 }
 
@@ -221,7 +224,7 @@ pub(super) fn binding_ui(ui: &mut egui::Ui, page: &mut ApisPage, index: usize) {
                     if input_open {
                         ui.horizontal(|ui| {
                             let value = page.secrets.secrets.entry(name.clone()).or_default();
-                            let response = key_field(ui, value);
+                            let response = key_field(ui, value, &format!("header:{index}:{name}"));
                             let filled_now = !value.trim().is_empty();
                             if response.changed() {
                                 page.dirty = true;
@@ -232,7 +235,11 @@ pub(super) fn binding_ui(ui: &mut egui::Ui, page: &mut ApisPage, index: usize) {
                                 retest = Some(name.clone());
                             }
                             theme::caption(ui, "粘贴后点别处，自动重测");
-                            if page.detail.key_open && ui.small_button("收起").clicked() {
+                            if page.detail.key_open
+                                && ui
+                                    .add(theme::icon_text_button(theme::Icon::ChevronUp, "收起"))
+                                    .clicked()
+                            {
                                 page.detail.key_open = false;
                             }
                         });
@@ -274,7 +281,11 @@ pub(super) fn no_auth_ui(ui: &mut egui::Ui, page: &mut ApisPage, index: usize) {
             key_badge(ui, Tone::Muted);
             ui.label("这个接口不带密钥");
             theme::caption(ui, "接口要 Key 的话，加上鉴权");
-            if !page.detail.auth_open && ui.small_button("添加鉴权").clicked() {
+            if !page.detail.auth_open
+                && ui
+                    .add(theme::icon_text_button(theme::Icon::Plus, "添加鉴权").small())
+                    .clicked()
+            {
                 page.detail.auth_open = true;
             }
         });

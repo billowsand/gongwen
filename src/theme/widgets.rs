@@ -20,6 +20,7 @@ pub(crate) fn icon_text_button(icon: Icon, label: &str) -> egui::Button<'static>
 
 /// 只显示图形的按钮构建器，供需要外层菜单包装的入口使用。
 ///
+/// 注意：本构建器不带悬停提示；调用处必须补 `.on_hover_text(...)` 与中文 `widget_info`。
 /// 图标资源是白色描边，必须跟随按钮文字状态着色，否则在浅色主题下会与底色
 /// 融在一起，看起来像没画图标。
 pub(crate) fn icon_only_button(icon: Icon) -> egui::Button<'static> {
@@ -36,6 +37,23 @@ pub(crate) fn menu_item(icon: Icon, label: &str) -> egui::Button<'static> {
         .image_tint_follows_text_color(true)
         .corner_radius(chrome_radius(5))
         .min_size(egui::vec2(0.0, 26.0))
+}
+
+/// 带右侧下拉尖角的图文菜单触发按钮：与“点一下立即执行”的普通图文按钮区分开。
+pub(crate) fn dropdown_icon_text_button(icon: Icon, label: &str) -> egui::Button<'static> {
+    icon_text_button(icon, label)
+        .right_text(Icon::ChevronDown.image_sized(12.0))
+        .image_tint_follows_text_color(true)
+}
+
+/// 菜单中的危险操作图文条目：保留菜单悬停底色与 26px 行高，图标与文字用危险色。
+pub(crate) fn menu_danger_item(icon: Icon, label: &str) -> egui::Button<'static> {
+    egui::Button::image_and_text(
+        icon.image().tint(danger()),
+        egui::RichText::new(label.to_owned()).color(danger()),
+    )
+    .corner_radius(chrome_radius(5))
+    .min_size(egui::vec2(0.0, 26.0))
 }
 
 /// 菜单中的纯文字条目，与图文条目使用同一高度和悬停反馈。
@@ -143,7 +161,17 @@ pub(crate) fn primary_icon_button_enabled(
     label: &str,
 ) -> egui::Response {
     if !enabled {
-        return ui.add_enabled(false, primary_button_widget(icon, label).fill(text_muted()));
+        let fg = text_muted();
+        return ui.add_enabled(
+            false,
+            egui::Button::image_and_text(
+                icon.image().tint(fg),
+                egui::RichText::new(label.to_owned()).color(fg).strong(),
+            )
+            .fill(surface_sunk())
+            .stroke(Stroke::new(1.0, border()))
+            .corner_radius(chrome_radius(7)),
+        );
     }
     accent_scope(ui, |ui| ui.add(primary_button_widget(icon, label)))
 }
@@ -166,13 +194,76 @@ pub(crate) fn warning_icon_button(icon: Icon, label: &str) -> egui::Button<'stat
     .corner_radius(chrome_radius(7))
 }
 
+/// 图标与文字组合的危险按钮，用于带明确文字的删除确认与退出确认。
+#[cfg(feature = "ai-workbench")]
+pub(crate) fn danger_icon_text_button(icon: Icon, label: &str) -> egui::Button<'static> {
+    egui::Button::image_and_text(
+        icon.image().tint(danger()),
+        egui::RichText::new(label.to_owned()).color(danger()),
+    )
+    .corner_radius(chrome_radius(7))
+}
+
 /// 已选项标签：文字在左，移除图标固定在右；未知词条沿用警示色。
 pub(crate) fn removable_tag_button(label: &str, warning: bool) -> egui::Button<'static> {
     let color = if warning { warn() } else { text_soft() };
     egui::Button::new(egui::RichText::new(label.to_owned()).color(color))
-        .right_text(Icon::X.image())
+        .right_text(Icon::X.image_sized(12.0))
         .image_tint_follows_text_color(true)
         .small()
+}
+
+/// 密码/密钥输入框右侧的显隐按钮预留的内边距（右侧留出图标位置，文字不压到按钮下）。
+pub(crate) fn password_field_margin() -> Margin {
+    Margin {
+        left: 8,
+        right: 36,
+        top: 4,
+        bottom: 4,
+    }
+}
+
+/// 密码/密钥输入框与显隐切换按钮的公共组件。
+///
+/// `edit` 由调用方配置 `.id()` / `.align()` / `.margin()`（标准场景用
+/// [`password_field_margin()`]），这里强制接管 `.password(!*show)`，保证密文状态与
+/// 图标一致：打码时画 `Eye`（悬停“显示密码”），明文时画 `EyeOff`（悬停“隐藏密码”）。
+/// 按钮是真正的 `egui::Button`，支持键盘焦点、按压态与 `widget_info`。
+pub(crate) fn password_field(
+    ui: &mut egui::Ui,
+    edit: egui::TextEdit<'_>,
+    show: &mut bool,
+    width: f32,
+) -> egui::Response {
+    let edit = edit.password(!*show).desired_width(width);
+    let response = ui.add(edit);
+    let size = egui::vec2(24.0, 22.0);
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(
+            response.rect.right() - size.x - 4.0,
+            response.rect.center().y - size.y / 2.0,
+        ),
+        size,
+    );
+    let label = if *show {
+        "隐藏密码"
+    } else {
+        "显示密码"
+    };
+    let icon = if *show { Icon::EyeOff } else { Icon::Eye };
+    let button = egui::Button::image(icon.image_sized(16.0))
+        .image_tint_follows_text_color(true)
+        .frame_when_inactive(false)
+        .min_size(size)
+        .corner_radius(chrome_radius(4));
+    let enabled = ui.is_enabled();
+    let toggle = ui.put(rect, button);
+    toggle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    let toggle = toggle.on_hover_text(label);
+    if toggle.clicked() {
+        *show = !*show;
+    }
+    response
 }
 
 /// 只显示图形的紧凑按钮。`label` 同时用作悬停说明与无障碍名称。
@@ -190,7 +281,8 @@ pub(crate) fn icon_button_enabled(
     icon_button_impl(ui, enabled, icon, label, false)
 }
 
-/// 危险操作图标按钮。仅改变图标颜色，不用大面积红底抢夺视觉注意力。
+/// 危险操作纯图标按钮（仅画图标，不显示文字；`label` 作悬停说明与 kittest 标签）。
+/// 需要可见确认文字的确认框请用 [`danger_icon_text_button`] 或 [`warning_icon_button`]。
 pub(crate) fn danger_icon_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
     icon_button_impl(ui, true, icon, label, true)
 }
@@ -235,22 +327,47 @@ pub(crate) fn ribbon_tab_button(
     })
 }
 
-/// 编辑区右上角的视图切换：仿代码编辑器只保留图标，名称放在悬停说明中。
-pub(crate) fn view_icon_button(
+/// 编辑区右上角的视图切换（纯图标）：短名称给 `widget_info`，详细说明作为唯一一条悬停提示。
+pub(crate) fn view_icon_button_with_tip(
     ui: &mut egui::Ui,
     selected: bool,
     icon: Icon,
     label: &str,
+    tip: impl Into<String>,
 ) -> egui::Response {
-    ui.add(
+    let response = ui.add(
         egui::Button::image(icon.image())
             .image_tint_follows_text_color(true)
             .selected(selected)
             .frame_when_inactive(selected)
             .min_size(egui::vec2(30.0, 28.0))
             .corner_radius(chrome_radius(6)),
-    )
-    .on_hover_text(label)
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
+    });
+    response.on_hover_text(tip.into())
+}
+
+/// 带独立悬停说明的纯图标按钮：只挂一条 tooltip，避免 `icon_button` 外再链 `on_hover_text` 叠泡。
+pub(crate) fn icon_button_with_tip(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    tip: impl Into<String>,
+) -> egui::Response {
+    icon_button_with_tip_impl(ui, true, icon, label, Some(tip.into()), false)
+}
+
+/// 可禁用、带独立悬停说明的纯图标按钮。
+pub(crate) fn icon_button_enabled_with_tip(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    icon: Icon,
+    label: &str,
+    tip: impl Into<String>,
+) -> egui::Response {
+    icon_button_with_tip_impl(ui, enabled, icon, label, Some(tip.into()), false)
 }
 
 pub(crate) fn icon_button_impl(
@@ -258,6 +375,17 @@ pub(crate) fn icon_button_impl(
     enabled: bool,
     icon: Icon,
     label: &str,
+    dangerous: bool,
+) -> egui::Response {
+    icon_button_with_tip_impl(ui, enabled, icon, label, None, dangerous)
+}
+
+fn icon_button_with_tip_impl(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    icon: Icon,
+    label: &str,
+    tip: Option<String>,
     dangerous: bool,
 ) -> egui::Response {
     let image = if dangerous {
@@ -282,7 +410,7 @@ pub(crate) fn icon_button_impl(
         );
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
-    response.on_hover_text(label)
+    response.on_hover_text(tip.unwrap_or_else(|| label.to_owned()))
 }
 
 /// 标题栏快速访问的图标按钮：常态无底色、悬停才铺浅底，仿 Word 快速访问工具栏。

@@ -28,12 +28,17 @@ pub(in crate::app) struct Search {
 
 impl Search {
     pub(super) fn button(&mut self, ui: &mut egui::Ui, ready: bool) {
-        let clicked = theme::icon_button_enabled(ui, ready, theme::Icon::Search, "在 PDF 中查找")
-            .on_hover_text(format!(
+        let clicked = theme::icon_button_enabled_with_tip(
+            ui,
+            ready,
+            theme::Icon::Search,
+            "在 PDF 中查找",
+            format!(
                 "在 PDF 中查找（{}）",
                 ui.ctx().format_shortcut(&FIND_SHORTCUT)
-            ))
-            .clicked();
+            ),
+        )
+        .clicked();
         let shortcut = ready
             && crate::modal::takes_keys(ui)
             && ui.input_mut(|input| input.consume_shortcut(&FIND_SHORTCUT));
@@ -105,7 +110,7 @@ impl Search {
                     ui,
                     self.selected > 0,
                     theme::Icon::ChevronUp,
-                    "上一处命中页",
+                    "上一个命中页",
                 )
                 .clicked()
                 {
@@ -116,7 +121,7 @@ impl Search {
                     ui,
                     self.selected + 1 < total,
                     theme::Icon::ChevronDown,
-                    "下一处命中页",
+                    "下一个命中页",
                 )
                 .clicked()
                 {

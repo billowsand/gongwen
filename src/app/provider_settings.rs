@@ -60,9 +60,9 @@ fn provider_actions_ui(
                 if ui
                     .add(theme::menu_item(
                         if provider.enabled {
-                            theme::Icon::Square
+                            theme::Icon::PowerOff
                         } else {
-                            theme::Icon::SquareCheck
+                            theme::Icon::Power
                         },
                         if provider.enabled {
                             "停用服务商"
@@ -77,7 +77,7 @@ fn provider_actions_ui(
                 }
                 ui.separator();
                 if ui
-                    .add(theme::menu_item(theme::Icon::Trash, "删除服务商"))
+                    .add(theme::menu_danger_item(theme::Icon::Trash, "删除服务商"))
                     .clicked()
                 {
                     *action = Some(ProviderAction::Delete);
@@ -86,7 +86,11 @@ fn provider_actions_ui(
             });
             if ui
                 .add(theme::icon_text_button(
-                    theme::Icon::Edit,
+                    if editing {
+                        theme::Icon::ChevronUp
+                    } else {
+                        theme::Icon::Edit
+                    },
                     if editing { "收起" } else { "编辑" },
                 ))
                 .clicked()
@@ -246,23 +250,27 @@ fn provider_card_ui(
                     setting_field(ui, "名称", &mut provider.name, "服务商名称");
                     setting_field(ui, "接口地址", &mut provider.base_url, "包含 /v1");
                 }
-                // 密钥用密码框显示，免于编辑时明文暴露在界面上。
+                // 密钥默认打码显示，右侧眼睛图标可临时切换明文查看；显隐状态按服务商独立记忆。
+                let show_key_id =
+                    ui.make_persistent_id(("provider_api_key_show", provider.id.as_str()));
+                let mut show_key = ui
+                    .ctx()
+                    .data_mut(|d| d.get_temp::<bool>(show_key_id).unwrap_or(false));
                 super::settings::setting_row(ui, "API Key", None, |ui| {
-                    crate::ime::exempt(
-                        ui.add(
-                            theme::field(
-                                &mut provider.api_key,
-                                if is_go {
-                                    "填写 OpenCode Go API Key；只保存在本机"
-                                } else {
-                                    "本地服务通常可留空；只保存在本机"
-                                },
-                                f32::INFINITY,
-                            )
-                            .password(true),
-                        ),
-                    );
+                    crate::ime::exempt(theme::password_field(
+                        ui,
+                        egui::TextEdit::singleline(&mut provider.api_key)
+                            .hint_text(if is_go {
+                                "填写 OpenCode Go API Key；只保存在本机"
+                            } else {
+                                "本地服务通常可留空；只保存在本机"
+                            })
+                            .margin(theme::password_field_margin()),
+                        &mut show_key,
+                        f32::INFINITY,
+                    ));
                 });
+                ui.ctx().data_mut(|d| d.insert_temp(show_key_id, show_key));
             }
             action
         })
@@ -282,7 +290,11 @@ impl GongwenApp {
                 ui.horizontal_wrapped(|ui| {
                     for (label, local) in [("本地 / 内网服务", true), ("在线服务", false)]
                     {
-                        ui.menu_button((theme::Icon::Plus.image(), label), |ui| {
+                        egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
+                            theme::Icon::Plus,
+                            label,
+                        ))
+                        .ui(ui, |ui| {
                             for preset in PROVIDER_PRESETS
                                 .iter()
                                 .filter(|p| matches!(p.id, "lmstudio" | "ollama" | "vllm") == local)

@@ -8,6 +8,7 @@ use crate::manuscript::ManuscriptStore;
 use crate::manuscript::disposal::{DisposalBatch, FormKind};
 use crate::modal::{self, Dismiss};
 use crate::storage;
+use crate::theme;
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
@@ -230,7 +231,7 @@ impl DisposalReview {
             ui.checkbox(&mut self.disc, FormKind::Disc.title());
             ui.weak(format!("已选 {} 篇稿件", self.batch.files.len()));
         });
-        ui.horizontal(|ui| {
+        theme::segmented(ui, |ui| {
             ui.selectable_value(&mut self.active_form, FormKind::File, "文件表预览");
             ui.selectable_value(&mut self.active_form, FormKind::Disc, "光盘表预览");
         });
@@ -255,9 +256,11 @@ impl DisposalReview {
             if ui.button("取消").clicked() {
                 ui.close();
             }
-            ui.add_enabled(
+            theme::primary_icon_button_enabled(
+                ui,
                 (self.file || self.disc) && (!self.disc || numbers.is_ok()),
-                egui::Button::new("选择目录并导出"),
+                theme::Icon::FileTypeDoc,
+                "选择目录并导出",
             )
             .clicked()
         })

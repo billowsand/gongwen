@@ -73,7 +73,7 @@ fn category_row(
             return;
         }
         if ui
-            .add(theme::menu_item(theme::Icon::PencilLine, "重命名"))
+            .add(theme::menu_item(theme::Icon::Edit, "重命名"))
             .clicked()
         {
             state.category_rename = Some((name.to_owned(), name.to_owned()));
@@ -82,7 +82,11 @@ fn category_row(
             ui.close();
         }
         ui.separator();
-        ui.menu_button("删除并迁移到", |ui| {
+        egui::containers::menu::SubMenuButton::from_button(
+            theme::menu_item(theme::Icon::Trash, "删除并迁移到")
+                .right_text(egui::containers::menu::SubMenuButton::arrow_atom(None)),
+        )
+        .ui(ui, |ui| {
             for target in data.categories.iter().filter(|c| c.as_str() != name) {
                 if ui
                     .add(theme::menu_text_item(target.clone()))
@@ -281,7 +285,7 @@ pub(super) fn dialog(ui: &mut egui::Ui, store: &mut Store, state: &mut State, da
             let add_focus = std::mem::take(&mut state.category_dialog_focus);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let input_width = (ui.available_width() - 56.0).max(80.0);
+                let input_width = (ui.available_width() - 88.0).max(80.0);
                 let field = ui.add(theme::field(
                     &mut state.category_dialog_new,
                     "新分类名称",
@@ -296,7 +300,10 @@ pub(super) fn dialog(ui: &mut egui::Ui, store: &mut Store, state: &mut State, da
                 if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     add_submit = true;
                 }
-                if ui.button("添加").clicked() {
+                if ui
+                    .add(theme::icon_text_button(theme::Icon::Plus, "添加"))
+                    .clicked()
+                {
                     add_submit = true;
                 }
             });
@@ -359,12 +366,19 @@ fn dialog_category_row(
             theme::caption(ui, "（默认分类，不可改名或删除）");
             return;
         }
-        if ui.button("重命名").clicked() {
+        if ui
+            .add(theme::icon_text_button(theme::Icon::Edit, "重命名"))
+            .clicked()
+        {
             state.category_dialog_rename = Some((name.to_owned(), name.to_owned()));
             state.category_dialog_rename_focus = true;
             state.category_dialog_focus = false;
         }
-        ui.menu_button("删除并迁移到", |ui| {
+        egui::containers::menu::MenuButton::from_button(
+            theme::menu_item(theme::Icon::Trash, "删除并迁移到")
+                .right_text(theme::Icon::ChevronRight.image_sized(12.0)),
+        )
+        .ui(ui, |ui| {
             for target in data.categories.iter().filter(|c| c.as_str() != name) {
                 if ui
                     .add(theme::menu_text_item(target.clone()))
@@ -387,7 +401,7 @@ fn dialog_rename_row(ui: &mut egui::Ui, store: &mut Store, state: &mut State) {
         let Some((_, buffer)) = state.category_dialog_rename.as_mut() else {
             return;
         };
-        let width = (ui.available_width() - 110.0).max(80.0);
+        let width = (ui.available_width() - 150.0).max(80.0);
         let field = ui.add(theme::field(buffer, "新名称", width));
         field.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "新名称"));
         if focus_pending {
@@ -403,7 +417,10 @@ fn dialog_rename_row(ui: &mut egui::Ui, store: &mut Store, state: &mut State) {
         {
             cancel = true;
         }
-        if ui.button("保存").clicked() {
+        if ui
+            .add(theme::icon_text_button(theme::Icon::Check, "保存"))
+            .clicked()
+        {
             submit = true;
         }
         if ui.button("取消").clicked() {

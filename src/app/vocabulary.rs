@@ -81,8 +81,8 @@ fn vocabulary_row_menu(
     action: &mut Option<VocabAction>,
 ) {
     let id = row.id;
-    let mut pick = |ui: &mut egui::Ui, label: &str, chosen: VocabAction| {
-        if ui.button(label).clicked() {
+    let mut pick = |ui: &mut egui::Ui, icon: theme::Icon, label: &str, chosen: VocabAction| {
+        if ui.add(theme::menu_item(icon, label)).clicked() {
             *action = Some(chosen);
             ui.close();
         }
@@ -90,6 +90,7 @@ fn vocabulary_row_menu(
     if row.is_unit {
         pick(
             ui,
+            theme::Icon::Building,
             "添加下级单位",
             VocabAction::AddUnit {
                 parent: code.to_string(),
@@ -98,6 +99,7 @@ fn vocabulary_row_menu(
         );
         pick(
             ui,
+            theme::Icon::UserPlus,
             "添加人员",
             VocabAction::AddPerson {
                 unit: code.to_string(),
@@ -107,6 +109,7 @@ fn vocabulary_row_menu(
         ui.separator();
         pick(
             ui,
+            theme::Icon::Building,
             "在本单位上方添加同级单位",
             VocabAction::AddUnit {
                 parent: parent_code.to_string(),
@@ -115,6 +118,7 @@ fn vocabulary_row_menu(
         );
         pick(
             ui,
+            theme::Icon::Building,
             "在本单位下方添加同级单位",
             VocabAction::AddUnit {
                 parent: parent_code.to_string(),
@@ -124,6 +128,7 @@ fn vocabulary_row_menu(
     } else {
         pick(
             ui,
+            theme::Icon::UserPlus,
             "在本人员上方添加人员",
             VocabAction::AddPerson {
                 unit: owner_code.to_string(),
@@ -132,6 +137,7 @@ fn vocabulary_row_menu(
         );
         pick(
             ui,
+            theme::Icon::UserPlus,
             "在本人员下方添加人员",
             VocabAction::AddPerson {
                 unit: owner_code.to_string(),
@@ -142,6 +148,7 @@ fn vocabulary_row_menu(
     ui.separator();
     pick(
         ui,
+        theme::Icon::ArrowUp,
         "移到本级最前",
         VocabAction::Place {
             id,
@@ -150,6 +157,7 @@ fn vocabulary_row_menu(
     );
     pick(
         ui,
+        theme::Icon::ArrowDown,
         "移到本级最后",
         VocabAction::Place {
             id,
@@ -231,9 +239,13 @@ impl GongwenApp {
                         self.vocabulary_dirty = false;
                     }
                 }
-                if theme::icon_button(ui, theme::Icon::History, "版本历史")
-                    .on_hover_text("查看全局配置版本（词库、版式、设置），可应用回滚或对照")
-                    .clicked()
+                if theme::icon_button_with_tip(
+                    ui,
+                    theme::Icon::History,
+                    "版本历史",
+                    "查看全局配置版本（词库、版式、设置），可应用回滚或对照",
+                )
+                .clicked()
                 {
                     self.config_versions_open = true;
                 }
@@ -249,55 +261,55 @@ impl GongwenApp {
                 {
                     self.open_version_commit(VersionScope::Config);
                 }
-                ui.menu_image_text_button(
-                    theme::Icon::ArrowUpDown.image().tint(theme::text_soft()),
+                egui::containers::menu::MenuButton::from_button(theme::icon_text_button(
+                    theme::Icon::ArrowLeftRight,
                     "导入 / 导出",
-                    |ui| {
-                        if ui
-                            .add(theme::icon_text_button(theme::Icon::FileUp, "导入 Excel"))
-                            .on_hover_text("选择本机 .xlsx 词库，按编码优先合并")
-                            .clicked()
-                        {
-                            ui.close();
-                            self.import_vocabulary_xlsx();
-                        }
-                        if ui
-                            .add(theme::icon_text_button(theme::Icon::FileDown, "导出 Excel"))
-                            .on_hover_text("导出当前标准词库，保留单位、人员、身份编码和表格下拉")
-                            .clicked()
-                        {
-                            ui.close();
-                            self.export_vocabulary_xlsx(ui.ctx(), false);
-                        }
-                        if ui
-                            .add(theme::icon_text_button(theme::Icon::FileDown, "导出通讯录"))
-                            .on_hover_text("只出有电话的人员；办公电话与手机分两列")
-                            .clicked()
-                        {
-                            ui.close();
-                            self.export_address_book_xlsx();
-                        }
-                        ui.separator();
-                        if ui
-                            .add(theme::icon_text_button(
-                                theme::Icon::FileDown,
-                                "下载空白模板",
-                            ))
-                            .on_hover_text("导出空白模板（仅表头 + 数据验证）")
-                            .clicked()
-                        {
-                            ui.close();
-                            self.export_vocabulary_xlsx(ui.ctx(), true);
-                        }
-                    },
-                );
+                ))
+                .ui(ui, |ui| {
+                    if ui
+                        .add(theme::menu_item(theme::Icon::FileUp, "导入 Excel"))
+                        .on_hover_text("选择本机 .xlsx 词库，按编码优先合并")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.import_vocabulary_xlsx();
+                    }
+                    if ui
+                        .add(theme::menu_item(theme::Icon::FileDown, "导出 Excel"))
+                        .on_hover_text("导出当前标准词库，保留单位、人员、身份编码和表格下拉")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.export_vocabulary_xlsx(ui.ctx(), false);
+                    }
+                    if ui
+                        .add(theme::menu_item(theme::Icon::FileDown, "导出通讯录"))
+                        .on_hover_text("只出有电话的人员；办公电话与手机分两列")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.export_address_book_xlsx();
+                    }
+                    ui.separator();
+                    if ui
+                        .add(theme::menu_item(theme::Icon::FileDown, "下载空白模板"))
+                        .on_hover_text("导出空白模板（仅表头 + 数据验证）")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.export_vocabulary_xlsx(ui.ctx(), true);
+                    }
+                });
             });
         });
         ui.add_space(8.0);
 
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add(theme::icon_text_button(theme::Icon::Building, "顶级单位"))
+                .add(theme::icon_text_button(
+                    theme::Icon::Building,
+                    "新增顶级单位",
+                ))
                 .on_hover_text("新增一个没有上级的单位；选中单位后可在右侧继续加下级和人员")
                 .clicked()
             {
@@ -318,10 +330,10 @@ impl GongwenApp {
                 self.vocabulary_filter.clear();
             }
             ui.separator();
-            if theme::icon_button(ui, theme::Icon::Expand, "展开全部").clicked() {
+            if theme::icon_button(ui, theme::Icon::UnfoldVertical, "展开全部").clicked() {
                 self.vocabulary_collapsed.clear();
             }
-            if theme::icon_button(ui, theme::Icon::Collapse, "折叠全部").clicked() {
+            if theme::icon_button(ui, theme::Icon::FoldVertical, "折叠全部").clicked() {
                 self.vocabulary_collapsed = self
                     .config
                     .vocabulary
@@ -337,8 +349,14 @@ impl GongwenApp {
             {
                 self.vocabulary_clear_confirm = true;
             }
-            if self.vocabulary_sort_undo.is_some() && ui.small_button("撤销排序").clicked() {
-                action = Some(VocabAction::UndoSort);
+            if self.vocabulary_sort_undo.is_some() {
+                ui.add_space(6.0);
+                if ui
+                    .add(theme::icon_text_button(theme::Icon::Undo, "撤销排序"))
+                    .clicked()
+                {
+                    action = Some(VocabAction::UndoSort);
+                }
             }
         });
 
@@ -351,9 +369,7 @@ impl GongwenApp {
                 );
                 ui.horizontal(|ui| {
                     if ui
-                        .add(egui::Button::new(
-                            egui::RichText::new("确认清空").color(warn()),
-                        ))
+                        .add(theme::warning_icon_button(theme::Icon::Trash, "确认清空"))
                         .clicked()
                     {
                         action = Some(VocabAction::Clear);
@@ -521,9 +537,13 @@ impl GongwenApp {
                     ui.add_space(10.0);
                     ui.horizontal_wrapped(|ui| {
                         let valid = !self.vocabulary_setup_name.trim().is_empty();
-                        if ui
-                            .add_enabled(valid, egui::Button::new("创建并进入词库编辑"))
-                            .clicked()
+                        if theme::primary_icon_button_enabled(
+                            ui,
+                            valid,
+                            theme::Icon::Building,
+                            "创建并进入词库编辑",
+                        )
+                        .clicked()
                         {
                             let name = self.vocabulary_setup_name.trim().to_string();
                             self.apply_vocab_action(VocabAction::AddUnit {
@@ -546,10 +566,22 @@ impl GongwenApp {
                                 self.vocabulary_dirty = false;
                             }
                         }
-                        if ui.button("从 Excel 导入").clicked() {
+                        if ui
+                            .add(theme::icon_text_button(
+                                theme::Icon::FileUp,
+                                "从 Excel 导入",
+                            ))
+                            .clicked()
+                        {
                             self.import_vocabulary_xlsx();
                         }
-                        if ui.button("下载空白模板").clicked() {
+                        if ui
+                            .add(theme::icon_text_button(
+                                theme::Icon::FileDown,
+                                "下载空白模板",
+                            ))
+                            .clicked()
+                        {
                             self.export_vocabulary_xlsx(ui.ctx(), true);
                         }
                         if ui.button("暂不建立").clicked() {
@@ -742,7 +774,10 @@ impl GongwenApp {
                 ui.add_space(12.0);
                 let mut confirm = false;
                 ui.horizontal(|ui| {
-                    if ui.button("确认移动").clicked() {
+                    if ui
+                        .add(theme::icon_text_button(theme::Icon::Check, "确认移动"))
+                        .clicked()
+                    {
                         confirm = true;
                     }
                     if ui.button("取消").clicked() {
@@ -862,7 +897,7 @@ impl GongwenApp {
                         "没有找到匹配的单位或人员"
                     });
                     ui.weak(if filter.is_empty() {
-                        "点击上方“顶级单位”开始建库，或从 Excel 批量导入。"
+                        "点击上方“新增顶级单位”开始建库，或从 Excel 批量导入。"
                     } else {
                         "试试缩短关键词，或清除搜索条件。"
                     });
@@ -901,7 +936,7 @@ impl GongwenApp {
             .iter()
             .map(|row| {
                 let code = self.config.vocabulary[row.index].code.trim();
-                measure(ui, if code.is_empty() { "--" } else { code }, &code_font)
+                measure(ui, if code.is_empty() { "—" } else { code }, &code_font)
             })
             .fold(0.0_f32, f32::max)
             .min(ui.available_width() * 0.25);
@@ -1169,9 +1204,13 @@ impl GongwenApp {
             tree_label(
                 &mut row_ui,
                 code_rect,
-                egui::RichText::new(if code.is_empty() { "--" } else { code.as_str() })
-                    .monospace()
-                    .color(theme::text_muted()),
+                egui::RichText::new(if code.is_empty() {
+                    "—"
+                } else {
+                    code.as_str()
+                })
+                .monospace()
+                .color(theme::text_muted()),
                 egui::Align::Max,
             );
 
@@ -1325,7 +1364,10 @@ impl GongwenApp {
                                     self.renormalize_vocabulary();
                                 }
                                 if ui
-                                    .button("整理")
+                                    .add(theme::icon_text_button(
+                                        theme::Icon::ListOrdered,
+                                        "整理",
+                                    ))
                                     .on_hover_text("按编码重新建上下级并排序")
                                     .clicked()
                                 {
@@ -1384,7 +1426,7 @@ impl GongwenApp {
                 ui.horizontal_wrapped(|ui| {
                     if is_unit {
                         if ui
-                            .add(theme::icon_text_button(theme::Icon::FolderPlus, "下级单位"))
+                            .add(theme::icon_text_button(theme::Icon::Building, "新增下级单位"))
                             .on_hover_text("新单位的上级自动设为本单位")
                             .clicked()
                         {
@@ -1394,7 +1436,7 @@ impl GongwenApp {
                             });
                         }
                         if ui
-                            .add(theme::icon_text_button(theme::Icon::UserPlus, "人员"))
+                            .add(theme::icon_text_button(theme::Icon::UserPlus, "新增人员"))
                             .on_hover_text("新人员自动归属本单位")
                             .clicked()
                         {

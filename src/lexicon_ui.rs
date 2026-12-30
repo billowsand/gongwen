@@ -70,7 +70,7 @@ fn header(app: &mut GongwenApp, ui: &mut egui::Ui) {
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let busy = app.lexicon_busy;
-            if theme::primary_icon_button_enabled(ui, !busy, theme::Icon::Refresh, "扫描")
+            if theme::primary_icon_button_enabled(ui, !busy, theme::Icon::ScanText, "扫描")
                 .on_hover_text(
                     "并入标准词库与校对词表，再扫正文变过的稿件；已扫过且没改动的整篇跳过",
                 )
@@ -81,7 +81,7 @@ fn header(app: &mut GongwenApp, ui: &mut egui::Ui) {
             if ui
                 .add_enabled(
                     !busy,
-                    theme::icon_text_button(theme::Icon::History, "全部重扫"),
+                    theme::icon_text_button(theme::Icon::Refresh, "全部重扫"),
                 )
                 .on_hover_text("忽略扫描记账，把每一篇都重新分词。换过扫描口径后用")
                 .clicked()
@@ -331,7 +331,7 @@ fn export_body(app: &mut GongwenApp, ui: &mut egui::Ui, preview: &LexiconPreview
         ui.add_space(6.0);
         theme::notice(
             ui,
-            theme::Icon::BookmarkCheck,
+            theme::Icon::Check,
             theme::success(),
             theme::success_soft(),
             result,
@@ -416,7 +416,12 @@ fn filter_bar(app: &mut GongwenApp, ui: &mut egui::Ui) {
             .lost_focus()
             && ui.input(|i| i.key_pressed(egui::Key::Enter));
         app.lexicon_new_term = term;
-        if (ui.button("加入").clicked() || submitted) && !app.lexicon_new_term.trim().is_empty() {
+        if (ui
+            .add(theme::icon_text_button(theme::Icon::Plus, "加入"))
+            .clicked()
+            || submitted)
+            && !app.lexicon_new_term.trim().is_empty()
+        {
             app.add_lexicon_term();
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -438,14 +443,14 @@ fn filter_bar(app: &mut GongwenApp, ui: &mut egui::Ui) {
                 );
             } else {
                 if ui
-                    .add(theme::icon_text_button(theme::Icon::Eraser, "清空词表"))
+                    .add(theme::warning_icon_button(theme::Icon::Trash, "清空词表"))
                     .clicked()
                 {
                     app.lexicon_clear_confirm = true;
                 }
                 if ui
                     .add(theme::icon_text_button(
-                        theme::Icon::SquareCheck,
+                        theme::Icon::CheckCheck,
                         "接受列出的全部",
                     ))
                     .on_hover_text("把当前筛选结果里还没接受的词一次接受掉")
@@ -505,8 +510,12 @@ fn term_table(app: &mut GongwenApp, ui: &mut egui::Ui) {
                 row.col(|ui| {
                     ui.label(&term.term).on_hover_text(details(term));
                     if term.locked {
-                        ui.weak("·锁")
-                            .on_hover_text("读音或短码是人工设过的，重扫不会覆盖");
+                        ui.add(
+                            theme::Icon::Lock
+                                .image_sized(12.0)
+                                .tint(theme::text_muted()),
+                        )
+                        .on_hover_text("读音或短码是人工设过的，重扫不会覆盖");
                     }
                     if term.in_base_dict {
                         ui.weak("·通")
@@ -559,14 +568,19 @@ fn term_table(app: &mut GongwenApp, ui: &mut egui::Ui) {
                     };
                 });
                 row.col(|ui| {
-                    if term.state != TermState::Accepted && ui.small_button("接受").clicked() {
+                    if term.state != TermState::Accepted
+                        && theme::icon_button(ui, theme::Icon::Check, "接受").clicked()
+                    {
                         action = Some((term.id, TermState::Accepted));
                     }
                     if term.state != TermState::Rejected
-                        && ui
-                            .small_button("拒绝")
-                            .on_hover_text("永久记住：以后重扫不会再把它翻出来")
-                            .clicked()
+                        && theme::icon_button_with_tip(
+                            ui,
+                            theme::Icon::X,
+                            "拒绝",
+                            "永久记住：以后重扫不会再把它翻出来",
+                        )
+                        .clicked()
                     {
                         action = Some((term.id, TermState::Rejected));
                     }
