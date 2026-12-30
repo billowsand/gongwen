@@ -1329,6 +1329,18 @@ impl DraftPage<'_> {
                             crate::preview::research_citations(&ctx, markdown, bib)
                         });
                     }
+                    // 图片悬停缩略预览只在源码单栏模式开启；对照、版式预览与版本对照都不弹。
+                    if source_mode {
+                        super::image_hover::show(
+                            ui,
+                            &output,
+                            text,
+                            self.doc.text_drag.is_some(),
+                            &mut self.doc.image_hover,
+                        );
+                    } else {
+                        self.doc.image_hover.reset();
+                    }
                     // Ctrl+滚轮调整源码字号：按住 Ctrl（mac 为 Cmd）时 egui 把滚动量
                     // 报成 zoom_delta，滚动区不会同时滚动，两者天然不冲突。
                     let zoom_delta = ui.ctx().input(|input| input.zoom_delta());

@@ -45,6 +45,7 @@ mod form;
 mod format_clean;
 mod heading_focus;
 mod image_dialog;
+mod image_hover;
 mod list_keys;
 mod list_period;
 mod markdown;
@@ -684,6 +685,8 @@ pub(crate) struct DraftSession {
     pub(crate) image_insert: Option<image_dialog::ImageInsertState>,
     /// 图片行右键「编辑图注 / PDF 页码」对话框状态（仅内存）。
     pub(crate) image_line_edit: Option<image_dialog::ImageLineEditState>,
+    /// 源码模式图片行悬停预览的计时状态；只存在内存里，离开源码模式即清空。
+    pub(crate) image_hover: image_hover::HoverState,
     /// 文号行取号卡的缓存与查询请求。只在内存里，不随稿件存盘。
     pub(crate) issue_hint: IssueHint,
     pub(crate) issue_hint_request: Option<IssueHintRequest>,
@@ -898,6 +901,7 @@ impl DraftSession {
             pending_kind_switch: None,
             image_insert: None,
             image_line_edit: None,
+            image_hover: image_hover::HoverState::default(),
             issue_hint: IssueHint::default(),
             issue_hint_request: None,
             // 打开稿件第一眼就是满屏审校稿；要改抬头文号再展开要素区。
@@ -1188,6 +1192,7 @@ impl DraftSession {
         self.preview_selection = None;
         self.editor_selection.clear();
         self.selection_toolbar.reset();
+        self.image_hover.reset();
         self.pending_source_jump = None;
         self.pending_source_selection = None;
         self.pending_render_jump = false;

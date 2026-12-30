@@ -23,7 +23,7 @@ mod math_render;
 pub(crate) mod memo;
 mod minutes;
 mod paper;
-mod pdf_figure;
+pub(crate) mod pdf_figure;
 mod phone_record;
 mod red;
 mod render;

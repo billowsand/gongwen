@@ -111,6 +111,16 @@ fn spawn(
 }
 
 fn rasterize(bytes: &[u8], page_no: u32) -> Result<egui::ColorImage, String> {
+    rasterize_with_width(bytes, page_no, RENDER_WIDTH).map(|(image, _)| image)
+}
+
+/// 按指定目标宽度光栅化 PDF 插图的某一页，返回图像与实际落到的页码（从 1 起）。
+/// 悬停预览用较小的宽度避免大图内存，返回实际页码供预览卡标注「PDF · 第 N 页」。
+pub(crate) fn rasterize_with_width(
+    bytes: &[u8],
+    page_no: u32,
+    target_width: f32,
+) -> Result<(egui::ColorImage, u32), String> {
     let bytes = crate::export::protection::pdf_for_use(bytes.to_vec())
         .map_err(|error| format!("无法打开加密 PDF：{error:#}"))?;
     let pdf = Pdf::new(bytes).map_err(|error| format!("PDF 文件结构无法解析：{error:?}"))?;
@@ -131,7 +141,12 @@ fn rasterize(bytes: &[u8], page_no: u32) -> Result<egui::ColorImage, String> {
     {
         return Err("PDF 页面尺寸无效".into());
     }
-    let width = RENDER_WIDTH.min(MAX_HEIGHT * page_width / page_height);
+    let target_width = if target_width.is_finite() && target_width > 0.0 {
+        target_width
+    } else {
+        RENDER_WIDTH
+    };
+    let width = target_width.min(MAX_HEIGHT * page_width / page_height);
     let scale = width / page_width;
     // hayro 出的是预乘 alpha，直接按预乘读；逐像素转换也留在这条线程上。
     let pixmap = hayro::render(
@@ -145,9 +160,12 @@ fn rasterize(bytes: &[u8], page_no: u32) -> Result<egui::ColorImage, String> {
             bg_color: WHITE,
         },
     );
-    Ok(egui::ColorImage::from_rgba_premultiplied(
-        [usize::from(pixmap.width()), usize::from(pixmap.height())],
-        pixmap.data_as_u8_slice(),
+    Ok((
+        egui::ColorImage::from_rgba_premultiplied(
+            [usize::from(pixmap.width()), usize::from(pixmap.height())],
+            pixmap.data_as_u8_slice(),
+        ),
+        (index + 1) as u32,
     ))
 }
 
@@ -203,6 +221,14 @@ mod tests {
         assert_eq!(image.width(), RENDER_WIDTH as usize);
         // 200×300 的页面，高宽比要保住。
         assert_eq!(image.height(), (RENDER_WIDTH * 1.5) as usize);
+    }
+
+    #[test]
+    fn custom_width_reports_actual_fallback_page() {
+        let (image, page) =
+            rasterize_with_width(&minimal_pdf(), 99, 320.0).expect("自定义宽度可渲染");
+        assert_eq!(image.resolution(), [320, 480]);
+        assert_eq!(page, 1, "越界页码回落第 1 页，返回实际页码");
     }
 
     /// 页码越界或写成 0 时回落到第一页，不 panic，也不因为一个笔误丢掉整张图。
