@@ -6,7 +6,9 @@
 #
 # 对应 Windows 的 scripts/package-installer.ps1（Inno Setup 安装程序）：这里用
 # macOS 标准 .app 结构（Contents/MacOS + Contents/Resources + Info.plist）产出
-# GongwenAssistant.app，拖入「应用程序」即可使用，便于在 macOS 上查看/验证程序。
+# 公文助手 AI 版.app，拖入「应用程序」即可使用，便于在 macOS 上查看/验证程序。
+# 应用包名、CFBundleName 与 CFBundleDisplayName 均为中文；可执行文件名与 Bundle ID
+# 仍是技术标识，不随显示名变化。
 #
 # 用法：
 #   ./scripts/package-macos.sh [--version X.Y.Z] [--staging DIR] \
@@ -174,7 +176,7 @@ case "$OUTPUT_DIR" in
 esac
 mkdir -p "$OUTPUT_DIR"
 
-APP_NAME="GongwenAssistant.app"
+APP_NAME="公文助手 AI 版.app"
 APP_DIR="$OUTPUT_DIR/$APP_NAME"
 if [ -e "$APP_DIR" ]; then
     if [ "$FORCE" -eq 1 ]; then
@@ -237,7 +239,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>Gongwen Assistant AI</string>
+	<string>公文助手 AI 版</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

@@ -46,9 +46,11 @@ set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 # 默认版是非 AI 版「公文助手」；AI 版单独编译，bundle 标识与显示名都走 AI 分支。
+# .app 文件名与 CFBundleName / CFBundleDisplayName 都使用中文产品名；可执行文件名、
+# Bundle ID 与 DMG 文件名保持原技术标识，避免影响升级、配置目录与发布脚本。
 BUNDLE_ID="com.billowsand.gongwen.no-ai"
 APP_NAME="公文助手"
-BUNDLE_NAME="GongwenAssistantNoAi.app"
+BUNDLE_NAME="$APP_NAME.app"
 ENTITLEMENTS="$PROJECT_ROOT/packaging/macos/entitlements.plist"
 
 die() {
@@ -119,7 +121,7 @@ source "$PROJECT_ROOT/scripts/package-edition.sh"
 if [ "$EDITION" = ai ]; then
     BUNDLE_ID="com.billowsand.gongwen"
     APP_NAME="公文助手 AI 版"
-    BUNDLE_NAME="GongwenAssistant.app"
+    BUNDLE_NAME="$APP_NAME.app"
 else
     [ "$REQUIRE_PI" -eq 0 ] || die "--require-pi 仅适用于 AI 版"
 fi

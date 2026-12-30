@@ -48,11 +48,19 @@ dist/macos/gongwen-assistant-ai-<version>-macos-arm64.dmg
 dist/macos/gongwen-assistant-ai-<version>-macos-arm64.dmg.sha256
 ```
 
+两个版本的 `.app` 文件名、Finder / Dock / 菜单栏显示名与窗口标题一致：默认版
+`公文助手.app`，AI 版 `公文助手 AI 版.app`（`CFBundleName` / `CFBundleDisplayName`
+均为中文）。`Contents/MacOS/gongwen-assistant`、`CFBundleIdentifier` 与 DMG 文件名
+仍是技术标识，保持不变，以免影响升级、配置目录与发布脚本。
+
+旧版的 `GongwenAssistantNoAi.app` / `GongwenAssistant.app` 不会被自动删除或覆盖；
+升级时把新应用拖入「应用程序」后，请手动移除旧包，避免 Dock / 启动台里出现重复图标。
+
 `package-macos.sh` 是只组装 `.app`（不出 DMG）的旧脚本，需要在本地查看界面时用：
 
 ```bash
 bash scripts/package-macos.sh --skip-build --output dist/macos
-open dist/macos/GongwenAssistant.app
+open "dist/macos/公文助手 AI 版.app"
 ```
 
 它同样会把 `runtime/pi` 复制进 `Contents/MacOS/runtime/pi` 并校验、`chmod 755`。
@@ -63,11 +71,11 @@ open dist/macos/GongwenAssistant.app
 用 `current_exe().parent()`），在 `.app` 里就是：
 
 ```
-GongwenAssistant.app/Contents/MacOS/gongwen-assistant
-GongwenAssistant.app/Contents/MacOS/runtime/pi/bin/node
-GongwenAssistant.app/Contents/MacOS/runtime/pi/host/main.mjs
-GongwenAssistant.app/Contents/MacOS/runtime/pi/manifest.json
-GongwenAssistant.app/Contents/MacOS/runtime/fonts/...
+公文助手 AI 版.app/Contents/MacOS/gongwen-assistant
+公文助手 AI 版.app/Contents/MacOS/runtime/pi/bin/node
+公文助手 AI 版.app/Contents/MacOS/runtime/pi/host/main.mjs
+公文助手 AI 版.app/Contents/MacOS/runtime/pi/manifest.json
+公文助手 AI 版.app/Contents/MacOS/runtime/fonts/...
 ```
 
 `package-dmg.sh` / `package-macos.sh` 在复制前会调用
@@ -117,7 +125,7 @@ entitlements（`packaging/macos/entitlements.plist`）固定三项：
 ### 3.2 检查命令
 
 ```bash
-APP="dist/macos/GongwenAssistant.app"      # AI 版；默认版是 GongwenAssistantNoAi.app
+APP="dist/macos/公文助手 AI 版.app"      # AI 版；默认版是 dist/macos/公文助手.app
 DMG="dist/macos/gongwen-assistant-ai-<version>-macos-arm64.dmg"
 
 # 签名信息：TeamIdentifier、Authority、Runtime 版本、entitlements
@@ -173,7 +181,7 @@ xcrun notarytool log <submission-id> --keychain-profile gongwen-notary   # 公�
   `~/Library/Saved Application State/cn.localtools.GongwenAssistant.savedState`，
   一并删除即可。
 - 未签名 / 未公证的本地测试包首次启动可能被拦：右键「打开」，或
-  `xattr -dr com.apple.quarantine /Applications/GongwenAssistant.app`。
+  `xattr -dr com.apple.quarantine "/Applications/公文助手 AI 版.app"`。
 
 ## 6. arm64 / x64 双包策略
 

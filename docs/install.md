@@ -43,6 +43,8 @@ bash scripts/package-dmg.sh --edition ai --binary dist/editions/gongwen-assistan
 bash scripts/package-dmg.sh --binary dist/editions/gongwen-assistant
 ```
 
+macOS 应用名为「公文助手.app」（默认版）和「公文助手 AI 版.app」（AI 版），Finder、Dock、菜单栏与窗口标题都是中文；DMG 文件名仍是 `gongwen-assistant-macos-...` / `gongwen-assistant-ai-macos-...` 技术标识。旧版英文包名的应用不会自动删除，升级后请手动移除。
+
 **Windows**
 
 ```powershell

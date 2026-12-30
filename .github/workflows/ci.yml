@@ -187,7 +187,7 @@ jobs:
       - name: Zip app bundle
         run: |
           set -euo pipefail
-          ditto -c -k --keepParent dist/macos/GongwenAssistant.app \
+          ditto -c -k --keepParent "dist/macos/公文助手 AI 版.app" \
             dist/gongwen-assistant-macos-arm64.zip
 
       - name: Upload macOS app artifact

@@ -6,10 +6,10 @@
   用法（scripts/package-dmg.sh 在配置了 GONGWEN_MACOS_SIGN_IDENTITY 时自动带上）：
     codesign --force --options runtime --timestamp \
       --entitlements packaging/macos/entitlements.plist --sign "$IDENTITY" \
-      ".../GongwenAssistant.app/Contents/MacOS/runtime/pi/bin/node"
+      ".../公文助手 AI 版.app/Contents/MacOS/runtime/pi/bin/node"
     codesign --force --options runtime --timestamp \
       --entitlements packaging/macos/entitlements.plist --sign "$IDENTITY" \
-      ".../GongwenAssistant.app"
+      ".../公文助手 AI 版.app"
 
   说明：
   - allow-jit / allow-unsigned-executable-memory：Node（V8）需要可写可执行内存做

@@ -46,7 +46,7 @@ GTK 与 portal 特性只影响 Linux，Windows 和 macOS 仍走各自的文件�
 
 独立二进制各用自己的数据和缓存目录。目录与 app id 是技术标识，不随显示名变化：默认版「公文助手」沿用 `GongwenAssistantNoAi` 与 `cn.localtools.GongwenAssistantNoAi`，AI 版「公文助手 AI 版」沿用 `GongwenAssistant` 与 `cn.localtools.GongwenAssistant`，这样旧版数据、安装目录与单实例通道都能原地升级。单实例转发随目录隔离。打包脚本执行 `--build-edition` 校验输入二进制。两版共用字体、基础词表与许可证。AI 版正式包包含通过校验的 `runtime/pi` 和外部写作技能包，Windows 和 Linux 还附带模型示例配置。默认版产物与安装包不带后缀，AI 版加 `-ai`；安装标识、安装目录和桌面入口仍各自独立。
 
-Windows 默认版保留完整安装包与增量升级流程，AI 版一般用完整安装包升级（增量升级脚本也支持 `-Edition ai`）；两版各自登记 ProgId 并设为 `.gwx` 的默认打开方式（同机都装时以最后安装者为准）。Debian 和 Arch 为两版分别设置包名（`gongwen-assistant` / `gongwen-assistant-ai`）、命令和桌面标识，由 AI 包登记共享的 `.gwx` MIME 类型。macOS 默认版使用 `GongwenAssistantNoAi.app` 和 `com.billowsand.gongwen.no-ai`，AI 版使用 `GongwenAssistant.app` 和 `com.billowsand.gongwen`。
+Windows 默认版保留完整安装包与增量升级流程，AI 版一般用完整安装包升级（增量升级脚本也支持 `-Edition ai`）；两版各自登记 ProgId 并设为 `.gwx` 的默认打开方式（同机都装时以最后安装者为准）。Debian 和 Arch 为两版分别设置包名（`gongwen-assistant` / `gongwen-assistant-ai`）、命令和桌面标识，由 AI 包登记共享的 `.gwx` MIME 类型。macOS 默认版使用 `公文助手.app` 和 `com.billowsand.gongwen.no-ai`，AI 版使用 `公文助手 AI 版.app` 和 `com.billowsand.gongwen`；应用包名与 `CFBundleName` / `CFBundleDisplayName` 均为中文，可执行文件名 `gongwen-assistant`、Bundle ID 和 DMG 文件名保持原技术标识。
 
 打标签时，当前启用的 Windows 发布作业只构建并打包默认版「公文助手」安装程序和 SHA-256；AI 版「公文助手 AI 版」手工出包。macOS、Debian 和 Arch 的双版打包步骤也已配置，可按现有平台开关启用。
 
