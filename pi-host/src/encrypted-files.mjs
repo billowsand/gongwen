@@ -492,6 +492,26 @@ export class ProtectedFiles {
     }
   }
 
+  /** 目录项落盘（Durable FileSystem 1.8 起要求的 flushDir）。 */
+  flushDir(target) {
+    const virtual = this.treePath(target);
+    if (virtual) {
+      // 虚拟文件树的每次保存都是原子写整份 bundle，写入时已经 fsync 了 bundle 与父目录。
+      if (this.info(target).kind !== "directory") throw Object.assign(new Error("不是目录"), { code: "ENOTDIR" });
+      return;
+    }
+    this.assertPath(target);
+    const stat = fs.lstatSync(target);
+    if (!stat.isDirectory()) throw Object.assign(new Error("不是目录"), { code: "ENOTDIR" });
+    const flags = process.platform === "win32" ? "r+" : (fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0));
+    const fd = fs.openSync(target, flags);
+    try {
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
   info(target) {
     this.assertPath(target);
     const virtual = this.treePath(target);
@@ -804,6 +824,17 @@ export class ProtectedFileSystem extends NodeExecutionEnv {
     if (stop) return stop;
     try {
       this.files.flushFile(target);
+      return ok(undefined);
+    } catch (error) {
+      return err(fileError(error, target));
+    }
+  }
+
+  async flushDir(target, context) {
+    const stop = aborted(context, target);
+    if (stop) return stop;
+    try {
+      this.files.flushDir(target);
       return ok(undefined);
     } catch (error) {
       return err(fileError(error, target));

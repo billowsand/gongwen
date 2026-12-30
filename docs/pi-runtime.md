@@ -2,6 +2,8 @@
 
 当前进度、历史执行与退役门槛见 [Pi 现状索引](pi-current-status.md)。本文各阶段版本说明保留当时状态，实际发布版本以 `packaging/pi-runtime.json` 为准。
 
+2026-12-29 上游升级：`@earendil-works/chord` / `pi-ai` / `pi-durable` 由 1.10.0 升至 **1.12.0**（三包锁定同升，2026-12-25 发布；`typebox` 升至 **1.4.13**），host 升至 **0.5.3 / 协议 4**（协议不变，`ws` 保持 8.23.4，`npm audit --omit=dev` 为 0 漏洞）。适配 pi-durable 1.8 起的必需接口 `FileSystem.flushDir`（受保护文件系统与工作区沙箱补齐目录落盘并校验路径）；pi.live / pi.tool 存储版本随 1.9/1.10 升级，旧 host 会话不再续跑（host 版本号已提升，已有交付回执仍可重放）。本机 darwin-arm64 随包运行时已按新锁文件重建并通过离线验收；其余平台发布前照旧从 `pi-host/` 源码重建。细节见下文「Pi 1.12 升级」一节。
+
 2026-11-06 安全存储收尾：host 升至 **0.4.0 / 协议 4**。加密工作区中，Rust 与 Node 的 Pi 材料、工作文件、来源、接口缓存、进度、交付和 Durable 会话统一使用 GWA2；Durable 生产状态由 `session.sqlite` 改为 `pi/session/` 下的加密 JSONL。DEK 只经 stdin 的 init 传递。旧协议/旧 host 的中间任务不能续跑，已有交付回执仍可重放。详细边界见 [加密资源全生命周期](encrypted-resource-lifecycle.md)。
 
 2026-12-22 维护升级：Pi 三包保持上游最新 **1.10.0**（2026-12-11 发布，2026-12-15 已锁定），host 仍为 **0.5.2 / 协议 4**。`typebox` 由 1.4.9 升至 **1.4.10**；`ws` 由 8.21.0 升至 **8.23.4**（修复 GHSA-37g9-w4hg-h9qr 高危拒绝服务，`npm audit --omit=dev` 为 0 漏洞）。win-x64 随包运行时已按新锁文件重建，AI 版安装包同步重新打包。
@@ -46,10 +48,10 @@ runtime/pi/
 | --- | --- |
 | 平台 | `win-x64`、`linux-arm64`、`linux-x64`、`darwin-arm64`、`darwin-x64`（macOS 用官方 `.tar.gz`） |
 | Node | `22.22.3`（与本机已验版本一致，不跟随 latest） |
-| `@earendil-works/chord` / `pi-ai` / `pi-durable` | `1.10.0` |
-| `typebox` | `1.4.10` |
+| `@earendil-works/chord` / `pi-ai` / `pi-durable` | `1.12.0` |
+| `typebox` | `1.4.13` |
 | `ws`（间接依赖） | `8.23.4` |
-| host | `0.5.2`，协议 `4` |
+| host | `0.5.3`，协议 `4` |
 | lockfile | `pi-host/package-lock.json` 的 SHA-256 写进 manifest |
 
 官方压缩包与 SHA-256（来源 `https://nodejs.org/download/release/v22.22.3/SHASUMS256.txt`）：
@@ -176,7 +178,7 @@ Rust 侧 `PiRuntime::locate()` 生产路径只认 exe 邻接 `runtime/pi`：
   一律当 `linux-*`：Windows x64 → `win-x64`，Linux arm64 / x64 → `linux-arm64` / `linux-x64`，
   macOS arm64 / x64 → `darwin-arm64` / `darwin-x64`（manifest 的平台名也用 `darwin-*`）；
   未知平台明确报「不支持的系统」，不再误接受一份别的平台的运行时；
-- 读 `manifest.json`，要求平台、Node `22.22.3`、host `0.5.2`、协议 `4` 与配置一致；
+- 读 `manifest.json`，要求平台、Node `22.22.3`、host `0.5.3`、协议 `4` 与配置一致；
 - 在执行 Node 前核对 Node 本身的 SHA-256，并检查依赖锁文件哈希；抽查关键入口
   （`host/main.mjs`、`host/package.json`、三个 Pi 包的 `package.json`）的
   SHA-256；不会每帧遍历 `node_modules`（manifest 只在每次开跑定位时读一次）；
@@ -190,7 +192,7 @@ Rust 侧 `PiRuntime::locate()` 生产路径只认 exe 邻接 `runtime/pi`：
 
 ## 六、所有权、恢复与工作区
 
-### 统一策略、分阶段与阶段成果（当前协议 4 / host 0.5.2；策略语义沿用协议 3）
+### 统一策略、分阶段与阶段成果（当前协议 4 / host 0.5.3；策略语义沿用协议 3）
 
 模型能力档案由「测试写作能力」后台动作生成：四次同题自动 / 分阶段合成写作都经生产 Rust Pi 运行链，
 工具源显式绑定到临时 SQLite 知识库 / 稿件库与空风格源。单轮限时 **300 秒**、四轮总计 **15 分钟**，
@@ -556,6 +558,40 @@ host 侧适配的破坏性变更（按上游 1.5.0 CHANGELOG）：
 沿用运行记录的版本规则：旧 host 的中间轮次从头运行，已有成品仍可按回执取回。
 [上游更新记录](https://github.com/earendil-works/pi/blob/main/packages/durable/CHANGELOG.md#151---2026-11-09)
 
+## Pi 1.12 升级（2026-12-29，host 0.5.3 / 协议 4）
+
+`@earendil-works/chord` / `pi-ai` / `pi-durable` 1.10.0 → **1.12.0**，三包锁定同升；`typebox`
+1.4.10 → **1.4.13**；host 0.5.2 → **0.5.3**，协议仍为 4。`ws` 保持 8.23.4，间接依赖
+`pi-codemode` / `pi-schema` / `pi-telemetry` 同步到 1.12.0，`pi-images` 保持 0.1.1。
+
+host 侧核对与适配（按上游 1.6–1.12 CHANGELOG）：
+
+- **`FileSystem.flushDir`（1.8 起必需）**：`ProtectedFiles.flushDir`、`ProtectedFileSystem.flushDir`
+  与 `WorkspaceEnv.flushDir` 补齐目录项落盘；虚拟技能树由原子写整份 bundle 时已 fsync，直接通过；
+  普通文件返回 `not_directory`，越界路径仍被工作区守卫拒绝。`JsonlStorage(..., { fsync: true })`
+  的目录刷盘因此有显式实现，不再只靠继承的裸路径实现。
+- **存储版本**：1.9 的 `pi.live` v4（重试记录增加 `from`）、1.10 的 `pi.tool` v5 与 1.11 的
+  chord store schema v4 都不再由旧版打开；host 版本提升到 0.5.3 后，旧 host 的中间轮次按既有
+  版本规则不能续写，已有交付回执仍可重放。host 不实现自定义 Storage / FileSystem 以外的
+  迁移路径，`JsonlStorage` 会话由新运行时新建或按回执重放。
+- **未使用的破坏性接口**：本 host 不返回 tool park、不使用 `wrapTool` / `onYield` / `beforeCompact`
+  钩子、不声明 signal、不调用 `Conversation.abort()`，`root.submit(draft, context)` 形态在 1.12
+  不变；`onReport`、`Conversation.watch()` 与活动行解析在 1.11/1.12 继续兼容（`pi.live` 新字段
+  只增不改）。`pi-ai` 1.11/1.12 的新增与变更不涉及 host 使用的 `models` / `openai-completions`
+  调用路径；单元测试与无公网验收共同覆盖实际调用链。
+
+验证（2026-12-29，本机 macOS darwin-arm64 实测）：
+
+- `cd pi-host && npm test`：**167 项 / 166 通过 / 0 失败 / 1 跳过**（跳过的是需要公网的真实模型
+  用例；新增 1 条 `flushDir` 兼容回归，覆盖真实目录、普通文件、越界路径与 `WorkspaceEnv` 守卫）。
+- `npm audit --omit=dev`：0 漏洞；`typebox@1.4.13`、`ws@8.23.4`、Pi 三包及各间接依赖实际版本与
+  `packaging/pi-runtime.json` / lockfile 一致（版本对账用例校验）。
+- 随包运行时：按新锁文件重建 `runtime/pi`（darwin-arm64），manifest 的 host 为 0.5.3 / 协议 4、
+  三包为 1.12.0；`scripts/pi-runtime-verify.mjs runtime/pi darwin-arm64` 全量哈希通过，
+  `scripts/pi-offline-acceptance.mjs --runtime ./runtime/pi` 通过。
+- 其余平台（win-x64 / linux-arm64 / linux-x64 / darwin-x64）的运行时必须在各自平台发布前从
+  `pi-host/` 源码重新组装；CI / release 作业会先组装并跑无公网验收再打包。
+
 ## 任务助手作业（自 host 0.5.0，协议 4）
 
 任务助手的材料整理与单任务填写自 2026-11-10 起走 Pi，不再是一次性补全调用。
@@ -581,7 +617,7 @@ host 侧适配的破坏性变更（按上游 1.5.0 CHANGELOG）：
 - 放开的一次性门禁：不再只注入最近 50 项任务（改用 `task_search`）、材料按 512 KiB 分块
   （每轮最多 20 份、合计 4 MiB，单份原文上限 4 MiB）、候选上限 100 条、任务作业不占
   `begin_writing` 写作门禁，可与 Pi 写作并行。
-- 依赖：任务作业需要已选 Pi 写作模型与随包 `runtime/pi`（当前 host 0.5.2）；缺任一项直接报错，
+- 依赖：任务作业需要已选 Pi 写作模型与随包 `runtime/pi`（当前 host 0.5.3）；缺任一项直接报错，
   不回落到旧起草模型。各平台发布前按锁文件重新组装随包运行时。
 
 

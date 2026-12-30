@@ -343,6 +343,11 @@ export class WorkspaceEnv extends ProtectedFileSystem {
     return fileError("not_supported", "原子写入已经落盘，不需要单独 flush", p);
   }
 
+  async flushDir(p, context) {
+    const resolved = this.#read(p);
+    return resolved.ok ? super.flushDir(resolved.value, context) : resolved;
+  }
+
   async renameFile(source, destination, _context) {
     const from = this.#write(source);
     if (!from.ok) return from;

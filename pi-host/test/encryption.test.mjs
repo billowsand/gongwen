@@ -234,6 +234,36 @@ test("Durable JSONL 加密提交后可关闭重开恢复，并继续追加提交
   await storage.close(BACKGROUND_CONTEXT);
 });
 
+test("FileSystem flushDir 落盘目录项并拒绝普通文件与越界路径", async () => {
+  const space = fixture();
+  fs.mkdirSync(space.state, { recursive: true });
+  const env = new ProtectedFileSystem({ cwd: path.dirname(space.state), files: space.files });
+  assert.equal((await env.flushDir(space.state, BACKGROUND_CONTEXT)).ok, true);
+  assert.equal((await env.flushDir(space.root, BACKGROUND_CONTEXT)).ok, true);
+
+  const file = path.join(space.run, "final.md");
+  space.files.atomicWrite(file, "x");
+  const notDirectory = await env.flushDir(file, BACKGROUND_CONTEXT);
+  assert.equal(notDirectory.ok, false);
+  assert.equal(notDirectory.error.code, "not_directory");
+
+  const outside = await env.flushDir(path.dirname(space.base), BACKGROUND_CONTEXT);
+  assert.equal(outside.ok, false);
+
+  const workspace = new WorkspaceEnv({ root: space.root, files: space.files });
+  assert.equal((await workspace.flushDir(path.join(space.root, "work"), BACKGROUND_CONTEXT)).ok, true);
+  const workspaceFile = path.join(space.root, "work", "inside.md");
+  space.files.atomicWrite(workspaceFile, "x");
+  const workspaceNotDirectory = await workspace.flushDir(workspaceFile, BACKGROUND_CONTEXT);
+  assert.equal(workspaceNotDirectory.ok, false);
+  assert.equal(workspaceNotDirectory.error.code, "not_directory");
+  const missing = await workspace.flushDir(path.join(space.root, "work", "absent"), BACKGROUND_CONTEXT);
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error.code, "not_found");
+  const denied = await workspace.flushDir(path.dirname(space.base), BACKGROUND_CONTEXT);
+  assert.equal(denied.ok, false);
+});
+
 test("旧 SQLite 会话文件不会被当成 JSONL 或自动迁移", async () => {
   const space = fixture();
   fs.writeFileSync(space.state, Buffer.from("SQLite format 3\u0000旧会话", "utf8"));
