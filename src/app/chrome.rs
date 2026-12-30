@@ -234,7 +234,7 @@ const RAIL_CONTROLS_GAP: f32 = 21.0;
 const RAIL_CONTROL_WIDTH: f32 = 46.0;
 /// 标签条与右侧工具之间至少留出的拖拽带：窗口再窄也要留得下一段能拖的地方。
 const RAIL_DRAG_MIN: f32 = 40.0;
-/// 菜单按钮（品牌标 + 小箭头）的宽度与高度，仿 Figma 左上角「图标即菜单」。
+/// 菜单按钮（三横线图标）的宽度与高度，与同类应用的左上角菜单按钮一致。
 const MENU_BUTTON_W: f32 = 40.0;
 const MENU_BUTTON_H: f32 = 28.0;
 /// 顶栏分隔线的高度。
@@ -414,7 +414,7 @@ impl GongwenApp {
         rect
     }
 
-    /// 左簇：桌面平台是菜单（品牌标 + 小箭头）、分隔线、保存与提交；
+    /// 左簇：桌面平台是菜单（三横线图标）、分隔线、保存与提交；
     /// macOS（`zones.menu_rect.is_some()`）把菜单放到右端，左簇只留保存与提交。
     fn chrome_left_cluster(&mut self, ui: &mut egui::Ui, rect: egui::Rect, zones: RailZones) {
         if zones.menu_rect.is_some() {
@@ -446,7 +446,7 @@ impl GongwenApp {
         self.titlebar_quick_access(&mut left);
     }
 
-    /// 左上角的菜单按钮：品牌标 + 一枚小箭头，仿 Figma 那种「图标即菜单」。
+    /// 左上角的菜单按钮：三横线图标，与同类应用统一。
     ///
     /// 不走 `egui::Button`：它的高度下限是全局 `interact_size.y`（30 px），比标签
     /// 胶囊高 2 px。这里自己分配 40×28，和标签、右侧工具落在同一条基线上。
@@ -455,13 +455,10 @@ impl GongwenApp {
             egui::vec2(MENU_BUTTON_W, MENU_BUTTON_H),
             egui::Sense::click(),
         );
-        let (mark, chevron) = if theme::smartisan::active() {
-            (
-                theme::smartisan::chrome_ink(),
-                theme::smartisan::chrome_ink().gamma_multiply(0.72),
-            )
+        let color = if theme::smartisan::active() {
+            theme::smartisan::chrome_ink()
         } else {
-            (theme::accent(), theme::text_muted())
+            theme::text_soft()
         };
         let pressed = response.is_pointer_button_down_on();
         if response.hovered() || pressed {
@@ -479,7 +476,7 @@ impl GongwenApp {
             ui.painter()
                 .rect_filled(rect, theme::chrome_radius(7), fill);
         }
-        paint_menu_button(ui, rect, mark, chevron);
+        paint_menu_button(ui, rect, color);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "菜单"));
         egui::Popup::menu(&response)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -734,7 +731,7 @@ impl GongwenApp {
 
     /// 左上角菜单的内容：新建与文种、当前稿件操作（文件段）、常驻页面与设置。
     ///
-    /// 入口是顶栏左端的品牌标（不再单占「菜单」两个字）。当前稿件文件段把原先只能
+    /// 入口是顶栏左端的三横线菜单按钮。当前稿件文件段把原先只能
     /// 在顶栏图标或快捷键里触发的保存、提交版本、打印、导入稿件包、关闭标签摆进文字菜单。
     fn app_menu(&mut self, ui: &mut egui::Ui) {
         compact_menu(ui);
@@ -2328,25 +2325,12 @@ fn rail_zones(
     }
 }
 
-/// 品牌标压在左侧留白里，小箭头贴右沿：两者合起来是一枚 40 px 宽的按钮。
-fn paint_menu_button(ui: &egui::Ui, rect: egui::Rect, mark: egui::Color32, chevron: egui::Color32) {
-    theme::brand_image(18.0, mark).paint_at(
+/// 三横线菜单图标居中放在 40 px 宽的按钮里。
+fn paint_menu_button(ui: &egui::Ui, rect: egui::Rect, color: egui::Color32) {
+    theme::Icon::Menu.image_sized(18.0).tint(color).paint_at(
         ui,
-        egui::Rect::from_center_size(
-            egui::pos2(rect.left() + 13.0, rect.center().y),
-            egui::Vec2::splat(18.0),
-        ),
+        egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(18.0)),
     );
-    theme::Icon::ChevronDown
-        .image_sized(9.0)
-        .tint(chevron)
-        .paint_at(
-            ui,
-            egui::Rect::from_center_size(
-                egui::pos2(rect.left() + 31.0, rect.center().y + 0.5),
-                egui::Vec2::splat(9.0),
-            ),
-        );
 }
 
 /// 窗口按钮：传统桌面三枚（46 px 一格、满高），Hyprland 只有关闭。
