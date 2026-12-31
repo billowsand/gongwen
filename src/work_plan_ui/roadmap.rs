@@ -501,8 +501,8 @@ fn node_matches_filter(filter: &RoadmapFilter, task: &RoadTask, node: &RoadNode)
         return false;
     }
     let keyword = filter.keyword.trim();
-    if !keyword.is_empty()
-        && ![
+    keyword.is_empty()
+        || [
             &task.code,
             &task.subcategory,
             &task.name,
@@ -512,14 +512,10 @@ fn node_matches_filter(filter: &RoadmapFilter, task: &RoadTask, node: &RoadNode)
         ]
         .iter()
         .any(|text| text.contains(keyword))
-        && !node
+        || node
             .responsible
             .iter()
             .any(|pair| pair.unit.contains(keyword) || pair.owner.contains(keyword))
-    {
-        return false;
-    }
-    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1326,7 +1322,7 @@ fn node_modal(
         },
         720.0,
         |ui| {
-            let body_height = modal_body_height(&ctx, 512.0);
+            let body_height = modal_body_height(ctx, 512.0);
             egui::ScrollArea::vertical()
                 .id_salt("road_node_modal_scroll")
                 .scroll([false, true])

@@ -306,8 +306,7 @@ pub fn export_roadmap_xlsx(doc: &RoadmapDoc, filter: &RoadmapFilter) -> Result<V
                 max_lines = max_lines.max(lines);
             }
             // 每一行按该行自己的内容给高度（合并的三列借任务名估算）。
-            for ni in 0..task.nodes.len() {
-                let node = &task.nodes[ni];
+            for (ni, node) in task.nodes.iter().enumerate() {
                 let (units, owners) = responsible_columns(&node.responsible);
                 let lines = [
                     lines_needed(node.name.trim(), COL_WIDTHS[3]),

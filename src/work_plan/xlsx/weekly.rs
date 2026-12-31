@@ -53,15 +53,11 @@ impl WeeklyFilter {
             return false;
         }
         let keyword = self.keyword.trim();
-        if !keyword.is_empty()
-            && ![group, &task.code, &task.name, &task.source]
+        keyword.is_empty()
+            || [group, &task.code, &task.name, &task.source]
                 .iter()
                 .any(|text| text.contains(keyword))
-            && !task.owners.iter().any(|owner| owner.contains(keyword))
-        {
-            return false;
-        }
-        true
+            || task.owners.iter().any(|owner| owner.contains(keyword))
     }
 }
 

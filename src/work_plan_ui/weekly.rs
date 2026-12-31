@@ -981,6 +981,7 @@ fn edit_modal(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn matrix_table(
     ui: &mut egui::Ui,
     doc: &WeeklyDoc,
@@ -1941,7 +1942,7 @@ fn task_modal(
         },
         780.0,
         |ui| {
-            let body_height = modal_body_height(&ctx, 464.0);
+            let body_height = modal_body_height(ctx, 464.0);
             egui::ScrollArea::vertical()
                 .id_salt("week_task_modal_scroll")
                 .scroll([false, true])
