@@ -96,6 +96,7 @@ powershell.exe -ExecutionPolicy Bypass -NoProfile -File .agents\skills\package\s
     ```
 
 - 若安装前旧窗口还开着，提醒用户关闭并重开应用，旧窗口仍运行旧二进制。
+- 若本次修订涉及界面或文稿样式，安装后还必须按 `AGENTS.md`「界面与文稿样式改动必须经过视觉验收」与 `visual-verify` 技能截取真机画面并调用视觉模型验收，拿到 `PASS` 才能报告完成。
 - 任一版本失败时立即停止并报告失败步骤与原始错误；不要把未安装、未验证或等待手动拖入说成已完成。
 
 ## 排障速查

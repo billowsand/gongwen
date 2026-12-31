@@ -3,6 +3,28 @@
 基于 Rust + egui 的离线中文公文写作桌面应用。模型只起草 Markdown 正文，行文要素、
 版式规则与导出结果由本地程序控制。
 
+## 强制规范：界面与文稿样式改动必须经过视觉验收（2026-12-31）
+
+用户明确要求：凡是涉及**界面样式**（egui 页面、控件、主题、配色、字体、间距、纸面预览等）
+或**文稿/导出样式**（Typst 模板、PDF、DOCX、XLSX、研究报告版式、表格、页眉页脚等）的修订，
+**代码写完、`cargo check` 或单元测试通过都不算完成**。必须做完下面三步并留下证据：
+
+1. **产出真实画面**：
+   - 界面改动：在真实运行的应用里（`cargo run` 或重新打开本机安装包窗口）截取受影响页面
+     与状态；长文本换行、空值、多行表格、跨页等边界状态也要截，不能只看代码和测试断言。
+   - 文稿/导出改动：实际导出成品并转成可视图片。Typst 样张用
+     `cargo test --locked typst_samples -- --ignored --nocapture`，再把目标页渲染成 PNG
+     （如 `pdftoppm -png -r 150`）；Word 要打开实际渲染结果（或经 Word/LibreOffice 转 PDF
+     再出图）后检查。必须同时覆盖正常值与换行/跨页等边界样例。
+2. **调用视觉模型验收**：把成品图片和明确的检查清单交给视觉模型（用 `visual-verify` 技能，
+   入口 `python3 scripts/vision-verify.py --image ... --requirement "..."`；也可用等价的独立
+   视觉模型接口），逐项检查文字重叠 / 压线 / 裁切 / 溢出、对齐与居中、行距、换行、留白、
+   边距、字体字号、颜色与可见性。必须拿到明确的 `PASS` 结论；`FAIL` 或无法判定就修复，
+   重新导出/截图后再次验收，直到 `PASS`。
+3. **留存证据并汇报**：图片、提示词与裁决记录放在 `tmp/visual-verify/<任务>/`（生成物不入库），
+   最终回复写明成品路径、所用视觉模型和验收结论。未完成第 1–2 步、视觉模型不可用或没配置时，
+   **不得声称“已完成”**，只能如实报告卡在视觉验收并给出缺口。
+
 ## Pi 写作最新产品口径（2026-11-04）
 
 用户已确认首版：面向 256K 及以上窗口，按实际容量优先整篇材料，超限按大章节切分；每轮提供当前日期/星期/时区及标准组织背景，词库按职能、人员简介及所属单位查询。Pi 新任务不做事实核查、不产生事实疑点清单，全面审校与政策核查技能退出新任务；现有文字复核、格式与引用保护、授权表单权限、基线和精确撤销保留。此口径取代下文 Pi 事实疑点“只提示”的旧表述，不改变旧提案历史的权限。详见 `docs/pi-implementation/writing-context-v1.md`。
@@ -19,7 +41,8 @@
   公函签收记录单模板 `assets/typst/receipt.typ`、数据由 `src/export/typst/receipt.rs` 生成
   （Word 侧同一份数据，见 `src/export/docx/receipt.rs`）。
   原 Tectonic / TeX 链路已移除。改版式前先读 `docs/typst-engine.md`，改完出样张
-  （`cargo test --locked typst_samples -- --ignored`）目视检查。
+  （`cargo test --locked typst_samples -- --ignored`）并按上方「界面与文稿样式改动必须经过
+  视觉验收」调用视觉模型检查，不能只看像素数值或测试断言。
 - 导出链：Markdown → DOCX（`docx-rs`；研究报告的 Word 由内置研究报告模块 `src/mdx/docx_research.rs` 生成）/ PDF（Typst）、
   XLSX（`rust_xlsxwriter`）、稿件库与词表用 `rusqlite`。研究报告支持 LaTeX 写法的数学
   公式（`$...$` / `$$...$$`）：预览与导出都用 `latex-rust` 进程内排版（vendor 在
