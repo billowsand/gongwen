@@ -182,7 +182,7 @@ impl GongwenApp {
                     self.close_tab(tab);
                 }
             }
-            Some(TabRef::Page(_) | TabRef::Pdf(_) | TabRef::DraftPdf(_)) => {
+            Some(TabRef::Page(_) | TabRef::Pdf(_) | TabRef::DraftPdf(_) | TabRef::Plan(_)) => {
                 self.close_confirm_running = false;
                 self.close_tab(tab);
             }
@@ -239,6 +239,9 @@ impl GongwenApp {
         }
         if let TabRef::DraftPdf(key) = closing {
             self.draft_pdfs.tabs.remove(&key);
+        }
+        if let TabRef::Plan(id) = closing {
+            self.work_plan_ui.forget_tab(id);
         }
         self.tabs.remove(tab);
         let mut next = self.active_tab - usize::from(tab < self.active_tab);
@@ -626,7 +629,7 @@ impl GongwenApp {
                     Some(manuscript::OpenTab::Manuscript(id))
                 }
                 TabRef::Page(page) => Some(manuscript::OpenTab::Page(page.key().to_string())),
-                TabRef::Pdf(_) | TabRef::DraftPdf(_) => None,
+                TabRef::Pdf(_) | TabRef::DraftPdf(_) | TabRef::Plan(_) => None,
             })
             .collect();
         // 过滤掉未入库的稿件后下标会错位，按身份重新定位当前这一格。
@@ -640,6 +643,7 @@ impl GongwenApp {
                     tabs.iter()
                         .position(|t| *t == manuscript::OpenTab::Manuscript(id))
                 }
+                TabRef::Plan(_) => None,
                 TabRef::Page(page) => tabs
                     .iter()
                     .position(|t| *t == manuscript::OpenTab::Page(page.key().to_string())),

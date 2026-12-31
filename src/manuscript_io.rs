@@ -34,7 +34,7 @@ use archive::{PackageReader, PackageWriter};
 pub mod send_package;
 pub mod sync;
 
-pub const MANIFEST_SCHEMA: u32 = 3;
+pub const MANIFEST_SCHEMA: u32 = 4;
 const MANIFEST_NAME: &str = "manifests.json";
 /// 随稿件包导出的标准词库（全局一份，随包带走，导入时增量合并）。
 pub const VOCABULARY_SCHEMA: u32 = 2;
@@ -136,6 +136,9 @@ pub struct ManifestRecord {
     /// 序列化结果不变，旧包导入的指纹去重不受影响。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_package: Option<SendPackageSnapshot>,
+    /// 特殊稿件类型：`roadmap` / `weekly`；普通公文不写这个字段（旧包也没有）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -342,6 +345,10 @@ pub(crate) fn prepare_package(
                 sha256: Some(bytes_hash(&pdf.bytes)),
             });
         }
+        let document_type = {
+            let kind = store.document_type_of(id)?;
+            (kind != "manuscript").then_some(kind)
+        };
         records.push(ManifestRecord {
             id: export_id,
             title: record.title,
@@ -362,6 +369,7 @@ pub(crate) fn prepare_package(
             head_revision_uuid: Some(head.revision_uuid),
             revisions,
             send_package,
+            document_type,
         });
     }
     // 全部历史版本引用的图片也必须随包保存，不能只收活稿。
@@ -802,7 +810,11 @@ pub fn read_manifest(zip_path: &Path, password: &str) -> Result<Manifest> {
         .read(MANIFEST_NAME, password, MANIFEST_MAX_BYTES)
         .context("无法读取 manifests.json")?;
     let manifest: Manifest = serde_json::from_slice(&raw).context("manifests.json 格式无效")?;
-    if manifest.schema != 1 && manifest.schema != 2 && manifest.schema != MANIFEST_SCHEMA {
+    if manifest.schema != 1
+        && manifest.schema != 2
+        && manifest.schema != 3
+        && manifest.schema != MANIFEST_SCHEMA
+    {
         bail!(
             "不支持的文件格式版本：v{}（当前支持 v1 / v{}）",
             manifest.schema,
@@ -875,6 +887,9 @@ pub fn import_zip(
             },
             Some(record.id),
         )?;
+        if let Some(document_type) = record.document_type.as_deref() {
+            store.set_document_type(new_id, document_type)?;
+        }
         summary.imported += 1;
         for pdf in &record.pdfs {
             let Ok(bytes) = archive.read(&pdf.path, password, MAX_PDF_BYTES) else {
@@ -1815,6 +1830,7 @@ mod tests {
             head_revision_uuid: None,
             revisions: Vec::new(),
             send_package: None,
+            document_type: None,
         };
         let entries = collect_image_entries(base.path(), &[record]);
         assert_eq!(entries.len(), 2);

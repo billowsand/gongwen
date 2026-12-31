@@ -936,7 +936,7 @@ fn create_record(
     status_override: Option<crate::models::ManuscriptStatus>,
 ) -> Result<i64> {
     use crate::manuscript::NewManuscript;
-    store.create(
+    let id = store.create(
         &NewManuscript {
             snapshot: record.snapshot.clone(),
             content_markdown: record.content_markdown.clone(),
@@ -956,7 +956,11 @@ fn create_record(
             },
         },
         None,
-    )
+    )?;
+    if let Some(document_type) = record.document_type.as_deref() {
+        store.set_document_type(id, document_type)?;
+    }
+    Ok(id)
 }
 
 fn apply_status(

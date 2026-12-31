@@ -741,6 +741,19 @@ impl GongwenApp {
             };
             // 恢复后不能继续展示旧库的候选或保存旧编辑草稿。
             self.task_ui = crate::task_ui::State::default();
+            self.work_plan_store = match crate::work_plan::Store::open(&path) {
+                Ok(store) => Some(store),
+                Err(error) => {
+                    self.work_plan_ui
+                        .fail(format!("工作计划数据库重开失败：{error:#}"));
+                    None
+                }
+            };
+            self.work_plan_ui = crate::work_plan_ui::State::with_error(
+                self.work_plan_store
+                    .is_none()
+                    .then(|| "工作计划数据库重开失败".to_string()),
+            );
         }
         #[cfg(feature = "ai-workbench")]
         if let Some(job) = self.task_fill_job.take() {

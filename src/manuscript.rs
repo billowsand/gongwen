@@ -27,6 +27,7 @@ pub(crate) mod candidates;
 pub(crate) mod disposal;
 pub(crate) mod ledger;
 pub(crate) mod merge;
+mod plan_shell;
 pub(crate) mod print_trace;
 pub(crate) mod registry;
 mod search;
@@ -46,7 +47,7 @@ fn ensure_attachment_size(bytes: &[u8]) -> Result<()> {
 
 /// 稿件库整包 schema 版本（含稿件核心、同步、候选、台账、资源等同一连接内
 /// 统一维护的模块）。任何随包建表/补列变化都要同时递增这里的版本号。
-pub(crate) const MANUSCRIPT_SCHEMA_VERSION: i64 = 2;
+pub(crate) const MANUSCRIPT_SCHEMA_VERSION: i64 = 3;
 /// 知识库 schema 版本；`ensure_knowledge_schema` 结构变化时递增。
 #[cfg(feature = "ai-workbench")]
 pub(crate) const KNOWLEDGE_SCHEMA_VERSION: i64 = 1;
@@ -600,6 +601,12 @@ impl ManuscriptStore {
             // 维基知识库（框架/页面/版本/链接/资料引用）：同样幂等建表。
             #[cfg(feature = "ai-workbench")]
             crate::wiki::ensure_schema(conn)?;
+            // 文档类型：普通公文 / 路线图 / 周工作计划。旧库补列，默认全部是普通公文。
+            if !crate::platform::db::column_exists(conn, "manuscripts", "document_type")? {
+                conn.execute_batch(
+                    "ALTER TABLE manuscripts ADD COLUMN document_type TEXT NOT NULL DEFAULT 'manuscript'",
+                )?;
+            }
             Ok(())
         })?;
         // 旧库升级时补全发文字号自动台账，供按机关代字/年度取最高流水号走索引。
@@ -1229,7 +1236,7 @@ impl ManuscriptStore {
                       THEN COALESCE(json_extract(snapshot_json, '$.profile.security_level'), '')
                       ELSE '' END
              END AS TEXT)
-             FROM manuscripts WHERE 1=1",
+             FROM manuscripts WHERE document_type = 'manuscript'",
         );
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         let keyword = filter.keyword.trim();
@@ -1289,7 +1296,7 @@ impl ManuscriptStore {
         let mut counts = [0i64; 4];
         let mut stmt = self
             .conn
-            .prepare("SELECT status, COUNT(*) FROM manuscripts GROUP BY status")?;
+            .prepare("SELECT status, COUNT(*) FROM manuscripts WHERE document_type = 'manuscript' GROUP BY status")?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })?;

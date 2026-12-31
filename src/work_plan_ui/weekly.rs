@@ -1,0 +1,1789 @@
+//! 周工作计划标签页：按周表 / 周矩阵 / 按任务看周的固定列表格只读视图 + 编辑 / 版本弹窗。
+
+use super::grid::{self, Col, HEADER_H};
+use super::{
+    Action, LoadedDoc, Modal, ModalChoice, PlanTab, State, WeeklyView, filter_tag, floating_modal,
+    modal_buttons,
+};
+use crate::theme;
+use crate::time_util::Datelike;
+use crate::work_plan::{Store, WeekStatus, WeeklyDoc, WeeklyExportOptions, WeeklyFilter, week};
+use eframe::egui;
+
+const WEEK_COLS: [Col; 7] = [
+    Col::new("编号", 52.0, true),
+    Col::new("任务名称", 180.0, false),
+    Col::new("任务要求（本周计划）", 268.0, false),
+    Col::new("负责人", 96.0, false),
+    Col::new("本周情况", 268.0, false),
+    Col::new("下周计划", 268.0, false),
+    Col::new("状态", 62.0, true),
+];
+
+const LEFT_MATRIX_COLS: [Col; 6] = [
+    Col::new("组别", 82.0, false),
+    Col::new("编号", 50.0, true),
+    Col::new("任务名称", 150.0, false),
+    Col::new("来源", 76.0, false),
+    Col::new("责任人", 86.0, false),
+    Col::new("状态", 48.0, true),
+];
+
+const TIMELINE_COLS: [Col; 5] = [
+    Col::new("周次", 175.0, false),
+    Col::new("任务要求", 300.0, false),
+    Col::new("本周情况", 300.0, false),
+    Col::new("下周计划", 300.0, false),
+    Col::new("状态", 62.0, true),
+];
+
+const MATRIX_WEEK_W: f32 = 176.0;
+const MATRIX_ROW_H: f32 = 30.0;
+
+pub(super) fn show(ui: &mut egui::Ui, store: &mut Store, tab: &mut PlanTab, state: &mut State) {
+    let mut pending_modal: Option<Modal> = None;
+    let mut export_matrix = false;
+    let mut export_single = false;
+
+    {
+        let LoadedDoc::Weekly(doc) = &mut tab.doc else {
+            return;
+        };
+        toolbar(
+            ui,
+            doc,
+            tab.archived,
+            &tab.week,
+            &mut pending_modal,
+            &mut export_matrix,
+            &mut export_single,
+        );
+        ui.add_space(4.0);
+        let mut week_now = tab.week.clone();
+        let mut view = tab.view;
+        week_bar(ui, doc, &mut week_now, &mut view);
+        tab.week = week_now;
+        tab.view = view;
+        ui.add_space(2.0);
+        filter_bar(ui, doc, &mut tab.weekly_filter, &mut tab.week_status_filter);
+        ui.add_space(2.0);
+        {
+            let mut w = tab.wrap_text;
+            stats(ui, doc, &tab.week, &mut tab.week_status_filter, &mut w);
+            tab.wrap_text = w;
+        }
+        ui.add_space(4.0);
+        match tab.view {
+            WeeklyView::Week => week_table(
+                ui,
+                doc,
+                &tab.week,
+                &tab.weekly_filter,
+                &tab.week_status_filter,
+                tab.archived,
+                tab.wrap_text,
+                &mut pending_modal,
+            ),
+            WeeklyView::Matrix => matrix_table(
+                ui,
+                doc,
+                &tab.week,
+                &tab.weekly_filter,
+                tab.archived,
+                &mut pending_modal,
+            ),
+            WeeklyView::Timeline => {
+                let mut timeline_task = tab.timeline_task.clone();
+                let mut next_week: Option<String> = None;
+                let mut next_view: Option<WeeklyView> = None;
+                timeline_table(
+                    ui,
+                    doc,
+                    &tab.weekly_filter,
+                    tab.archived,
+                    &mut timeline_task,
+                    &mut next_week,
+                    &mut next_view,
+                    tab.wrap_text,
+                    &mut pending_modal,
+                );
+                tab.timeline_task = timeline_task;
+                if let Some(week) = next_week {
+                    tab.week = week;
+                }
+                if let Some(view) = next_view {
+                    tab.view = view;
+                }
+            }
+        }
+    }
+
+    if export_matrix && let LoadedDoc::Weekly(doc) = &tab.doc {
+        let mut candidates = doc.used_weeks();
+        if !candidates.contains(&tab.week) {
+            candidates.push(tab.week.clone());
+        }
+        candidates.sort();
+        candidates.dedup();
+        tab.export_candidates = candidates.clone();
+        tab.export_selected = candidates.into_iter().collect();
+        tab.export_panel = true;
+    }
+    if export_single && let LoadedDoc::Weekly(doc) = &tab.doc {
+        state.action = Some(Action::ExportSingleWeek {
+            doc: doc.clone(),
+            week: tab.week.clone(),
+            filter: tab.weekly_filter.clone(),
+        });
+    }
+    if tab.export_panel {
+        export_window(ui, tab, state);
+    }
+
+    let modal = tab.modal.take().or(pending_modal);
+    if let Some(modal) = modal {
+        let keep = handle_modal(ui, store, tab, state, modal);
+        if let Some(modal) = keep {
+            tab.modal = Some(modal);
+        }
+    }
+}
+
+fn toolbar(
+    ui: &mut egui::Ui,
+    doc: &WeeklyDoc,
+    archived: bool,
+    week_now: &str,
+    pending_modal: &mut Option<Modal>,
+    export_matrix: &mut bool,
+    export_single: &mut bool,
+) {
+    ui.horizontal(|ui| {
+        let title = if doc.title.trim().is_empty() {
+            "未命名周工作台账"
+        } else {
+            doc.title.trim()
+        };
+        ui.label(egui::RichText::new(title).heading());
+        theme::chip(ui, "周工作计划", theme::accent(), theme::accent_soft());
+        if archived {
+            ui.colored_label(theme::text_muted(), "已归档");
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            egui::containers::menu::MenuButton::from_button(theme::secondary_icon_button(
+                theme::Icon::HardDriveDownload,
+                "导出",
+            ))
+            .ui(ui, |ui| {
+                if ui.button("周矩阵报表（勾选周）").clicked() {
+                    *export_matrix = true;
+                    ui.close();
+                }
+                if ui.button("当前周单周表（六列）").clicked() {
+                    *export_single = true;
+                    ui.close();
+                }
+            });
+            if ui
+                .add(theme::secondary_icon_button(theme::Icon::History, "版本"))
+                .on_hover_text("历史版本与回退")
+                .clicked()
+            {
+                *pending_modal = Some(Modal::Versions {
+                    list: Vec::new(),
+                    confirm: None,
+                });
+            }
+            if !archived {
+                if ui
+                    .add(theme::secondary_icon_button(theme::Icon::Edit, "元数据"))
+                    .on_hover_text("编辑标题与备注")
+                    .clicked()
+                {
+                    *pending_modal = Some(Modal::Metadata {
+                        title: doc.title.clone(),
+                        note: doc.note.clone(),
+                    });
+                }
+                if ui
+                    .add(theme::secondary_icon_button(theme::Icon::Plus, "任务"))
+                    .on_hover_text("新建周任务")
+                    .clicked()
+                {
+                    let group_id = doc.groups.first().map(|g| g.id.clone()).unwrap_or_default();
+                    *pending_modal = Some(new_task_modal(doc, &group_id, week_now));
+                }
+            }
+        });
+    });
+}
+
+fn new_task_modal(doc: &WeeklyDoc, group_id: &str, week_now: &str) -> Modal {
+    Modal::WeekTask {
+        editing: None,
+        task: crate::work_plan::WeekTask {
+            id: uuid::Uuid::new_v4().to_string(),
+            group_id: group_id.to_string(),
+            code: next_code(doc, group_id),
+            name: String::new(),
+            source: String::new(),
+            owners: Vec::new(),
+            archived: false,
+        },
+        week: week_now.to_string(),
+        plan: String::new(),
+        exec: String::new(),
+        next_plan: String::new(),
+        status: WeekStatus::None,
+    }
+}
+
+fn next_code(doc: &WeeklyDoc, group_id: &str) -> String {
+    let group_index = doc
+        .groups
+        .iter()
+        .position(|group| group.id == group_id)
+        .map(|index| index + 1)
+        .unwrap_or(doc.groups.len().max(1)) as u32;
+    let mut prefix: Option<String> = None;
+    let mut max = 0u32;
+    for task in doc.tasks.iter().filter(|task| task.group_id == group_id) {
+        let code = task.code.trim();
+        if let Some((head, tail)) = code.rsplit_once('-') {
+            if let Ok(number) = tail.trim().parse::<u32>() {
+                if prefix.is_none() {
+                    prefix = Some(format!("{head}-"));
+                }
+                max = max.max(number);
+            }
+        } else if let Ok(number) = code.parse::<u32>() {
+            max = max.max(number);
+        }
+    }
+    match prefix {
+        Some(prefix) => format!("{prefix}{}", max + 1),
+        None if max > 0 => format!("{}", max + 1),
+        None => format!("{group_index}-1"),
+    }
+}
+
+fn week_bar(ui: &mut egui::Ui, doc: &WeeklyDoc, week_now: &mut String, view: &mut WeeklyView) {
+    let today = crate::time_util::Local::now().date_naive();
+    let this_week = week::format_date(week::monday_of(today));
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("上一周").clicked() {
+            shift_week(week_now, -7);
+        }
+        egui::ComboBox::from_id_salt("weekly_week_pick")
+            .selected_text(week::week_label(week_now))
+            .width(225.0)
+            .show_ui(ui, |ui| {
+                let mut used = doc.used_weeks();
+                if !used.contains(week_now) {
+                    used.push(week_now.clone());
+                }
+                used.sort();
+                for item in &used {
+                    if ui
+                        .selectable_label(*week_now == *item, week::week_label(item))
+                        .clicked()
+                    {
+                        *week_now = item.clone();
+                    }
+                }
+            });
+        if ui.button("下一周").clicked() {
+            shift_week(week_now, 7);
+        }
+        if ui.button("回到本周").clicked() {
+            *week_now = this_week;
+        }
+        ui.separator();
+        theme::segmented(ui, |ui| {
+            for (value, label) in [
+                (WeeklyView::Week, "按周表"),
+                (WeeklyView::Matrix, "周矩阵"),
+                (WeeklyView::Timeline, "按任务看周"),
+            ] {
+                if ui.selectable_label(*view == value, label).clicked() {
+                    *view = value;
+                }
+            }
+        });
+    });
+}
+
+fn shift_week(week_now: &mut String, days: i64) {
+    if let Some(date) = week::parse_date(week_now) {
+        *week_now = week::format_date(week::add_days(date, days));
+    }
+}
+
+fn shift_week_start(week_start: &str, days: i64) -> String {
+    week::parse_date(week_start)
+        .map(|date| week::format_date(week::add_days(date, days)))
+        .unwrap_or_else(|| week_start.to_string())
+}
+
+fn filter_bar(
+    ui: &mut egui::Ui,
+    doc: &WeeklyDoc,
+    filter: &mut WeeklyFilter,
+    status_filter: &mut String,
+) {
+    ui.horizontal_wrapped(|ui| {
+        filter_tag(ui, "筛选");
+        egui::ComboBox::from_id_salt("weekly_filter_group")
+            .selected_text(if filter.group.is_empty() {
+                "全部组别".into()
+            } else {
+                filter.group.clone()
+            })
+            .width(96.0)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(filter.group.is_empty(), "全部组别")
+                    .clicked()
+                {
+                    filter.group.clear();
+                }
+                for group in &doc.groups {
+                    if ui
+                        .selectable_label(filter.group == group.name, &group.name)
+                        .clicked()
+                    {
+                        filter.group = group.name.clone();
+                    }
+                }
+            });
+        ui.add(
+            egui::TextEdit::singleline(&mut filter.source)
+                .hint_text("来源")
+                .desired_width(84.0),
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut filter.owner)
+                .hint_text("责任人")
+                .desired_width(76.0),
+        );
+        egui::ComboBox::from_id_salt("weekly_filter_status")
+            .selected_text(if status_filter.is_empty() {
+                "全部状态".into()
+            } else {
+                status_filter.clone()
+            })
+            .width(142.0)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(status_filter.is_empty(), "全部状态")
+                    .clicked()
+                {
+                    status_filter.clear();
+                }
+                for option in WeekStatus::ALL {
+                    if ui
+                        .selectable_label(*status_filter == option.label(), option.label())
+                        .clicked()
+                    {
+                        *status_filter = option.label().to_string();
+                    }
+                }
+            });
+        ui.add(
+            egui::TextEdit::singleline(&mut filter.keyword)
+                .hint_text("关键词")
+                .desired_width(110.0),
+        );
+        if (!filter.is_empty() || !status_filter.is_empty()) && ui.small_button("清空").clicked()
+        {
+            *filter = Default::default();
+            status_filter.clear();
+        }
+    });
+}
+
+/// 界面上的状态色取主题语义色（导出 Excel 时才用样表固定三色）。
+fn status_color(status: WeekStatus) -> egui::Color32 {
+    match status {
+        WeekStatus::Normal => theme::success(),
+        WeekStatus::Watch => theme::warn(),
+        WeekStatus::Lag => theme::danger(),
+        WeekStatus::None => theme::text_muted(),
+    }
+}
+
+fn stats(
+    ui: &mut egui::Ui,
+    doc: &WeeklyDoc,
+    week_now: &str,
+    status_filter: &mut String,
+    wrap: &mut bool,
+) {
+    let mut counts = [0usize; 4];
+    for task in &doc.tasks {
+        if task.archived {
+            continue;
+        }
+        let status = doc
+            .entry(&task.id, week_now)
+            .map(|e| e.status)
+            .unwrap_or(WeekStatus::None);
+        if let Some(i) = WeekStatus::ALL.iter().position(|s| *s == status) {
+            counts[i] += 1;
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.weak(format!(
+            "{} 项任务 · {} 个组 · {} 周",
+            doc.tasks.len(),
+            doc.groups.len(),
+            doc.used_weeks().len()
+        ));
+        ui.separator();
+        for (index, status) in WeekStatus::ALL.iter().enumerate() {
+            if index == 0 {
+                continue;
+            }
+            if counts[index] == 0 {
+                continue;
+            }
+            ui.colored_label(status_color(*status), "●");
+            if ui
+                .button(
+                    egui::RichText::new(format!("{} {}", status.label(), counts[index])).size(12.0),
+                )
+                .clicked()
+            {
+                if *status_filter == status.label() {
+                    status_filter.clear();
+                } else {
+                    *status_filter = status.label().to_string();
+                }
+            }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            theme::segmented(ui, |ui| {
+                if ui.selectable_label(!*wrap, "截断").clicked() {
+                    *wrap = false;
+                }
+                if ui.selectable_label(*wrap, "换行").clicked() {
+                    *wrap = true;
+                }
+            });
+            ui.add_space(6.0);
+            ui.weak("双击行编辑 · 右键菜单");
+        });
+    });
+    ui.add_space(4.0);
+}
+
+fn week_status_matches(status: WeekStatus, filter: &str) -> bool {
+    filter.is_empty() || status.label() == filter
+}
+
+fn status_bg(status: WeekStatus) -> egui::Color32 {
+    match status {
+        WeekStatus::Normal => theme::success_soft(),
+        WeekStatus::Watch => theme::warn_soft(),
+        WeekStatus::Lag => theme::danger_soft(),
+        WeekStatus::None => theme::surface_sunk(),
+    }
+}
+
+fn status_badge_cell(ui: &mut egui::Ui, rect: egui::Rect, status: WeekStatus) {
+    let color = status_color(status);
+    ui.painter().circle_filled(
+        egui::pos2(rect.center().x - 4.0, rect.center().y),
+        4.0,
+        color,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn week_table(
+    ui: &mut egui::Ui,
+    doc: &WeeklyDoc,
+    week_now: &str,
+    filter: &WeeklyFilter,
+    status_filter: &str,
+    archived: bool,
+    wrap: bool,
+    pending_modal: &mut Option<Modal>,
+) {
+    let scaled = grid::scaled_cols(&WEEK_COLS, (ui.available_width() - 16.0).max(300.0));
+    let widths: Vec<f32> = scaled.iter().map(|c| c.width).collect();
+    let total_w: f32 = widths.iter().sum();
+    let next_week = shift_week_start(week_now, 7);
+    let prev_week = shift_week_start(week_now, -7);
+    let avail_h = (ui.available_height() - HEADER_H - 8.0).max(120.0);
+    let mut groups: Vec<(String, String, Vec<usize>)> = doc
+        .groups
+        .iter()
+        .map(|g| (g.id.clone(), g.name.clone(), Vec::new()))
+        .collect();
+    for (index, task) in doc.tasks.iter().enumerate() {
+        if task.archived || !filter.matches(doc, task) {
+            continue;
+        }
+        let status = doc
+            .entry(&task.id, week_now)
+            .map(|e| e.status)
+            .unwrap_or(WeekStatus::None);
+        if !week_status_matches(status, status_filter) {
+            continue;
+        }
+        if let Some(slot) = groups.iter_mut().find(|(id, _, _)| *id == task.group_id) {
+            slot.2.push(index);
+        } else {
+            groups.push((task.group_id.clone(), "未分组".into(), vec![index]));
+        }
+    }
+    let filter_active = !filter.is_empty() || !status_filter.is_empty();
+    grid::header_row(ui, &scaled, HEADER_H);
+    egui::ScrollArea::vertical()
+        .id_salt("week_table_v")
+        .max_height(avail_h)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_width(total_w);
+            ui.set_min_width(total_w);
+            let mut row_index = 0usize;
+            for (group_id, group_name, indices) in &groups {
+                if indices.is_empty() && filter_active {
+                    continue;
+                }
+                let (band, _) =
+                    ui.allocate_exact_size(egui::vec2(total_w, 30.0), egui::Sense::hover());
+                ui.painter().rect_filled(band, 0.0, theme::surface_sunk());
+                grid::text_cell(
+                    ui,
+                    band,
+                    &format!("{group_name}（{} 项任务）", indices.len()),
+                    false,
+                    true,
+                    theme::text(),
+                );
+                let band_resp = ui.interact(
+                    band,
+                    egui::Id::unique(("week_group_band", group_id)),
+                    egui::Sense::click(),
+                );
+                egui::Popup::context_menu(&band_resp).show(|ui| {
+                    if ui.button("在此组新建任务").clicked() {
+                        *pending_modal = Some(new_task_modal(doc, group_id, week_now));
+                        ui.close();
+                    }
+                });
+                grid::line(
+                    ui,
+                    band.left(),
+                    band.bottom(),
+                    band.right(),
+                    band.bottom(),
+                    theme::border(),
+                );
+                for &ti in indices {
+                    let task = &doc.tasks[ti];
+                    let entry = doc.entry(&task.id, week_now).cloned().unwrap_or_default();
+                    let next_plan = doc
+                        .entry(&task.id, &next_week)
+                        .map(|e| e.plan.clone())
+                        .unwrap_or_default();
+                    let prev_plan = doc
+                        .entry(&task.id, &prev_week)
+                        .map(|e| e.plan.clone())
+                        .unwrap_or_default();
+                    let owners = task.owners.join("、");
+                    let values = [
+                        task.code.trim().to_string(),
+                        task.name.trim().to_string(),
+                        entry.plan.clone(),
+                        owners.clone(),
+                        entry.exec.clone(),
+                        next_plan.clone(),
+                    ];
+                    let row_h = if wrap {
+                        values.iter().enumerate().fold(grid::ROW_H, |acc, (ci, v)| {
+                            acc.max(grid::measure_height(
+                                ui,
+                                v,
+                                (widths[ci] - 12.0).max(20.0),
+                                true,
+                                grid::ROW_H,
+                            ))
+                        })
+                    } else {
+                        grid::ROW_H
+                    };
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(total_w, row_h), egui::Sense::hover());
+                    grid::row_background(ui, rect, row_index % 2 == 1, false);
+                    let xs = grid::column_x(&widths, rect.left());
+                    for (ci, value) in values.iter().enumerate() {
+                        let cell_rect = egui::Rect::from_min_size(
+                            egui::pos2(xs[ci], rect.top()),
+                            egui::vec2(xs[ci + 1] - xs[ci], row_h),
+                        );
+                        grid::text_cell_mode(
+                            ui,
+                            cell_rect,
+                            value,
+                            WEEK_COLS[ci].center,
+                            ci == 1,
+                            theme::text(),
+                            wrap,
+                        );
+                    }
+                    let status_rect = egui::Rect::from_min_size(
+                        egui::pos2(xs[6], rect.top()),
+                        egui::vec2(xs[7] - xs[6], row_h),
+                    );
+                    status_badge_cell(ui, status_rect, entry.status);
+                    grid::line(
+                        ui,
+                        rect.left(),
+                        rect.bottom(),
+                        rect.right(),
+                        rect.bottom(),
+                        theme::border(),
+                    );
+                    for x in &xs[1..xs.len() - 1] {
+                        grid::line(ui, *x, rect.top(), *x, rect.bottom(), theme::border());
+                    }
+                    let row_resp = ui.interact(
+                        rect,
+                        egui::Id::unique(("week_row", task.id.as_str(), row_index)),
+                        egui::Sense::click(),
+                    );
+                    if !prev_plan.trim().is_empty() {
+                        row_resp
+                            .clone()
+                            .on_hover_text(format!("上周计划：{prev_plan}"));
+                    }
+                    if !archived && row_resp.double_clicked() {
+                        *pending_modal = Some(edit_modal(ti, task, week_now, &entry, &next_plan));
+                    }
+                    egui::Popup::context_menu(&row_resp).show(|ui| {
+                        if ui.button("编辑本周").clicked() {
+                            *pending_modal =
+                                Some(edit_modal(ti, task, week_now, &entry, &next_plan));
+                            ui.close();
+                        }
+                        if ui.button("在组内新建任务").clicked() {
+                            *pending_modal = Some(new_task_modal(doc, &task.group_id, week_now));
+                            ui.close();
+                        }
+                    });
+                    row_index += 1;
+                }
+            }
+            if groups.iter().all(|(_, _, tasks)| tasks.is_empty()) {
+                ui.weak(if filter_active {
+                    "当前筛选条件下没有任务。"
+                } else {
+                    "还没有任务。右键组别名或点上方「＋任务」新建。"
+                });
+            }
+        });
+}
+
+fn edit_modal(
+    ti: usize,
+    task: &crate::work_plan::WeekTask,
+    week_now: &str,
+    entry: &crate::work_plan::WeekEntry,
+    next_plan: &str,
+) -> Modal {
+    Modal::WeekTask {
+        editing: Some(ti),
+        task: task.clone(),
+        week: week_now.to_string(),
+        plan: entry.plan.clone(),
+        exec: entry.exec.clone(),
+        next_plan: next_plan.to_string(),
+        status: entry.status,
+    }
+}
+
+fn matrix_table(
+    ui: &mut egui::Ui,
+    doc: &WeeklyDoc,
+    week_now: &str,
+    filter: &WeeklyFilter,
+    archived: bool,
+    pending_modal: &mut Option<Modal>,
+) {
+    let mut weeks = doc.used_weeks();
+    if !weeks.contains(&week_now.to_string()) {
+        weeks.push(week_now.to_string());
+    }
+    weeks.sort();
+    weeks.dedup();
+    if weeks.is_empty() {
+        ui.weak("还没有填报过的周。");
+        return;
+    }
+    ui.horizontal(|ui| {
+        for (label, color) in [
+            ("节点滞后/未完成", theme::danger()),
+            (
+                "推进有难度/需关注",
+                egui::Color32::from_rgb(0xE6, 0xA8, 0x00),
+            ),
+            (
+                "正常推进/阶段完成",
+                egui::Color32::from_rgb(0x4C, 0x8B, 0x1C),
+            ),
+        ] {
+            ui.colored_label(color, "●");
+            ui.label(egui::RichText::new(label).size(11.5));
+            ui.add_space(10.0);
+        }
+    });
+    ui.add_space(4.0);
+    let left_w: f32 = LEFT_MATRIX_COLS.iter().map(|c| c.width).sum();
+    let total_w = left_w + MATRIX_WEEK_W * weeks.len() as f32;
+    let avail_h = (ui.available_height() - 100.0).max(160.0);
+    let header_top_h = 26.0;
+    let header_h = header_top_h + 28.0;
+    egui::ScrollArea::horizontal()
+        .id_salt("week_matrix_h")
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_width(total_w);
+                // 顶部两行表头：左固定列跨两行；月份带合并上方；周标签在下方。
+                let (hrect, _) =
+                    ui.allocate_exact_size(egui::vec2(total_w, header_h), egui::Sense::hover());
+                ui.painter().rect_filled(hrect, 0.0, theme::surface_sunk());
+                let left_xs = grid::column_x(
+                    &LEFT_MATRIX_COLS.iter().map(|c| c.width).collect::<Vec<_>>(),
+                    hrect.left(),
+                );
+                for (ci, col) in LEFT_MATRIX_COLS.iter().enumerate() {
+                    let cell_rect = egui::Rect::from_min_max(
+                        egui::pos2(left_xs[ci], hrect.top()),
+                        egui::pos2(left_xs[ci + 1], hrect.bottom()),
+                    );
+                    grid::text_cell(ui, cell_rect, col.title, true, true, theme::text());
+                    grid::line(
+                        ui,
+                        left_xs[ci + 1],
+                        hrect.top(),
+                        left_xs[ci + 1],
+                        hrect.bottom(),
+                        theme::border(),
+                    );
+                }
+                // 月份带按周列的实际日期。
+                let mut col_i = 0usize;
+                while col_i < weeks.len() {
+                    let (monday, _) = week::week_bounds(&weeks[col_i]).expect("周已校验");
+                    let (year, month) = (monday.year(), monday.month());
+                    let mut end = col_i;
+                    while end + 1 < weeks.len() {
+                        if let Some((next_monday, _)) = week::week_bounds(&weeks[end + 1])
+                            && (next_monday.year(), next_monday.month()) != (year, month)
+                        {
+                            break;
+                        }
+                        end += 1;
+                    }
+                    let start_x = hrect.left() + left_w + col_i as f32 * MATRIX_WEEK_W;
+                    let end_x = hrect.left() + left_w + (end + 1) as f32 * MATRIX_WEEK_W;
+                    let band_rect = egui::Rect::from_min_max(
+                        egui::pos2(start_x, hrect.top()),
+                        egui::pos2(end_x, hrect.top() + header_top_h),
+                    );
+                    grid::text_cell(
+                        ui,
+                        band_rect,
+                        &format!("{month}月"),
+                        true,
+                        true,
+                        theme::text(),
+                    );
+                    grid::line(
+                        ui,
+                        end_x,
+                        hrect.top(),
+                        end_x,
+                        hrect.bottom(),
+                        theme::border(),
+                    );
+                    for (i, week_start) in
+                        weeks.iter().enumerate().skip(col_i).take(end - col_i + 1)
+                    {
+                        let wx = hrect.left() + left_w + i as f32 * MATRIX_WEEK_W;
+                        let rect = egui::Rect::from_min_size(
+                            egui::pos2(wx, hrect.top() + header_top_h),
+                            egui::vec2(MATRIX_WEEK_W, header_h - header_top_h),
+                        );
+                        if *week_start == week_now {
+                            ui.painter().rect_filled(rect, 0.0, theme::surface_active());
+                        }
+                        let label = week::week_short_label(week_start);
+                        grid::text_cell(ui, rect, &label, true, false, theme::text());
+                        grid::line(ui, wx, hrect.top(), wx, hrect.bottom(), theme::border());
+                    }
+                    col_i = end + 1;
+                }
+                grid::line(
+                    ui,
+                    hrect.left(),
+                    hrect.top() + header_top_h,
+                    hrect.right(),
+                    hrect.top() + header_top_h,
+                    theme::border(),
+                );
+                grid::line(
+                    ui,
+                    hrect.left(),
+                    hrect.bottom(),
+                    hrect.right(),
+                    hrect.bottom(),
+                    theme::border(),
+                );
+
+                egui::ScrollArea::vertical()
+                    .id_salt("week_matrix_v")
+                    .max_height(avail_h - header_h)
+                    .show(ui, |ui| {
+                        ui.set_width(total_w);
+                        ui.set_min_width(total_w);
+                        for (group_id, group_name, tasks_in_group) in doc_groups(doc, filter) {
+                            let group_h = (tasks_in_group.len() * 2) as f32 * MATRIX_ROW_H;
+                            if group_h <= 0.0 {
+                                continue;
+                            }
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(total_w, group_h),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(rect, 0.0, theme::surface());
+                            // 组别纵向合并。
+                            let group_rect = egui::Rect::from_min_size(
+                                rect.min,
+                                egui::vec2(left_xs[1] - left_xs[0], group_h),
+                            );
+                            grid::text_cell(
+                                ui,
+                                group_rect,
+                                &group_name,
+                                false,
+                                true,
+                                theme::text(),
+                            );
+                            let mut task_index_in_doc = 0usize;
+                            let mut y = rect.top();
+                            for task in &tasks_in_group {
+                                // 找到在 doc.tasks 的真实下标（编辑弹窗需要）。
+                                let real_ti = doc
+                                    .tasks
+                                    .iter()
+                                    .position(|t| t.id == task.id)
+                                    .unwrap_or(task_index_in_doc);
+                                task_index_in_doc = real_ti + 1;
+                                let pair_h = MATRIX_ROW_H * 2.0;
+                                for (col_i, text) in [
+                                    (1usize, task.code.trim()),
+                                    (2, task.name.trim()),
+                                    (3, task.source.trim()),
+                                    (4, task.owners.join("、").as_str()),
+                                ] {
+                                    let cell_rect = egui::Rect::from_min_max(
+                                        egui::pos2(left_xs[col_i], y),
+                                        egui::pos2(left_xs[col_i + 1], y + pair_h),
+                                    );
+                                    grid::text_cell(
+                                        ui,
+                                        cell_rect,
+                                        text,
+                                        LEFT_MATRIX_COLS[col_i].center,
+                                        col_i == 2,
+                                        theme::text(),
+                                    );
+                                }
+                                for (offset, label) in [(0usize, "计划"), (1, "执行")] {
+                                    let ry = y + offset as f32 * MATRIX_ROW_H;
+                                    let cell_rect = egui::Rect::from_min_max(
+                                        egui::pos2(left_xs[5], ry),
+                                        egui::pos2(left_xs[6], ry + MATRIX_ROW_H),
+                                    );
+                                    grid::text_cell(
+                                        ui,
+                                        cell_rect,
+                                        label,
+                                        true,
+                                        false,
+                                        theme::text(),
+                                    );
+                                    grid::line(
+                                        ui,
+                                        left_xs[5],
+                                        ry + MATRIX_ROW_H,
+                                        left_xs[6],
+                                        ry + MATRIX_ROW_H,
+                                        theme::border(),
+                                    );
+                                }
+                                grid::line(
+                                    ui,
+                                    left_xs[6],
+                                    y,
+                                    left_xs[6],
+                                    y + pair_h,
+                                    theme::border(),
+                                );
+                                for x in &left_xs[1..5] {
+                                    grid::line(ui, *x, y, *x, y + pair_h, theme::border());
+                                }
+                                for (offset, is_plan) in [(0usize, true), (1, false)] {
+                                    let ry = y + offset as f32 * MATRIX_ROW_H;
+                                    for (wi, week_start) in weeks.iter().enumerate() {
+                                        let wx = rect.left() + left_w + wi as f32 * MATRIX_WEEK_W;
+                                        let cell_rect = egui::Rect::from_min_size(
+                                            egui::pos2(wx, ry),
+                                            egui::vec2(MATRIX_WEEK_W, MATRIX_ROW_H),
+                                        );
+                                        let entry = doc
+                                            .entry(&task.id, week_start)
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        let next_plan = doc
+                                            .entry(&task.id, &shift_week_start(week_start, 7))
+                                            .map(|e| e.plan.clone())
+                                            .unwrap_or_default();
+                                        let status = entry.status;
+                                        ui.painter().rect_filled(cell_rect, 0.0, status_bg(status));
+                                        let text = if is_plan {
+                                            entry.plan.as_str()
+                                        } else {
+                                            entry.exec.as_str()
+                                        };
+                                        grid::text_cell(
+                                            ui,
+                                            cell_rect,
+                                            text,
+                                            false,
+                                            false,
+                                            theme::text(),
+                                        );
+                                        let cell_resp = ui.interact(
+                                            cell_rect,
+                                            egui::Id::unique((
+                                                "week_matrix_cell",
+                                                task.id.as_str(),
+                                                week_start.as_str(),
+                                                is_plan,
+                                            )),
+                                            egui::Sense::click(),
+                                        );
+                                        if !archived && cell_resp.double_clicked() {
+                                            *pending_modal = Some(edit_modal(
+                                                real_ti, task, week_start, &entry, &next_plan,
+                                            ));
+                                        }
+                                        egui::Popup::context_menu(&cell_resp).show(|ui| {
+                                            if ui.button("编辑这一周").clicked() {
+                                                *pending_modal = Some(edit_modal(
+                                                    real_ti, task, week_start, &entry, &next_plan,
+                                                ));
+                                                ui.close();
+                                            }
+                                        });
+                                        grid::line(
+                                            ui,
+                                            wx,
+                                            ry,
+                                            wx,
+                                            ry + MATRIX_ROW_H,
+                                            theme::border(),
+                                        );
+                                    }
+                                    // 计划/执行分界只画在右侧周列，左五列保持纵向合并。
+                                    grid::line(
+                                        ui,
+                                        rect.left() + left_w,
+                                        ry + MATRIX_ROW_H,
+                                        rect.right(),
+                                        ry + MATRIX_ROW_H,
+                                        theme::border(),
+                                    );
+                                }
+                                grid::line(
+                                    ui,
+                                    rect.left(),
+                                    y + pair_h,
+                                    rect.right(),
+                                    y + pair_h,
+                                    theme::border(),
+                                );
+                                y += pair_h;
+                            }
+                            grid::line(
+                                ui,
+                                rect.left(),
+                                rect.bottom(),
+                                rect.right(),
+                                rect.bottom(),
+                                theme::border(),
+                            );
+                            let _ = group_id;
+                        }
+                    });
+            });
+        });
+}
+
+fn doc_groups<'a>(
+    doc: &'a WeeklyDoc,
+    filter: &WeeklyFilter,
+) -> Vec<(String, String, Vec<&'a crate::work_plan::WeekTask>)> {
+    let mut groups: Vec<(String, String, Vec<&crate::work_plan::WeekTask>)> = doc
+        .groups
+        .iter()
+        .map(|g| (g.id.clone(), g.name.clone(), Vec::new()))
+        .collect();
+    for task in &doc.tasks {
+        if !filter.matches(doc, task) {
+            continue;
+        }
+        if let Some(slot) = groups.iter_mut().find(|(id, _, _)| *id == task.group_id) {
+            slot.2.push(task);
+        } else {
+            groups.push((task.group_id.clone(), "未分组".into(), vec![task]));
+        }
+    }
+    groups
+}
+
+#[allow(clippy::too_many_arguments)]
+fn timeline_table(
+    ui: &mut egui::Ui,
+    doc: &WeeklyDoc,
+    filter: &WeeklyFilter,
+    archived: bool,
+    timeline_task: &mut Option<String>,
+    next_week: &mut Option<String>,
+    next_view: &mut Option<WeeklyView>,
+    wrap: bool,
+    pending_modal: &mut Option<Modal>,
+) {
+    let candidates: Vec<&crate::work_plan::WeekTask> = doc
+        .tasks
+        .iter()
+        .filter(|task| !task.archived && filter.matches(doc, task))
+        .collect();
+    if candidates.is_empty() {
+        ui.weak("没有符合条件的任务。");
+        return;
+    }
+    let selected = timeline_task
+        .clone()
+        .filter(|id| candidates.iter().any(|task| task.id == *id))
+        .unwrap_or_else(|| candidates[0].id.clone());
+    *timeline_task = Some(selected.clone());
+    let task = candidates
+        .iter()
+        .find(|t| t.id == selected)
+        .copied()
+        .expect("已选中");
+    ui.horizontal(|ui| {
+        ui.weak("任务");
+        egui::ComboBox::from_id_salt("timeline_task_pick")
+            .selected_text(format!("{} {}", task.code.trim(), task.name.trim()))
+            .width(320.0)
+            .show_ui(ui, |ui| {
+                for item in &candidates {
+                    if ui
+                        .selectable_label(
+                            selected == item.id,
+                            format!("{} {}", item.code.trim(), item.name.trim()),
+                        )
+                        .clicked()
+                    {
+                        *timeline_task = Some(item.id.clone());
+                    }
+                }
+            });
+        ui.weak(format!(
+            "{} · {}",
+            doc.group_name(&task.group_id),
+            task.source
+        ));
+    });
+    let mut weeks: Vec<String> = doc
+        .entries
+        .iter()
+        .filter(|entry| entry.task_id == task.id && !entry.is_empty())
+        .map(|entry| entry.week_start.clone())
+        .collect();
+    weeks.sort();
+    weeks.dedup();
+    ui.add_space(4.0);
+    let scaled = grid::scaled_cols(&TIMELINE_COLS, (ui.available_width() - 16.0).max(300.0));
+    let widths: Vec<f32> = scaled.iter().map(|c| c.width).collect();
+    let total_w: f32 = widths.iter().sum();
+    let avail_h = (ui.available_height() - HEADER_H - 50.0).max(120.0);
+    grid::header_row(ui, &scaled, HEADER_H);
+    egui::ScrollArea::vertical()
+        .id_salt("timeline_v")
+        .max_height(avail_h)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_width(total_w);
+            ui.set_min_width(total_w);
+            if weeks.is_empty() {
+                ui.weak("这项任务还没有周填报记录。");
+            }
+            for (row_index, week_start) in weeks.iter().enumerate() {
+                let entry = doc.entry(&task.id, week_start).cloned().unwrap_or_default();
+                let next_plan = doc
+                    .entry(&task.id, &shift_week_start(week_start, 7))
+                    .map(|e| e.plan.clone())
+                    .unwrap_or_default();
+                let values = [
+                    week::week_short_label(week_start),
+                    entry.plan.clone(),
+                    entry.exec.clone(),
+                    next_plan.clone(),
+                ];
+                let row_h = if wrap {
+                    values.iter().enumerate().fold(grid::ROW_H, |acc, (ci, v)| {
+                        acc.max(grid::measure_height(
+                            ui,
+                            v,
+                            (widths[ci] - 12.0).max(20.0),
+                            true,
+                            grid::ROW_H,
+                        ))
+                    })
+                } else {
+                    grid::ROW_H
+                };
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(total_w, row_h), egui::Sense::hover());
+                grid::row_background(ui, rect, row_index % 2 == 1, false);
+                let xs = grid::column_x(&widths, rect.left());
+                for (ci, value) in values.iter().enumerate() {
+                    let cell_rect = egui::Rect::from_min_size(
+                        egui::pos2(xs[ci], rect.top()),
+                        egui::vec2(xs[ci + 1] - xs[ci], row_h),
+                    );
+                    grid::text_cell_mode(ui, cell_rect, value, false, ci == 0, theme::text(), wrap);
+                }
+                status_badge_cell(
+                    ui,
+                    egui::Rect::from_min_size(
+                        egui::pos2(xs[4], rect.top()),
+                        egui::vec2(xs[5] - xs[4], row_h),
+                    ),
+                    entry.status,
+                );
+                grid::line(
+                    ui,
+                    rect.left(),
+                    rect.bottom(),
+                    rect.right(),
+                    rect.bottom(),
+                    theme::border(),
+                );
+                for x in &xs[1..xs.len() - 1] {
+                    grid::line(ui, *x, rect.top(), *x, rect.bottom(), theme::border());
+                }
+                let row_resp = ui.interact(
+                    rect,
+                    egui::Id::unique(("timeline_row", task.id.as_str(), row_index)),
+                    egui::Sense::click(),
+                );
+                if !archived && row_resp.double_clicked() {
+                    *pending_modal = Some(edit_modal(
+                        doc.tasks.iter().position(|t| t.id == task.id).unwrap_or(0),
+                        task,
+                        week_start,
+                        &entry,
+                        &next_plan,
+                    ));
+                }
+                egui::Popup::context_menu(&row_resp).show(|ui| {
+                    if ui.button("编辑这一周").clicked() {
+                        *pending_modal = Some(edit_modal(
+                            doc.tasks.iter().position(|t| t.id == task.id).unwrap_or(0),
+                            task,
+                            week_start,
+                            &entry,
+                            &next_plan,
+                        ));
+                        ui.close();
+                    }
+                    if ui.button("转到这一周").clicked() {
+                        *next_week = Some(week_start.clone());
+                        *next_view = Some(WeeklyView::Week);
+                        ui.close();
+                    }
+                });
+            }
+        });
+}
+
+fn export_window(ui: &mut egui::Ui, tab: &mut PlanTab, state: &mut State) {
+    let candidates = tab.export_candidates.clone();
+    let mut confirm = false;
+    let mut cancel = false;
+    let ctx = ui.ctx().clone();
+    let _ = floating_modal(
+        &ctx,
+        egui::Id::unique("weekly_export_modal"),
+        "导出周矩阵报表",
+        420.0,
+        |ui| {
+            ui.label("勾选要导出的周，标题期间与月份表头按实际日期自动生成：");
+            egui::ScrollArea::vertical()
+                .id_salt("weekly_export_weeks")
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    for item in &candidates {
+                        let mut checked = tab.export_selected.contains(item);
+                        if ui.checkbox(&mut checked, week::week_label(item)).changed() {
+                            if checked {
+                                tab.export_selected.insert(item.clone());
+                            } else {
+                                tab.export_selected.remove(item);
+                            }
+                        }
+                    }
+                });
+            ui.horizontal(|ui| {
+                if ui.small_button("全选").clicked() {
+                    tab.export_selected = candidates.iter().cloned().collect();
+                }
+                if ui.small_button("全不选").clicked() {
+                    tab.export_selected.clear();
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!tab.export_selected.is_empty(), egui::Button::new("导出"))
+                    .clicked()
+                {
+                    confirm = true;
+                }
+                if ui.button("取消").clicked() {
+                    cancel = true;
+                }
+            });
+        },
+    );
+    if cancel {
+        tab.export_panel = false;
+        return;
+    }
+    if confirm {
+        let weeks: Vec<String> = candidates
+            .iter()
+            .filter(|w| tab.export_selected.contains(*w))
+            .cloned()
+            .collect();
+        if let LoadedDoc::Weekly(doc) = &tab.doc {
+            state.action = Some(Action::ExportWeekly {
+                doc: doc.clone(),
+                options: WeeklyExportOptions {
+                    weeks,
+                    filter: tab.weekly_filter.clone(),
+                },
+            });
+            tab.export_panel = false;
+        }
+    }
+}
+
+fn handle_modal(
+    ui: &mut egui::Ui,
+    store: &mut Store,
+    tab: &mut PlanTab,
+    state: &mut State,
+    modal: Modal,
+) -> Option<Modal> {
+    let ctx = ui.ctx().clone();
+    match modal {
+        Modal::Metadata { title, note } => metadata_modal(&ctx, store, tab, state, title, note),
+        Modal::WeeklyGroup { editing, name } => group_modal(&ctx, store, tab, state, editing, name),
+        Modal::WeekTask {
+            editing,
+            task,
+            week,
+            plan,
+            exec,
+            next_plan,
+            status,
+        } => task_modal(
+            &ctx, store, tab, state, editing, task, week, plan, exec, next_plan, status,
+        ),
+        Modal::Versions {
+            mut list,
+            mut confirm,
+        } => {
+            if list.is_empty() {
+                match store.versions(tab.manuscript_id) {
+                    Ok(versions) => list = versions,
+                    Err(error) => tab.modal_error = Some(format!("读取版本失败：{error:#}")),
+                }
+            }
+            versions_modal(&ctx, store, tab, state, &list, &mut confirm)
+        }
+        other => {
+            tab.modal = Some(other);
+            None
+        }
+    }
+}
+
+fn save_and_reload(store: &mut Store, tab: &mut PlanTab, state: &mut State) -> Result<(), String> {
+    let created = {
+        let LoadedDoc::Weekly(doc) = &mut tab.doc else {
+            return Err("文档类型不符".into());
+        };
+        store
+            .save_weekly_with_comment(doc, "")
+            .map_err(|error| format!("保存失败：{error:#}"))?
+    };
+    tab.reload(store)?;
+    state.ok(if created {
+        "已保存并提交新版本"
+    } else {
+        "已保存（内容无变化，未产生新版本）"
+    });
+    Ok(())
+}
+
+fn metadata_modal(
+    ctx: &egui::Context,
+    store: &mut Store,
+    tab: &mut PlanTab,
+    state: &mut State,
+    mut title: String,
+    mut note: String,
+) -> Option<Modal> {
+    let (choice, dismissed) = floating_modal(
+        ctx,
+        egui::Id::unique(("week_meta_modal", tab.manuscript_id)),
+        "编辑周工作计划元数据",
+        480.0,
+        |ui| {
+            ui.label("标题");
+            ui.add(egui::TextEdit::singleline(&mut title).desired_width(f32::INFINITY));
+            ui.add_space(6.0);
+            ui.label("备注");
+            ui.add(
+                egui::TextEdit::multiline(&mut note)
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY),
+            );
+            modal_buttons(ui, tab.modal_error.as_deref())
+        },
+    );
+    if dismissed || choice == ModalChoice::Cancel {
+        tab.modal_error = None;
+        return None;
+    }
+    if choice == ModalChoice::Save {
+        if title.trim().is_empty() {
+            tab.modal_error = Some("标题不能为空".into());
+            return Some(Modal::Metadata { title, note });
+        }
+        if let LoadedDoc::Weekly(doc) = &mut tab.doc {
+            doc.title = title.trim().to_string();
+            doc.note = note.clone();
+        }
+        if save_and_reload(store, tab, state).is_ok() {
+            tab.modal_error = None;
+            return None;
+        }
+        return Some(Modal::Metadata { title, note });
+    }
+    Some(Modal::Metadata { title, note })
+}
+
+fn group_modal(
+    ctx: &egui::Context,
+    store: &mut Store,
+    tab: &mut PlanTab,
+    state: &mut State,
+    editing: Option<usize>,
+    mut name: String,
+) -> Option<Modal> {
+    let mut add_another = false;
+    let mut delete: Option<usize> = None;
+    let (choice, dismissed) = floating_modal(
+        ctx,
+        egui::Id::unique(("week_group_modal", tab.manuscript_id)),
+        "管理组别",
+        480.0,
+        |ui| {
+            ui.weak("组别是报表里最左侧纵向合并的一列；删除组别前需要先把它名下的任务改到别的组或删除。");
+            ui.add_space(6.0);
+            if let LoadedDoc::Weekly(doc) = &tab.doc {
+                for (index, group) in doc.groups.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{}.", index + 1));
+                        ui.label(&group.name);
+                        let used = doc.tasks.iter().filter(|t| t.group_id == group.id).count();
+                        ui.weak(format!("{used} 项任务"));
+                        if used == 0 && ui.small_button("删除").clicked() {
+                            delete = Some(index);
+                        }
+                        if ui.small_button("改名").clicked() {
+                            add_another = true;
+                        }
+                    });
+                }
+            }
+            ui.add_space(6.0);
+            ui.label(if editing.is_some() {
+                "新组别名"
+            } else {
+                "新增组别名"
+            });
+            ui.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY));
+            modal_buttons(ui, tab.modal_error.as_deref())
+        },
+    );
+    // 改名另走编辑：这里简化成只支持新增组别与删除空组别。
+    let _ = (editing, add_another);
+    if let Some(index) = delete {
+        if let LoadedDoc::Weekly(doc) = &mut tab.doc
+            && index < doc.groups.len()
+        {
+            doc.groups.remove(index);
+        }
+        if save_and_reload(store, tab, state).is_ok() {
+            tab.modal_error = None;
+            return None;
+        }
+    }
+    if dismissed || choice == ModalChoice::Cancel {
+        tab.modal_error = None;
+        return None;
+    }
+    if choice == ModalChoice::Save {
+        let Some(LoadedDoc::Weekly(doc)) = Some(&mut tab.doc) else {
+            return None;
+        };
+        if name.trim().is_empty() {
+            tab.modal_error = Some("组别名称不能为空".into());
+            return Some(Modal::WeeklyGroup { editing, name });
+        }
+        if doc.groups.iter().any(|g| g.name == name.trim()) {
+            tab.modal_error = Some("已有同名组别".into());
+            return Some(Modal::WeeklyGroup { editing, name });
+        }
+        doc.groups.push(crate::work_plan::WeekGroup {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.trim().to_string(),
+        });
+        if save_and_reload(store, tab, state).is_ok() {
+            tab.modal_error = None;
+            return None;
+        }
+        return Some(Modal::WeeklyGroup { editing, name });
+    }
+    Some(Modal::WeeklyGroup { editing, name })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn task_modal(
+    ctx: &egui::Context,
+    store: &mut Store,
+    tab: &mut PlanTab,
+    state: &mut State,
+    editing: Option<usize>,
+    mut task: crate::work_plan::WeekTask,
+    week: String,
+    mut plan: String,
+    mut exec: String,
+    mut next_plan: String,
+    mut status: WeekStatus,
+) -> Option<Modal> {
+    let mut delete = false;
+    let mut remove_owner: Option<usize> = None;
+    let groups: Vec<(String, String)> = match &tab.doc {
+        LoadedDoc::Weekly(doc) => doc
+            .groups
+            .iter()
+            .map(|g| (g.id.clone(), g.name.clone()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let next_week = shift_week_start(&week, 7);
+    let (choice, dismissed) = floating_modal(
+        ctx,
+        egui::Id::unique(("week_task_modal", tab.manuscript_id)),
+        if editing.is_some() {
+            "编辑任务与本周填报"
+        } else {
+            "新建任务"
+        },
+        780.0,
+        |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("week_task_modal_scroll")
+                .max_height((ctx.content_rect().height() * 0.64).max(260.0))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("组别");
+                        let current = groups
+                            .iter()
+                            .find(|(id, _)| *id == task.group_id)
+                            .map(|(_, name)| name.clone())
+                            .unwrap_or_else(|| "未分组".into());
+                        egui::ComboBox::from_id_salt(("week_task_group_modal", tab.manuscript_id))
+                            .selected_text(current)
+                            .width(110.0)
+                            .show_ui(ui, |ui| {
+                                for (id, name) in &groups {
+                                    if ui.selectable_label(task.group_id == *id, name).clicked() {
+                                        task.group_id = id.clone();
+                                    }
+                                }
+                            });
+                        ui.label("编号");
+                        ui.add(egui::TextEdit::singleline(&mut task.code).desired_width(64.0));
+                        ui.label("任务名称");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut task.name)
+                                .desired_width((ui.available_width() - 40.0).clamp(140.0, 320.0)),
+                        );
+                        ui.label("任务来源");
+                        ui.add(egui::TextEdit::singleline(&mut task.source).desired_width(120.0));
+                    });
+                    ui.add_space(4.0);
+                    ui.label("负责人（可多个）");
+                    ui.horizontal_wrapped(|ui| {
+                        for (index, owner) in task.owners.iter_mut().enumerate() {
+                            ui.add(egui::TextEdit::singleline(owner).desired_width(96.0));
+                            if theme::icon_button(ui, theme::Icon::X, "移除").clicked() {
+                                remove_owner = Some(index);
+                            }
+                        }
+                        if ui.button("＋负责人").clicked() {
+                            task.owners.push(String::new());
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.label(format!("这一周：{}", week::week_label(&week)));
+                    ui.columns(3, |columns| {
+                        columns[0].label("任务要求（本周计划）");
+                        columns[0].add(
+                            egui::TextEdit::multiline(&mut plan)
+                                .desired_rows(4)
+                                .desired_width(f32::INFINITY),
+                        );
+                        columns[1].label("本周情况");
+                        columns[1].add(
+                            egui::TextEdit::multiline(&mut exec)
+                                .desired_rows(4)
+                                .desired_width(f32::INFINITY),
+                        );
+                        columns[2].label("下周计划（写入下一周）");
+                        columns[2].add(
+                            egui::TextEdit::multiline(&mut next_plan)
+                                .desired_rows(4)
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("状态");
+                        ui.colored_label(status_color(status), "●");
+                        for option in WeekStatus::ALL {
+                            if ui
+                                .selectable_label(status == option, option.label())
+                                .clicked()
+                            {
+                                status = option;
+                            }
+                        }
+                    });
+                    if editing.is_some() {
+                        ui.add_space(8.0);
+                        if ui
+                            .add(egui::Button::new("删除这个任务（连同所有周的填报）"))
+                            .clicked()
+                        {
+                            delete = true;
+                        }
+                    }
+                });
+            modal_buttons(ui, tab.modal_error.as_deref())
+        },
+    );
+    if let Some(index) = remove_owner
+        && index < task.owners.len()
+    {
+        task.owners.remove(index);
+    }
+    if dismissed || choice == ModalChoice::Cancel {
+        tab.modal_error = None;
+        return None;
+    }
+    if delete {
+        if let LoadedDoc::Weekly(doc) = &mut tab.doc
+            && let Some(index) = editing
+            && index < doc.tasks.len()
+        {
+            let id = doc.tasks[index].id.clone();
+            doc.tasks.remove(index);
+            doc.entries.retain(|entry| entry.task_id != id);
+        }
+        let _ = save_and_reload(store, tab, state);
+        tab.modal_error = None;
+        return None;
+    }
+    if choice == ModalChoice::Save {
+        if task.name.trim().is_empty() {
+            tab.modal_error = Some("任务名称不能为空".into());
+            return Some(Modal::WeekTask {
+                editing,
+                task,
+                week,
+                plan,
+                exec,
+                next_plan,
+                status,
+            });
+        }
+        task.owners.retain(|owner| !owner.trim().is_empty());
+        task.name = task.name.trim().to_string();
+        task.code = task.code.trim().to_string();
+        task.source = task.source.trim().to_string();
+        if let LoadedDoc::Weekly(doc) = &mut tab.doc {
+            match editing {
+                Some(index) if index < doc.tasks.len() => doc.tasks[index] = task.clone(),
+                _ => doc.tasks.push(task.clone()),
+            }
+            let entry = doc.entry_mut(&task.id, &week);
+            entry.plan = plan.clone();
+            entry.exec = exec.clone();
+            entry.status = status;
+            let next = doc.entry_mut(&task.id, &next_week);
+            next.plan = next_plan.clone();
+        }
+        let _ = next_week;
+        if save_and_reload(store, tab, state).is_ok() {
+            tab.modal_error = None;
+            return None;
+        }
+        return Some(Modal::WeekTask {
+            editing,
+            task,
+            week,
+            plan,
+            exec,
+            next_plan,
+            status,
+        });
+    }
+    Some(Modal::WeekTask {
+        editing,
+        task,
+        week,
+        plan,
+        exec,
+        next_plan,
+        status,
+    })
+}
+
+fn versions_modal(
+    ctx: &egui::Context,
+    store: &mut Store,
+    tab: &mut PlanTab,
+    state: &mut State,
+    list: &[crate::manuscript::VersionRow],
+    confirm: &mut Option<i64>,
+) -> Option<Modal> {
+    let mut rollback: Option<i64> = None;
+    let (_choice, dismissed) = floating_modal(
+        ctx,
+        egui::Id::unique(("week_versions_modal", tab.manuscript_id)),
+        "版本历史",
+        560.0,
+        |ui| {
+            ui.weak("每次保存自动提交一个版本；可以回退到任一旧版本（回退会追加一个新版本，不抹掉历史）。");
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .id_salt("week_versions_scroll")
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    for version in list.iter().rev() {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("第 {} 版", version.version_number))
+                                    .strong(),
+                            );
+                            ui.label(version.name.trim());
+                            if version.is_latest {
+                                ui.colored_label(theme::accent(), "当前");
+                            }
+                            ui.weak(
+                                version
+                                    .created_at
+                                    .get(..16)
+                                    .unwrap_or(&version.created_at)
+                                    .replace('T', " "),
+                            );
+                        });
+                        if !version.comment.trim().is_empty() {
+                            ui.weak(format!("说明：{}", version.comment.trim()));
+                        }
+                        if !version.is_latest && !tab.archived {
+                            if *confirm == Some(version.version_number) {
+                                ui.horizontal(|ui| {
+                                    ui.colored_label(theme::warn(), "确定回退到这个版本？");
+                                    if ui.button("确认回退").clicked() {
+                                        rollback = Some(version.version_number);
+                                    }
+                                    if ui.button("再想想").clicked() {
+                                        *confirm = None;
+                                    }
+                                });
+                            } else if ui.small_button("回退到此版本").clicked() {
+                                *confirm = Some(version.version_number);
+                            }
+                        }
+                        ui.separator();
+                    }
+                });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("关闭").clicked() {
+                    ui.close();
+                }
+            });
+            ModalChoice::None
+        },
+    );
+    if let Some(version_number) = rollback {
+        match store.rollback_weekly(tab.manuscript_id, version_number) {
+            Ok(_) => {
+                if tab.reload(store).is_ok() {
+                    state.ok(format!("已回退到第 {version_number} 版"));
+                }
+                tab.modal_error = None;
+                return None;
+            }
+            Err(error) => {
+                tab.modal_error = Some(format!("回退失败：{error:#}"));
+                *confirm = None;
+            }
+        }
+    }
+    if dismissed {
+        tab.modal_error = None;
+        return None;
+    }
+    Some(Modal::Versions {
+        list: list.to_vec(),
+        confirm: *confirm,
+    })
+}

@@ -337,6 +337,7 @@ mod dialog_snapshot_tests {
             head_revision_uuid: None,
             revisions: Vec::new(),
             send_package: None,
+            document_type: None,
         };
         let records = vec![
             record("关于开展安全检查的通知", "2026-09-28"),

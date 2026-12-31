@@ -76,6 +76,14 @@ pub(crate) use widgets::{
 /// 界面字号按 Windows 惯例固化：96 DPI 下 1pt ≈ 1.333px，
 /// 正文 ≈ 10.5pt、菜单/状态栏/次级文字 ≈ 9pt、区块标题 ≈ 13.5pt。
 /// 所有界面文字一律从这里取值，避免各处散落的魔法数字。
+/// 悬浮模态框的半透明表面：比页面表面略亮且保留约 96% 不透明度，
+/// 隐约透出底页但仍保证文字对比度；阴影由调用方配 `float_shadow`。
+pub(crate) fn floating_surface() -> Color32 {
+    let base = surface();
+    let alpha = if current().dark { 246 } else { 248 };
+    Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha)
+}
+
 pub mod font_sizes {
     /// 正文、普通按钮默认字号（≈10.5pt）。
     pub const BODY: f32 = 14.0;

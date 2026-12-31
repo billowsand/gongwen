@@ -190,6 +190,26 @@ impl GongwenApp {
         );
     }
 
+    /// 导出工作计划（路线图 / 周工作台账）为 .gwx 稿件包（含版本链与同步修订）。
+    pub(crate) fn export_plan_ids_package(&mut self, ids: Vec<i64>, label: &str) {
+        if ids.is_empty() {
+            self.status = "没有可导出的工作计划。".into();
+            return;
+        }
+        if self.manuscript_store.is_none() {
+            self.status = "稿件库不可用，无法导出。".into();
+            return;
+        }
+        let stamp = crate::time_util::Local::now()
+            .format("%Y%m%d-%H%M")
+            .to_string();
+        self.open_package_export_session(
+            PackageExportSource::Selected(ids),
+            format!("{label}-{stamp}"),
+            Sensitivity::AuxiliarySensitive,
+        );
+    }
+
     /// 稿件包恒为加密 7z 容器 `.gwx`（D3），默认使用已保存导出密码（D1）。
     fn open_package_export_session(
         &mut self,

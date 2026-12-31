@@ -1286,6 +1286,7 @@ impl GongwenApp {
                         Some(TabRef::Pdf(_)) | Some(TabRef::DraftPdf(_)) => {
                             theme::Icon::FileTypePdf
                         }
+                        Some(TabRef::Plan(_)) => theme::Icon::Calendar,
                         Some(TabRef::Doc(_)) | None => theme::Icon::FileText,
                     };
                     let item_response = ui.add(theme::menu_item(icon, &title));
@@ -1432,6 +1433,13 @@ impl GongwenApp {
             Some(TabRef::DraftPdf(key)) => {
                 ("", format!("PDF 预览 · {}", self.doc_title_of_key(*key)))
             }
+            Some(TabRef::Plan(id)) => (
+                "",
+                self.work_plan_store
+                    .as_ref()
+                    .and_then(|store| store.title_of(*id))
+                    .unwrap_or_else(|| "工作计划".to_string()),
+            ),
             None => ("", String::new()),
         }
     }
@@ -1516,6 +1524,7 @@ impl GongwenApp {
                 None => (None, false, None),
             },
             TabRef::Page(page) => (Some(page.icon()), false, None),
+            TabRef::Plan(_) => (Some(theme::Icon::Calendar), false, None),
             TabRef::Pdf(key) => match self.pdf_index_of_key(key) {
                 Some(index) => {
                     let busy = self.pdfs[index].busy();
@@ -1752,6 +1761,7 @@ impl GongwenApp {
                     None => title.to_string(),
                 },
                 TabRef::DraftPdf(_) => title.to_string(),
+                TabRef::Plan(_) => title.to_string(),
             };
             label_response.on_hover_text(hover);
         }

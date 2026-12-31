@@ -35,6 +35,11 @@ pub(crate) fn fixture() -> GongwenApp {
         };
     #[cfg(feature = "task-assistant")]
     let task_store = crate::task_assistant::Store::open(std::path::Path::new(":memory:")).ok();
+    let work_plan_db = std::env::temp_dir().join(format!(
+        "gongwen-work-plan-sample-{}.db",
+        uuid::Uuid::new_v4()
+    ));
+    let work_plan_store = crate::work_plan::Store::open(&work_plan_db).ok();
     let mut app = GongwenApp {
         applied_theme: config.theme,
         omarchy_generation: theme::omarchy::generation(),
@@ -115,6 +120,12 @@ pub(crate) fn fixture() -> GongwenApp {
         task_error: None,
         #[cfg(feature = "task-assistant")]
         task_ui: crate::task_ui::State::default(),
+        #[cfg(feature = "task-assistant")]
+        work_plan_store,
+        #[cfg(feature = "task-assistant")]
+        work_plan_ui: crate::work_plan_ui::State::default(),
+        #[cfg(feature = "task-assistant")]
+        manuscript_section: crate::app::work_plan::ManuscriptSection::Manuscripts,
         #[cfg(feature = "ai-workbench")]
         task_extraction_rx: None,
         #[cfg(feature = "ai-workbench")]
@@ -1046,6 +1057,162 @@ fn task_assistant_samples() {
                             ""
                         }
                     )),
+                );
+            }
+        }
+    }
+    theme::set_current(crate::models::ThemeName::default());
+}
+
+/// 工作计划标签页原生样张：只读分析视图（路线图、周台账、按任务看周）与弹窗编辑。
+#[test]
+#[ignore = "生成工作计划界面样张，供人工目视检查"]
+#[cfg(feature = "task-assistant")]
+fn work_plan_samples() {
+    let ctx = egui::Context::default();
+    theme::set_current(crate::models::ThemeName::Smartisan);
+    theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+    theme::configure_icons(&ctx);
+    theme::configure_style(&ctx);
+    let mut app = fixture();
+    let road_bytes = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/work-plan/路线图测试样例.xlsx"
+    ))
+    .unwrap();
+    let road_doc = match crate::work_plan::xlsx::parse_import(&road_bytes)
+        .unwrap()
+        .doc
+    {
+        crate::work_plan::ImportedDoc::Roadmap(doc) => *doc,
+        _ => panic!("应是路线图"),
+    };
+    let week_bytes = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/work-plan/周报表测试样例.xlsx"
+    ))
+    .unwrap();
+    let week_doc = match crate::work_plan::xlsx::parse_import(&week_bytes)
+        .unwrap()
+        .doc
+    {
+        crate::work_plan::ImportedDoc::Weekly(doc) => *doc,
+        _ => panic!("应是周工作报表"),
+    };
+    let (road_ms, week_ms) = {
+        let store = app.work_plan_store.as_mut().unwrap();
+        let mut road = store.import_roadmap(road_doc).unwrap();
+        // 勾一条检验标准，让样张同时覆盖勾选态与「部分达成 → 进行中」。
+        if let Some(node) = road
+            .categories
+            .first_mut()
+            .and_then(|c| c.tasks.first_mut())
+            .and_then(|t| t.nodes.first_mut())
+            && !node.acceptance_items.is_empty()
+        {
+            node.acceptance_items[0].done = true;
+            node.sync_acceptance_text();
+            node.status = node.effective_status();
+            store.save_roadmap(&mut road).unwrap();
+        }
+        let week = store.import_weekly(week_doc).unwrap();
+        (road.manuscript_id, week.manuscript_id)
+    };
+    app.tabs = vec![TabRef::Page(NavPage::Manuscript)];
+    app.active_tab = 0;
+    let mut canvas = crate::ui_snapshot::Canvas::default();
+    for (index, scene) in [
+        "library",
+        "road",
+        "road_wrap",
+        "week",
+        "matrix",
+        "timeline",
+        "node_modal",
+        "week_modal",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        app.work_plan_ui = crate::work_plan_ui::State::default();
+        app.manuscript_section = work_plan::ManuscriptSection::Manuscripts;
+        match scene {
+            "library" => {
+                app.tabs = vec![TabRef::Page(NavPage::Manuscript)];
+                app.active_tab = 0;
+                app.manuscript_section = work_plan::ManuscriptSection::Roadmap;
+            }
+            "road_wrap" => {
+                app.tabs = vec![TabRef::Plan(road_ms)];
+                app.active_tab = 0;
+                app.work_plan_ui.debug_open = Some("road_wrap");
+            }
+            "road" => {
+                app.tabs = vec![TabRef::Plan(road_ms)];
+                app.active_tab = 0;
+            }
+            "week" => {
+                app.tabs = vec![TabRef::Plan(week_ms)];
+                app.active_tab = 0;
+            }
+            "matrix" => {
+                app.tabs = vec![TabRef::Plan(week_ms)];
+                app.active_tab = 0;
+                app.work_plan_ui.debug_open_week_matrix(week_ms);
+            }
+            "timeline" => {
+                app.tabs = vec![TabRef::Plan(week_ms)];
+                app.active_tab = 0;
+                app.work_plan_ui.debug_open_week_timeline(week_ms, "2-2");
+            }
+            "node_modal" => {
+                app.tabs = vec![TabRef::Plan(road_ms)];
+                app.active_tab = 0;
+                app.work_plan_ui.debug_open_node_modal(road_ms);
+            }
+            "week_modal" => {
+                app.tabs = vec![TabRef::Plan(week_ms)];
+                app.active_tab = 0;
+                app.work_plan_ui.debug_open_week_modal(week_ms);
+            }
+            _ => {}
+        }
+        let size = egui::vec2(1280.0, 900.0);
+        for frame in 0..3 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    time: Some((index * 4 + frame) as f64),
+                    ..Default::default()
+                },
+                |ui| match app.tabs.get(app.active_tab).copied() {
+                    Some(TabRef::Plan(id)) => {
+                        theme::smartisan::management_page(ui, |ui| app.plan_tab_ui(ui, id));
+                    }
+                    _ => {
+                        if app.manuscript_section != work_plan::ManuscriptSection::Weekly {
+                            app.manuscript_section = work_plan::ManuscriptSection::Roadmap;
+                        }
+                        app.manuscript_section_switch(ui);
+                        let kind = match app.manuscript_section {
+                            work_plan::ManuscriptSection::Weekly => {
+                                crate::work_plan::DocKind::Weekly
+                            }
+                            _ => crate::work_plan::DocKind::Roadmap,
+                        };
+                        app.work_plan_library_ui(ui, kind);
+                    }
+                },
+            );
+            if frame < 2 {
+                canvas.absorb(&mut output.textures_delta);
+            } else {
+                canvas.render(
+                    &ctx,
+                    output,
+                    size,
+                    theme::canvas(),
+                    std::path::Path::new(&format!("tmp/work-plan-{scene}.png")),
                 );
             }
         }

@@ -86,6 +86,8 @@ mod vocabulary;
 pub(crate) mod widgets;
 #[cfg(feature = "ai-workbench")]
 mod wiki;
+#[cfg(feature = "task-assistant")]
+mod work_plan;
 #[cfg(feature = "ai-workbench")]
 mod writing;
 
@@ -298,6 +300,14 @@ pub struct GongwenApp {
     task_error: Option<String>,
     #[cfg(feature = "task-assistant")]
     task_ui: crate::task_ui::State,
+    /// 工作计划（路线图与周工作台账）同样复用 manuscripts.db 的独立连接。
+    #[cfg(feature = "task-assistant")]
+    work_plan_store: Option<crate::work_plan::Store>,
+    #[cfg(feature = "task-assistant")]
+    work_plan_ui: crate::work_plan_ui::State,
+    /// 稿件管理页顶部分类：稿件 / 路线图 / 周工作计划。
+    #[cfg(feature = "task-assistant")]
+    manuscript_section: work_plan::ManuscriptSection,
     #[cfg(feature = "ai-workbench")]
     task_extraction_rx:
         Option<std::sync::mpsc::Receiver<anyhow::Result<task_assistant::Extraction>>>,
@@ -828,6 +838,14 @@ impl GongwenApp {
             },
             Err(e) => (None, Some(format!("任务助手数据库路径不可用：{e:#}"))),
         };
+        #[cfg(feature = "task-assistant")]
+        let (work_plan_store, work_plan_error) = match storage::manuscript_db_path() {
+            Ok(path) => match crate::work_plan::Store::open(path) {
+                Ok(store) => (Some(store), None),
+                Err(e) => (None, Some(format!("工作计划数据库打开失败：{e:#}"))),
+            },
+            Err(e) => (None, Some(format!("工作计划数据库路径不可用：{e:#}"))),
+        };
         // 知识库与稿件库同一文件、独立连接；打开失败同样不阻塞启动。
         #[cfg(feature = "ai-workbench")]
         let (mut knowledge_store, knowledge_error) = match storage::manuscript_db_path() {
@@ -951,6 +969,12 @@ impl GongwenApp {
             task_error,
             #[cfg(feature = "task-assistant")]
             task_ui: crate::task_ui::State::default(),
+            #[cfg(feature = "task-assistant")]
+            work_plan_store,
+            #[cfg(feature = "task-assistant")]
+            work_plan_ui: crate::work_plan_ui::State::with_error(work_plan_error),
+            #[cfg(feature = "task-assistant")]
+            manuscript_section: work_plan::ManuscriptSection::Manuscripts,
             #[cfg(feature = "ai-workbench")]
             task_extraction_rx: None,
             #[cfg(feature = "ai-workbench")]
@@ -1640,6 +1664,12 @@ impl GongwenApp {
                                 &self.config.vocabulary,
                                 &mut self.task_ui,
                             )
+                        })
+                    }
+                    #[cfg(feature = "task-assistant")]
+                    TabRef::Plan(manuscript_id) => {
+                        theme::smartisan::management_page(&mut content_ui, |ui| {
+                            self.plan_tab_ui(ui, manuscript_id)
                         })
                     }
                     #[cfg(feature = "ai-workbench")]

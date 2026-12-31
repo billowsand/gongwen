@@ -45,6 +45,8 @@ pub(crate) enum TabRef {
     Page(NavPage),
     Pdf(PdfKey),
     DraftPdf(DocKey),
+    /// 工作计划标签页：值为稿件壳 id（路线图 / 周工作计划）。
+    Plan(i64),
 }
 
 impl NavPage {

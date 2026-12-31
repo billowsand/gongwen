@@ -506,7 +506,7 @@ fn gwx_round_trip_without_global_vocabulary_keeps_identities_and_paper_names() {
             .is_none()
     );
     let manifest = manuscript_io::read_manifest(&path, password).unwrap();
-    assert_eq!(manifest.schema, 3);
+    assert_eq!(manifest.schema, crate::manuscript_io::MANIFEST_SCHEMA);
     let previews = sync::inspect(&mut b, &manifest).unwrap();
     let hash = crate::manuscript::sync::bytes_hash(&serde_json::to_vec(&manifest).unwrap());
     sync::import_with_actions(

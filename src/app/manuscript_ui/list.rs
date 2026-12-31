@@ -33,6 +33,22 @@ impl GongwenApp {
             ui.colored_label(warn(), "稿件库不可用。");
             return;
         }
+        #[cfg(feature = "task-assistant")]
+        {
+            self.manuscript_section_switch(ui);
+            ui.add_space(4.0);
+            match self.manuscript_section {
+                super::super::work_plan::ManuscriptSection::Roadmap => {
+                    self.work_plan_library_ui(ui, crate::work_plan::DocKind::Roadmap);
+                    return;
+                }
+                super::super::work_plan::ManuscriptSection::Weekly => {
+                    self.work_plan_library_ui(ui, crate::work_plan::DocKind::Weekly);
+                    return;
+                }
+                super::super::work_plan::ManuscriptSection::Manuscripts => {}
+            }
+        }
 
         let mut action: Option<ManuscriptAction> = None;
         const SPLIT_MIN_WIDTH: f32 = 1100.0;
