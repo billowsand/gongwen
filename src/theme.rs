@@ -123,6 +123,20 @@ pub(crate) fn follow_system_theme(dark: bool) -> ThemeName {
     }
 }
 
+/// 实际应显示的配色：跟随系统且系统已报告明暗时取对应预设，否则用手动主题。
+/// 锁屏外壳与工作区构造/系统明暗同步共用这一条规则，避免登录界面与工作区
+/// 在「跟随系统」时各算各的。
+pub(crate) fn resolve_theme(
+    manual: ThemeName,
+    follows_system: bool,
+    system: Option<egui::Theme>,
+) -> ThemeName {
+    match (follows_system, system) {
+        (true, Some(system)) => follow_system_theme(system == egui::Theme::Dark),
+        _ => manual,
+    }
+}
+
 /// 配色版本号：主题或纸面每变一次就加一。
 ///
 /// 审校区的语法高亮把排好版的 galley 按（文本, 宽度, 锚点…）缓存起来，而

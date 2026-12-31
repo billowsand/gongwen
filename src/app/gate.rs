@@ -27,12 +27,65 @@ struct ShellPreferences {
     maximized: bool,
     fullscreen: bool,
     theme: crate::models::ThemeName,
-    /// 手动主题还是「明暗跟随系统」。旧版本的外壳偏好没有这一项：缺省按手动
-    /// 主题处理，升级后锁屏配色不跳；下次保存时就会补上真实值。
-    #[serde(default)]
+    /// 手动主题还是「明暗跟随系统」。旧版本的外壳偏好没有这一项：缺省跟
+    /// `AppConfig::default()` 一样跟随系统，否则升级后锁屏会停在手动主题、
+    /// 解锁后工作区却按系统明暗换色。
+    #[serde(default = "crate::models::follow_system_theme_default")]
     follows_system: bool,
+    /// 锁屏同样按用户的界面字体排版；启用应用锁后配置密封，只能从外壳偏好取。
+    /// 只记界面主字体（不记编辑器、公文各角色等其他字体路径）。
+    #[serde(default)]
+    ui_font: crate::models::FontChoice,
+    /// 锁屏同样沿用全局界面缩放，冷启动与运行中锁定不跳比例。
+    #[serde(default = "default_shell_ui_scale")]
+    ui_scale: f32,
 }
 const SHELL_KEY: &str = "gongwen_shell_v1";
+
+fn default_shell_ui_scale() -> f32 {
+    1.0
+}
+
+impl ShellPreferences {
+    fn appearance(&self) -> storage::ShellAppearance {
+        storage::ShellAppearance {
+            theme: self.theme,
+            follows_system: self.follows_system,
+            fonts: FontConfig {
+                ui_font: self.ui_font.clone(),
+                ..FontConfig::default()
+            },
+            ui_scale: clamp_shell_ui_scale(self.ui_scale),
+        }
+    }
+}
+
+fn clamp_shell_ui_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(crate::models::UI_SCALE_MIN, crate::models::UI_SCALE_MAX)
+    } else {
+        default_shell_ui_scale()
+    }
+}
+
+fn default_shell_appearance() -> storage::ShellAppearance {
+    storage::ShellAppearance {
+        theme: crate::models::ThemeName::default(),
+        follows_system: crate::models::follow_system_theme_default(),
+        fonts: FontConfig::default(),
+        ui_scale: default_shell_ui_scale(),
+    }
+}
+
+/// 锁屏外观来源：明文配置（配置未密封时）优先，其次是上次退出记下的外壳偏好，
+/// 两边都没有就按 `AppConfig` 的默认值（跟随系统明暗）。
+fn shell_appearance_for(
+    disk: Option<storage::ShellAppearance>,
+    preferences: Option<&ShellPreferences>,
+) -> storage::ShellAppearance {
+    disk.or_else(|| preferences.map(ShellPreferences::appearance))
+        .unwrap_or_else(default_shell_appearance)
+}
 
 /// 锁屏用哪套配色：跟随系统时按系统明暗选预设（浅色月白 / 深色北欧），
 /// 否则用记录下来的手动主题。系统还没报告明暗时先用手动主题，下一帧再校正。
@@ -41,10 +94,7 @@ fn gate_theme_name(
     follows_system: bool,
     system: Option<egui::Theme>,
 ) -> crate::models::ThemeName {
-    match (follows_system, system) {
-        (true, Some(system)) => theme::follow_system_theme(system == egui::Theme::Dark),
-        _ => manual,
-    }
+    theme::resolve_theme(manual, follows_system, system)
 }
 
 /// 清掉控件级记忆（弹窗、焦点、编辑撤销栈、滚动位置），准备换数据槽或退回锁屏。
@@ -313,6 +363,13 @@ pub(crate) struct AppShell {
     /// 锁屏外观是否跟随系统明暗。启用应用锁后配置是密文，锁屏读不到
     /// `theme_follows_system`，只能沿用上次退出时记下的值（解锁后再按槽位配置纠正）。
     gate_follows_system: bool,
+    /// 锁屏的手动主题名（跟随系统时作为系统未报告明暗的回退）。
+    gate_theme: crate::models::ThemeName,
+    /// 锁屏已套用的 Omarchy 配色版本，用于后台轮询换主题时重套。
+    gate_omarchy_generation: u64,
+    /// 锁屏（冷启动时）沿用的界面字体与全局缩放；运行中锁定由工作区留下。
+    gate_fonts: FontConfig,
+    gate_ui_scale: f32,
     unlock_fade_started: Option<f64>,
     environment: crate::environment::Monitor,
     capture_guard: crate::environment::CaptureGuard,
@@ -359,14 +416,14 @@ impl AppShell {
         let preferences = cc
             .storage
             .and_then(|storage| eframe::get_value::<ShellPreferences>(storage, SHELL_KEY));
-        let (shell_theme, gate_follows_system) = match storage::peek_shell_theme() {
-            Some(shell) => shell,
-            None => preferences.as_ref().map_or_else(
-                || (crate::models::ThemeName::default(), false),
-                |p| (p.theme, p.follows_system),
-            ),
-        };
+        let storage::ShellAppearance {
+            theme: shell_theme,
+            follows_system: gate_follows_system,
+            fonts: gate_fonts,
+            ui_scale: gate_ui_scale,
+        } = shell_appearance_for(storage::peek_shell_appearance(), preferences.as_ref());
         let _ = theme::omarchy::refresh();
+        let gate_omarchy_generation = theme::omarchy::generation();
         theme::set_current(gate_theme_name(
             shell_theme,
             gate_follows_system,
@@ -375,7 +432,11 @@ impl AppShell {
         theme::set_current_paper(PaperMode::Follow);
         crate::mermaid::set_theme(DiagramTheme::Auto);
         super::clipboard::configure(&cc.egui_ctx);
-        theme::configure_fonts(&cc.egui_ctx, &FontConfig::default());
+        cc.egui_ctx.options_mut(|options| {
+            options.zoom_factor = gate_ui_scale;
+            options.zoom_with_keyboard = false;
+        });
+        theme::configure_fonts(&cc.egui_ctx, &gate_fonts);
         theme::configure_icons(&cc.egui_ctx);
         theme::configure_style(&cc.egui_ctx);
         theme::omarchy::start_watcher(&cc.egui_ctx);
@@ -419,6 +480,10 @@ impl AppShell {
                 .as_ref()
                 .map_or(window.fullscreen, |p| p.fullscreen),
             gate_follows_system,
+            gate_theme: shell_theme,
+            gate_omarchy_generation,
+            gate_fonts,
+            gate_ui_scale,
             unlock_fade_started: None,
             environment: crate::environment::Monitor::start(&cc.egui_ctx),
             capture_guard: crate::environment::CaptureGuard::new(cc),
@@ -509,6 +574,10 @@ impl AppShell {
             saved_maximized: false,
             saved_fullscreen: false,
             gate_follows_system: false,
+            gate_theme: crate::models::ThemeName::default(),
+            gate_omarchy_generation: theme::omarchy::generation(),
+            gate_fonts: FontConfig::default(),
+            gate_ui_scale: default_shell_ui_scale(),
             unlock_fade_started: None,
             environment: crate::environment::Monitor::disabled_for_test(),
             capture_guard: crate::environment::CaptureGuard::disabled_for_test(),
@@ -1375,6 +1444,10 @@ impl AppShell {
         // 否则退回锁屏后既读不到密文配置，也不知道该不该按系统明暗换配色。
         if let ShellPhase::Ready(app) = &self.phase {
             self.gate_follows_system = app.config.theme_follows_system;
+            self.gate_theme = app.config.theme;
+            self.gate_omarchy_generation = theme::omarchy::generation();
+            self.gate_fonts = app.config.fonts.clone();
+            self.gate_ui_scale = app.config.clamped_ui_scale();
         }
         if let ShellPhase::Ready(app) = &mut self.phase {
             app.cancel_export_session_on_lock();
@@ -1399,22 +1472,29 @@ impl AppShell {
         self.schedule_auto_biometric(Duration::from_millis(150));
     }
 
-    /// 锁屏与解锁等待期也要跟随系统明暗。
+    /// 锁屏与解锁等待期套用与工作区一致的主题。
     ///
     /// 锁屏期间读不到工作区配置（应用锁会把 `config.json` 密封），只能靠外壳记住
-    /// 的「是否跟随系统」；系统在锁屏时切了深浅模式，这里每帧对一次，免得登录框
-    /// 停在另一套明暗上。已经是对应配色时是空操作。
+    /// 的主题与「是否跟随系统」；系统在锁屏时切了深浅模式、或「跟随 Omarchy」的
+    /// 配色被后台轮询刷新，这里每帧对一次，免得登录框停在另一套配色上。已经是
+    /// 对应配色与版本时是空操作。
     fn sync_gate_theme(&mut self, ctx: &egui::Context) {
-        if !self.gate_follows_system {
+        if !self.gate_follows_system && self.gate_theme != crate::models::ThemeName::Omarchy {
             return;
         }
-        let Some(system) = ctx.system_theme() else {
-            return;
-        };
-        let target = theme::follow_system_theme(system == egui::Theme::Dark);
-        if theme::current().label == theme::by_name(target).label {
+        let target = gate_theme_name(
+            self.gate_theme,
+            self.gate_follows_system,
+            ctx.system_theme(),
+        );
+        let generation = theme::omarchy::generation();
+        let omarchy_changed = target == crate::models::ThemeName::Omarchy
+            && generation != self.gate_omarchy_generation;
+        let already = theme::current().label == theme::by_name(target).label;
+        if already && !omarchy_changed {
             return;
         }
+        self.gate_omarchy_generation = generation;
         theme::set_current(target);
         theme::reconfigure_style(ctx);
     }
@@ -1465,12 +1545,6 @@ impl AppShell {
         self.poll_auto_biometric(&ctx);
         if matches!(self.phase, ShellPhase::Gate(_) | ShellPhase::Unlocking(_)) {
             self.sync_gate_theme(&ctx);
-            if theme::current().label == theme::omarchy::LABEL
-                && theme::omarchy::palette().is_some_and(|palette| palette != theme::current())
-            {
-                theme::set_current(crate::models::ThemeName::Omarchy);
-                theme::reconfigure_style(&ctx);
-            }
         }
         if matches!(self.phase, ShellPhase::Ready(_)) {
             let info = ctx.input(|input| input.viewport().clone());
@@ -1914,18 +1988,22 @@ impl eframe::App for AppShell {
         let rect = self.saved_workspace_rect.unwrap_or_else(|| {
             egui::Rect::from_min_size(egui::pos2(80.0, 60.0), egui::vec2(1280.0, 820.0))
         });
-        let theme = crate::models::ThemeName::ALL
-            .iter()
-            .copied()
-            .chain(std::iter::once(crate::models::ThemeName::Omarchy))
-            .find(|name| theme::by_name(*name).label == theme::current().label)
-            .unwrap_or_default();
         // 锁屏外观要跨重启保住：应用锁把配置密封后，下次启动只能靠这份外壳偏好
-        // 决定登录框是浅色还是深色。工作区在跑时以它的配置为准（可能刚在设置页
-        // 改过跟随开关），锁定期间用外壳记下的值。
-        let follows_system = match &self.phase {
-            ShellPhase::Ready(app) => app.config.theme_follows_system,
-            _ => self.gate_follows_system,
+        // 决定登录框的主题、字体与缩放。工作区在跑时以它的配置为准（可能刚在
+        // 设置页改过），锁定期间用外壳记下的值。
+        let (theme, follows_system, ui_font, ui_scale) = match &self.phase {
+            ShellPhase::Ready(app) => (
+                app.config.theme,
+                app.config.theme_follows_system,
+                app.config.fonts.ui_font.clone(),
+                app.config.clamped_ui_scale(),
+            ),
+            _ => (
+                self.gate_theme,
+                self.gate_follows_system,
+                self.gate_fonts.ui_font.clone(),
+                self.gate_ui_scale,
+            ),
         };
         eframe::set_value(
             storage,
@@ -1937,6 +2015,8 @@ impl eframe::App for AppShell {
                 fullscreen: self.saved_fullscreen,
                 theme,
                 follows_system,
+                ui_font,
+                ui_scale,
             },
         );
     }
@@ -4121,10 +4201,12 @@ mod lifecycle_tests {
         });
     }
 
-    /// 旧版本写下的外壳偏好没有 `follows_system`：读取时要按「手动主题」继续用，
-    /// 不能整条解析失败退回默认窗口尺寸；新版本写回后要能原样读回跟随开关。
+    /// 旧版本写下的外壳偏好没有 `follows_system`：缺省必须与
+    /// `AppConfig::default()` 一致按「跟随系统」处理，否则锁屏会停在手动主题、
+    /// 解锁后工作区却按系统明暗换色；新版本写回后要能原样读回主题、跟随开关、
+    /// 字体与缩放。
     #[test]
-    fn shell_preferences_round_trip_and_old_values_stay_manual() {
+    fn shell_preferences_round_trip_and_old_values_follow_system_default() {
         use std::collections::BTreeMap;
         struct MemoryStorage(BTreeMap<String, String>);
         impl eframe::Storage for MemoryStorage {
@@ -4145,13 +4227,24 @@ mod lifecycle_tests {
         let old: ShellPreferences =
             eframe::get_value(&storage, SHELL_KEY).expect("旧版本的外壳偏好应能读取");
         assert_eq!(old.theme, crate::models::ThemeName::Nord);
-        assert!(!old.follows_system, "旧偏好没有跟随开关，按手动主题处理");
+        assert!(
+            old.follows_system,
+            "旧偏好缺跟随开关时应按 AppConfig 默认值跟随系统"
+        );
+        assert_eq!(old.ui_scale, 1.0);
+        assert_eq!(old.ui_font, crate::models::FontChoice::default());
 
+        let ui_font = crate::models::FontChoice {
+            path: "/tmp/shell-font.ttf".into(),
+            ..Default::default()
+        };
         eframe::set_value(
             &mut storage,
             SHELL_KEY,
             &ShellPreferences {
                 follows_system: true,
+                ui_font: ui_font.clone(),
+                ui_scale: 1.25,
                 ..old
             },
         );
@@ -4161,6 +4254,19 @@ mod lifecycle_tests {
             back.follows_system && back.theme == crate::models::ThemeName::Nord,
             "跟随开关与主题都要写回并读回"
         );
+        assert_eq!(back.ui_font, ui_font, "界面字体要跨重启保住");
+        assert_eq!(back.ui_scale, 1.25, "界面缩放要跨重启保住");
+    }
+
+    /// 没有任何配置与外壳偏好时（全新安装或偏好丢失），锁屏外观必须与
+    /// `AppConfig::default()` 一致：跟随系统明暗，而不是退回手动浅色。
+    #[test]
+    fn shell_appearance_fallback_follows_the_system_default() {
+        let appearance = shell_appearance_for(None, None);
+        assert_eq!(appearance.theme, crate::models::ThemeName::default());
+        assert!(appearance.follows_system);
+        assert_eq!(appearance.fonts, FontConfig::default());
+        assert_eq!(appearance.ui_scale, 1.0);
     }
 
     /// 锁屏选配色：跟随系统时按系统明暗取预设，手动主题不随系统走；

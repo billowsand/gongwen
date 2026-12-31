@@ -689,6 +689,14 @@ impl GongwenApp {
         let omarchy_error = theme::omarchy::refresh()
             .err()
             .filter(|_| config.theme == ThemeName::Omarchy);
+        // 工作区首帧就按实际生效的配色绘制（跟随系统且系统已报告明暗时取预设），
+        // 不能先套手动主题再等下一帧 sync_system_theme 纠正——那样解锁淡出遮罩
+        // 首帧会与锁屏配色跳一下。
+        let applied_theme = theme::resolve_theme(
+            config.theme,
+            config.theme_follows_system,
+            ctx.system_theme(),
+        );
         let startup_status = if let Some(path) = &config_recovered_from {
             format!("配置文件已损坏，原文件已备份到：{}", path.display())
         } else if let Some(path) = &crash_report_pending {
@@ -701,7 +709,7 @@ impl GongwenApp {
             "就绪。先在“AI 管理”中连接模型服务。".into()
         };
         // 预览字体要按配置装，所以先读配置再装字体。
-        theme::set_current(config.theme);
+        theme::set_current(applied_theme);
         theme::set_current_paper(config.paper);
         crate::mermaid::set_theme(config.diagram_theme);
         theme::configure_fonts(ctx, &config.fonts);
@@ -862,7 +870,6 @@ impl GongwenApp {
             },
             Err(error) => (None, Some(format!("公文词表路径获取失败：{error:#}"))),
         };
-        let applied_theme = config.theme;
         let environment_draft = config.environment;
         let mut app = Self {
             config,
