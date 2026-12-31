@@ -1426,6 +1426,66 @@ fn ribbon_output_does_not_scroll_when_the_row_fits() {
 }
 
 #[test]
+fn ribbon_tray_background_spans_full_row_width_when_commands_are_sparse() {
+    let ctx = egui::Context::default();
+    crate::theme::configure_icons(&ctx);
+    crate::theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+    let mut config = AppConfig {
+        ribbon_tab: crate::models::RibbonTab::Clean,
+        ribbon_collapsed: false,
+        ..AppConfig::default()
+    };
+    let mut doc = DraftSession::with_markdown(1, &config, "# 标题\n\n正文。".to_string());
+    let (sender, _keep) = std::sync::mpsc::channel();
+    let mut status = String::new();
+    let mut version_switch = None;
+    let mut revert_confirm = None;
+    let mut actions = Vec::new();
+    let mut export_links = ExportLinks::default();
+    let mut metrics = crate::metrics::Metrics::default();
+    let mut expected_right = 0.0f32;
+    for _ in 0..3 {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        crate::test_support::run_ui(&ctx, raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                egui::Panel::top("draft_toolbar")
+                    .frame(crate::theme::panel(crate::theme::surface(), 10))
+                    .show(ui, |ui| {
+                        expected_right = ui.max_rect().right();
+                        let mut page = DraftPage {
+                            doc: &mut doc,
+                            config: &mut config,
+                            store: None,
+                            sender: &sender,
+                            status: &mut status,
+                            version_switch: &mut version_switch,
+                            revert_confirm: &mut revert_confirm,
+                            actions: &mut actions,
+                            export_links: &mut export_links,
+                            metrics: &mut metrics,
+                        };
+                        page.ribbon(ui);
+                    });
+            });
+        });
+    }
+    let tray_rect = super::ribbon::RIBBON_TRAY_RECT
+        .with(|slot| slot.get())
+        .expect("功能区承托面应已排版");
+    assert!(
+        (tray_rect.right() - expected_right).abs() < 1.0 && tray_rect.width() > 1400.0,
+        "承托面右缘 ({}) 应通栏到面板内右缘 ({expected_right})，而不是停在最后按钮处",
+        tray_rect.right()
+    );
+}
+
+#[test]
 fn line_numbers_only_paint_visible_rows_when_scrolled() {
     let ctx = egui::Context::default();
     crate::theme::configure_fonts(&ctx, &crate::models::FontConfig::default());

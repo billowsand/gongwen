@@ -222,6 +222,9 @@ thread_local! {
     /// 回归测试读这个值断言功能区没有这类溢出。
     pub(crate) static RIBBON_OVERFLOW: std::cell::Cell<Option<egui::Vec2>> =
         const { std::cell::Cell::new(None) };
+    /// 最近一帧功能区承托面外框矩形，供测试断言背景与边框通栏而不随按钮数量收缩。
+    pub(crate) static RIBBON_TRAY_RECT: std::cell::Cell<Option<egui::Rect>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// 「研报」分区里选中的插入动作：区段标记、锚点、交叉引用、文献引用、脚注、
@@ -313,6 +316,10 @@ impl DraftPage<'_> {
         }
         ui.add_space(1.0);
         let tray = theme::ribbon_tray_layout().show(ui, |ui| {
+            // `Frame` 的 `response.rect` 按 `min_rect`（实际内容宽）结算；溢出菜单
+            // 改成 `ui.horizontal` 后内容不铺满整行，须显式声明最小宽度占满可用宽，
+            // 否则承托面的底色与包裹边框会在最后一个按钮处提前收边。
+            ui.set_min_width(ui.available_width());
             ui.scope(|ui| {
                 theme::configure_ribbon_controls(ui);
                 ui.spacing_mut().interact_size.y = TOOLBAR_CONTROL_HEIGHT;
@@ -345,6 +352,8 @@ impl DraftPage<'_> {
                 RIBBON_OVERFLOW.with(|slot| slot.set(Some(egui::Vec2::ZERO)));
             });
         });
+        #[cfg(test)]
+        RIBBON_TRAY_RECT.with(|slot| slot.set(Some(tray.response.rect)));
         if let Some(tab_rect) = selected_tab_rect {
             ui.painter().set(
                 ribbon_background,
