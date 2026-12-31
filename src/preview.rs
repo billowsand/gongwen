@@ -967,6 +967,35 @@ mod tests {
                 .any(|rect| (rect.height() - mm(297.0)).abs() < mm(4.0)),
             "短稿纸张应为 A4，不能被表格撑成两倍高度"
         );
+        let paper = papers
+            .iter()
+            .find(|rect| (rect.height() - mm(297.0)).abs() < mm(4.0))
+            .unwrap();
+        let table_left = paper.left() + mm(28.0);
+        let column_center = |from: f32, to: f32| table_left + mm((from + to) / 2.0 * 156.0 / 160.0);
+        let exact_rect = |needle: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::epaint::Shape::Text(shape) if shape.galley.text() == needle => {
+                        Some(shape.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("找不到文字：{needle}"))
+        };
+        for (needle, expected) in [
+            ("单位", column_center(0.0, 25.0)),
+            ("来电单位甲", column_center(25.0, 66.5)),
+            ("首长批示", column_center(116.0, 160.0)),
+        ] {
+            let center = exact_rect(needle).center().x;
+            assert!(
+                (center - expected).abs() < mm(1.0),
+                "{needle} 未在单元格内居中：实际中心 {center}，应为 {expected}"
+            );
+        }
     }
 
     /// 会议纪要：版头、正文、名单、版记依次排下来；没写 `# 标题` 不排标题提示，

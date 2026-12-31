@@ -809,7 +809,11 @@
   v(3mm)
   align(center, text(font: xbs, size: 22pt, fill: red, "电话记录单"))
   v(5mm)
-  let value(c) = text(size: 12pt, c)
+  let value(c) = {
+    set par(first-line-indent: 0pt, spacing: 0pt, leading: 2pt)
+    set text(size: 12pt, top-edge: 0.85 * 12pt, bottom-edge: -0.15 * 12pt)
+    c
+  }
   let body = {
     set par(first-line-indent: (amount: 2em, all: true), leading: pitch - body-size, spacing: pitch - body-size)
     render-blocks(doc.body, total: 109.1mm, hsize: 109.1mm)
@@ -820,7 +824,7 @@
   }]
   table(columns: (24.375mm, 40.4625mm, 20.475mm, 27.7875mm, 42.9mm), inset: 2mm,
     stroke: (x, y) => (left: if x == 0 { none } else { 0.5pt }, top: 0.5pt, right: none, bottom: none),
-    align: left + horizon,
+    align: center + horizon,
     [单位], value(r.caller_unit), [电话], value(r.caller_phone),
     table.cell(rowspan: 2, align: center + horizon, text(font: xbs, size: 22pt, "首长批示")),
     [谈话人], value(r.caller_person), [密级], value(if doc.security != none { runs(doc.security) }),

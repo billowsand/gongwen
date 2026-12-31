@@ -16,6 +16,14 @@ fn label(text: &str) -> Paragraph {
                 .line_rule(LineSpacingType::AtLeast),
         )
         .widow_control(false)
+        .align(AlignmentType::Center)
+}
+
+fn value_spacing() -> LineSpacing {
+    // 12pt 要素值按 14pt 固定行距排；两行仍能落在 12mm 行高内，且与 PDF 的换行距离一致。
+    LineSpacing::new()
+        .line(280)
+        .line_rule(LineSpacingType::Exact)
 }
 
 fn value(text: &str, span: usize) -> TableCell {
@@ -25,11 +33,8 @@ fn value(text: &str, span: usize) -> TableCell {
         .add_paragraph(
             Paragraph::new()
                 .add_run(body_run(text).size(24))
-                .line_spacing(
-                    LineSpacing::new()
-                        .line(440)
-                        .line_rule(LineSpacingType::AtLeast),
-                ),
+                .align(AlignmentType::Center)
+                .line_spacing(value_spacing()),
         )
 }
 
@@ -57,6 +62,9 @@ pub(super) fn write(
     for run in security_runs(level, period, "", "黑体", true, elements.security()) {
         security = security.add_run(run.size(24));
     }
+    security = security
+        .align(AlignmentType::Center)
+        .line_spacing(value_spacing());
     let (blocks, _) = parse_markdown_with_lines_with_numbering(markdown, numbering);
     let captions = crate::export::caption::official_captions(&blocks);
     let mut content = Docx::new();
@@ -140,7 +148,9 @@ pub(super) fn write(
                 .vertical_align(VAlignType::Center)
                 .vertical_merge(VMergeType::Restart),
         ])
-        .row_height(680.0),
+        .row_height(680.0)
+        .height_rule(HeightRule::AtLeast)
+        .cant_split(),
         TableRow::new(vec![
             cell("谈话人", 1),
             value(&r.caller_person, 1),
@@ -150,16 +160,21 @@ pub(super) fn write(
                 .vertical_align(VAlignType::Center),
             cell("", 1).vertical_merge(VMergeType::Continue),
         ])
-        .row_height(590.0),
+        .row_height(595.0)
+        .height_rule(HeightRule::AtLeast)
+        .cant_split(),
         TableRow::new(vec![
             cell("时间", 1),
             value(&r.call_time, 3),
             cell("", 1).vertical_merge(VMergeType::Restart),
         ])
-        .row_height(590.0),
+        .row_height(595.0)
+        .height_rule(HeightRule::AtLeast)
+        .cant_split(),
         // 最小行高保留手写空间；长来电内容可跨页，不裁剪。
         TableRow::new(vec![body, cell("", 1).vertical_merge(VMergeType::Continue)])
-            .row_height(8_600.0),
+            .row_height(8_600.0)
+            .height_rule(HeightRule::AtLeast),
     ];
     let table = Table::new(rows)
         .set_grid(vec![1382, 2294, 1161, 1575, 2432])
@@ -303,5 +318,10 @@ mod tests {
         assert!(xml.contains("w:val=\"4\""));
         assert!(xml.contains("w:w=\"5970\""));
         assert_eq!(xml.matches("请办公室办理。").count(), 1);
+        // 要素值居中、14pt 固定行距，行高按至少 12mm / 10.5mm 排，两行不压线。
+        assert!(xml.contains("w:line=\"280\" w:lineRule=\"exact\""));
+        assert!(xml.contains("w:val=\"680\" w:hRule=\"atLeast\""));
+        assert!(xml.contains("w:val=\"595\" w:hRule=\"atLeast\""));
+        assert!(xml.contains("w:jc w:val=\"center\" />"));
     }
 }

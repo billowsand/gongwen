@@ -7,10 +7,13 @@ use crate::{export, models::DraftInput};
 fn field(ui: &mut egui::Ui, m: &Metrics, rect: egui::Rect, text: &str, size: f32, title: bool) {
     // 格内文字只绘制，不推进父光标；位置与导出的水平 / 垂直对齐一致。
     let inner = rect.shrink(m.mm(2.0));
-    let galley = ui.fonts_mut(|fonts| {
-        fonts.layout(
-            text.to_owned(),
-            m.font(
+    let mut job = super::layout::job(inner.width());
+    job.halign = egui::Align::Center;
+    job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id: m.font(
                 if title {
                     theme::FONT_BIAOSONG
                 } else {
@@ -18,17 +21,14 @@ fn field(ui: &mut egui::Ui, m: &Metrics, rect: egui::Rect, text: &str, size: f32
                 },
                 size,
             ),
-            theme::paper::ink(),
-            inner.width(),
-        )
-    });
-    let x = if title {
-        inner.center().x - galley.size().x / 2.0
-    } else {
-        inner.left()
-    };
+            color: theme::paper::ink(),
+            ..Default::default()
+        },
+    );
+    let galley = super::layout::layout(ui, job);
+    // `halign = Center` 已经让每行字形以 galley 原点为中线排布，直接落在格心。
     ui.painter().galley(
-        egui::pos2(x, inner.center().y - galley.size().y / 2.0),
+        egui::pos2(inner.center().x, inner.center().y - galley.size().y / 2.0),
         galley,
         theme::paper::ink(),
     );
