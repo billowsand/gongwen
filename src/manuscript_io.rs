@@ -678,6 +678,32 @@ fn collect_sync_images(records: &[ManifestRecord]) -> Result<(Vec<ManifestAsset>
 }
 
 fn validate_manifest(manifest: &Manifest) -> Result<()> {
+    for record in &manifest.records {
+        let Some(document_type) = record.document_type.as_deref() else {
+            continue;
+        };
+        if !matches!(document_type, "roadmap" | "weekly") {
+            bail!("稿件包包含未知类型：{document_type}");
+        }
+        let check_payload = |payload: &str, what: &str| -> Result<()> {
+            match document_type {
+                "roadmap" => {
+                    crate::work_plan::decode_roadmap(payload)
+                        .with_context(|| format!("{what}不是有效的路线图数据：{}", record.title))?;
+                }
+                _ => {
+                    crate::work_plan::decode_weekly(payload).with_context(|| {
+                        format!("{what}不是有效的周工作台账数据：{}", record.title)
+                    })?;
+                }
+            }
+            Ok(())
+        };
+        check_payload(&record.content_markdown, "当前正文")?;
+        for revision in &record.revisions {
+            check_payload(&revision.content_markdown, "历史版本")?;
+        }
+    }
     if manifest.schema == 1 {
         return Ok(());
     }
@@ -1844,6 +1870,57 @@ mod tests {
                 .iter()
                 .any(|(p, b)| p == "images/b.pdf" && b == b"%PDF")
         );
+    }
+
+    #[test]
+    fn manifest_rejects_unknown_plan_type_and_bad_payload() {
+        let mut manifest = Manifest {
+            schema: 1,
+            exported_at: String::new(),
+            records: vec![ManifestRecord {
+                id: 1,
+                title: "计划".into(),
+                kind: TemplateKind::PlainDocument,
+                status: ManuscriptStatus::Draft,
+                doc_number: String::new(),
+                doc_date: String::new(),
+                notes: String::new(),
+                content_markdown: "{}".into(),
+                snapshot: sample_snapshot(TemplateKind::PlainDocument),
+                created_at: String::new(),
+                updated_at: String::new(),
+                published_at: None,
+                archived_at: None,
+                pdfs: Vec::new(),
+                document_uuid: None,
+                aliases: Vec::new(),
+                head_revision_uuid: None,
+                revisions: Vec::new(),
+                send_package: None,
+                document_type: Some("roadmap".into()),
+            }],
+            assets: Vec::new(),
+        };
+        assert!(
+            validate_manifest(&manifest).is_err(),
+            "路线图载荷无效应拒收"
+        );
+        manifest.records[0].document_type = Some("weekly".into());
+        assert!(
+            validate_manifest(&manifest).is_err(),
+            "周台账载荷无效应拒收"
+        );
+        manifest.records[0].document_type = Some("unknown".into());
+        let error = validate_manifest(&manifest).unwrap_err();
+        assert!(format!("{error:#}").contains("未知类型"));
+        manifest.records[0].document_type = Some("roadmap".into());
+        manifest.records[0].content_markdown =
+            crate::work_plan::encode_roadmap(&crate::work_plan::RoadmapDoc::blank("测试")).unwrap();
+        assert!(validate_manifest(&manifest).is_ok());
+        manifest.records[0].document_type = Some("weekly".into());
+        manifest.records[0].content_markdown =
+            crate::work_plan::encode_weekly(&crate::work_plan::WeeklyDoc::blank("测试")).unwrap();
+        assert!(validate_manifest(&manifest).is_ok());
     }
 
     #[test]

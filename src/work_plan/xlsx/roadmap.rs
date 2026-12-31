@@ -366,6 +366,11 @@ fn lines_needed(text: &str, width: f64) -> usize {
         .sum()
 }
 
+/// 表头识别与标题扫描的最大列数。
+const MAX_SCAN_COLS: usize = 512;
+/// 数据区最多扫描的行数（防止恶意工作表把行号顶到 104 万行时整表空扫）。
+const MAX_SCAN_ROWS: usize = 20_000;
+
 /// 导入结果：解析出的路线图与逐行提示。
 pub struct RoadmapImport {
     pub doc: RoadmapDoc,
@@ -393,16 +398,22 @@ pub fn import_roadmap(sheets: &[Sheet]) -> Result<RoadmapImport> {
     let mut carry_sub = String::new();
     let mut carry_task = String::new();
     let mut last_row = header.row;
-    for r in header.row + 1..sheet.max_row {
-        let cells: Vec<String> = (0..sheet.max_col)
-            .map(|c| sheet.raw_text(r, c).trim().to_string())
-            .collect();
-        if cells.iter().all(|text| text.is_empty()) {
+    let row_end = sheet
+        .max_row
+        .min(header.row.saturating_add(1).saturating_add(MAX_SCAN_ROWS));
+    if sheet.max_row > row_end {
+        warnings.push(format!(
+            "工作表「{}」行数过多，仅扫描表头后的前 {MAX_SCAN_ROWS} 行。",
+            sheet.name
+        ));
+    }
+    for r in header.row + 1..row_end {
+        let band_text = sheet.raw_text(r, 0).trim().to_string();
+        let others_empty = !sheet.row_has_text_outside(r, 0);
+        if band_text.is_empty() && others_empty {
             continue;
         }
         // 通栏分类行：整行合并，或除 A 列外没有内容且带中文序号「一、」。
-        let band_text = cells[0].clone();
-        let others_empty = cells.iter().skip(1).all(|text| text.is_empty());
         let merged_band = sheet.is_merge_origin(r, 0).is_some_and(|rect| rect.c2 >= 6);
         let is_band =
             !band_text.is_empty() && (merged_band || (others_empty && band_text.contains('、')));
@@ -434,8 +445,7 @@ pub fn import_roadmap(sheets: &[Sheet]) -> Result<RoadmapImport> {
             });
         }
         let get = |col: Option<usize>| -> String {
-            col.and_then(|c| cells.get(c))
-                .map(|text| text.trim().to_string())
+            col.map(|c| sheet.raw_text(r, c).trim().to_string())
                 .unwrap_or_default()
         };
         let code_raw = get(Some(header.col_code));
@@ -469,7 +479,7 @@ pub fn import_roadmap(sheets: &[Sheet]) -> Result<RoadmapImport> {
         } else {
             sub_raw.clone()
         };
-        let task_name = if task_raw.is_empty() {
+        let mut task_name = if task_raw.is_empty() {
             carry_task.clone()
         } else {
             task_raw.clone()
@@ -477,6 +487,21 @@ pub fn import_roadmap(sheets: &[Sheet]) -> Result<RoadmapImport> {
         carry_code = code.clone();
         carry_sub = sub.clone();
         carry_task = task_name.clone();
+        if node_name.is_empty() {
+            warnings.push(format!(
+                "第 {} 行缺少节点任务名称，已跳过该行，其余内容照常导入。",
+                r + 1
+            ));
+            continue;
+        }
+        if task_name.is_empty() {
+            task_name = "未命名任务".to_string();
+            carry_task = task_name.clone();
+            warnings.push(format!(
+                "第 {} 行缺少重点任务名称，已记为「未命名任务」。",
+                r + 1
+            ));
+        }
 
         let new_task = task.as_ref().is_none_or(|current| {
             current.code != code || current.subcategory != sub || current.name != task_name
@@ -522,9 +547,6 @@ pub fn import_roadmap(sheets: &[Sheet]) -> Result<RoadmapImport> {
                 owner: owners.get(index).cloned().unwrap_or_default(),
             })
             .collect();
-        if node_name.is_empty() {
-            warnings.push(format!("第 {} 行缺少节点任务名称。", r + 1));
-        }
         task.as_mut().expect("任务已建立").nodes.push(RoadNode {
             id: uuid::Uuid::new_v4().to_string(),
             name: node_name,
@@ -616,7 +638,7 @@ fn header_columns(sheet: &Sheet) -> Option<HeaderCols> {
         let mut col_acceptance = None;
         let mut col_unit = None;
         let mut col_owner = None;
-        for c in 0..sheet.max_col {
+        for c in 0..sheet.max_col.min(MAX_SCAN_COLS) {
             let text = sheet.raw_text(r, c).trim().to_string();
             let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
             match compact.as_str() {
@@ -660,7 +682,7 @@ fn header_columns(sheet: &Sheet) -> Option<HeaderCols> {
 /// 表头上面第一行有字的当标题（通常 A1 合并大标题）。
 fn top_title(sheet: &Sheet, header_row: usize) -> Option<String> {
     for r in 0..header_row {
-        for c in 0..sheet.max_col {
+        for c in 0..sheet.max_col.min(MAX_SCAN_COLS) {
             let text = sheet.raw_text(r, c).trim();
             if !text.is_empty() {
                 return Some(text.to_string());
@@ -793,6 +815,51 @@ mod tests {
             }
         }
         assert_eq!(nodes, 4, "2026 下半年应有四个节点在范围内");
+    }
+
+    #[test]
+    fn lenient_import_skips_bad_rows_and_reports_them() {
+        let mut workbook = Workbook::new();
+        let sheet = workbook.add_worksheet();
+        sheet.write_string(0, 0, "测试路线图").unwrap();
+        for (col, text) in [
+            (0u16, "编号"),
+            (1, "类别"),
+            (2, "重点任务"),
+            (4, "时间节点"),
+            (5, "成果形式"),
+        ] {
+            sheet.write_string(1, col, text).unwrap();
+        }
+        sheet.write_string(2, 0, "一、能力线").unwrap();
+        sheet.write_string(3, 0, "1").unwrap();
+        sheet.write_string(3, 1, "子类").unwrap();
+        sheet.write_string(3, 2, "重点任务甲").unwrap();
+        sheet.write_string(3, 3, "节点一").unwrap();
+        sheet.write_string(3, 4, "2026年6月").unwrap();
+        // 缺节点名称的行应跳过并提示，但不能拖垮整份导入。
+        sheet.write_string(4, 0, "1").unwrap();
+        sheet.write_string(4, 4, "2026年7月").unwrap();
+        sheet.write_string(5, 0, "1").unwrap();
+        sheet.write_string(5, 1, "子类").unwrap();
+        sheet.write_string(5, 2, "重点任务甲").unwrap();
+        sheet.write_string(5, 3, "节点二").unwrap();
+        sheet.write_string(5, 4, "2026年8月").unwrap();
+        let bytes = workbook.save_to_buffer().unwrap();
+        let sheets = read_workbook(&bytes).unwrap();
+        let parsed = import_roadmap(&sheets).unwrap();
+        assert_eq!(parsed.doc.categories.len(), 1);
+        assert_eq!(parsed.doc.categories[0].tasks.len(), 1);
+        let nodes = &parsed.doc.categories[0].tasks[0].nodes;
+        assert_eq!(nodes.len(), 2, "坏行跳过，好行照常导入");
+        assert_eq!(nodes[0].name, "节点一");
+        assert_eq!(nodes[1].name, "节点二");
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|line| line.contains("缺少节点任务名称"))
+        );
     }
 
     #[test]

@@ -1130,6 +1130,7 @@ fn work_plan_samples() {
         "timeline",
         "node_modal",
         "week_modal",
+        "import_preview",
     ]
     .into_iter()
     .enumerate()
@@ -1137,10 +1138,14 @@ fn work_plan_samples() {
         app.work_plan_ui = crate::work_plan_ui::State::default();
         app.manuscript_section = work_plan::ManuscriptSection::Manuscripts;
         match scene {
-            "library" => {
+            "library" | "import_preview" => {
                 app.tabs = vec![TabRef::Page(NavPage::Manuscript)];
                 app.active_tab = 0;
                 app.manuscript_section = work_plan::ManuscriptSection::Roadmap;
+                if scene == "import_preview" {
+                    app.work_plan_ui.import_preview =
+                        Some(crate::work_plan::xlsx::parse_import(&road_bytes).unwrap());
+                }
             }
             "road_wrap" => {
                 app.tabs = vec![TabRef::Plan(road_ms)];

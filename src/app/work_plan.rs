@@ -58,7 +58,6 @@ impl GongwenApp {
             ui.colored_label(theme::warn(), "工作计划数据库不可用。");
             return;
         };
-        let _ = store.refresh_from_shells();
         let rows = match store.list(kind) {
             Ok(rows) => rows,
             Err(error) => {
@@ -244,7 +243,12 @@ impl GongwenApp {
             self.work_plan_ui.library_confirm_archive = None;
             if let Some(store) = self.work_plan_store.as_mut() {
                 match store.archive(ms_id) {
-                    Ok(()) => self.work_plan_ui.ok("已归档工作计划"),
+                    Ok(()) => {
+                        if let Some(store) = self.work_plan_store.as_ref() {
+                            self.work_plan_ui.reload_tabs(store, Some(&[ms_id]));
+                        }
+                        self.work_plan_ui.ok("已归档工作计划");
+                    }
                     Err(error) => self.work_plan_ui.fail(format!("归档失败：{error:#}")),
                 }
             }
@@ -261,7 +265,7 @@ impl GongwenApp {
             {
                 match store.delete(kind, &row.id) {
                     Ok(()) => {
-                        self.work_plan_ui.forget_tab(ms_id);
+                        self.close_plan_tab(ms_id);
                         self.work_plan_ui.ok("已删除工作计划");
                     }
                     Err(error) => self.work_plan_ui.fail(format!("删除失败：{error:#}")),
@@ -295,18 +299,21 @@ impl GongwenApp {
         let mut confirm = false;
         let mut cancel = false;
         let ctx = ui.ctx().clone();
-        egui::Window::new("导入预览")
-            .collapsible(false)
-            .resizable(true)
-            .default_width(520.0)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(&ctx, |ui| {
+        let (_, dismissed) = crate::work_plan_ui::floating_modal(
+            &ctx,
+            egui::Id::unique("work_plan_import_preview"),
+            "导入预览",
+            520.0,
+            |ui| {
                 ui.label(egui::RichText::new(&summary).strong());
                 ui.add_space(4.0);
                 if warnings.is_empty() {
                     ui.weak("解析没有遇到问题。");
                 } else {
-                    ui.label(format!("逐行提示（{} 条）：", warnings.len()));
+                    ui.label(format!(
+                        "逐行提示（{} 条，能导入的条目仍会导入）：",
+                        warnings.len()
+                    ));
                     egui::ScrollArea::vertical()
                         .id_salt("work_plan_import_warnings")
                         .max_height(180.0)
@@ -318,15 +325,22 @@ impl GongwenApp {
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("确认导入").clicked() {
+                    if ui
+                        .add_enabled(
+                            !self.work_plan_ui.import_busy,
+                            egui::Button::new("确认导入"),
+                        )
+                        .clicked()
+                    {
                         confirm = true;
                     }
                     if ui.button("取消").clicked() {
                         cancel = true;
                     }
                 });
-            });
-        if cancel {
+            },
+        );
+        if cancel || dismissed {
             self.work_plan_ui.import_preview = None;
             return;
         }
@@ -334,25 +348,84 @@ impl GongwenApp {
             let Some(preview) = self.work_plan_ui.import_preview.take() else {
                 return;
             };
-            if let Some(store) = self.work_plan_store.as_mut() {
-                match preview.doc {
-                    ImportedDoc::Roadmap(doc) => match store.import_roadmap(*doc) {
-                        Ok(doc) => {
-                            self.work_plan_ui.ok("已导入路线图（第 1 版）");
-                            self.open_plan_tab(doc.manuscript_id);
-                        }
-                        Err(error) => self.work_plan_ui.fail(format!("导入失败：{error:#}")),
-                    },
-                    ImportedDoc::Weekly(doc) => match store.import_weekly(*doc) {
-                        Ok(doc) => {
-                            self.work_plan_ui.ok("已导入周工作台账（第 1 版）");
-                            self.open_plan_tab(doc.manuscript_id);
-                        }
-                        Err(error) => self.work_plan_ui.fail(format!("导入失败：{error:#}")),
-                    },
+            let path = match crate::storage::manuscript_db_path() {
+                Ok(path) => path,
+                Err(error) => {
+                    self.work_plan_ui
+                        .fail(format!("找不到稿件库路径：{error:#}"));
+                    return;
                 }
-            }
+            };
+            let kind = match &preview.doc {
+                ImportedDoc::Roadmap(_) => DocKind::Roadmap,
+                ImportedDoc::Weekly(_) => DocKind::Weekly,
+            };
+            self.work_plan_ui.import_busy = true;
+            self.spawn_guarded_task_with_abort(
+                &ctx,
+                move || -> Result<i64, String> {
+                    let mut store = crate::work_plan::Store::open_background(&path)
+                        .map_err(|error| format!("打开工作计划数据库失败：{error:#}"))?;
+                    let result = match preview.doc {
+                        ImportedDoc::Roadmap(doc) => {
+                            store.import_roadmap(*doc).map(|doc| doc.manuscript_id)
+                        }
+                        ImportedDoc::Weekly(doc) => {
+                            store.import_weekly(*doc).map(|doc| doc.manuscript_id)
+                        }
+                    };
+                    result.map_err(|error| format!("导入失败：{error:#}"))
+                },
+                move |app, result| {
+                    app.work_plan_ui.import_busy = false;
+                    match result {
+                        Ok(ms_id) => {
+                            app.work_plan_ui
+                                .ok(format!("已导入{}（第 1 版）", kind.label()));
+                            app.open_plan_tab(ms_id);
+                        }
+                        Err(error) => app.work_plan_ui.fail(error),
+                    }
+                },
+                |app, _| {
+                    app.work_plan_ui.import_busy = false;
+                    app.work_plan_ui
+                        .fail("工作区已切换或锁定，已放弃这次导入。");
+                },
+                |app| {
+                    app.work_plan_ui.import_busy = false;
+                    app.work_plan_ui.fail("导入任务异常中断，请重试。");
+                },
+            );
         }
+    }
+
+    /// 关闭某份计划的标签页（删除计划时用；没打开则只清理页面状态）。
+    fn close_plan_tab(&mut self, manuscript_id: i64) {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| *tab == TabRef::Plan(manuscript_id))
+        {
+            self.close_tab(index);
+        } else {
+            self.work_plan_ui.forget_tab(manuscript_id);
+        }
+    }
+
+    /// gwx 导入 / 合并后把计划壳还原成结构化数据，并重载打开着的计划标签页。
+    /// 只在同步完成时调用，不在每帧 UI 里反复同步。
+    pub(crate) fn refresh_work_plan_after_sync(&mut self, changed: Option<&[i64]>) -> Vec<String> {
+        let Some(store) = self.work_plan_store.as_mut() else {
+            return Vec::new();
+        };
+        let warnings = match store.refresh_from_shells() {
+            Ok(()) => store.take_sync_warnings(),
+            Err(error) => vec![format!("同步工作计划失败：{error:#}")],
+        };
+        let store_ref = &*store;
+        self.work_plan_ui.reload_tabs(store_ref, changed);
+        warnings
     }
 
     pub(crate) fn open_plan_tab(&mut self, manuscript_id: i64) {
@@ -467,7 +540,7 @@ impl GongwenApp {
         self.work_plan_ui.import_busy = true;
         self.work_plan_ui.error = None;
         self.work_plan_ui.import_preview = None;
-        self.spawn_guarded_task(
+        self.spawn_guarded_task_with_abort(
             &ctx,
             move || -> Result<crate::work_plan::ImportPreview, String> {
                 crate::file_limits::check_file_size(
@@ -498,6 +571,10 @@ impl GongwenApp {
                 app.work_plan_ui.import_busy = false;
                 app.work_plan_ui
                     .fail("工作区已切换或锁定，已放弃这份导入结果。");
+            },
+            |app| {
+                app.work_plan_ui.import_busy = false;
+                app.work_plan_ui.fail("后台解析异常中断，请重试。");
             },
         );
     }

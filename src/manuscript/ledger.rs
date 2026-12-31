@@ -374,7 +374,7 @@ impl ManuscriptStore {
         )?;
         let rows = {
             let mut stmt =
-                tx.prepare("SELECT id, title, snapshot_json, status FROM manuscripts")?;
+                tx.prepare("SELECT id, title, snapshot_json, status FROM manuscripts WHERE document_type='manuscript'")?;
             stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,

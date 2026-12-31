@@ -6,6 +6,11 @@
 use crate::theme;
 use eframe::egui;
 
+#[derive(Clone, Default)]
+struct TruncCache {
+    map: std::collections::HashMap<u64, (String, String)>,
+}
+
 pub(crate) const ROW_H: f32 = 38.0;
 pub(crate) const HEADER_H: f32 = 34.0;
 
@@ -151,25 +156,66 @@ fn text_cell_inner(
         };
         (galley, x)
     } else {
-        let chars: Vec<char> = full.chars().collect();
-        let mut low = 0usize;
-        let mut high = chars.len().saturating_sub(1);
-        let mut best = 0usize;
-        while low <= high {
-            let mid = (low + high) / 2;
-            let candidate: String = chars[..mid].iter().collect::<String>() + "…";
-            let g = ui.painter().layout_no_wrap(candidate, font.clone(), color);
-            if g.size().x <= max_w {
-                best = mid;
-                low = mid + 1;
-            } else {
-                if mid == 0 {
-                    break;
+        // 每帧对同一格重新二分测量会反复排版；按「全文 + 可用宽度 + 粗细」缓存
+        // 截断结果（只缓存短文本，条目有上限），只留最后一次排版。
+        let cacheable = full.len() <= 2048;
+        let key = if cacheable {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            full.hash(&mut hasher);
+            max_w.to_bits().hash(&mut hasher);
+            bold.hash(&mut hasher);
+            Some(hasher.finish())
+        } else {
+            None
+        };
+        let cached = key.and_then(|key| {
+            ui.ctx().data_mut(|data| {
+                let cache = data.get_temp_mut_or_default::<TruncCache>(egui::Id::unique(
+                    "work_plan_grid_trunc_cache",
+                ));
+                match cache.map.get(&key) {
+                    Some((source, trimmed)) if *source == full => Some(trimmed.clone()),
+                    _ => None,
                 }
-                high = mid - 1;
+            })
+        });
+        let trimmed = if let Some(trimmed) = cached {
+            trimmed
+        } else {
+            let chars: Vec<char> = full.chars().collect();
+            let mut low = 0usize;
+            let mut high = chars.len().saturating_sub(1);
+            let mut best = 0usize;
+            while low <= high {
+                let mid = (low + high) / 2;
+                let candidate: String = chars[..mid].iter().collect::<String>() + "…";
+                let g = ui.painter().layout_no_wrap(candidate, font.clone(), color);
+                if g.size().x <= max_w {
+                    best = mid;
+                    low = mid + 1;
+                } else {
+                    if mid == 0 {
+                        break;
+                    }
+                    high = mid - 1;
+                }
             }
-        }
-        let trimmed: String = chars[..best].iter().collect::<String>() + "…";
+            let trimmed: String = chars[..best].iter().collect::<String>() + "…";
+            if let Some(key) = key {
+                ui.ctx().data_mut(|data| {
+                    let cache = data.get_temp_mut_or_default::<TruncCache>(egui::Id::unique(
+                        "work_plan_grid_trunc_cache",
+                    ));
+                    const MAX_ENTRIES: usize = 4096;
+                    if cache.map.len() >= MAX_ENTRIES && !cache.map.contains_key(&key) {
+                        cache.map.clear();
+                    }
+                    cache.map.insert(key, (full.clone(), trimmed.clone()));
+                });
+            }
+            trimmed
+        };
         let g = ui.painter().layout_no_wrap(trimmed, font.clone(), color);
         let x = if center {
             rect.center().x - g.size().x / 2.0

@@ -58,21 +58,38 @@ impl ImportPreview {
     }
 }
 
-/// 自动识别路线图或周工作报表并解析。
+/// 导入预览最多展示的提示条数，避免异常大表刷出成千上万条。
+const MAX_PREVIEW_WARNINGS: usize = 200;
+
+/// 截断过长的提示列表，并在末尾说明省略了多少条。
+fn cap_warnings(warnings: &mut Vec<String>) {
+    if warnings.len() > MAX_PREVIEW_WARNINGS {
+        let extra = warnings.len() - MAX_PREVIEW_WARNINGS;
+        warnings.truncate(MAX_PREVIEW_WARNINGS);
+        warnings.push(format!("另有 {extra} 条提示已省略。"));
+    }
+}
+
+/// 自动识别路线图或周工作报表并解析。读取与解析阶段的无效条目只记入提示，
+/// 能读的条目照常导入（宽容策略）；只有整份工作簿完全无法识别时才报错。
 pub fn parse_import(bytes: &[u8]) -> Result<ImportPreview> {
-    let sheets = read::read_workbook(bytes)?;
+    let (sheets, mut warnings) = read::read_workbook_with_warnings(bytes)?;
     if roadmap::looks_like_roadmap(&sheets) {
-        let parsed = roadmap::import_roadmap(&sheets)?;
+        let mut parsed = roadmap::import_roadmap(&sheets)?;
+        warnings.append(&mut parsed.warnings);
+        cap_warnings(&mut warnings);
         return Ok(ImportPreview {
             doc: ImportedDoc::Roadmap(Box::new(parsed.doc)),
-            warnings: parsed.warnings,
+            warnings,
         });
     }
     if weekly::looks_like_weekly(&sheets) {
-        let parsed = weekly::import_weekly(&sheets)?;
+        let mut parsed = weekly::import_weekly(&sheets)?;
+        warnings.append(&mut parsed.warnings);
+        cap_warnings(&mut warnings);
         return Ok(ImportPreview {
             doc: ImportedDoc::Weekly(Box::new(parsed.doc)),
-            warnings: parsed.warnings,
+            warnings,
         });
     }
     bail!(

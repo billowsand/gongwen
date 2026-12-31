@@ -125,9 +125,13 @@ impl PlanTab {
         let mut week =
             crate::work_plan::week::format_date(crate::work_plan::week::monday_of(today));
         if let LoadedDoc::Weekly(doc) = &doc
-            && let Some(last) = doc.used_weeks().last()
+            && let Some(last) = doc
+                .used_weeks()
+                .into_iter()
+                .rev()
+                .find(|item| crate::work_plan::week::week_bounds(item).is_some())
         {
-            week = last.clone();
+            week = last;
         }
         Self {
             kind,
@@ -209,6 +213,17 @@ impl State {
     pub fn forget_tab(&mut self, manuscript_id: i64) {
         self.tabs.remove(&manuscript_id);
     }
+
+    /// 重新读取打开着的计划标签页；`changed` 为 None 时全部重载。
+    pub fn reload_tabs(&mut self, store: &Store, changed: Option<&[i64]>) {
+        for (manuscript_id, tab) in self.tabs.iter_mut() {
+            if changed.is_none_or(|ids| ids.contains(manuscript_id))
+                && let Err(error) = tab.reload(store)
+            {
+                tab.error = Some(error);
+            }
+        }
+    }
 }
 
 impl PlanTab {
@@ -226,6 +241,19 @@ impl PlanTab {
                 self.doc = LoadedDoc::Roadmap(Box::new(doc));
             }
             crate::work_plan::PlanDoc::Weekly(doc) => {
+                if crate::work_plan::week::week_bounds(&self.week).is_none() {
+                    let today = crate::time_util::Local::now().date_naive();
+                    self.week = doc
+                        .used_weeks()
+                        .into_iter()
+                        .rev()
+                        .find(|item| crate::work_plan::week::week_bounds(item).is_some())
+                        .unwrap_or_else(|| {
+                            crate::work_plan::week::format_date(crate::work_plan::week::monday_of(
+                                today,
+                            ))
+                        });
+                }
                 self.kind = DocKind::Weekly;
                 self.doc = LoadedDoc::Weekly(Box::new(doc));
             }

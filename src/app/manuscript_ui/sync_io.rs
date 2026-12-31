@@ -1460,6 +1460,10 @@ impl GongwenApp {
                         }
                     }
                 }
+                let plan_warnings = self.refresh_work_plan_after_sync(Some(&summary.changed_ids));
+                if !plan_warnings.is_empty() {
+                    message.push_str(&format!(" 工作计划同步提示：{}", plan_warnings.join("；")));
+                }
                 self.status = message;
             }
             Err(error) => {
@@ -1575,7 +1579,15 @@ impl GongwenApp {
                 {
                     self.refresh_detail(id);
                 }
-                self.status = "待处理分支已合并为新的可见版本。".into();
+                let plan_warnings = self.refresh_work_plan_after_sync(Some(&[id]));
+                self.status = if plan_warnings.is_empty() {
+                    "待处理分支已合并为新的可见版本。".into()
+                } else {
+                    format!(
+                        "待处理分支已合并为新的可见版本。工作计划同步提示：{}",
+                        plan_warnings.join("；")
+                    )
+                };
             }
             Err(error) => {
                 self.status = format!("合并待处理分支失败：{error:#}");

@@ -333,6 +333,7 @@ impl WeeklyDoc {
             .find(|entry| entry.task_id == task_id && entry.week_start == week_start)
     }
 
+    #[cfg(test)]
     pub fn entry_mut(&mut self, task_id: &str, week_start: &str) -> &mut WeekEntry {
         if let Some(index) = self
             .entries
@@ -357,6 +358,30 @@ impl WeeklyDoc {
             .unwrap_or("")
     }
 
+    /// 把周条目整理成规范形式：去掉空条目与已删除任务留下的孤立条目，去重并按
+    /// `(task_id, week_start)` 排序。规范化后的 JSON 载荷与数据库回读结果一致，
+    /// 否则同步比对会反复认为壳被改动而整份重写 `wp_*`。
+    pub fn normalize_entries(&mut self) {
+        let tasks: std::collections::HashSet<&str> =
+            self.tasks.iter().map(|task| task.id.as_str()).collect();
+        let mut entries: Vec<WeekEntry> = std::mem::take(&mut self.entries)
+            .into_iter()
+            .filter(|entry| !entry.is_empty() && tasks.contains(entry.task_id.as_str()))
+            .collect();
+        entries.sort_by(|a, b| {
+            (a.task_id.as_str(), a.week_start.as_str())
+                .cmp(&(b.task_id.as_str(), b.week_start.as_str()))
+        });
+        entries.dedup_by(|a, b| a.task_id == b.task_id && a.week_start == b.week_start);
+        self.entries = entries;
+    }
+
+    pub fn canonicalized(&self) -> Self {
+        let mut copy = self.clone();
+        copy.normalize_entries();
+        copy
+    }
+
     /// 这份台账里出现过填报内容的所有周（周一日期，升序）。
     pub fn used_weeks(&self) -> Vec<String> {
         let mut weeks: Vec<String> = self
@@ -377,7 +402,7 @@ pub fn encode_roadmap(doc: &RoadmapDoc) -> anyhow::Result<String> {
 }
 
 pub fn encode_weekly(doc: &WeeklyDoc) -> anyhow::Result<String> {
-    Ok(serde_json::to_string(doc)?)
+    Ok(serde_json::to_string(&doc.canonicalized())?)
 }
 
 pub fn decode_roadmap(payload: &str) -> anyhow::Result<RoadmapDoc> {
@@ -386,6 +411,7 @@ pub fn decode_roadmap(payload: &str) -> anyhow::Result<RoadmapDoc> {
 }
 
 pub fn decode_weekly(payload: &str) -> anyhow::Result<WeeklyDoc> {
-    let doc: WeeklyDoc = serde_json::from_str(payload)?;
+    let mut doc: WeeklyDoc = serde_json::from_str(payload)?;
+    doc.normalize_entries();
     Ok(doc)
 }

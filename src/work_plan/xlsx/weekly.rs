@@ -98,23 +98,37 @@ pub fn export_weekly_xlsx(doc: &WeeklyDoc, options: &WeeklyExportOptions) -> Res
     let first_day_col = 6usize;
     let last_col = first_day_col + day_columns - 1;
 
-    // 按组别整理要导出的任务（保持台账里的先后顺序）。
+    // 按组别整理要导出的任务（保持台账里的先后顺序）。组别已不存在或名称为空的
+    // 任务统一并进一个「未分组」，不再为每个孤立 group_id 各出一块同名分组。
+    let known_ids: std::collections::HashSet<&str> = doc
+        .groups
+        .iter()
+        .filter(|group| !group.name.trim().is_empty())
+        .map(|group| group.id.as_str())
+        .collect();
+    let key_of = |task: &WeekTask| -> String {
+        if known_ids.contains(task.group_id.as_str()) {
+            task.group_id.clone()
+        } else {
+            String::new()
+        }
+    };
     let mut ordered_groups: Vec<(String, String)> = doc
         .groups
         .iter()
+        .filter(|group| !group.name.trim().is_empty())
         .map(|group| (group.id.clone(), group.name.clone()))
         .collect();
-    for task in &doc.tasks {
-        if !ordered_groups.iter().any(|(id, _)| *id == task.group_id) {
-            ordered_groups.push((task.group_id.clone(), String::new()));
-        }
+    let has_ungrouped = doc.tasks.iter().any(|task| key_of(task).is_empty());
+    if has_ungrouped {
+        ordered_groups.push((String::new(), "未分组".to_string()));
     }
     let mut groups: Vec<(String, Vec<&WeekTask>)> = Vec::new();
     for (group_id, name) in ordered_groups {
         let tasks: Vec<&WeekTask> = doc
             .tasks
             .iter()
-            .filter(|task| task.group_id == group_id && options.filter.matches(doc, task))
+            .filter(|task| key_of(task) == group_id && options.filter.matches(doc, task))
             .collect();
         if !tasks.is_empty() {
             groups.push((
@@ -367,7 +381,7 @@ pub fn export_single_week_xlsx(
     let (monday, sunday) = week::week_bounds(&week_start).expect("周已校验");
     let title = format!(
         "{base_title}（{}年第{}周 {}～{}）",
-        monday.year(),
+        week::iso_week_year(monday),
         week::iso_week_number(monday),
         monday.format("%m-%d"),
         sunday.format("%m-%d")
@@ -425,6 +439,13 @@ pub fn export_single_week_xlsx(
     Ok(workbook.save_to_buffer()?)
 }
 
+/// 表头识别与标题扫描的最大列数。
+const MAX_SCAN_COLS: usize = 512;
+/// 一次导入最多接受的周数（约 10 年）。
+const MAX_IMPORT_WEEKS: usize = 520;
+/// 数据区最多扫描的行数。
+const MAX_IMPORT_ROWS: usize = 40_000;
+
 /// 周报表导入结果。
 pub struct WeeklyImport {
     pub doc: WeeklyDoc,
@@ -455,7 +476,7 @@ fn header_columns(sheet: &Sheet) -> Option<WeeklyHeader> {
         let mut col_source = None;
         let mut col_status = None;
         let mut col_owner = None;
-        for c in 0..sheet.max_col {
+        for c in 0..sheet.max_col.min(MAX_SCAN_COLS) {
             let text: String = sheet
                 .raw_text(r, c)
                 .chars()
@@ -507,13 +528,20 @@ pub fn import_weekly(sheets: &[Sheet]) -> Result<WeeklyImport> {
     let mut doc = WeeklyDoc::blank(title);
     // 日期：表头下一行是日号；月份带在表头行。
     let day_row = header.row + 1;
-    let months = month_bands(sheet, header.row, header.first_day_col);
-    let years = title_years(sheet, header.row);
+    if day_row >= sheet.max_row {
+        bail!("表头后面缺少日号行");
+    }
     let day_columns = sheet.max_col.saturating_sub(header.first_day_col);
-    let week_count = day_columns / 7;
+    let week_count = (day_columns.min(MAX_IMPORT_WEEKS * 7)) / 7;
     if week_count == 0 {
         bail!("表头后面没有按 7 天分组的周列");
     }
+    if day_columns > MAX_IMPORT_WEEKS * 7 {
+        warnings.push(format!("周列过多，仅导入前 {MAX_IMPORT_WEEKS} 周。"));
+    }
+    let scan_end_col = header.first_day_col + week_count * 7;
+    let months = month_bands(sheet, header.row, header.first_day_col, scan_end_col);
+    let years = title_years(sheet, header.row);
     let mut weeks: Vec<String> = Vec::new();
     let mut prev_month: Option<u32> = None;
     let mut current_year = years.0.unwrap_or_else(jiff_year);
@@ -529,25 +557,29 @@ pub fn import_weekly(sheets: &[Sheet]) -> Result<WeeklyImport> {
             weeks.push(String::new());
             continue;
         };
-        let month = months
+        let band = months
             .iter()
-            .find(|(c1, c2, _)| (*c1..=*c2).contains(&start_col))
-            .map(|(_, _, month)| *month);
-        let month = match month {
-            Some(month) => month,
+            .find(|(c1, c2, _, _)| (*c1..=*c2).contains(&start_col));
+        let Some(&(_, _, month, band_year)) = band else {
+            warnings.push(format!("第 {} 周的月份表头缺失，跳过这一周。", wi + 1));
+            weeks.push(String::new());
+            continue;
+        };
+        let year = match band_year {
+            Some(year) => {
+                current_year = year;
+                year
+            }
             None => {
-                warnings.push(format!("第 {} 周的月份表头缺失，跳过这一周。", wi + 1));
-                weeks.push(String::new());
-                continue;
+                if let Some(previous) = prev_month
+                    && month < previous
+                {
+                    current_year += 1;
+                }
+                current_year
             }
         };
-        if let Some(previous) = prev_month
-            && month < previous
-        {
-            current_year += 1;
-        }
         prev_month = Some(month);
-        let year = current_year;
         let Some(date) = crate::time_util::NaiveDate::from_ymd_opt(year, month, day) else {
             warnings.push(format!(
                 "第 {} 周的日期 {year}-{month}-{day} 不合法，跳过。",
@@ -567,11 +599,22 @@ pub fn import_weekly(sheets: &[Sheet]) -> Result<WeeklyImport> {
         group_names.push(group.name.clone());
     }
     // 数据行按两行一组（计划 / 执行）。
-    let mut row = day_row + 1;
+    let scan_start = day_row + 1;
+    let row_limit = sheet
+        .max_row
+        .min(scan_start.saturating_add(MAX_IMPORT_ROWS));
+    if sheet.max_row > row_limit {
+        warnings.push(format!(
+            "工作表「{}」行数过多，仅扫描前 {MAX_IMPORT_ROWS} 行。",
+            sheet.name
+        ));
+    }
+    let prefix_cols = header.first_day_col.min(sheet.max_col).min(MAX_SCAN_COLS);
+    let mut row = scan_start;
     let mut task_index = 0usize;
     let mut last_group_name = String::new();
-    while row < sheet.max_row {
-        let row_texts: Vec<String> = (0..header.first_day_col)
+    while row < row_limit {
+        let row_texts: Vec<String> = (0..prefix_cols)
             .map(|c| sheet.text(row, c).trim().to_string())
             .collect();
         if row_texts.iter().all(|text| text.is_empty()) {
@@ -579,7 +622,7 @@ pub fn import_weekly(sheets: &[Sheet]) -> Result<WeeklyImport> {
             continue;
         }
         // 两行一组；若只剩最后一行且没有配对，就按计划行收下并提示。
-        let pair_end = (row + 1).min(sheet.max_row - 1);
+        let pair_end = (row + 1).min(row_limit.saturating_sub(1));
         let rows: Vec<usize> = if row < pair_end {
             vec![row, pair_end]
         } else {
@@ -606,6 +649,7 @@ pub fn import_weekly(sheets: &[Sheet]) -> Result<WeeklyImport> {
         let name = sheet.text(row, header.col_name).trim().to_string();
         let source = sheet.text(row, header.col_source).trim().to_string();
         if name.is_empty() && code.is_empty() {
+            warnings.push(format!("第 {} 行缺少任务名称和编号，已跳过该行。", row + 1));
             row += 2;
             continue;
         }
@@ -729,7 +773,7 @@ fn fill_to_status(rgb: u32) -> WeekStatus {
 fn weekly_title(sheet: &Sheet, header_row: usize) -> String {
     let mut best = String::new();
     for r in 0..header_row {
-        for c in 0..sheet.max_col {
+        for c in 0..sheet.max_col.min(MAX_SCAN_COLS) {
             let text = sheet.raw_text(r, c).trim();
             if text.chars().count() > best.chars().count() {
                 best = text.to_string();
@@ -752,64 +796,106 @@ fn weekly_title(sheet: &Sheet, header_row: usize) -> String {
 }
 
 fn title_years(sheet: &Sheet, header_row: usize) -> (Option<i32>, Option<i32>) {
-    let mut years = Vec::new();
-    for r in 0..header_row {
-        for c in 0..sheet.max_col {
-            let text = sheet.raw_text(r, c);
-            let bytes = text.as_bytes();
-            let mut index = 0;
-            while index + 5 <= bytes.len() {
-                if bytes[index].is_ascii_digit()
-                    && bytes[index + 1].is_ascii_digit()
-                    && bytes[index + 2].is_ascii_digit()
-                    && bytes[index + 3].is_ascii_digit()
+    let collect = |only_period: bool| {
+        let mut years = Vec::new();
+        for r in 0..header_row {
+            for c in 0..sheet.max_col.min(MAX_SCAN_COLS) {
+                let text = sheet.raw_text(r, c);
+                if only_period
+                    && !text.contains('年')
+                    && !text.contains('月')
+                    && !text.contains("年度")
                 {
-                    if let Ok(year) = text[index..index + 4].parse::<i32>()
-                        && (1900..=2200).contains(&year)
-                        && !years.contains(&year)
-                    {
-                        years.push(year);
-                    }
-                    index += 4;
                     continue;
                 }
-                index += 1;
+                collect_years(text, &mut years);
             }
         }
+        years
+    };
+    // 优先只从带「年 / 月」的期间文字里取年份，避免标题里其它编号年份带偏。
+    let mut years = collect(true);
+    if years.is_empty() {
+        years = collect(false);
     }
     let first = years.first().copied();
     let last = years.last().copied();
     (first, last)
 }
 
-/// 月份带：合并区域或单格里的「11月（日）」→ (起始列, 结束列, 月)。
-fn month_bands(sheet: &Sheet, header_row: usize, first_day_col: usize) -> Vec<(usize, usize, u32)> {
+fn collect_years(text: &str, years: &mut Vec<i32>) {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    while index + 5 <= bytes.len() {
+        if bytes[index..index + 4]
+            .iter()
+            .all(|byte| byte.is_ascii_digit())
+        {
+            if let Ok(year) = text[index..index + 4].parse::<i32>()
+                && (1900..=2200).contains(&year)
+                && !years.contains(&year)
+            {
+                years.push(year);
+            }
+            index += 4;
+            continue;
+        }
+        index += 1;
+    }
+}
+
+/// 月份带：合并区域或单格里的「2026年11月（日）」/「11月（日）」→
+/// (起始列, 结束列, 月, 显式年份)。
+fn month_bands(
+    sheet: &Sheet,
+    header_row: usize,
+    first_day_col: usize,
+    end_col: usize,
+) -> Vec<(usize, usize, u32, Option<i32>)> {
     let mut bands = Vec::new();
-    for c in first_day_col..sheet.max_col {
+    for c in first_day_col..end_col.min(sheet.max_col) {
         let rect = sheet.is_merge_origin(header_row, c);
         let (start, end) = match rect {
-            Some(rect) => (rect.c1, rect.c2),
+            Some(rect) => (rect.c1, rect.c2.min(end_col.saturating_sub(1))),
             None => (c, c),
         };
-        if start < c {
+        if start < c || end < start {
             continue;
         }
         let text = sheet.text(header_row, c);
-        if let Some(month) = month_of(&text) {
-            bands.push((start, end, month));
+        if let Some((month, year)) = month_band_of(&text) {
+            bands.push((start, end, month, year));
         }
     }
     bands
 }
 
-fn month_of(text: &str) -> Option<u32> {
-    let digits: String = text
-        .chars()
-        .take_while(|ch| ch.is_ascii_digit() || *ch == ' ' || *ch == '\n')
-        .filter(|ch| ch.is_ascii_digit())
-        .collect();
-    let month: u32 = digits.parse().ok()?;
-    (1..=12).contains(&month).then_some(month)
+fn month_band_of(text: &str) -> Option<(u32, Option<i32>)> {
+    let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let month = if let Some(index) = compact.find('月') {
+        let prefix = &compact[..index];
+        let digits: String = prefix
+            .chars()
+            .rev()
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        digits.parse::<u32>().ok()
+    } else {
+        let digits: String = compact
+            .chars()
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect();
+        digits.parse::<u32>().ok()
+    }?;
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let mut years = Vec::new();
+    collect_years(&compact, &mut years);
+    Some((month, years.last().copied()))
 }
 
 #[cfg(test)]
@@ -856,6 +942,75 @@ mod tests {
         // 三种状态色都应被读出来。
         assert!(doc.entries.iter().any(|e| e.status == WeekStatus::Watch));
         assert!(doc.entries.iter().any(|e| e.status == WeekStatus::Lag));
+    }
+
+    #[test]
+    fn lenient_import_skips_bad_week_and_keeps_rest() {
+        let mut workbook = Workbook::new();
+        let sheet = workbook.add_worksheet();
+        sheet.write_string(0, 0, "周工作台账 2026年").unwrap();
+        for (col, text) in [
+            (0u16, "组别"),
+            (1, "编号"),
+            (2, "任务名称"),
+            (3, "任务来源"),
+            (4, "状态管理"),
+            (5, "责任人"),
+        ] {
+            sheet.write_string(1, col, text).unwrap();
+        }
+        sheet.write_string(1, 6, "2026年11月").unwrap();
+        sheet.write_string(1, 13, "2026年11月").unwrap();
+        let days = [2u32, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        for (offset, day) in days.iter().enumerate() {
+            let col = 6 + offset as u16;
+            let text = if col == 13 {
+                "99".to_string()
+            } else {
+                day.to_string()
+            };
+            sheet.write_string(2, col, text).unwrap();
+        }
+        for (row, role, plan, exec) in [(3u32, "计划", "本周计划", ""), (4, "执行", "", "本周执行")]
+        {
+            sheet.write_string(row, 0, "工程建设").unwrap();
+            sheet.write_string(row, 1, "1-1").unwrap();
+            sheet.write_string(row, 2, "示例任务").unwrap();
+            sheet.write_string(row, 3, "业务工作").unwrap();
+            sheet.write_string(row, 4, role).unwrap();
+            sheet.write_string(row, 5, "张三").unwrap();
+            if !plan.is_empty() {
+                sheet.write_string(row, 6, plan).unwrap();
+                sheet.write_string(row, 13, "坏周内容").unwrap();
+            }
+            if !exec.is_empty() {
+                sheet.write_string(row, 6, exec).unwrap();
+            }
+        }
+        let bytes = workbook.save_to_buffer().unwrap();
+        let sheets = read_workbook(&bytes).unwrap();
+        let parsed = import_weekly(&sheets).unwrap();
+        assert_eq!(parsed.doc.tasks.len(), 1);
+        let task = &parsed.doc.tasks[0];
+        let entry = parsed
+            .doc
+            .entry(&task.id, "2026-11-02")
+            .expect("第一周照常导入");
+        assert_eq!(entry.plan, "本周计划");
+        assert_eq!(entry.exec, "本周执行");
+        assert!(
+            parsed
+                .doc
+                .entries
+                .iter()
+                .all(|e| e.week_start == "2026-11-02"),
+            "坏周不能带进脏条目"
+        );
+        assert!(
+            parsed.warnings.iter().any(|line| line.contains("不合法")),
+            "坏周应给出提示：{:?}",
+            parsed.warnings
+        );
     }
 
     #[test]
@@ -908,9 +1063,9 @@ mod tests {
         // 月份带：11-02 至 11-30 跨 11、12 两月。
         let sheet = &sheets[0];
         let header = header_columns(sheet).unwrap();
-        let months = month_bands(sheet, header.row, header.first_day_col);
-        assert!(months.iter().any(|(_, _, m)| *m == 11));
-        assert!(months.iter().any(|(_, _, m)| *m == 12));
+        let months = month_bands(sheet, header.row, header.first_day_col, sheet.max_col);
+        assert!(months.iter().any(|(_, _, m, _)| *m == 11));
+        assert!(months.iter().any(|(_, _, m, _)| *m == 12));
     }
 
     #[test]

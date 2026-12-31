@@ -86,12 +86,16 @@ impl SearchRow {
 impl ManuscriptStore {
     /// 正文索引已覆盖的篇数与稿件总数。应用启动时据此决定要不要后台补建。
     pub fn search_index_counts(&self) -> Result<(i64, i64)> {
-        let indexed: i64 =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM manuscript_fts", [], |row| row.get(0))?;
-        let total: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM manuscripts", [], |row| row.get(0))?;
+        let indexed: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM manuscript_fts JOIN manuscripts m ON m.id = manuscript_fts.rowid WHERE m.document_type='manuscript'",
+            [],
+            |row| row.get(0),
+        )?;
+        let total: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM manuscripts WHERE document_type='manuscript'",
+            [],
+            |row| row.get(0),
+        )?;
         Ok((indexed, total))
     }
 
@@ -100,7 +104,9 @@ impl ManuscriptStore {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM manuscript_fts", [])?;
         let rows = {
-            let mut stmt = tx.prepare("SELECT id, title, content_markdown FROM manuscripts")?;
+            let mut stmt = tx.prepare(
+                "SELECT id, title, content_markdown FROM manuscripts WHERE document_type='manuscript'",
+            )?;
             stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
@@ -132,7 +138,7 @@ impl ManuscriptStore {
                     bm25(manuscript_fts) AS rank
              FROM manuscript_fts
              JOIN manuscripts m ON m.id = manuscript_fts.rowid
-             WHERE manuscript_fts MATCH ?1
+             WHERE manuscript_fts MATCH ?1 AND m.document_type='manuscript'
              ORDER BY rank
              LIMIT ?2",
         )?;
@@ -169,7 +175,7 @@ impl ManuscriptStore {
             "SELECT id, title, kind, status, doc_number, doc_date,
              CAST(COALESCE(json_extract(CASE WHEN json_valid(snapshot_json) THEN snapshot_json ELSE '{}' END, '$.profile.department_code'), '') AS TEXT),
              CAST(COALESCE(json_extract(CASE WHEN json_valid(snapshot_json) THEN snapshot_json ELSE '{}' END, '$.profile.document_year'), '') AS TEXT)
-             FROM manuscripts ORDER BY updated_at DESC, id DESC",
+             FROM manuscripts WHERE document_type='manuscript' ORDER BY updated_at DESC, id DESC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(SearchRow {

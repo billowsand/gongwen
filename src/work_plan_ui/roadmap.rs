@@ -345,25 +345,27 @@ fn category_tabs(
                             name: category.name.clone(),
                         });
                     }
-                    egui::Popup::context_menu(&resp).show(|ui| {
-                        if ui.button("编辑类别").clicked() {
-                            *pending_modal = Some(Modal::Category {
-                                editing: Some(ci),
-                                name: category.name.clone(),
-                            });
-                            ui.close();
-                        }
-                        if ui.button("在此类别新建重点任务").clicked() {
-                            *pending_modal = Some(Modal::RoadTask {
-                                category: ci,
-                                editing: None,
-                                code: String::new(),
-                                subcategory: String::new(),
-                                name: String::new(),
-                            });
-                            ui.close();
-                        }
-                    });
+                    if !archived {
+                        egui::Popup::context_menu(&resp).show(|ui| {
+                            if ui.button("编辑类别").clicked() {
+                                *pending_modal = Some(Modal::Category {
+                                    editing: Some(ci),
+                                    name: category.name.clone(),
+                                });
+                                ui.close();
+                            }
+                            if ui.button("在此类别新建重点任务").clicked() {
+                                *pending_modal = Some(Modal::RoadTask {
+                                    category: ci,
+                                    editing: None,
+                                    code: String::new(),
+                                    subcategory: String::new(),
+                                    name: String::new(),
+                                });
+                                ui.close();
+                            }
+                        });
+                    }
                 }
                 if !archived
                     && ui
@@ -665,18 +667,20 @@ fn grid_table(
                         name: task.name.clone(),
                     });
                 }
-                egui::Popup::context_menu(&parent_resp).show(|ui| {
-                    if ui.button("编辑重点任务").clicked() {
-                        *pending_modal = Some(Modal::RoadTask {
-                            category: ci_real,
-                            editing: Some(*ti),
-                            code: task.code.clone(),
-                            subcategory: task.subcategory.clone(),
-                            name: task.name.clone(),
-                        });
-                        ui.close();
-                    }
-                });
+                if !archived {
+                    egui::Popup::context_menu(&parent_resp).show(|ui| {
+                        if ui.button("编辑重点任务").clicked() {
+                            *pending_modal = Some(Modal::RoadTask {
+                                category: ci_real,
+                                editing: Some(*ti),
+                                code: task.code.clone(),
+                                subcategory: task.subcategory.clone(),
+                                name: task.name.clone(),
+                            });
+                            ui.close();
+                        }
+                    });
+                }
 
                 let mut y = rect.top();
                 for (offset, (ni, node)) in nodes_for_task.iter().enumerate() {
@@ -769,17 +773,19 @@ fn grid_table(
                             node: (*node).clone(),
                         });
                     }
-                    egui::Popup::context_menu(&node_resp).show(|ui| {
-                        if ui.button("编辑节点").clicked() {
-                            *pending_modal = Some(Modal::Node {
-                                category: ci_real,
-                                task: *ti,
-                                editing: Some(*ni),
-                                node: (*node).clone(),
-                            });
-                            ui.close();
-                        }
-                    });
+                    if !archived {
+                        egui::Popup::context_menu(&node_resp).show(|ui| {
+                            if ui.button("编辑节点").clicked() {
+                                *pending_modal = Some(Modal::Node {
+                                    category: ci_real,
+                                    task: *ti,
+                                    editing: Some(*ni),
+                                    node: (*node).clone(),
+                                });
+                                ui.close();
+                            }
+                        });
+                    }
                     y += row_h;
                     grid::line(ui, xs[3], y, rect.right(), y, theme::border());
                 }
@@ -958,13 +964,23 @@ fn save_and_reload(
     state: &mut State,
     comment: &str,
 ) -> Result<(), String> {
-    let created = {
+    let result = {
         let LoadedDoc::Roadmap(doc) = &mut tab.doc else {
             return Err("文档类型不符".into());
         };
         store
             .save_roadmap_with_comment(doc, comment)
-            .map_err(|error| format!("保存失败：{error:#}"))?
+            .map_err(|error| format!("保存失败：{error:#}"))
+    };
+    let created = match result {
+        Ok(created) => created,
+        Err(message) => {
+            if let Err(reload_error) = tab.reload(store) {
+                tab.error = Some(format!("保存失败后重新读取失败：{reload_error}"));
+            }
+            tab.modal_error = Some(message.clone());
+            return Err(message);
+        }
     };
     tab.reload(store)?;
     state.ok(if created {
@@ -1068,6 +1084,7 @@ fn category_modal(
     if delete {
         if let LoadedDoc::Roadmap(doc) = &mut tab.doc
             && let Some(index) = editing
+            && index < doc.categories.len()
         {
             doc.categories.remove(index);
         }
@@ -1082,8 +1099,10 @@ fn category_modal(
         }
         if let LoadedDoc::Roadmap(doc) = &mut tab.doc {
             match editing {
-                Some(index) => doc.categories[index].name = name.trim().to_string(),
-                None => doc.categories.push(crate::work_plan::RoadCategory {
+                Some(index) if index < doc.categories.len() => {
+                    doc.categories[index].name = name.trim().to_string()
+                }
+                _ => doc.categories.push(crate::work_plan::RoadCategory {
                     id: uuid::Uuid::new_v4().to_string(),
                     name: name.trim().to_string(),
                     tasks: Vec::new(),

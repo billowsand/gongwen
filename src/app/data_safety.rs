@@ -258,6 +258,11 @@ impl GongwenApp {
         self.switch_after_commit = None;
         self.revert_confirm = None;
         self.send_package = None;
+        #[cfg(feature = "task-assistant")]
+        {
+            self.work_plan_ui = crate::work_plan_ui::State::default();
+            self.manuscript_section = crate::app::work_plan::ManuscriptSection::default();
+        }
 
         self.docs = vec![crate::draft_page::DraftSession::blank(0, &self.config)];
         self.active_doc = 0;
@@ -645,6 +650,7 @@ impl GongwenApp {
         #[cfg(feature = "task-assistant")]
         {
             self.task_store = None;
+            self.work_plan_store = None;
         }
     }
 
@@ -741,19 +747,15 @@ impl GongwenApp {
             };
             // 恢复后不能继续展示旧库的候选或保存旧编辑草稿。
             self.task_ui = crate::task_ui::State::default();
+            let mut work_plan_error = None;
             self.work_plan_store = match crate::work_plan::Store::open(&path) {
                 Ok(store) => Some(store),
                 Err(error) => {
-                    self.work_plan_ui
-                        .fail(format!("工作计划数据库重开失败：{error:#}"));
+                    work_plan_error = Some(format!("工作计划数据库重开失败：{error:#}"));
                     None
                 }
             };
-            self.work_plan_ui = crate::work_plan_ui::State::with_error(
-                self.work_plan_store
-                    .is_none()
-                    .then(|| "工作计划数据库重开失败".to_string()),
-            );
+            self.work_plan_ui = crate::work_plan_ui::State::with_error(work_plan_error);
         }
         #[cfg(feature = "ai-workbench")]
         if let Some(job) = self.task_fill_job.take() {

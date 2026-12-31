@@ -607,6 +607,12 @@ impl ManuscriptStore {
                     "ALTER TABLE manuscripts ADD COLUMN document_type TEXT NOT NULL DEFAULT 'manuscript'",
                 )?;
             }
+            // 旧包或旧版本可能写入了无法识别的类型，导致稿件既不在公文列表也不在计划里；
+            // 统一收敛回普通公文，避免数据在界面上消失。
+            conn.execute_batch(
+                "UPDATE manuscripts SET document_type='manuscript'
+                 WHERE document_type NOT IN ('manuscript','roadmap','weekly')",
+            )?;
             Ok(())
         })?;
         // 旧库升级时补全发文字号自动台账，供按机关代字/年度取最高流水号走索引。
@@ -793,14 +799,14 @@ impl ManuscriptStore {
         let doc_date_iso = parse_doc_date_iso(&doc_date);
         let now = Local::now().to_rfc3339();
         crate::platform::db::with_immediate_transaction(&self.conn, |conn| -> Result<bool> {
-            let row: Option<(String, String)> = conn
+            let row: Option<(String, String, String)> = conn
                 .query_row(
-                    "SELECT status, updated_at FROM manuscripts WHERE id=?1",
+                    "SELECT status, updated_at, document_type FROM manuscripts WHERE id=?1",
                     [id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
-            let Some((status_raw, current_updated_at)) = row else {
+            let Some((status_raw, current_updated_at, document_type)) = row else {
                 return match expected_updated_at {
                     Some(_) => Ok(false),
                     None => bail!("稿件不存在"),
@@ -843,16 +849,19 @@ impl ManuscriptStore {
             if changed == 0 {
                 return Ok(false);
             }
-            search::index_row_tokens(conn, id, tokens)?;
-            ledger::upsert_auto(
-                conn,
-                id,
-                title,
-                &upd.snapshot,
-                status,
-                None,
-                &Local::now().to_rfc3339(),
-            )?;
+            // 路线图 / 周工作台账的计划壳不进正文索引与发文台账。
+            if document_type == "manuscript" {
+                search::index_row_tokens(conn, id, tokens)?;
+                ledger::upsert_auto(
+                    conn,
+                    id,
+                    title,
+                    &upd.snapshot,
+                    status,
+                    None,
+                    &Local::now().to_rfc3339(),
+                )?;
+            }
             Ok(true)
         })
     }
@@ -1001,6 +1010,25 @@ impl ManuscriptStore {
         }
         tx.execute("DELETE FROM manuscripts", [])?;
         tx.execute("DELETE FROM open_tabs", [])?;
+        // 工作计划的结构化表单独存放，清空全部内容时一并清掉，不留下已删除计划的正文。
+        for table in [
+            "wp_week_entries",
+            "wp_road_nodes",
+            "wp_week_tasks",
+            "wp_road_tasks",
+            "wp_week_groups",
+            "wp_road_categories",
+            "wp_docs",
+        ] {
+            let exists: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                [table],
+                |row| row.get(0),
+            )?;
+            if exists > 0 {
+                tx.execute(&format!("DELETE FROM {table}"), [])?;
+            }
+        }
         tx.execute("DELETE FROM resource_aliases", [])?;
         tx.execute("DELETE FROM resource_objects", [])?;
         tx.commit()?;
@@ -1701,17 +1729,25 @@ impl ManuscriptStore {
         excluding_id: Option<i64>,
         visit: impl FnMut(CitationSourceRow) -> Result<bool>,
     ) -> Result<()> {
-        self.visit_citation_source_rows("WHERE (?1 IS NULL OR m.id != ?1)", excluding_id, visit)
+        self.visit_citation_source_rows(
+            "WHERE (?1 IS NULL OR m.id != ?1) AND m.document_type='manuscript'",
+            excluding_id,
+            visit,
+        )
     }
 
     /// 单篇稿件的引用来源信息（测试逐个核对来源用）。
     #[cfg(test)]
     pub(crate) fn citation_source_row(&self, id: i64) -> Result<Option<CitationSourceRow>> {
         let mut found = None;
-        self.visit_citation_source_rows("WHERE m.id = ?1", Some(id), |row| {
-            found = Some(row);
-            Ok(false)
-        })?;
+        self.visit_citation_source_rows(
+            "WHERE m.id = ?1 AND m.document_type='manuscript'",
+            Some(id),
+            |row| {
+                found = Some(row);
+                Ok(false)
+            },
+        )?;
         Ok(found)
     }
 

@@ -718,6 +718,10 @@ where
                             &record.notes,
                         )?;
                     }
+                    store.set_document_type(
+                        id,
+                        record.document_type.as_deref().unwrap_or("manuscript"),
+                    )?;
                     if *take_status {
                         apply_status(store, id, record.status)?;
                     }
@@ -762,6 +766,10 @@ where
                         &snapshot,
                         &markdown,
                         &notes,
+                    )?;
+                    store.set_document_type(
+                        id,
+                        record.document_type.as_deref().unwrap_or("manuscript"),
                     )?;
                     if *take_status {
                         apply_status(store, id, record.status)?;

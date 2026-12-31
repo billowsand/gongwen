@@ -69,6 +69,12 @@ pub fn iso_week_number(date: NaiveDate) -> u32 {
     (days / 7 + 1) as u32
 }
 
+/// ISO 周号所属的周历年：取该周星期四所在年份（跨年周不会把 2025-12-29
+/// 那一周写成「2025年第1周」）。
+pub fn iso_week_year(date: NaiveDate) -> i32 {
+    add_days(monday_of(date), 3).year()
+}
+
 /// 界面与标题里的周标签：「2026年第44周（11-02～11-08）」。
 pub fn week_label(week_start: &str) -> String {
     let Some((monday, sunday)) = week_bounds(week_start) else {
@@ -77,7 +83,7 @@ pub fn week_label(week_start: &str) -> String {
     let week = iso_week_number(monday);
     format!(
         "{}年第{}周（{}～{}）",
-        monday.year(),
+        iso_week_year(monday),
         week,
         monday.format("%m-%d"),
         sunday.format("%m-%d")
@@ -186,6 +192,8 @@ mod tests {
             "2026-11-02"
         );
         assert_eq!(week_label("2026-11-02"), "2026年第45周（11-02～11-08）");
+        assert_eq!(week_label("2025-12-29"), "2026年第1周（12-29～01-04）");
+        assert_eq!(week_label("2020-12-28"), "2020年第53周（12-28～01-03）");
         assert_eq!(
             period_label(&["2026-11-02".into(), "2026-11-30".into()]),
             "2026年11月-12月"

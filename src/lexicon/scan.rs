@@ -201,7 +201,7 @@ fn collect_sources(db_path: &std::path::Path, options: &ScanOptions) -> Result<V
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
-        "SELECT id, title, content_markdown FROM manuscripts WHERE status IN ({placeholders})"
+        "SELECT id, title, content_markdown FROM manuscripts WHERE status IN ({placeholders}) AND document_type='manuscript'"
     );
     {
         let mut stmt = conn.prepare(&sql)?;
