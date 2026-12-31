@@ -163,6 +163,20 @@ pub fn format_due_short(due_ym: &str) -> String {
     }
 }
 
+/// 解析筛选用的年月边界：支持 `YYYY-MM`、`2026年7月`、`2026.7` 等写法；
+/// 只填四位年份时，开始年月按 1 月、结束年月按 12 月处理。空串或非法输入返回 `None`。
+pub fn parse_month_bound(raw: &str, end: bool) -> Option<(i32, u32)> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(ym) = parse_due_ym(raw) {
+        return Some(ym);
+    }
+    let year: i32 = raw.parse().ok()?;
+    ((1900..=2200).contains(&year)).then_some((year, if end { 12 } else { 1 }))
+}
+
 pub fn parse_ym(value: &str) -> Option<(i32, u32)> {
     let value = value.trim();
     let (year, month) = value.split_once('-')?;
@@ -214,6 +228,18 @@ mod tests {
         assert_eq!(parse_due_ym("2026/12"), Some((2026, 12)));
         assert_eq!(parse_due_ym("明年"), None);
         assert_eq!(format_due_cell("2026-06"), "2026年\n6月");
+    }
+
+    #[test]
+    fn month_bound_accepts_year_only_and_rejects_bad_text() {
+        assert_eq!(parse_month_bound("", false), None);
+        assert_eq!(parse_month_bound("2026", false), Some((2026, 1)));
+        assert_eq!(parse_month_bound("2026", true), Some((2026, 12)));
+        assert_eq!(parse_month_bound("2026-07", false), Some((2026, 7)));
+        assert_eq!(parse_month_bound("2026年7月", true), Some((2026, 7)));
+        assert_eq!(parse_month_bound("2026.7", false), Some((2026, 7)));
+        assert_eq!(parse_month_bound("2026-13", false), None);
+        assert_eq!(parse_month_bound("abc", true), None);
     }
 
     #[test]

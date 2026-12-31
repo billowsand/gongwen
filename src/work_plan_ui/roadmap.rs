@@ -44,7 +44,7 @@ pub(super) fn show(ui: &mut egui::Ui, store: &mut Store, tab: &mut PlanTab, stat
         };
         toolbar(ui, doc, tab.archived, &mut pending_modal, &mut want_export);
         ui.add_space(4.0);
-        filter_bar(ui, &mut tab.filter, &mut tab.filter_year);
+        filter_bar(ui, &mut tab.filter);
         ui.add_space(4.0);
         let mut selected_tab = tab.category_tab;
         category_tabs(ui, doc, &mut selected_tab, tab.archived, &mut pending_modal);
@@ -203,31 +203,23 @@ fn toolbar(
     });
 }
 
-fn filter_bar(ui: &mut egui::Ui, filter: &mut RoadmapFilter, filter_year: &mut String) {
+fn filter_bar(ui: &mut egui::Ui, filter: &mut RoadmapFilter) {
     ui.horizontal_wrapped(|ui| {
         filter_tag(ui, "筛选");
-        filter_tag(ui, "年份");
-        if ui
-            .add(
-                egui::TextEdit::singleline(filter_year)
-                    .hint_text("2026")
-                    .desired_width(54.0),
-            )
-            .changed()
-        {
-            filter.year = filter_year.trim().parse::<i32>().ok();
-        }
+        filter_tag(ui, "开始年月");
         ui.add(
             egui::TextEdit::singleline(&mut filter.due_from)
-                .hint_text("起")
-                .desired_width(64.0),
-        );
-        ui.label("至");
+                .hint_text("2026-01")
+                .desired_width(84.0),
+        )
+        .on_hover_text("含当月：可填 2026-07、2026年7月，或只填年份 2026（按 1 月算）");
+        filter_tag(ui, "结束年月");
         ui.add(
             egui::TextEdit::singleline(&mut filter.due_to)
-                .hint_text("止")
-                .desired_width(64.0),
-        );
+                .hint_text("2026-12")
+                .desired_width(84.0),
+        )
+        .on_hover_text("含当月：可填 2026-07、2026年7月，或只填年份 2026（按 12 月算）");
         filter_tag(ui, "子类别");
         ui.add(egui::TextEdit::singleline(&mut filter.subcategory).desired_width(84.0));
         filter_tag(ui, "责任人");
@@ -265,7 +257,15 @@ fn filter_bar(ui: &mut egui::Ui, filter: &mut RoadmapFilter, filter_year: &mut S
         );
         if !filter.is_empty() && ui.small_button("清空").clicked() {
             *filter = RoadmapFilter::default();
-            filter_year.clear();
+        }
+        let from_invalid = !filter.due_from.trim().is_empty() && filter.start_ym().is_none();
+        let to_invalid = !filter.due_to.trim().is_empty() && filter.end_ym().is_none();
+        if from_invalid || to_invalid {
+            ui.colored_label(theme::warn(), "年月格式应为 YYYY-MM（如 2026-07）");
+        } else if let (Some(from), Some(to)) = (filter.start_ym(), filter.end_ym())
+            && from > to
+        {
+            ui.colored_label(theme::warn(), "开始年月晚于结束年月");
         }
     });
 }
@@ -465,19 +465,7 @@ fn status_color(status: NodeStatus) -> egui::Color32 {
 }
 
 fn node_matches_filter(filter: &RoadmapFilter, task: &RoadTask, node: &RoadNode) -> bool {
-    if let Some(year) = filter.year {
-        match week::parse_ym(&node.due_ym) {
-            Some((y, _)) if y == year => {}
-            _ => return false,
-        }
-    }
-    let from = filter.due_from.trim();
-    let to = filter.due_to.trim();
-    if (!from.is_empty() || !to.is_empty())
-        && (node.due_ym.trim().is_empty()
-            || (!from.is_empty() && node.due_ym.as_str() < from)
-            || (!to.is_empty() && node.due_ym.as_str() > to))
-    {
+    if !filter.due_in_range(&node.due_ym) {
         return false;
     }
     if !filter.subcategory.trim().is_empty()

@@ -99,9 +99,10 @@ pub(crate) struct PlanTab {
     pub error: Option<String>,
     // 路线图筛选
     pub filter: RoadmapFilter,
-    pub filter_year: String,
     /// 路线图当前展开的类别 tab 下标。
     pub category_tab: usize,
+    /// 周台账（按周表 / 周矩阵）当前选中的组别标签下标。
+    pub week_group_tab: usize,
     /// 文字显示模式：false = 单行省略截断，true = 自动换行显示全文。
     pub wrap_text: bool,
     // 周台账查看
@@ -140,8 +141,8 @@ impl PlanTab {
             archived,
             error: None,
             filter: RoadmapFilter::default(),
-            filter_year: String::new(),
             category_tab: 0,
+            week_group_tab: 0,
             wrap_text: false,
             week,
             weekly_filter: WeeklyFilter::default(),

@@ -25,13 +25,12 @@ const HEADERS: [&str; 9] = [
     "责任人",
 ];
 
-/// 导出前筛选：年份按节点时间节点过滤；其余按字段包含匹配。空表示不筛。
+/// 导出前筛选：时间按节点时间节点落在起止年月内过滤（含两端）；其余按字段包含匹配。空表示不筛。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RoadmapFilter {
-    /// 时间节点年份（如 2026）。
-    pub year: Option<i32>,
-    /// 时间节点范围（`YYYY-MM`，含两端）。
+    /// 开始年月（`YYYY-MM`，也接受 `2026`、`2026年7月`；只填年份按 1 月处理）。
     pub due_from: String,
+    /// 结束年月（`YYYY-MM`；只填年份按 12 月处理）。
     pub due_to: String,
     pub category: String,
     pub subcategory: String,
@@ -43,8 +42,7 @@ pub struct RoadmapFilter {
 
 impl RoadmapFilter {
     pub fn is_empty(&self) -> bool {
-        self.year.is_none()
-            && self.due_from.trim().is_empty()
+        self.due_from.trim().is_empty()
             && self.due_to.trim().is_empty()
             && self.category.trim().is_empty()
             && self.subcategory.trim().is_empty()
@@ -54,26 +52,33 @@ impl RoadmapFilter {
             && self.keyword.trim().is_empty()
     }
 
-    fn node_matches(&self, category: &RoadCategory, task: &RoadTask, node: &RoadNode) -> bool {
-        if let Some(year) = self.year {
-            match week::parse_ym(&node.due_ym) {
-                Some((y, _)) if y == year => {}
-                _ => return false,
-            }
+    /// 解析开始年月；空串或非法输入返回 `None`。
+    pub fn start_ym(&self) -> Option<(i32, u32)> {
+        week::parse_month_bound(&self.due_from, false)
+    }
+
+    /// 解析结束年月；空串或非法输入返回 `None`。
+    pub fn end_ym(&self) -> Option<(i32, u32)> {
+        week::parse_month_bound(&self.due_to, true)
+    }
+
+    /// 节点是否落在起止年月范围内（含两端）。
+    /// 起止年月都未填时恒为真；限定了范围时，缺失或非法时间节点的节点不保留。
+    pub fn due_in_range(&self, due_ym: &str) -> bool {
+        let from = self.start_ym();
+        let to = self.end_ym();
+        if from.is_none() && to.is_none() {
+            return true;
         }
-        let from = self.due_from.trim();
-        let to = self.due_to.trim();
-        if !from.is_empty() || !to.is_empty() {
-            let due = node.due_ym.trim();
-            if due.is_empty() {
-                return false;
-            }
-            if !from.is_empty() && due < from {
-                return false;
-            }
-            if !to.is_empty() && due > to {
-                return false;
-            }
+        let Some(due) = week::parse_ym(due_ym).or_else(|| week::parse_due_ym(due_ym)) else {
+            return false;
+        };
+        from.is_none_or(|bound| due >= bound) && to.is_none_or(|bound| due <= bound)
+    }
+
+    fn node_matches(&self, category: &RoadCategory, task: &RoadTask, node: &RoadNode) -> bool {
+        if !self.due_in_range(&node.due_ym) {
+            return false;
         }
         if !contains(&category.name, &self.category) {
             return false;
@@ -773,11 +778,12 @@ mod tests {
     }
 
     #[test]
-    fn year_filter_only_keeps_matching_nodes() {
+    fn month_range_filter_only_keeps_matching_nodes() {
         let sheets = read_workbook(&sample()).unwrap();
         let doc = import_roadmap(&sheets).unwrap().doc;
         let filter = RoadmapFilter {
-            year: Some(2026),
+            due_from: "2026-01".into(),
+            due_to: "2026-12".into(),
             ..Default::default()
         };
         let filtered = filter.apply(&doc);
@@ -789,6 +795,27 @@ mod tests {
             }
         }
         assert!(filtered.counts().1 < doc.counts().1);
+    }
+
+    #[test]
+    fn month_bounds_accept_year_and_chinese_months() {
+        let filter = RoadmapFilter {
+            due_from: "2026年7月".into(),
+            due_to: "2026".into(),
+            ..Default::default()
+        };
+        assert_eq!(filter.start_ym(), Some((2026, 7)));
+        assert_eq!(filter.end_ym(), Some((2026, 12)));
+        assert!(filter.due_in_range("2026-07"));
+        assert!(filter.due_in_range("2026-12"));
+        assert!(!filter.due_in_range("2026-06"));
+        assert!(!filter.due_in_range(""));
+        let invalid = RoadmapFilter {
+            due_from: "2026-13".into(),
+            ..Default::default()
+        };
+        assert_eq!(invalid.start_ym(), None);
+        assert!(invalid.due_in_range(""));
     }
 
     #[test]
