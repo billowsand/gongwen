@@ -178,10 +178,19 @@ fn bind_again(connection: &Connection) -> Result<Target> {
                 == Some(connection.target.serial.as_str()),
         "IS903 解绑期间已拔出或换盘"
     );
-    let bind_result = fs::write(driver.join("bind"), interface);
-    bind_result.context("镜像已发送，但无法重新绑定 IS903 内核驱动")?;
-
     let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match fs::write(driver.join("bind"), interface) {
+            Ok(()) => break,
+            Err(error) => {
+                if Instant::now() >= deadline {
+                    return Err(error).context("镜像已发送，但无法重新绑定 IS903 内核驱动");
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+
     loop {
         let mut matches = connections()?
             .into_iter()
@@ -195,9 +204,31 @@ fn bind_again(connection: &Connection) -> Result<Target> {
                     && found.usb == connection.usb,
                 "重新绑定的 IS903 身份不一致"
             );
-            return Ok(found.target);
+            // sg 与 sr 是两条独立的 SCSI 驱动探测链，sysfs 里的 sr 就绪不代表
+            // 通用节点已经建好；等 scsi_generic 出现后再返回，避免后续打开竞态。
+            if found.generic.is_some() {
+                return Ok(found.target);
+            }
         }
         ensure!(Instant::now() < deadline, "等待 IS903 重新绑定超时");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// 写入收尾后先在原句柄上回读校验，不依赖重新绑定内核驱动后的新节点。
+/// IS903 重新绑定/枚举有延迟，旧实现只在新节点上校验一次，常把已经正确
+/// 写入的盘误报为回读失败；这里按 250ms 间隔重试未通过的校验，最多 15 秒。
+fn verify_after_burn(drive: &impl Scsi, image: &[u8]) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match verify(drive, image) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if Instant::now() >= deadline {
+                    return Err(error).context("IS903 已写入，但回读校验未通过；介质可能已有明文");
+                }
+            }
+        }
         std::thread::sleep(Duration::from_millis(250));
     }
 }
@@ -328,9 +359,15 @@ fn burn_and_verify(
         ensure!(!mounted(&connection)?, "IS903 光盘已重新挂载");
         authorize()
     })?;
+    // 回读校验必须在重新绑定内核驱动之前、通过同一个 SCSI 句柄完成：
+    // 重新绑定会重建 sr/sg 设备节点，新节点往往尚未稳定，不能把它的
+    // 一次性失败当成已写入介质的内容错误。
+    verify_after_burn(&drive, image)?;
     drop(drive);
-    let refreshed = bind_again(&connection).context("IS903 写入后刷新失败")?;
-    verify(&Drive::open(&current(&refreshed)?)?, image)
+    // 内核仍缓存旧的介质信息；重新绑定只为刷新主机的光盘/卷状态。
+    // 内容已经校验通过，刷新失败只影响主机识别，不应报告成刻录失败。
+    let _ = bind_again(&connection);
+    Ok(())
 }
 
 pub(super) fn write(
