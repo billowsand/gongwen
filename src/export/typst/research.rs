@@ -1352,6 +1352,25 @@ mod official_subtitle_pdf_tests {
             second_label.page
         );
     }
+
+    #[test]
+    fn empty_table_cells_compile_without_none_match_error() {
+        if crate::portable_runtime::find_font_dir().is_none() {
+            return;
+        }
+        let input = DraftInput {
+            kind: TemplateKind::ResearchReport,
+            title_hint: "空表测试报告".into(),
+            ..Default::default()
+        };
+        let markdown = concat!(
+            "<!-- [正文] -->\n\n## 研究背景\n\n正文。\n\n",
+            "| 项目 | 说明 | 备注 |\n| --- | --- | --- |\n",
+            "| 甲 |  |  |\n| 乙 | 第一行<br> | only English |\n"
+        );
+        let (_data, items) = prepare_items(&input, markdown);
+        assert!(items.iter().any(|item| item.text.contains("甲")));
+    }
 }
 
 #[cfg(test)]

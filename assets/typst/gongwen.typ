@@ -110,7 +110,7 @@
     if g.m == "del" { del-mark(c) } else if g.m == "add" { add-mark(c) } else { c }
   }
 }
-#let plain-of(rs) = rs.filter(r => "t" in r).map(r => r.t).join()
+#let plain-of(rs) = rs.filter(r => "t" in r).map(r => r.t).join(default: "")
 // 纯英文表格格不做两端对齐：一个长词断行后只剩一个词，拉伸字距会把字母排散。
 #let contains-han(text) = text.match(regex("[\p{Han}]")) != none
 

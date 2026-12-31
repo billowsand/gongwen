@@ -561,7 +561,7 @@
 #let run-plain(r) = {
   if r.t == "s" { r.v }
   else if r.t == "code" or r.t == "link" or r.t == "list-label" { r.v }
-  else if "c" in r { r.c.map(run-plain).join() }
+  else if "c" in r { r.c.map(run-plain).join(default: "") }
   else { "" }
 }
 #let col-sep = 6 * texpt
@@ -594,7 +594,7 @@
     // 序号表的分组行（kai）：只换楷体，字号仍是表格的小四。
     else if c.at("kai", default: false) { body = text(font: if official { o-kai } else { kai }, body) }
     if not header and not c.at("kai", default: false) and c.align == "l" {
-      let plain = if "lines" in c { c.lines.map(rs => rs.map(run-plain).join()).join("") } else { c.c.map(run-plain).join() }
+      let plain = if "lines" in c { c.lines.map(rs => rs.map(run-plain).join(default: "")).join(default: "") } else { c.c.map(run-plain).join(default: "") }
       body = par(justify: plain.match(regex("[\p{Han}]")) != none, body)
     }
     table.cell(..args, align: al(c.align) + horizon, body)
