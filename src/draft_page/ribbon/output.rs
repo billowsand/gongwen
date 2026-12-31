@@ -11,34 +11,27 @@ use eframe::egui;
 use std::path::Path;
 
 impl DraftPage<'_> {
+    #[cfg(test)]
     pub(crate) fn ribbon_output(&mut self, ui: &mut egui::Ui) {
-        // 输出分区按钮最多，760pt 最小窗宽下 4pt 间隙会让行宽超出托盘 3pt 而冒出横向
-        // 滚动条；本分区统一收紧到 3pt（约 12 个间隙省下 12pt），其余分区不动。
+        let mut flow = super::RibbonFlow::inline_all(ui);
+        self.ribbon_output_with_flow(ui, &mut flow);
+    }
+
+    pub(super) fn ribbon_output_with_flow(
+        &mut self,
+        ui: &mut egui::Ui,
+        flow: &mut super::RibbonFlow,
+    ) {
+        // 输出分区按钮最多，行内间隙统一收紧到 3pt，给格式按钮多留一点空间。
         ui.spacing_mut().item_spacing.x = 3.0;
-        self.ribbon_export_formats(ui);
-        self.ribbon_more_menu(ui);
-        self.ribbon_print(ui);
-        // 看与找贴右缘；窄窗放不下时退回行内顺序，由功能区的横向滚动接住。
-        if ui.available_width() >= 300.0 {
-            let mut rect = ui.available_rect_before_wrap();
-            // 父级 ui.horizontal 在 scope_builder 返回后还会把尾部游标/范围推进一个
-            // item_spacing.x，再叠加 round_ui 取整；只缩 2pt 会被这约 4pt 尾部间距顶出
-            // 滚动视口 2~3pt。预留「尾部 item_spacing + 取整余量」，保证稳态无横向溢出。
-            rect.max.x -=
-                ui.spacing().item_spacing.x + right_edge_inset(ui.ctx().pixels_per_point());
-            ui.scope_builder(
-                egui::UiBuilder::new()
-                    .max_rect(rect)
-                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
-                |ui| {
-                    self.ribbon_recent_output(ui);
-                    self.ribbon_pdf_preview(ui);
-                },
-            );
-            return;
-        }
-        self.ribbon_pdf_preview(ui);
-        self.ribbon_recent_output(ui);
+        flow.group(ui, |ui| self.ribbon_export_formats(ui));
+        flow.group(ui, |ui| self.ribbon_more_menu(ui));
+        flow.group(ui, |ui| self.ribbon_print(ui));
+        // 看与找贴右缘；窄窗排不下时整组收进下箭头菜单。
+        flow.group_right(ui, |ui| {
+            self.ribbon_recent_output(ui);
+            self.ribbon_pdf_preview(ui);
+        });
     }
 
     /// 六个格式按钮：点谁就出谁。PDF / Word / WPS / OFD 导完打开，
@@ -340,16 +333,6 @@ impl DraftPage<'_> {
             *self.status = "正在导出 Markdown 源码包…".into();
         }
     }
-}
-
-/// 右对齐组右端相对滚动视口右缘的缩进（点）。
-///
-/// egui 的 `right_to_left` 子布局把第一个控件钉在 `max_rect` 右边界，控件位置
-/// 再四舍五入到物理像素；滚动区按内容宽度判断是否出滚动条，内容宽出半个像素
-/// 就会冒出一条横向滚动条。缩进两个物理像素（至少 1 点），把这部分取整误差
-/// 留在视口以内。视觉上只是贴右缘的按钮让开不到 1 毫米，看不出来。
-fn right_edge_inset(pixels_per_point: f32) -> f32 {
-    (2.0 / pixels_per_point.max(1.0)).max(1.0)
 }
 
 /// 输出分区里的一格：五种能打开或定位的成品，加上只能出源码包的 Markdown。

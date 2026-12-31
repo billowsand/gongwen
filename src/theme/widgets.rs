@@ -305,12 +305,7 @@ pub(crate) fn nav_button(
 
 /// 功能区分区卡：选中项的底色属于外层闭合 Ribbon 轮廓，这里只负责文字与交互，
 /// 避免按钮自己再画一个矩形，把连接曲线切断。
-pub(crate) fn ribbon_tab_button(
-    ui: &mut egui::Ui,
-    selected: bool,
-    label: &str,
-    compact: bool,
-) -> egui::Response {
+pub(crate) fn ribbon_tab_button(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
     let text = if selected {
         egui::RichText::new(label).color(accent()).strong()
     } else {
@@ -318,7 +313,7 @@ pub(crate) fn ribbon_tab_button(
     };
     let button = egui::Button::new(text)
         .corner_radius(chrome_radius(6))
-        .min_size(egui::vec2(if compact { 38.0 } else { 52.0 }, 24.0));
+        .min_size(egui::vec2(52.0, 24.0));
     ui.add(if selected {
         button.frame(false)
     } else {
@@ -456,29 +451,20 @@ fn icon_button_sized(
     if ui.is_rect_visible(rect) {
         if smartisan::active() {
             let pressed = response.is_pointer_button_down_on();
-            let top = if pressed {
-                Color32::from_rgb(105, 88, 72)
+            // 与右侧主题、搜索按钮同款：常态透明，悬停铺半透明白、按下压一层黑。
+            // 不再单独铺渐变与压边，免得同一排顶栏按钮出现两种性格。
+            let fill = if !enabled {
+                Color32::TRANSPARENT
+            } else if pressed {
+                Color32::from_black_alpha(16)
+            } else if response.hovered() {
+                Color32::from_white_alpha(18)
             } else {
-                Color32::from_rgb(132, 114, 96)
+                Color32::TRANSPARENT
             };
-            let bottom = if pressed {
-                Color32::from_rgb(118, 99, 82)
-            } else {
-                Color32::from_rgb(119, 101, 85)
-            };
-            let hover = enabled && response.hovered() && !pressed;
-            let top = if hover {
-                top.lerp_to_gamma(smartisan::chrome_ink(), 0.06)
-            } else {
-                top
-            };
-            let bottom = if hover {
-                bottom.lerp_to_gamma(smartisan::chrome_ink(), 0.06)
-            } else {
-                bottom
-            };
-            smartisan::rounded_gradient(ui.painter(), rect.shrink(1.0), 4.0, top, bottom);
-            smartisan::chrome_edge(ui.painter(), rect, pressed);
+            if fill != Color32::TRANSPARENT {
+                ui.painter().rect_filled(rect, chrome_radius(7), fill);
+            }
             icon.image()
                 .tint(smartisan::chrome_ink().gamma_multiply(if enabled { 1.0 } else { 0.4 }))
                 .paint_at(

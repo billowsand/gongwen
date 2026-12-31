@@ -240,49 +240,6 @@ pub fn ribbon_shape(tab: Rect, tray: Rect) -> egui::Shape {
     egui::Shape::Vec(shapes)
 }
 
-/// 圆角控件内的渐变共用抗锯齿边缘，避免内嵌方形渐变露出四个亮角。
-pub fn rounded_gradient(
-    painter: &egui::Painter,
-    rect: Rect,
-    radius: f32,
-    top: Color32,
-    bottom: Color32,
-) {
-    let radius = radius.min(rect.height() / 2.0).min(rect.width() / 2.0);
-    let mut left = Vec::with_capacity(ARC_STEPS * 2 + 2);
-    for i in 0..=ARC_STEPS {
-        let angle = i as f32 / ARC_STEPS as f32 * std::f32::consts::FRAC_PI_2;
-        left.push(egui::pos2(
-            rect.left() + radius * (1.0 - angle.sin()),
-            rect.top() + radius * (1.0 - angle.cos()),
-        ));
-    }
-    left.push(egui::pos2(rect.left(), rect.bottom() - radius));
-    for i in 1..=ARC_STEPS {
-        let angle = i as f32 / ARC_STEPS as f32 * std::f32::consts::FRAC_PI_2;
-        left.push(egui::pos2(
-            rect.left() + radius * (1.0 - angle.cos()),
-            rect.bottom() - radius * (1.0 - angle.sin()),
-        ));
-    }
-    let mut mesh = paper_mesh(
-        &left,
-        rect.center().x,
-        Color32::WHITE,
-        1.0 / painter.ctx().pixels_per_point(),
-        None,
-    );
-    for v in &mut mesh.vertices {
-        if v.color != Color32::TRANSPARENT {
-            v.color = top.lerp_to_gamma(
-                bottom,
-                ((v.pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0),
-            );
-        }
-    }
-    painter.add(egui::Shape::mesh(mesh));
-}
-
 /// 稿纸上的视图纸签（正文 / AI 工作稿）：选中签与纸面同色、下沿压进纸边，
 /// 未选签是一张略深的牛皮纸。`base` 是纸面上沿（纸签脚线）。
 #[cfg(feature = "ai-workbench")]

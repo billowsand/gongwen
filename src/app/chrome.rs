@@ -2250,17 +2250,21 @@ impl GongwenApp {
         });
     }
 
-    /// 显示类开关改完立即落盘，与功能区里同名的开关一致：两处读写同一份配置。
+    /// 显示类开关改完立即落盘：只写这几项偏好，不连带保存设置页未提交的其他改动。
     fn persist_view_prefs(&mut self) {
-        let (outline, minimap, line_numbers) = (
+        let (outline, minimap, line_numbers, paper_lines, navigator) = (
             self.config.show_source_outline,
             self.config.show_source_minimap,
             self.config.show_editor_line_numbers,
+            self.config.show_preview_line_numbers,
+            self.config.show_preview_navigator,
         );
         let _ = self.save_preference(move |c| {
             c.show_source_outline = outline;
             c.show_source_minimap = minimap;
             c.show_editor_line_numbers = line_numbers;
+            c.show_preview_line_numbers = paper_lines;
+            c.show_preview_navigator = navigator;
         });
     }
 
@@ -2308,9 +2312,31 @@ impl GongwenApp {
                         ui.close();
                     }
                 }
+                ui.separator();
+                ui.label(egui::RichText::new("版式").color(theme::text_muted()));
+                let mut paper_lines = self.config.show_preview_line_numbers;
+                if ui
+                    .checkbox(&mut paper_lines, "纸面行号")
+                    .on_hover_text(
+                        "投屏对稿用：公文预览的左页边逐行标号，点一下号码把光标带到那一行",
+                    )
+                    .changed()
+                {
+                    self.config.show_preview_line_numbers = paper_lines;
+                    self.persist_view_prefs();
+                }
+                let mut navigator = self.config.show_preview_navigator;
+                if ui
+                    .checkbox(&mut navigator, "导航刻度")
+                    .on_hover_text("版式右缘按标题显示刻度；鼠标靠近右缘展开标题列表")
+                    .changed()
+                {
+                    self.config.show_preview_navigator = navigator;
+                    self.persist_view_prefs();
+                }
             })
             .0
-            .on_hover_text("预览倍率（纸面行号、导航刻度等显示开关在功能区右上「显示」菜单）");
+            .on_hover_text("预览倍率与纸面显示项");
     }
 
     /// 状态栏右端的「源码显示」入口：目录、缩略图与编辑区行号。

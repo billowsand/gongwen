@@ -757,7 +757,7 @@ impl DraftPage<'_> {
                 if theme::icon_button(
                     ui,
                     theme::Icon::PanelClose,
-                    "收起源码目录（可在右上「显示」菜单重新勾选「源码目录」）",
+                    "收起源码目录（可在状态栏「源码显示」菜单重新勾选「目录」）",
                 )
                 .clicked()
                 {

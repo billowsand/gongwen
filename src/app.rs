@@ -2015,8 +2015,9 @@ mod tests {
         }
     }
 
-    /// 显示开关的新分工：状态栏「倍率」只管缩放档位；纸面/源码显示开关集中在功能区
-    /// 视图旁的「显示」菜单（点开能真改到配置并保存）。Markdown 模式状态栏不显示倍率。
+    /// 显示开关集中在底部状态栏：倍率菜单带纸面行号与导航刻度开关，源码显示菜单管
+    /// 目录、缩略图与编辑区行号。功能区不再保留重复的「显示」按钮；Markdown 模式
+    /// 状态栏不显示倍率。
     #[test]
     fn status_bar_offers_display_entries_for_the_current_mode() {
         use crate::draft_page::PreviewMode;
@@ -2032,42 +2033,138 @@ mod tests {
         }
         let _reset = Reset;
 
-        // 1. 状态栏缩放菜单只放缩放选项
+        // 1. 状态栏倍率菜单同时放缩放档位与纸面显示项
         let mut app = management_samples::fixture();
         app.docs[0].generated_markdown = "# 标题\n\n正文\n".into();
         app.docs[0].preview_mode = PreviewMode::Split;
+        app.config.show_preview_navigator = true;
         let mut bar = crate::test_support::harness_ui_state(|ui, app| app.status_bar(ui), app);
         bar.set_size(egui::vec2(1200.0, 500.0));
         bar.run();
         bar.get_by_label("100%").click();
         bar.run();
         assert!(bar.query_by_label_contains("适应宽度").is_some());
+        assert!(bar.query_by_label("纸面行号").is_some());
+        assert!(bar.query_by_label("导航刻度").is_some());
+        bar.get_by_label("导航刻度").click();
+        bar.run();
         assert!(
-            bar.query_by_label_contains("纸面行号").is_none(),
-            "缩放菜单不再混放纸面行号开关"
+            !bar.state().config.show_preview_navigator,
+            "在状态栏菜单里取消导航刻度应立即写回 config"
         );
 
         bar.state_mut().docs[0].preview_mode = PreviewMode::Source;
         bar.run();
         assert!(bar.query_by_label_contains("100%").is_none());
 
-        // 2. 功能区右上「显示」菜单集中放显示开关，勾选后写回配置
+        // 2. 功能区不再保留与状态栏重复的「显示」按钮
         let mut app = management_samples::fixture();
-        app.docs[0].preview_mode = PreviewMode::Split;
-        app.config.show_preview_navigator = true;
         app.config.ribbon_tab = crate::models::RibbonTab::Home;
         let mut ribbon =
             crate::test_support::harness_ui_state(|ui, app| app.draft_page().ribbon(ui), app);
         ribbon.set_size(egui::vec2(1600.0, 400.0));
         ribbon.run();
-        ribbon.get_by_label_contains("显示").click();
+        assert!(
+            ribbon.query_by_label("显示").is_none(),
+            "功能区不应再保留「显示」按钮，显示开关只在底部状态栏"
+        );
+    }
+
+    /// 分区卡的排布是主题无关的：锤子稿纸只换配色与纸面造型，不能另用一套
+    /// 更紧的按钮内边距或更小的卡宽，否则同一窗宽下各主题的分区卡间距对不上。
+    #[test]
+    fn ribbon_tab_spacing_matches_across_themes() {
+        use crate::models::{RibbonTab, ThemeName};
+        use egui_kittest::kittest::Queryable;
+
+        const LABELS: [&str; 6] = ["开始", "插入", "格式", "清洗", "审校", "输出"];
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::theme::set_current(ThemeName::default());
+            }
+        }
+        let _reset = Reset;
+
+        let mut layouts = Vec::new();
+        for name in [ThemeName::MoonWhite, ThemeName::Smartisan] {
+            crate::theme::set_current(name);
+            let mut app = management_samples::fixture();
+            app.config.ribbon_tab = RibbonTab::Home;
+            app.config.ribbon_collapsed = false;
+            let mut ribbon = crate::test_support::harness_ui_state(
+                |ui, app: &mut GongwenApp| app.draft_page().ribbon(ui),
+                app,
+            );
+            crate::theme::configure_style(&ribbon.ctx);
+            ribbon.set_size(egui::vec2(820.0, 300.0));
+            ribbon.run();
+            ribbon.run();
+            layouts.push(LABELS.map(|label| ribbon.get_by_label(label).rect()));
+        }
+
+        let [base, smartisan] = layouts.as_slice() else {
+            unreachable!("应渲染两套主题")
+        };
+        for (index, label) in LABELS.iter().enumerate().skip(1) {
+            let base_gap = base[index].min.x - base[0].min.x;
+            let smartisan_gap = smartisan[index].min.x - smartisan[0].min.x;
+            assert!(
+                (smartisan_gap - base_gap).abs() < 0.01,
+                "「{label}」相对「开始」的横向偏移：锤子稿纸 {smartisan_gap}，月白 {base_gap}"
+            );
+        }
+    }
+
+    /// 窄窗下功能区不横向滚动：分组卡和命令各自把排不下的收进下箭头菜单。
+    #[test]
+    fn narrow_ribbon_folds_extra_tabs_and_commands_into_overflow_menus() {
+        use crate::models::{RibbonTab, TemplateKind};
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = management_samples::fixture();
+        app.docs[0].draft.kind = TemplateKind::ResearchReport;
+        app.docs[0].generated_markdown = "# 标题\n\n正文\n".into();
+        app.config.ribbon_tab = RibbonTab::Output;
+        app.config.ribbon_collapsed = false;
+        let mut ribbon =
+            crate::test_support::harness_ui_state(|ui, app| app.draft_page().ribbon(ui), app);
+        crate::theme::configure_fonts(&ribbon.ctx, &crate::models::FontConfig::default());
+        crate::theme::configure_style(&ribbon.ctx);
+        ribbon.set_size(egui::vec2(600.0, 260.0));
         ribbon.run();
-        assert!(ribbon.query_by_label_contains("公文预览纸面行号").is_some());
-        ribbon.get_by_label("公文预览导航刻度").click();
+        ribbon.run();
+
+        assert!(
+            ribbon.query_by_label("更多功能区命令").is_some(),
+            "窄窗下输出分区应把排不下的命令收进下箭头"
+        );
+        ribbon.get_by_label("更多功能区命令").click();
         ribbon.run();
         assert!(
-            !ribbon.state().config.show_preview_navigator,
-            "在「显示」菜单里取消导航刻度应立即写回 config"
+            ribbon.query_by_label("PDF 预览").is_some()
+                && ribbon.query_by_label("最近成品").is_some(),
+            "下箭头菜单应列出被折叠的右侧命令"
+        );
+        ribbon.get_by_label("更多功能区命令").click();
+        ribbon.run();
+
+        assert!(
+            ribbon.query_by_label("更多分区").is_some(),
+            "窄窗下研报的七张分区卡应折叠一部分"
+        );
+        ribbon.get_by_label("更多分区").click();
+        ribbon.run();
+        assert!(
+            ribbon.query_by_label("审校").is_some(),
+            "下箭头菜单应列出未排下的分区卡"
+        );
+        ribbon.get_by_label("审校").click();
+        ribbon.run();
+        assert_eq!(
+            ribbon.state().config.ribbon_tab,
+            RibbonTab::Review,
+            "从下箭头菜单选中的分区应真正切换过去"
         );
     }
 

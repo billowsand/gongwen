@@ -175,9 +175,6 @@ pub(crate) fn panel(fill: Color32, margin: i8) -> egui::Frame {
 
 /// 功能区第二行只负责留出内容边距；底色和轮廓等上下两行完成排版后统一绘制。
 pub(crate) fn ribbon_tray_layout() -> egui::Frame {
-    if smartisan::active() {
-        return egui::Frame::new().inner_margin(Margin::symmetric(2, 4));
-    }
     egui::Frame::new()
         .inner_margin(Margin::symmetric(7, 2))
         .outer_margin(Margin::symmetric(2, 2))
@@ -189,7 +186,8 @@ pub(crate) fn connected_ribbon_shape(
     tray_outer_rect: egui::Rect,
 ) -> egui::Shape {
     if smartisan::active() {
-        return smartisan::ribbon_shape(tab_rect, tray_outer_rect);
+        // 与其它主题一致：外边距只用来容纳投影，承托面从外框内缩 2pt 起算。
+        return smartisan::ribbon_shape(tab_rect, tray_outer_rect.shrink(2.0));
     }
     if square_chrome() {
         let tray = tray_outer_rect.shrink(2.0);

@@ -134,7 +134,7 @@ mod tabs;
 pub use tabs::document_tab;
 #[cfg(feature = "ai-workbench")]
 pub use tabs::sheet_tab;
-pub use tabs::{document_tab_to, ribbon_shape, rounded_gradient};
+pub use tabs::{document_tab_to, ribbon_shape};
 
 pub fn chrome(painter: &egui::Painter, rect: Rect) {
     if !active() {
@@ -459,33 +459,6 @@ pub fn index_row(painter: &egui::Painter, rect: Rect, selected: bool) {
             Stroke::new(2.0, super::accent()),
         );
     }
-}
-
-/// 顶部小按钮只用浅压边，避免浓黑外圈与明亮高光形成生硬的金属块。
-pub fn chrome_edge(painter: &egui::Painter, rect: Rect, pressed: bool) {
-    let rect = rect.shrink(1.0);
-    painter.rect_stroke(
-        rect,
-        4,
-        Stroke::new(
-            0.7,
-            Color32::from_black_alpha(if pressed { 45 } else { 30 }),
-        ),
-        egui::StrokeKind::Inside,
-    );
-    painter.hline(
-        (rect.left() + 4.0)..=(rect.right() - 4.0),
-        rect.top() + 0.8,
-        Stroke::new(
-            0.6,
-            Color32::from_white_alpha(if pressed { 12 } else { 35 }),
-        ),
-    );
-    painter.hline(
-        (rect.left() + 4.0)..=(rect.right() - 4.0),
-        rect.bottom() - 0.6,
-        Stroke::new(0.6, Color32::from_black_alpha(20)),
-    );
 }
 
 #[cfg(test)]

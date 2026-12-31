@@ -161,8 +161,7 @@ impl Ime {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     for tab in [Tab::Browse, Tab::Health] {
-                        if theme::ribbon_tab_button(ui, self.page.tab == tab, tab.label(), false)
-                            .clicked()
+                        if theme::ribbon_tab_button(ui, self.page.tab == tab, tab.label()).clicked()
                         {
                             self.page.tab = tab;
                         }

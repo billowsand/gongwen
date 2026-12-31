@@ -328,8 +328,6 @@ pub enum Icon {
     Sigma,
     /// settings-2 滑杆：本稿版式参数调节、打印机首选项参数。
     Sliders,
-    /// sliders-horizontal 横向滑杆：显示/视图选项开关菜单。
-    SlidersHorizontal,
     /// sparkles 星光：AI 生成/识别/学习/语义计算动作与 AI 建议来源标记。
     Sparkles,
     /// spell-check 校订字母勾：校对词表页面身份。
@@ -810,10 +808,6 @@ impl Icon {
             Self::Sliders => (
                 "settings-2",
                 include_bytes!("../../assets/icons/settings-2.svg"),
-            ),
-            Self::SlidersHorizontal => (
-                "sliders-horizontal",
-                include_bytes!("../../assets/icons/sliders-horizontal.svg"),
             ),
             Self::Sparkles => (
                 "sparkles",

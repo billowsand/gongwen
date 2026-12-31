@@ -1,5 +1,5 @@
 //! 功能区（Ribbon）各分区：开始/插入/研报/格式/清洗/审校/输出。
-//! 「研报」只在研究报告下出现，其余各分区所有文种都在；显示开关集中在功能区右上「显示」菜单与状态栏。
+//! 「研报」只在研究报告下出现，其余各分区所有文种都在；显示开关集中在状态栏右端。
 //!
 //! 由 src/draft_page.rs 拆分而来：本文件是模块 `draft_page::ribbon`，与其它子模块共享
 //! `draft_page` 根模块的私有可见性（结构体与根模块类型/常量仍在根文件中）。
@@ -22,6 +22,196 @@ use egui::AtomExt;
 
 mod citation;
 mod output;
+
+/// 功能区溢出菜单按钮占用的宽度：放到行尾之前就把这段宽度从可用空间里扣掉，
+/// 免得命令刚好铺满后才发现没地方放下箭头。
+const RIBBON_OVERFLOW_WIDTH: f32 = 28.0;
+/// 与 [`toolbar_separator`] 分配的宽度一致；组前分隔线只在下一组确实排得下时才画。
+const RIBBON_SEPARATOR_WIDTH: f32 = 12.0;
+
+/// 一行功能区命令的排版方式。
+///
+/// 正常排版时只画排得下的前几组，其余命令记下序号、按下箭头后在同一分区里
+/// 重新排成竖排菜单；这样不必给每个分区写两套命令清单，动作与提示仍只有一份。
+enum RibbonFlowMode {
+    /// 行内排版：`remaining` 是扣掉溢出按钮后剩余的水平空间。
+    Inline { remaining: f32 },
+    /// 溢出菜单：跳过前 `skip` 组，其余按纵向排。
+    Overflow { skip: usize },
+}
+
+struct RibbonFlow {
+    mode: RibbonFlowMode,
+    /// 已处理过（含被折叠的）命令组数。
+    index: usize,
+    /// 已实际画出的命令组数。
+    shown: usize,
+    rendered_any: bool,
+    pending_separator: bool,
+    stopped: bool,
+}
+
+impl RibbonFlow {
+    fn inline(ui: &egui::Ui) -> Self {
+        let spacing = ui.spacing().item_spacing.x;
+        Self {
+            mode: RibbonFlowMode::Inline {
+                remaining: (ui.available_width() - RIBBON_OVERFLOW_WIDTH - spacing).max(0.0),
+            },
+            index: 0,
+            shown: 0,
+            rendered_any: false,
+            pending_separator: false,
+            stopped: false,
+        }
+    }
+
+    /// 不折叠、全部排下的模式，供只渲染某一分区的独立调用点使用。
+    #[cfg(test)]
+    fn inline_all(ui: &egui::Ui) -> Self {
+        let mut flow = Self::inline(ui);
+        flow.mode = RibbonFlowMode::Inline {
+            remaining: f32::INFINITY,
+        };
+        flow
+    }
+
+    fn overflow(skip: usize) -> Self {
+        Self {
+            mode: RibbonFlowMode::Overflow { skip },
+            index: 0,
+            shown: 0,
+            rendered_any: false,
+            pending_separator: false,
+            stopped: false,
+        }
+    }
+
+    fn has_overflow(&self) -> bool {
+        self.index > self.shown
+    }
+
+    fn shown(&self) -> usize {
+        self.shown
+    }
+
+    /// 一组命令之间的分隔线。实际是否画要等下一组排下后再定，避免行尾留下
+    /// 一条孤零零的竖线。
+    fn separator(&mut self) {
+        self.pending_separator = true;
+    }
+
+    /// 画一组命令；排不下时整组留给溢出菜单。
+    fn group(&mut self, ui: &mut egui::Ui, mut add: impl FnMut(&mut egui::Ui)) {
+        let index = self.index;
+        self.index += 1;
+        match &mut self.mode {
+            RibbonFlowMode::Inline { remaining } => {
+                if self.stopped {
+                    return;
+                }
+                let spacing = ui.spacing().item_spacing.x;
+                // 在不可见的子界面里先量一遍。子界面禁用，所以按钮不会触发点击，
+                // 只负责告诉行内排布这组需要多宽。
+                let width = measure_ribbon_group(ui, index, &mut add);
+                let mut need = width;
+                if self.rendered_any {
+                    need += spacing;
+                    if self.pending_separator {
+                        need += RIBBON_SEPARATOR_WIDTH + spacing;
+                    }
+                }
+                if need > *remaining + 0.01 {
+                    self.stopped = true;
+                    return;
+                }
+                let before = ui.cursor().min.x;
+                if self.rendered_any && self.pending_separator {
+                    toolbar_separator(ui);
+                }
+                self.pending_separator = false;
+                add(ui);
+                *remaining -= (ui.cursor().min.x - before).max(0.0);
+                self.shown += 1;
+                self.rendered_any = true;
+            }
+            RibbonFlowMode::Overflow { skip } => {
+                if index < *skip {
+                    return;
+                }
+                if self.rendered_any && self.pending_separator {
+                    ui.separator();
+                }
+                self.pending_separator = false;
+                add(ui);
+                self.shown += 1;
+                self.rendered_any = true;
+            }
+        }
+    }
+
+    /// 行尾贴右对齐的一组命令。空间够时仍贴在行尾；不够就整组进溢出菜单。
+    fn group_right(&mut self, ui: &mut egui::Ui, mut add: impl FnMut(&mut egui::Ui)) {
+        let index = self.index;
+        self.index += 1;
+        match &mut self.mode {
+            RibbonFlowMode::Inline { remaining } => {
+                if self.stopped {
+                    return;
+                }
+                let spacing = ui.spacing().item_spacing.x;
+                let width = measure_ribbon_group(ui, index, &mut add);
+                let need = width + if self.rendered_any { spacing } else { 0.0 };
+                if need > *remaining + 0.01 {
+                    self.stopped = true;
+                    return;
+                }
+                let rect = ui.available_rect_before_wrap();
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                );
+                add(&mut child);
+                self.shown += 1;
+                self.rendered_any = true;
+                *remaining = 0.0;
+            }
+            RibbonFlowMode::Overflow { skip } => {
+                if index < *skip {
+                    return;
+                }
+                if self.rendered_any && self.pending_separator {
+                    ui.separator();
+                }
+                self.pending_separator = false;
+                add(ui);
+                self.shown += 1;
+                self.rendered_any = true;
+            }
+        }
+    }
+}
+
+/// 在禁用、不可见的子界面里渲染一组命令并返回它占用的宽度。
+fn measure_ribbon_group(
+    ui: &mut egui::Ui,
+    index: usize,
+    add: &mut impl FnMut(&mut egui::Ui),
+) -> f32 {
+    let height = ui
+        .available_height()
+        .max(crate::draft_page::TOOLBAR_CONTROL_HEIGHT);
+    let rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(4096.0, height));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("ribbon_group_measure", index))
+            .max_rect(rect)
+            .invisible(),
+    );
+    add(&mut child);
+    child.min_rect().width()
+}
 
 #[cfg(test)]
 thread_local! {
@@ -127,29 +317,32 @@ impl DraftPage<'_> {
                 theme::configure_ribbon_controls(ui);
                 ui.spacing_mut().interact_size.y = TOOLBAR_CONTROL_HEIGHT;
                 ui.spacing_mut().item_spacing.x = 4.0;
-                // 窗口窄下来时横向滚动，而不是折行：折行会把编辑区一路挤矮，
-                // 而功能区的高度应当始终是固定的两行。
-                let scrolled = egui::ScrollArea::horizontal()
-                    .id_salt("ribbon_items")
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| match self.config.ribbon_tab {
-                            RibbonTab::Home => self.ribbon_home(ui),
-                            RibbonTab::Insert => self.ribbon_insert(ui),
-                            RibbonTab::Research => self.ribbon_research(ui),
-                            RibbonTab::Format => self.ribbon_format(ui),
-                            RibbonTab::Clean => self.ribbon_clean(ui),
-                            RibbonTab::Review => self.ribbon_review(ui),
-                            RibbonTab::Output => self.ribbon_output(ui),
-                        });
-                    });
-                #[cfg(test)]
-                RIBBON_OVERFLOW.with(|slot| {
-                    slot.set(Some(scrolled.content_size - scrolled.inner_rect.size()))
+                // 窗口窄下来时不折行、也不横向滚动：排得下的命令留在行内，
+                // 其余收进行尾的下箭头菜单，功能区的高度始终固定两行。
+                let tab = self.config.ribbon_tab;
+                ui.horizontal(|ui| {
+                    let mut flow = RibbonFlow::inline(ui);
+                    self.ribbon_section(ui, tab, &mut flow);
+                    if flow.has_overflow() {
+                        let hidden = flow.shown();
+                        let response = theme::icon_button_with_tip(
+                            ui,
+                            theme::Icon::ChevronDown,
+                            "更多功能区命令",
+                            "当前分区还有未显示的命令",
+                        );
+                        egui::Popup::menu(&response)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .show(|ui| {
+                                ui.set_min_width(220.0);
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                let mut overflow = RibbonFlow::overflow(hidden);
+                                self.ribbon_section(ui, tab, &mut overflow);
+                            });
+                    }
                 });
-                // 量测结果只在测试里读；非测试构建显式忽略，避免未使用变量警告。
-                #[cfg(not(test))]
-                let _ = scrolled;
+                #[cfg(test)]
+                RIBBON_OVERFLOW.with(|slot| slot.set(Some(egui::Vec2::ZERO)));
             });
         });
         if let Some(tab_rect) = selected_tab_rect {
@@ -157,6 +350,19 @@ impl DraftPage<'_> {
                 ribbon_background,
                 theme::connected_ribbon_shape(tab_rect, tray.response.rect),
             );
+        }
+    }
+
+    /// 按当前分区画一组功能区命令；行内与溢出菜单共用这一份命令定义。
+    fn ribbon_section(&mut self, ui: &mut egui::Ui, tab: RibbonTab, flow: &mut RibbonFlow) {
+        match tab {
+            RibbonTab::Home => self.ribbon_home(ui, flow),
+            RibbonTab::Insert => self.ribbon_insert(ui, flow),
+            RibbonTab::Research => self.ribbon_research(ui, flow),
+            RibbonTab::Format => self.ribbon_format(ui, flow),
+            RibbonTab::Clean => self.ribbon_clean(ui, flow),
+            RibbonTab::Review => self.ribbon_review(ui, flow),
+            RibbonTab::Output => self.ribbon_output_with_flow(ui, flow),
         }
     }
 
@@ -173,10 +379,6 @@ impl DraftPage<'_> {
     /// interact_size.y，右侧贴缘、左侧滚动的排法原样保留。
     pub(crate) fn ribbon_tabs(&mut self, ui: &mut egui::Ui) -> Option<egui::Rect> {
         ui.scope(|ui| {
-            let compact = theme::smartisan::active() && ui.available_width() < 960.0;
-            if compact {
-                ui.spacing_mut().button_padding.x = 4.0;
-            }
             ui.spacing_mut().interact_size.y = 26.0;
             ui.spacing_mut().item_spacing.x = 2.0;
             let mut selected_rect = None;
@@ -231,146 +433,163 @@ impl DraftPage<'_> {
                             self.switch_preview_mode(mode);
                         }
                     }
-                    // 显示开关集中入口：纸面与源码显示设置一处找齐（状态栏缩放菜单只管倍率）。
-                    self.ribbon_display_menu(ui);
                     // 分区卡的悬停底色要与相邻的选中轮廓留出清晰间隔。
-                    ui.spacing_mut().item_spacing.x = if compact { 2.0 } else { 10.0 };
+                    ui.spacing_mut().item_spacing.x = 10.0;
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        egui::ScrollArea::horizontal()
-                            .id_salt("ribbon_tab_strip")
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                let collapsed = self.doc.form_collapsed;
-                                let icon = if collapsed {
-                                    theme::Icon::PanelOpen
-                                } else {
-                                    theme::Icon::PanelClose
-                                };
-                                if theme::nav_button(ui, !collapsed, icon, "文档要素")
-                                    .on_hover_text(if collapsed {
-                                        "展开文档要素填报区"
-                                    } else {
-                                        "收起文档要素填报区"
-                                    })
-                                    .clicked()
-                                {
-                                    self.doc.form_collapsed = !collapsed;
-                                }
-                                toolbar_separator(ui);
+                        let collapsed = self.doc.form_collapsed;
+                        let icon = if collapsed {
+                            theme::Icon::PanelOpen
+                        } else {
+                            theme::Icon::PanelClose
+                        };
+                        if theme::nav_button(ui, !collapsed, icon, "文档要素")
+                            .on_hover_text(if collapsed {
+                                "展开文档要素填报区"
+                            } else {
+                                "收起文档要素填报区"
+                            })
+                            .clicked()
+                        {
+                            self.doc.form_collapsed = !collapsed;
+                        }
+                        toolbar_separator(ui);
 
-                                let current = self.config.ribbon_tab;
-                                let mut picked = None;
-                                let mut toggle_collapse = false;
-                                let kind = self.doc.draft.kind;
-                                for tab in
-                                    RibbonTab::ALL.into_iter().filter(|tab| tab.shown_for(kind))
-                                {
-                                    // 双击当前分区卡收起/展开功能区（与 Word 一致），在悬停提示里
-                                    // 写明，不然这个手势几乎不可能被发现。
-                                    let tip = if current == tab {
-                                        format!("{}（双击收起/展开功能区）", tab.hint())
-                                    } else {
-                                        tab.hint().to_string()
-                                    };
-                                    let response = theme::ribbon_tab_button(
-                                        ui,
-                                        current == tab,
-                                        tab.label(),
-                                        compact,
-                                    )
+                        let current = self.config.ribbon_tab;
+                        let kind = self.doc.draft.kind;
+                        let tabs: Vec<RibbonTab> = RibbonTab::ALL
+                            .into_iter()
+                            .filter(|tab| tab.shown_for(kind))
+                            .collect();
+                        let spacing = ui.spacing().item_spacing.x;
+                        let widths: Vec<f32> = tabs
+                            .iter()
+                            .enumerate()
+                            .map(|(index, tab)| {
+                                measure_ribbon_group(ui, 1000 + index, &mut |ui| {
+                                    theme::ribbon_tab_button(ui, false, tab.label());
+                                })
+                            })
+                            .collect();
+                        let full = ui.available_width();
+                        let total_all = widths.iter().sum::<f32>()
+                            + spacing * widths.len().saturating_sub(1) as f32;
+                        let mut visible = vec![false; tabs.len()];
+                        let mut used = 0.0;
+                        let available = if total_all <= full {
+                            full
+                        } else {
+                            (full - RIBBON_OVERFLOW_WIDTH - spacing).max(0.0)
+                        };
+                        for (index, width) in widths.iter().enumerate() {
+                            let need = used + (if used > 0.0 { spacing } else { 0.0 }) + *width;
+                            if need <= available {
+                                visible[index] = true;
+                                used = need;
+                            } else {
+                                break;
+                            }
+                        }
+                        // 当前分区卡必须始终留在行内：若它落在折叠区，就从行尾
+                        // 让出几张卡，把它换到可见位置。
+                        let selected_index = tabs
+                            .iter()
+                            .position(|tab| *tab == current)
+                            .unwrap_or(0);
+                        if !visible.get(selected_index).copied().unwrap_or(false) {
+                            while used
+                                + (if used > 0.0 { spacing } else { 0.0 })
+                                + widths.get(selected_index).copied().unwrap_or(0.0)
+                                > available
+                            {
+                                let Some(last) = visible.iter().rposition(|show| *show) else {
+                                    break;
+                                };
+                                visible[last] = false;
+                                used = visible
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, show)| **show)
+                                    .map(|(index, _)| widths[index])
+                                    .sum::<f32>();
+                                let shown = visible.iter().filter(|show| **show).count();
+                                if shown > 0 {
+                                    used += spacing * (shown - 1) as f32;
+                                }
+                            }
+                            if let Some(slot) = visible.get_mut(selected_index) {
+                                *slot = true;
+                            }
+                        }
+
+                        let mut picked = None;
+                        let mut toggle_collapse = false;
+                        for (index, tab) in tabs.iter().enumerate() {
+                            if !visible[index] {
+                                continue;
+                            }
+                            // 双击当前分区卡收起/展开功能区（与 Word 一致），在悬停提示里
+                            // 写明，不然这个手势几乎不可能被发现。
+                            let tip = if current == *tab {
+                                format!("{}（双击收起/展开功能区）", tab.hint())
+                            } else {
+                                tab.hint().to_string()
+                            };
+                            let response =
+                                theme::ribbon_tab_button(ui, current == *tab, tab.label())
                                     .on_hover_text(tip);
-                                    if current == tab {
-                                        selected_rect = Some(response.rect);
-                                    }
-                                    // 双击当前分区卡收起第二行，与 Word 一致。
-                                    if response.double_clicked() && current == tab {
-                                        toggle_collapse = true;
-                                    } else if response.clicked() {
+                            if current == *tab {
+                                selected_rect = Some(response.rect);
+                            }
+                            // 双击当前分区卡收起第二行，与 Word 一致。
+                            if response.double_clicked() && current == *tab {
+                                toggle_collapse = true;
+                            } else if response.clicked() {
+                                picked = Some(*tab);
+                            }
+                        }
+                        if visible.iter().any(|show| !*show) {
+                            let hidden: Vec<RibbonTab> = tabs
+                                .iter()
+                                .enumerate()
+                                .filter(|(index, _)| !visible[*index])
+                                .map(|(_, tab)| *tab)
+                                .collect();
+                            let response = theme::icon_button_with_tip(
+                                ui,
+                                theme::Icon::ChevronDown,
+                                "更多分区",
+                                "显示其余未排下的分区卡",
+                            );
+                            egui::Popup::menu(&response).show(|ui| {
+                                ui.set_min_width(120.0);
+                                for tab in hidden {
+                                    if ui
+                                        .add(theme::menu_selectable_item(current == tab, tab.label()))
+                                        .on_hover_text(tab.hint())
+                                        .clicked()
+                                    {
                                         picked = Some(tab);
+                                        ui.close();
                                     }
-                                }
-                                if let Some(tab) = picked
-                                    && tab != current
-                                {
-                                    self.config.ribbon_tab = tab;
-                                    self.persist_ribbon();
-                                }
-                                if toggle_collapse {
-                                    self.config.ribbon_collapsed = !self.config.ribbon_collapsed;
-                                    self.persist_ribbon();
                                 }
                             });
+                        }
+                        if let Some(tab) = picked
+                            && tab != current
+                        {
+                            self.config.ribbon_tab = tab;
+                            self.persist_ribbon();
+                        }
+                        if toggle_collapse {
+                            self.config.ribbon_collapsed = !self.config.ribbon_collapsed;
+                            self.persist_ribbon();
+                        }
                     });
                 });
             });
             selected_rect
         })
         .inner
-    }
-
-    /// 功能区视图组旁的「显示」菜单：目录、缩略图、行号、纸面行号、导航刻度集中一处。
-    fn ribbon_display_menu(&mut self, ui: &mut egui::Ui) {
-        egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
-            theme::Icon::SlidersHorizontal,
-            "显示",
-        ))
-        .ui(ui, |ui| {
-            ui.set_min_width(220.0);
-            ui.label(egui::RichText::new("显示设置").strong());
-            let source_only = self.doc.preview_mode == PreviewMode::Source;
-            let paper_mode = matches!(
-                self.doc.preview_mode,
-                PreviewMode::Rendered | PreviewMode::Split
-            );
-            ui.add_enabled_ui(source_only, |ui| {
-                if ui
-                    .checkbox(
-                        &mut self.config.show_source_outline,
-                        "源码目录（仅 Markdown 模式）",
-                    )
-                    .changed()
-                {
-                    self.persist_ribbon();
-                }
-                if ui
-                    .checkbox(
-                        &mut self.config.show_source_minimap,
-                        "源码缩略图（仅 Markdown 模式）",
-                    )
-                    .changed()
-                {
-                    self.persist_ribbon();
-                }
-            });
-            if ui
-                .checkbox(&mut self.config.show_editor_line_numbers, "编辑区行号")
-                .changed()
-            {
-                self.persist_ribbon();
-            }
-            ui.separator();
-            ui.add_enabled_ui(paper_mode, |ui| {
-                if ui
-                    .checkbox(
-                        &mut self.config.show_preview_line_numbers,
-                        "公文预览纸面行号",
-                    )
-                    .on_hover_text("公文预览左页边逐行标号，点号码跳到该行")
-                    .changed()
-                {
-                    self.persist_ribbon();
-                }
-                if ui
-                    .checkbox(&mut self.config.show_preview_navigator, "公文预览导航刻度")
-                    .on_hover_text("公文预览右缘标题刻度与悬浮大纲")
-                    .changed()
-                {
-                    self.persist_ribbon();
-                }
-            });
-        })
-        .0
-        .on_hover_text("显示设置：目录、缩略图、行号与纸面显示项");
     }
 
     /// 分区卡与折叠状态立刻落盘，与设置页里切主题的处理一致。
@@ -397,7 +616,7 @@ impl DraftPage<'_> {
 
     /// 开始：日常写作保留九个入口。其余能力仍在各自分区与命令面板，
     /// 不把低频检查和额外输出平铺到开始栏。
-    pub(crate) fn ribbon_home(&mut self, ui: &mut egui::Ui) {
+    fn ribbon_home(&mut self, ui: &mut egui::Ui, flow: &mut RibbonFlow) {
         let editable = self.doc.can_edit_body();
         let has_draft = !self.doc.generated_markdown.trim().is_empty();
         let ready_export = has_draft && !self.doc.busy;
@@ -407,180 +626,197 @@ impl DraftPage<'_> {
         ui.spacing_mut().item_spacing.x = 3.0;
 
         // 一、撤销与重做：两个独立动作，不合并成带下拉的切换按钮。
-        if ui
-            .add_enabled(editable, theme::icon_text_button(theme::Icon::Undo, "撤销"))
-            .on_hover_text(format!(
-                "撤销上一次修改（也可按 {}；编辑区右键同样有撤销）",
-                theme::primary_shortcut("Z")
-            ))
-            .clicked()
-        {
-            self.editor_undo_redo(ui.ctx(), true);
-        }
-        if ui
-            .add_enabled(editable, theme::icon_text_button(theme::Icon::Redo, "重做"))
-            .on_hover_text(format!(
-                "重做已撤销的修改（{}）",
-                theme::primary_shortcut("Shift+Z")
-            ))
-            .clicked()
-        {
-            self.editor_undo_redo(ui.ctx(), false);
-        }
-        toolbar_separator(ui);
+        flow.group(ui, |ui| {
+            if ui
+                .add_enabled(editable, theme::icon_text_button(theme::Icon::Undo, "撤销"))
+                .on_hover_text(format!(
+                    "撤销上一次修改（也可按 {}；编辑区右键同样有撤销）",
+                    theme::primary_shortcut("Z")
+                ))
+                .clicked()
+            {
+                self.editor_undo_redo(ui.ctx(), true);
+            }
+            if ui
+                .add_enabled(editable, theme::icon_text_button(theme::Icon::Redo, "重做"))
+                .on_hover_text(format!(
+                    "重做已撤销的修改（{}）",
+                    theme::primary_shortcut("Shift+Z")
+                ))
+                .clicked()
+            {
+                self.editor_undo_redo(ui.ctx(), false);
+            }
+        });
+        flow.separator();
 
         // 二、标题层级。行内加粗、楷体由选区工具条与格式分区提供。
         let current_heading = self.heading_level_at_cursor(ui.ctx());
         let research = self.doc.draft.kind.is_research();
         let mut picked_heading: Option<(u8, String)> = None;
-        ui.add_enabled_ui(editable, |ui| {
-            egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
-                theme::Icon::Heading,
-                "标题层级",
-            ))
-            .ui(ui, |ui| {
-                ui.set_min_width(210.0);
-                let items: [(u8, String); 6] = [
-                    (
-                        1,
-                        if research {
-                            "报告题名（#）".to_string()
-                        } else {
-                            "公文标题（#）".to_string()
-                        },
-                    ),
-                    (
-                        2,
-                        if research {
-                            "章标题（##，自动编第 N 章）".to_string()
-                        } else {
-                            "一级标题（##，自动编号）".to_string()
-                        },
-                    ),
-                    (
-                        3,
-                        if research {
-                            "节标题（###，自动编号）".to_string()
-                        } else {
-                            "二级标题（自动编号）".to_string()
-                        },
-                    ),
-                    (
-                        4,
-                        if research {
-                            "小节标题（####，自动编号）".to_string()
-                        } else {
-                            "三级标题（自动编号）".to_string()
-                        },
-                    ),
-                    (
-                        5,
-                        if research {
-                            "四级标题（#####）".to_string()
-                        } else {
-                            "四级标题（自动编号）".to_string()
-                        },
-                    ),
-                    (0, "降为正文（去掉 # 标记）".to_string()),
-                ];
-                for (level, label) in items {
-                    if ui
-                        .add(theme::menu_selectable_item(
-                            current_heading == Some(level),
-                            &label,
-                        ))
-                        .clicked()
-                    {
-                        picked_heading = Some((level, label));
-                        ui.close();
+        flow.group(ui, |ui| {
+            ui.add_enabled_ui(editable, |ui| {
+                egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
+                    theme::Icon::Heading,
+                    "标题层级",
+                ))
+                .ui(ui, |ui| {
+                    ui.set_min_width(210.0);
+                    let items: [(u8, String); 6] = [
+                        (
+                            1,
+                            if research {
+                                "报告题名（#）".to_string()
+                            } else {
+                                "公文标题（#）".to_string()
+                            },
+                        ),
+                        (
+                            2,
+                            if research {
+                                "章标题（##，自动编第 N 章）".to_string()
+                            } else {
+                                "一级标题（##，自动编号）".to_string()
+                            },
+                        ),
+                        (
+                            3,
+                            if research {
+                                "节标题（###，自动编号）".to_string()
+                            } else {
+                                "二级标题（自动编号）".to_string()
+                            },
+                        ),
+                        (
+                            4,
+                            if research {
+                                "小节标题（####，自动编号）".to_string()
+                            } else {
+                                "三级标题（自动编号）".to_string()
+                            },
+                        ),
+                        (
+                            5,
+                            if research {
+                                "四级标题（#####）".to_string()
+                            } else {
+                                "四级标题（自动编号）".to_string()
+                            },
+                        ),
+                        (0, "降为正文（去掉 # 标记）".to_string()),
+                    ];
+                    for (level, label) in items {
+                        if ui
+                            .add(theme::menu_selectable_item(
+                                current_heading == Some(level),
+                                &label,
+                            ))
+                            .clicked()
+                        {
+                            picked_heading = Some((level, label));
+                            ui.close();
+                        }
                     }
-                }
+                });
             });
         });
         if let Some((level, label)) = picked_heading {
             self.apply_heading(ui.ctx(), level, &label);
         }
-        toolbar_separator(ui);
+        flow.separator();
 
         // 三、表格与图片。公文引用与其余构件仍在插入分区。
         let (table_rows, table_cols) = self.doc.table_size;
-        if ui
-            .add_enabled(
-                editable,
-                theme::icon_text_button(theme::Icon::Table, "表格"),
-            )
-            .on_hover_text(format!(
-                "在光标处插入 {table_rows} 行 × {table_cols} 列表格（行列定制与序号表在「插入」）"
-            ))
-            .clicked()
-        {
-            self.insert_table(ui.ctx(), table_rows, table_cols);
-        }
-        if ui
-            .add_enabled(
-                editable,
-                theme::icon_text_button(theme::Icon::Image, "图片"),
-            )
-            .on_hover_text("选择图片或 PDF 插入，随后可填写图注与 PDF 页码")
-            .clicked()
-        {
-            self.insert_images(ui.ctx());
-        }
-        toolbar_separator(ui);
+        flow.group(ui, |ui| {
+            if ui
+                .add_enabled(
+                    editable,
+                    theme::icon_text_button(theme::Icon::Table, "表格"),
+                )
+                .on_hover_text(format!(
+                    "在光标处插入 {table_rows} 行 × {table_cols} 列表格（行列定制与序号表在「插入」）"
+                ))
+                .clicked()
+            {
+                self.insert_table(ui.ctx(), table_rows, table_cols);
+            }
+            if ui
+                .add_enabled(
+                    editable,
+                    theme::icon_text_button(theme::Icon::Image, "图片"),
+                )
+                .on_hover_text("选择图片或 PDF 插入，随后可填写图注与 PDF 页码")
+                .clicked()
+            {
+                self.insert_images(ui.ctx());
+            }
+        });
+        flow.separator();
 
         // 四、查找。规则校验、结果抽屉与提示徽章仍在审校分区。
-        if ui
-            .add(theme::icon_text_button(
-                if editable {
-                    theme::Icon::Replace
-                } else {
-                    theme::Icon::Search
-                },
-                if editable { "查找替换" } else { "查找" },
-            ))
-            .on_hover_text(format!(
-                "{}（{}）",
-                if editable {
-                    "在审校稿里查找并替换"
-                } else {
-                    "只读稿件仅支持查找定位"
-                },
-                theme::primary_shortcut("F")
-            ))
-            .clicked()
-        {
-            self.doc.markdown_find.open = true;
-            self.doc.markdown_find.focus_query = true;
-        }
-        toolbar_separator(ui);
+        flow.group(ui, |ui| {
+            if ui
+                .add(theme::icon_text_button(
+                    if editable {
+                        theme::Icon::Replace
+                    } else {
+                        theme::Icon::Search
+                    },
+                    if editable { "查找替换" } else { "查找" },
+                ))
+                .on_hover_text(format!(
+                    "{}（{}）",
+                    if editable {
+                        "在审校稿里查找并替换"
+                    } else {
+                        "只读稿件仅支持查找定位"
+                    },
+                    theme::primary_shortcut("F")
+                ))
+                .clicked()
+            {
+                self.doc.markdown_find.open = true;
+                self.doc.markdown_find.focus_query = true;
+            }
+        });
+        flow.separator();
 
         // 五、导出 PDF。Word、PDF 预览、打印、版本与清空不再占用开始栏。
-        if ui
-            .add_enabled(
-                ready_export,
-                theme::icon_text_button(theme::Icon::FileTypePdf, "导出 PDF"),
-            )
-            .on_hover_text(
-                "按当前正文与文档要素导出 PDF 并在应用内打开（其他格式与打印在「输出」）",
-            )
-            .clicked()
-        {
-            self.start_export_and_open(ExportKind::Pdf);
-        }
+        flow.group(ui, |ui| {
+            if ui
+                .add_enabled(
+                    ready_export,
+                    theme::icon_text_button(theme::Icon::FileTypePdf, "导出 PDF"),
+                )
+                .on_hover_text(
+                    "按当前正文与文档要素导出 PDF 并在应用内打开（其他格式与打印在「输出」）",
+                )
+                .clicked()
+            {
+                self.start_export_and_open(ExportKind::Pdf);
+            }
+        });
         #[cfg(feature = "ai-workbench")]
         {
-            toolbar_separator(ui);
-            if theme::primary_icon_button_enabled(ui, editable, theme::Icon::Sparkles, "智能写作")
+            flow.separator();
+            flow.group(ui, |ui| {
+                if theme::primary_icon_button_enabled(
+                    ui,
+                    editable,
+                    theme::Icon::Sparkles,
+                    "智能写作",
+                )
                 .on_hover_text(if self.doc.ai_panel.open {
                     "收起右侧智能写作侧栏；若选中了正文再点，会把选区交给 Pi"
                 } else {
                     "打开右侧智能写作侧栏（Pi 执行内核）；选中正文再点会把选区一起交给它"
                 })
                 .clicked()
-            {
-                let selection = editor_selection(ui.ctx(), &self.doc.generated_markdown);
-                self.toggle_ai_panel(selection);
-            }
+                {
+                    let selection = editor_selection(ui.ctx(), &self.doc.generated_markdown);
+                    self.toggle_ai_panel(selection);
+                }
+            });
         }
     }
 
@@ -615,34 +851,37 @@ impl DraftPage<'_> {
     }
 
     /// 插入：往光标处放东西。功能区扩容之后最主要的受益者。
-    pub(crate) fn ribbon_insert(&mut self, ui: &mut egui::Ui) {
+    fn ribbon_insert(&mut self, ui: &mut egui::Ui, flow: &mut RibbonFlow) {
         let editable = !self.doc.read_only() && !self.doc.ai_workspace_open();
         let research = self.doc.draft.kind.is_research();
-        if ui
-            .add(theme::icon_text_button(theme::Icon::FileText, "公文引用"))
-            .clicked()
-        {
-            self.open_reference_picker(ui.ctx());
-        }
-        toolbar_separator(ui);
+        flow.group(ui, |ui| {
+            if ui
+                .add(theme::icon_text_button(theme::Icon::FileText, "公文引用"))
+                .clicked()
+            {
+                self.open_reference_picker(ui.ctx());
+            }
+        });
+        flow.separator();
 
         // 一、区段与附件标记。放在插入分区最前，任何窗宽下都不必横向滚动才能看到；
         // 公文与研究报告可用的标记都在这里（研报的目录/附录/附件也保留在「研报」分区）。
         let supports_att = self.doc.draft.kind.supports_attachments();
-        ui.add_enabled_ui(editable, |ui| {
-            if research
-                && ui
-                    .add(theme::icon_text_button(
-                        theme::Icon::TableOfContents,
-                        "目录标记",
-                    ))
-                    .on_hover_text(
-                        "插入“<!-- [目录] -->”：研究报告有这个标记才排目录，目录排在标记所在处；已在稿中则不重复插入",
-                    )
-                    .clicked()
-            {
-                self.insert_section_marker(ui.ctx(), "<!-- [目录] -->", "目录标记");
-            }
+        flow.group(ui, |ui| {
+            ui.add_enabled_ui(editable, |ui| {
+                if research
+                    && ui
+                        .add(theme::icon_text_button(
+                            theme::Icon::TableOfContents,
+                            "目录标记",
+                        ))
+                        .on_hover_text(
+                            "插入“<!-- [目录] -->”：研究报告有这个标记才排目录，目录排在标记所在处；已在稿中则不重复插入",
+                        )
+                        .clicked()
+                {
+                    self.insert_section_marker(ui.ctx(), "<!-- [目录] -->", "目录标记");
+                }
             if ui
                 .add(theme::icon_text_button(
                     theme::Icon::Pilcrow,
@@ -705,20 +944,22 @@ impl DraftPage<'_> {
             {
                 self.insert_inline(ui.ctx(), "【待核实：】", "】".len(), "待核实占位");
             }
+            });
         });
-        toolbar_separator(ui);
+        flow.separator();
 
         // 二、表格新建（改已有表的行列/合并/对齐在「格式 → 表格工具」或表格内右键）
         let mut size = self.doc.table_size;
         let mut insert_table: Option<(usize, usize)> = None;
         let mut insert_numbered = false;
         let mut insert_caption = false;
-        ui.add_enabled_ui(editable, |ui| {
-            egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
-                theme::Icon::Table,
-                "表格",
-            ))
-            .ui(ui, |ui| {
+        flow.group(ui, |ui| {
+            ui.add_enabled_ui(editable, |ui| {
+                egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
+                    theme::Icon::Table,
+                    "表格",
+                ))
+                .ui(ui, |ui| {
                 ui.set_min_width(216.0);
                 if let Some(picked) = table_grid_picker(ui) {
                     insert_table = Some(picked);
@@ -759,6 +1000,7 @@ impl DraftPage<'_> {
                     ui.close();
                 }
                 ui.weak("首行是表头；光标放进表格后右键或到「格式 → 表格工具」可改行列与合并。");
+                });
             });
         });
         self.doc.table_size = size;
@@ -771,13 +1013,14 @@ impl DraftPage<'_> {
         if insert_caption {
             self.insert_table_caption(ui.ctx());
         }
-        toolbar_separator(ui);
+        flow.separator();
 
         // 三、图片、现成文档与流程图
         let mut diagram_pick: Option<usize> = None;
-        ui.add_enabled_ui(editable, |ui| {
-            if ui
-                .add(theme::icon_text_button(theme::Icon::Image, "图片"))
+        flow.group(ui, |ui| {
+            ui.add_enabled_ui(editable, |ui| {
+                if ui
+                    .add(theme::icon_text_button(theme::Icon::Image, "图片"))
                 .on_hover_text(
                     "选择图片（PNG / JPG / WebP / BMP / GIF）或 PDF 文件；选好后可逐张填写图注与 PDF 页码，图注留空则不编号",
                 )
@@ -795,11 +1038,11 @@ impl DraftPage<'_> {
             {
                 self.import_document(ui.ctx());
             }
-            egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
-                theme::Icon::Workflow,
-                "流程图",
-            ))
-            .ui(ui, |ui| {
+                egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
+                    theme::Icon::Workflow,
+                    "流程图",
+                ))
+                .ui(ui, |ui| {
                 ui.set_min_width(260.0);
                 for (idx, (label, hint, _source, _caption)) in
                     super::mermaid_templates::DIAGRAM_TEMPLATES.iter().enumerate()
@@ -815,9 +1058,10 @@ impl DraftPage<'_> {
                 }
                 ui.separator();
                 ui.weak("Mermaid 图表，公文与研究报告通用；图题行自动编「图 N」。");
-            })
-            .0
-            .on_hover_text("插入 Mermaid 流程图 / 序列图 / 甘特图 / 饼图 / 时间线模板（公文与研究报告都支持）");
+                })
+                .0
+                .on_hover_text("插入 Mermaid 流程图 / 序列图 / 甘特图 / 饼图 / 时间线模板（公文与研究报告都支持）");
+            });
         });
         if let Some(idx) = diagram_pick {
             let (_, _, source, caption) = super::mermaid_templates::DIAGRAM_TEMPLATES[idx];
@@ -834,15 +1078,16 @@ impl DraftPage<'_> {
     /// 两份候选清单（交叉引用的锚点、文献引用的 BibTeX 键）都放在下拉展开时
     /// 才算：功能区每帧重画，把全文逐行跑一遍正则、再把整份 `.bib` 扫一遍，
     /// 长稿子上就是每帧白烧一次。下拉没展开，这两份清单一次都不算。
-    pub(crate) fn ribbon_research(&mut self, ui: &mut egui::Ui) {
+    fn ribbon_research(&mut self, ui: &mut egui::Ui, flow: &mut RibbonFlow) {
         let editable = !self.doc.read_only() && !self.doc.ai_workspace_open();
         // 下拉闭包借着 `self.doc` 取候选，插入要的是 `&mut self`：闭包里只记下
         // 选了什么，等这一组画完再动正文。
         let mut action: Option<MarkupInsert> = None;
 
         // 一、区段标记收进一个下拉（前置 / 正文与结构 / 附录与后置），不再平铺 8 枚挤占行宽。
-        ui.add_enabled_ui(editable, |ui| {
-            egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
+        flow.group(ui, |ui| {
+            ui.add_enabled_ui(editable, |ui| {
+                egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
                 theme::Icon::Tag,
                 "区段标记",
             ))
@@ -930,141 +1175,148 @@ impl DraftPage<'_> {
                     }
                 }
             });
+            });
         });
-        toolbar_separator(ui);
+        flow.separator();
 
         // 二、行内标记：锚点定义引用目标，两个下拉从现成的锚点/文献键里挑。
-        ui.add_enabled_ui(editable, |ui| {
-            if ui
-                .add(theme::icon_text_button(theme::Icon::Hash, "锚点"))
-                .on_hover_text(
-                    "给光标所在的章节标题、图片、表格或文框挂一个锚点，供交叉引用。\
+        flow.group(ui, |ui| {
+            ui.add_enabled_ui(editable, |ui| {
+                if ui
+                    .add(theme::icon_text_button(theme::Icon::Hash, "锚点"))
+                    .on_hover_text(
+                        "给光标所在的章节标题、图片、表格或文框挂一个锚点，供交叉引用。\
                      id 自动起：前缀按对象（chap: sec: fig: tbl: box: case:……）、\
                      后面是标题拼音，全文不重复；光标在表格或文框里时挂到表题或首行上",
-                )
-                .clicked()
-            {
-                action = Some(MarkupInsert::Label);
-            }
-            egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
-                theme::Icon::Link,
-                "交叉引用",
-            ))
-            // 下拉里要切筛选组，点一下就收起就没法用了；选中目标时再手动关。
-            .config(
-                egui::containers::menu::MenuConfig::default()
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
-            )
-            .ui(ui, |ui| {
-                if let Some(id) = crossref_menu(ui, &self.doc.generated_markdown) {
-                    action = Some(MarkupInsert::Snippet(format!("{{@{id}}}"), 0, "交叉引用"));
-                    ui.close();
-                }
-            })
-            .0
-            .on_hover_text("插入 {@id} 交叉引用：预览与 PDF 中印成被引对象的编号");
-            egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
-                theme::Icon::Quote,
-                "文献引用",
-            ))
-            // 下拉里要搜索、切筛选组、勾选几条，点一下就收起就没法用了；选中时再手动关。
-            .config(
-                egui::containers::menu::MenuConfig::default()
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
-            )
-            .ui(ui, |ui| {
-                let markdown = &self.doc.generated_markdown;
-                let library =
-                    export::bibliography::library(&self.doc.draft.research.bibliography_content);
-                let cited = preview::research_citations(
-                    ui.ctx(),
-                    markdown,
-                    &self.doc.draft.research.bibliography_content,
-                );
-                let cursor = crate::draft_page::editor_cursor(ui.ctx(), markdown);
-                match citation::citation_menu(ui, markdown, &library, &cited, cursor) {
-                    Some(citation::CitationPick::Insert(keys)) => {
-                        action = Some(MarkupInsert::Citation(keys));
-                        ui.close();
-                    }
-                    Some(citation::CitationPick::Import) => {
-                        action = Some(MarkupInsert::ImportBibliography);
-                        ui.close();
-                    }
-                    None => {}
-                }
-            })
-            .0
-            .on_hover_text(
-                "插入 [@key] 文献引用：预览与 PDF 中印成上标方括号序号（按首次引用先后编号）；\
-                 序号作句子成分时手写 @key，与正文平排。\
-                 可搜索作者、题名、年份；勾选几条一起插成 [@a; @b]",
-            );
-            if ui
-                .add(theme::icon_text_button(theme::Icon::Superscript, "脚注"))
-                .on_hover_text(
-                    "插入行内脚注 [^id]:(内容)，光标留在 id 处；\
-                     冒号与括号写成全角“：（）”也认",
-                )
-                .clicked()
-            {
-                action = Some(MarkupInsert::Snippet(
-                    "[^]:(内容)".to_string(),
-                    "]:(内容)".len(),
-                    "脚注",
-                ));
-            }
-            egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
-                theme::Icon::Sigma,
-                "公式",
-            ))
-            .ui(ui, |ui| {
-                if ui
-                    .add(theme::menu_text_item("行内公式 $…$"))
-                    .on_hover_text("在光标处插入一对 $…$，光标落在中间；仅研究报告排版支持")
-                    .clicked()
-                {
-                    action = Some(MarkupInsert::Snippet("$$".to_string(), 1, "行内公式"));
-                    ui.close();
-                }
-                if ui
-                    .add(theme::menu_text_item("独立公式 $$…$$"))
-                    .on_hover_text(
-                        "插入单独成段的 $$…$$ 公式，光标落在中间空行；仅研究报告排版支持",
                     )
                     .clicked()
                 {
-                    action = Some(MarkupInsert::MathBlock);
-                    ui.close();
+                    action = Some(MarkupInsert::Label);
                 }
-            })
-            .0
-            .on_hover_text(
-                "插入 LaTeX 数学公式（行内 $…$ 或独立 $$…$$）；公式内引号不受清洗引号转换影响",
-            );
+                egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
+                    theme::Icon::Link,
+                    "交叉引用",
+                ))
+                // 下拉里要切筛选组，点一下就收起就没法用了；选中目标时再手动关。
+                .config(
+                    egui::containers::menu::MenuConfig::default()
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+                )
+                .ui(ui, |ui| {
+                    if let Some(id) = crossref_menu(ui, &self.doc.generated_markdown) {
+                        action = Some(MarkupInsert::Snippet(format!("{{@{id}}}"), 0, "交叉引用"));
+                        ui.close();
+                    }
+                })
+                .0
+                .on_hover_text("插入 {@id} 交叉引用：预览与 PDF 中印成被引对象的编号");
+                egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
+                    theme::Icon::Quote,
+                    "文献引用",
+                ))
+                // 下拉里要搜索、切筛选组、勾选几条，点一下就收起就没法用了；选中时再手动关。
+                .config(
+                    egui::containers::menu::MenuConfig::default()
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+                )
+                .ui(ui, |ui| {
+                    let markdown = &self.doc.generated_markdown;
+                    let library = export::bibliography::library(
+                        &self.doc.draft.research.bibliography_content,
+                    );
+                    let cited = preview::research_citations(
+                        ui.ctx(),
+                        markdown,
+                        &self.doc.draft.research.bibliography_content,
+                    );
+                    let cursor = crate::draft_page::editor_cursor(ui.ctx(), markdown);
+                    match citation::citation_menu(ui, markdown, &library, &cited, cursor) {
+                        Some(citation::CitationPick::Insert(keys)) => {
+                            action = Some(MarkupInsert::Citation(keys));
+                            ui.close();
+                        }
+                        Some(citation::CitationPick::Import) => {
+                            action = Some(MarkupInsert::ImportBibliography);
+                            ui.close();
+                        }
+                        None => {}
+                    }
+                })
+                .0
+                .on_hover_text(
+                    "插入 [@key] 文献引用：预览与 PDF 中印成上标方括号序号（按首次引用先后编号）；\
+                 序号作句子成分时手写 @key，与正文平排。\
+                 可搜索作者、题名、年份；勾选几条一起插成 [@a; @b]",
+                );
+                if ui
+                    .add(theme::icon_text_button(theme::Icon::Superscript, "脚注"))
+                    .on_hover_text(
+                        "插入行内脚注 [^id]:(内容)，光标留在 id 处；\
+                     冒号与括号写成全角“：（）”也认",
+                    )
+                    .clicked()
+                {
+                    action = Some(MarkupInsert::Snippet(
+                        "[^]:(内容)".to_string(),
+                        "]:(内容)".len(),
+                        "脚注",
+                    ));
+                }
+                egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
+                    theme::Icon::Sigma,
+                    "公式",
+                ))
+                .ui(ui, |ui| {
+                    if ui
+                        .add(theme::menu_text_item("行内公式 $…$"))
+                        .on_hover_text("在光标处插入一对 $…$，光标落在中间；仅研究报告排版支持")
+                        .clicked()
+                    {
+                        action = Some(MarkupInsert::Snippet("$$".to_string(), 1, "行内公式"));
+                        ui.close();
+                    }
+                    if ui
+                        .add(theme::menu_text_item("独立公式 $$…$$"))
+                        .on_hover_text(
+                            "插入单独成段的 $$…$$ 公式，光标落在中间空行；仅研究报告排版支持",
+                        )
+                        .clicked()
+                    {
+                        action = Some(MarkupInsert::MathBlock);
+                        ui.close();
+                    }
+                })
+                .0
+                .on_hover_text(
+                    "插入 LaTeX 数学公式（行内 $…$ 或独立 $$…$$）；公式内引号不受清洗引号转换影响",
+                );
+            });
         });
-        toolbar_separator(ui);
+        flow.separator();
 
         // 三、表题。表格与图片本身在「插入」分区，这里只管表题这条 mdx 写法。
-        ui.add_enabled_ui(editable, |ui| {
-            if ui
-                .add(theme::icon_text_button(theme::Icon::Table, "表题"))
-                .on_hover_text(
-                    "在光标所在行之上插入独占一行的“表：”，写在表格上一行；\
+        flow.group(ui, |ui| {
+            ui.add_enabled_ui(editable, |ui| {
+                if ui
+                    .add(theme::icon_text_button(theme::Icon::Table, "表题"))
+                    .on_hover_text(
+                        "在光标所在行之上插入独占一行的“表：”，写在表格上一行；\
                      表号由程序生成，行尾可再加 {#id} 锚点",
-                )
-                .clicked()
-            {
-                action = Some(MarkupInsert::Caption);
-            }
+                    )
+                    .clicked()
+                {
+                    action = Some(MarkupInsert::Caption);
+                }
+            });
         });
-        toolbar_separator(ui);
+        flow.separator();
 
         // 四、引文与文框：`>` 引用块。选中几行就包成块，光标在空行上插模板，
         // 在已有的块里再点一次去掉标记。
-        ui.add_enabled_ui(editable, |ui| {
-            if ui
-                .add(theme::icon_text_button(theme::Icon::TextQuote, "引文"))
+        flow.group(ui, |ui| {
+            ui.add_enabled_ui(editable, |ui| {
+                if ui
+                    .add(theme::icon_text_button(theme::Icon::TextQuote, "引文"))
                 .on_hover_text(
                     "把选中的几行设为引文（行首加“> ”）：楷体、左右各缩进两字，                     “——”开头的一行是出处、靠右排；光标在空行上时插一个模板，                     在引文里再点一次恢复成普通段落",
                 )
@@ -1127,6 +1379,7 @@ impl DraftPage<'_> {
             .on_hover_text(
                 "把选中的几行包成文框（首行“> [!案例] 标题”）：细框、浅灰底，                 标题行印“案例 2.1　标题”，每种名称各编各的号；光标在空行上时插一个模板，                 在文框里选另一个名称就改名，选同一个名称恢复成普通段落",
             );
+            });
         });
 
         match action {
@@ -1148,7 +1401,7 @@ impl DraftPage<'_> {
     }
 
     /// 格式：改已有文字的 Markdown 标记。这里只放导出器认识的语法。
-    pub(crate) fn ribbon_format(&mut self, ui: &mut egui::Ui) {
+    fn ribbon_format(&mut self, ui: &mut egui::Ui, flow: &mut RibbonFlow) {
         let editable = !self.doc.read_only() && !self.doc.ai_workspace_open();
         let current = self.heading_level_at_cursor(ui.ctx());
         let lists_ok = self.can_use_list_tool(ui.ctx());
@@ -1166,6 +1419,7 @@ impl DraftPage<'_> {
         // 导出时自动编「第N章」「N.M」这类序号。
         let research = self.doc.draft.kind.is_research();
         ui.add_enabled_ui(editable, |ui| {
+            flow.group(ui, |ui| {
             let title_tip = if research {
                 "报告题名（#）：整篇至多一个，印在封面上，正文版面不排"
             } else {
@@ -1222,9 +1476,11 @@ impl DraftPage<'_> {
                 heading = Some((0, "正文"));
             }
             self.heading_focus_button(ui);
-            toolbar_separator(ui);
+            });
+            flow.separator();
 
             // 二、字符与段落
+            flow.group(ui, |ui| {
             if ui
                 .add(theme::icon_text_button(theme::Icon::Bold, "加粗"))
                 .on_hover_text(format!(
@@ -1284,9 +1540,11 @@ impl DraftPage<'_> {
             {
                 ordered = true;
             }
-            toolbar_separator(ui);
+            });
+            flow.separator();
 
             // 三、整行对齐：插一行 `<!-- [居中] -->` / `<!-- [居右] -->`，管到空行为止。
+            flow.group(ui, |ui| {
             for (icon, label, which) in [
                 (theme::Icon::AlignCenter, "居中", export::LineAlign::Center),
                 (theme::Icon::AlignRight, "居右", export::LineAlign::Right),
@@ -1420,8 +1678,10 @@ impl DraftPage<'_> {
                 let cur = self.numbered_table_at_cursor(ui.ctx()).unwrap_or(false);
                 self.set_numbered_table(ui.ctx(), !cur);
             }
+            });
 
-            toolbar_separator(ui);
+            flow.separator();
+            flow.group(ui, |ui| {
             if !self.doc.draft.kind.is_research() {
                 let kind = self.doc.draft.kind;
                 egui::containers::menu::MenuButton::from_button(theme::dropdown_icon_text_button(
@@ -1477,6 +1737,7 @@ impl DraftPage<'_> {
                     }
                 });
             }
+            });
         });
 
         if let Some((level, label)) = heading {
@@ -1510,11 +1771,12 @@ impl DraftPage<'_> {
     /// 分区里的命令只做正向转换：把可能不合标准的 Markdown 变成合规的 Markdown。
     /// 反向操作（Markdown 退回公文编号、剥掉 Markdown 标记、清除全部编号）已经
     /// 去掉——它们把已经成形的结构拆散，与清洗的目的正相反。
-    pub(crate) fn ribbon_clean(&mut self, ui: &mut egui::Ui) {
+    fn ribbon_clean(&mut self, ui: &mut egui::Ui, flow: &mut RibbonFlow) {
         let editable = !self.doc.read_only() && !self.doc.ai_workspace_open();
         let mut action = None;
         ui.add_enabled_ui(editable, |ui| {
             // 一、结构标注：把不合标准的标注改成公文助手认的标注。
+            flow.group(ui, |ui| {
             if ui
                 .add(theme::icon_text_button(
                     theme::Icon::FileCheck,
@@ -1553,9 +1815,11 @@ impl DraftPage<'_> {
             {
                 action = Some(CleanAction::NormalizeTables);
             }
-            toolbar_separator(ui);
+            });
+            flow.separator();
 
             // 二、文本格式：都复用导入端同一套清洗函数，不另写一份规则。
+            flow.group(ui, |ui| {
             if ui
                 .add(theme::icon_text_button(theme::Icon::Eraser, "清理空格"))
                 .on_hover_text("清理多余空格、汉字之间的空格、全角数字与全角字母")
@@ -1597,9 +1861,11 @@ impl DraftPage<'_> {
             {
                 action = Some(CleanAction::TidyBlankLines);
             }
-            toolbar_separator(ui);
+            });
+            flow.separator();
 
             // 三、一键：把上面几步按固定顺序全跑一遍。
+            flow.group(ui, |ui| {
             if ui
                 .add(theme::icon_text_button(
                     theme::Icon::BrushCleaning,
@@ -1612,8 +1878,9 @@ impl DraftPage<'_> {
             {
                 action = Some(CleanAction::CleanAll);
             }
+            });
         });
-        self.batch_edit_undo_ui(ui);
+        flow.group(ui, |ui| self.batch_edit_undo_ui(ui));
         if let Some(action) = action {
             self.apply_clean(ui.ctx(), action);
         }
@@ -1697,113 +1964,119 @@ impl DraftPage<'_> {
     }
 
     /// 审校：校验、文字复核、结果抽屉、查找替换与版本对照（字数统一在状态栏显示）。
-    pub(crate) fn ribbon_review(&mut self, ui: &mut egui::Ui) {
+    fn ribbon_review(&mut self, ui: &mut egui::Ui, flow: &mut RibbonFlow) {
         let has_draft = !self.doc.generated_markdown.trim().is_empty();
 
-        if ui
-            .add_enabled(
-                has_draft,
-                theme::icon_text_button(theme::Icon::Refresh, "重新校验"),
-            )
-            .on_hover_text("按当前文档要素与规则重新检查一遍审校稿")
-            .clicked()
-        {
-            self.revalidate();
-            if !self.doc.warnings.is_empty() || !self.doc.revisions.is_empty() {
-                self.open_result_drawer();
-            }
-            *self.status = "已重新执行规则校验。".into();
-        }
-        // 复核紧挨着校验：两者产出的都是同一条总线上的建议，只是一个靠词表、
-        // 一个靠小模型，用户不该为了它们跑两个地方。
-        #[cfg(feature = "ai-workbench")]
-        {
-            let review_ready = has_draft
-                && self.doc.can_edit_body()
-                && self.config.revise_model.enabled
-                && !self.doc.busy;
+        flow.group(ui, |ui| {
             if ui
                 .add_enabled(
-                    review_ready,
-                    theme::icon_text_button(theme::Icon::Sparkles, "AI 文字复核"),
+                    has_draft,
+                    theme::icon_text_button(theme::Icon::Refresh, "重新校验"),
                 )
-                .on_hover_text("用小模型逐句检查语病，结果进修订建议，逐条确认后才改正文")
-                .on_disabled_hover_text(if self.config.revise_model.enabled {
-                    "需要先有正文，且当前没有正在运行的任务"
-                } else {
-                    "未启用：请在「AI 管理 → 文字复核」中配置复核用的小模型"
-                })
+                .on_hover_text("按当前文档要素与规则重新检查一遍审校稿")
                 .clicked()
             {
-                self.start_model_review();
+                self.revalidate();
+                if !self.doc.warnings.is_empty() || !self.doc.revisions.is_empty() {
+                    self.open_result_drawer();
+                }
+                *self.status = "已重新执行规则校验。".into();
             }
-        }
-        let drawer_open = self.doc.result_drawer_open;
-        let warnings_count = self.doc.warnings.len() + self.doc.revisions.pending_count();
-        if ui
-            .add(
-                theme::icon_text_button(
-                    if warnings_count > 0 {
-                        theme::Icon::TriangleAlert
+            // 复核紧挨着校验：两者产出的都是同一条总线上的建议，只是一个靠词表、
+            // 一个靠小模型，用户不该为了它们跑两个地方。
+            #[cfg(feature = "ai-workbench")]
+            {
+                let review_ready = has_draft
+                    && self.doc.can_edit_body()
+                    && self.config.revise_model.enabled
+                    && !self.doc.busy;
+                if ui
+                    .add_enabled(
+                        review_ready,
+                        theme::icon_text_button(theme::Icon::Sparkles, "AI 文字复核"),
+                    )
+                    .on_hover_text("用小模型逐句检查语病，结果进修订建议，逐条确认后才改正文")
+                    .on_disabled_hover_text(if self.config.revise_model.enabled {
+                        "需要先有正文，且当前没有正在运行的任务"
                     } else {
-                        theme::Icon::SquareCheck
-                    },
-                    "校验结果",
+                        "未启用：请在「AI 管理 → 文字复核」中配置复核用的小模型"
+                    })
+                    .clicked()
+                {
+                    self.start_model_review();
+                }
+            }
+            let drawer_open = self.doc.result_drawer_open;
+            let warnings_count = self.doc.warnings.len() + self.doc.revisions.pending_count();
+            if ui
+                .add(
+                    theme::icon_text_button(
+                        if warnings_count > 0 {
+                            theme::Icon::TriangleAlert
+                        } else {
+                            theme::Icon::SquareCheck
+                        },
+                        "校验结果",
+                    )
+                    .selected(drawer_open),
                 )
-                .selected(drawer_open),
-            )
-            .on_hover_text("开关右侧的审校提示抽屉")
-            .clicked()
-        {
-            self.doc.result_drawer_open = !drawer_open;
-        }
-        self.warning_badge(ui);
-        toolbar_separator(ui);
+                .on_hover_text("开关右侧的审校提示抽屉")
+                .clicked()
+            {
+                self.doc.result_drawer_open = !drawer_open;
+            }
+            self.warning_badge(ui);
+        });
+        flow.separator();
 
-        if ui
-            .add(theme::icon_text_button(
-                if self.doc.can_edit_body() {
-                    theme::Icon::Replace
-                } else {
-                    theme::Icon::Search
-                },
-                if self.doc.can_edit_body() {
-                    "查找替换"
-                } else {
-                    "查找"
-                },
-            ))
-            .on_hover_text(format!(
-                "{}（{}）",
-                if self.doc.can_edit_body() {
-                    "在审校稿里查找并替换"
-                } else {
-                    "只读稿件仅支持查找定位"
-                },
-                theme::primary_shortcut("F")
-            ))
-            .clicked()
-        {
-            self.doc.markdown_find.open = true;
-            self.doc.markdown_find.focus_query = true;
-        }
-        toolbar_separator(ui);
+        flow.group(ui, |ui| {
+            if ui
+                .add(theme::icon_text_button(
+                    if self.doc.can_edit_body() {
+                        theme::Icon::Replace
+                    } else {
+                        theme::Icon::Search
+                    },
+                    if self.doc.can_edit_body() {
+                        "查找替换"
+                    } else {
+                        "查找"
+                    },
+                ))
+                .on_hover_text(format!(
+                    "{}（{}）",
+                    if self.doc.can_edit_body() {
+                        "在审校稿里查找并替换"
+                    } else {
+                        "只读稿件仅支持查找定位"
+                    },
+                    theme::primary_shortcut("F")
+                ))
+                .clicked()
+            {
+                self.doc.markdown_find.open = true;
+                self.doc.markdown_find.focus_query = true;
+            }
+        });
+        flow.separator();
 
         // 字数统一由状态栏展示（只保留一个口径，不再在这里显示第二套含标点字符数）。
-        let diff_on = self.doc.preview_mode == PreviewMode::VersionDiff;
-        if ui
-            .add(theme::icon_text_button(theme::Icon::History, "版本对照").selected(diff_on))
-            .on_hover_text(
-                "打开版本对照：左边看变更块与基准比较，右边看花脸稿预览；再点一次回到源码编辑",
-            )
-            .clicked()
-        {
-            if diff_on {
-                self.switch_preview_mode(PreviewMode::Source);
-            } else {
-                self.switch_preview_mode(PreviewMode::VersionDiff);
+        flow.group(ui, |ui| {
+            let diff_on = self.doc.preview_mode == PreviewMode::VersionDiff;
+            if ui
+                .add(theme::icon_text_button(theme::Icon::History, "版本对照").selected(diff_on))
+                .on_hover_text(
+                    "打开版本对照：左边看变更块与基准比较，右边看花脸稿预览；再点一次回到源码编辑",
+                )
+                .clicked()
+            {
+                if diff_on {
+                    self.switch_preview_mode(PreviewMode::Source);
+                } else {
+                    self.switch_preview_mode(PreviewMode::VersionDiff);
+                }
             }
-        }
+        });
     }
 }
 
