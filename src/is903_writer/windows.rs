@@ -414,13 +414,18 @@ fn recheck_open_volume(drive: &Drive, target: &Target) -> Result<()> {
 }
 
 /// 写入和收尾命令已经成功后，介质会变成只读，IS903 也可能重新枚举。
-/// 回读校验先试旧句柄，失败再等新的连接并用只读句柄重试；不能因为
-/// 写后的卷卸载/重新枚举失败就把已经写好的盘报成「刻录失败」。
+/// 回读校验先试旧句柄，成功即可直接返回；失败才等新的连接并用只读句柄重试，
+/// 不能因为写后的卷卸载/重新枚举失败就把已经写好的盘报成「刻录失败」。
 fn verify_after_burn(target: &Target, drive: Drive, image: &[u8]) -> Result<()> {
     // 介质已封盘时锁卷/卸载可能直接失败；它只影响卷缓存，不影响 SCSI 回读。
     let _ = drive.dismount();
     let old_error = if recheck_open_volume(&drive, target).is_ok() {
-        verify(&drive, image).err()
+        match verify(&drive, image) {
+            // 已经通过原句柄确认介质内容正确；有些机器写后不会重新枚举，
+            // 或者重新枚举后的卷尚未出现，不能继续强求新句柄再校验一次。
+            Ok(()) => return Ok(()),
+            Err(error) => Some(error),
+        }
     } else {
         None
     };
