@@ -10,6 +10,7 @@ use crate::preview::marks::{self, LineMarks};
 use crate::preview::math_flow;
 use crate::preview::{INDENT_CHARS, Metrics};
 use crate::theme;
+use crate::typeset;
 use eframe::egui;
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{Align, FontId, Stroke};
@@ -488,7 +489,21 @@ pub(crate) fn glyph_ranges(text: &str, ranges: &[Range<usize>]) -> Vec<Range<usi
         .collect()
 }
 
-/// 排版一段文字：先按中文避头尾（禁则）算好断点，再交给 egui 逐行排。
+/// 一行断行结果：字符区间，以及行尾是否因英文断词补连字符。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BrokenLine {
+    chars: Range<usize>,
+    hyphen: bool,
+}
+
+/// 一处需要在行尾补画连字符的位置：行号、连字符格式与宽度。
+struct HyphenMark {
+    row: usize,
+    format: TextFormat,
+    advance: f32,
+}
+
+/// 排版一段文字：先按中文避头尾（禁则）与英文断词算好断点，再交给 egui 逐行排。
 ///
 /// epaint 自带的断行只认它内置的那串「不能出现在行首」的字符
 /// （`is_cjk_break_allowed`）：全角标点（`，` `；` `：` `？` `！` `）` 等）一个都
@@ -496,61 +511,205 @@ pub(crate) fn glyph_ranges(text: &str, ranges: &[Range<usize>]) -> Vec<Range<usi
 /// 根本不判，于是断行会把标点甩到下一行行首。中文公文的禁则比那串字符宽得多，
 /// 这里先按自然宽度量一遍，用完整的避头尾规则重算断点，插成硬换行后再交给 epaint。
 ///
-/// 这里插入的换行符不产生字形，所以逐行累积的 `glyphs.len()` 仍等于原文本里去掉
-/// 换行后的字符下标——`justified_rows` 与各处点击命中都依赖这个不变量切片。**原文
-/// 自带的换行**（表格格内的 `<br>`）是另一回事：它不产生字形却占字符下标，
-/// [`row_byte_ranges`] 专门把它算进行边界。
+/// 英文长词与长串在行尾/格边放不下时按音节（或兜底位置）断开，并在行尾补画一个
+/// 连字符。连字符不写进文本，只贴到行的网格里，所以逐行累积的 `glyphs.len()` 仍
+/// 等于原文本里去掉换行后的字符下标——`justified_rows` 与各处点击命中都依赖这个
+/// 不变量切片。**原文自带的换行**（表格格内的 `<br>`）是另一回事：它不产生字形
+/// 却占字符下标，[`row_byte_ranges`] 专门把它算进行边界。
 pub(crate) fn layout(ui: &egui::Ui, job: LayoutJob) -> Arc<egui::Galley> {
-    let job = kinsoku_wrap(ui, job);
-    ui.ctx().fonts_mut(|fonts| fonts.layout_job(job))
+    let Some((wrapped, marks)) = kinsoku_wrap(ui, &job) else {
+        return ui.ctx().fonts_mut(|fonts| fonts.layout_job(job));
+    };
+    let galley = ui.ctx().fonts_mut(|fonts| fonts.layout_job(wrapped));
+    if marks.is_empty() {
+        galley
+    } else {
+        apply_hyphens(ui, galley, &marks)
+    }
 }
 
-/// 按避头尾规则把排版任务拆成硬换行；不需要重排时原样返回。
-fn kinsoku_wrap(ui: &egui::Ui, job: LayoutJob) -> LayoutJob {
+/// 按避头尾与英文断词规则把排版任务拆成硬换行；不需要重排时返回 `None`。
+/// 同时给出每行行尾需要补画的连字符位置。
+fn kinsoku_wrap(ui: &egui::Ui, job: &LayoutJob) -> Option<(LayoutJob, Vec<HyphenMark>)> {
     let width = job.wrap.max_width;
     if !width.is_finite() || job.text.is_empty() || job.sections.is_empty() {
-        return job;
+        return None;
     }
     // 不限宽排一遍：每个自然段摊成一行，字形位置就是自然宽度。
     let mut flat = job.clone();
     flat.wrap.max_width = f32::INFINITY;
     let measured = ui.ctx().fonts_mut(|fonts| fonts.layout_job(flat));
 
+    let char_bytes = job
+        .text
+        .char_indices()
+        .map(|(byte, _)| byte)
+        .collect::<Vec<_>>();
+    let format_at = |char_index: usize| -> Option<TextFormat> {
+        let byte = *char_bytes.get(char_index)?;
+        job.sections
+            .iter()
+            .find(|section| section.byte_range.start.0 <= byte && byte < section.byte_range.end.0)
+            .map(|section| section.format.clone())
+    };
+    let mut hyphen_cache: Vec<(FontId, f32)> = Vec::new();
+    let mut hyphen_width = |format: &TextFormat| -> f32 {
+        if let Some((_, width)) = hyphen_cache
+            .iter()
+            .find(|(font, _)| *font == format.font_id)
+        {
+            return *width;
+        }
+        let width = ui
+            .ctx()
+            .fonts_mut(|fonts| fonts.glyph_width(&format.font_id, '-'));
+        hyphen_cache.push((format.font_id.clone(), width));
+        width
+    };
+
     let mut breaks = Vec::new();
+    let mut marks = Vec::new();
     let mut rows = measured.rows.iter();
     let mut char_start = 0usize;
+    let mut row_index = 0usize;
     // 不限宽时 galley 的行与 `\n` 切出的自然段一一对应。
     for paragraph in job.text.split('\n') {
         let Some(row) = rows.next() else { break };
         let count = paragraph.chars().count();
-        if count > 0 {
-            for line in kinsoku_lines(&row.glyphs, width) {
-                if line.end < count {
-                    breaks.push(char_start + line.end);
+        if count == 0 {
+            row_index += 1;
+        } else {
+            let shaped = row
+                .glyphs
+                .iter()
+                .map(|glyph| (glyph.chr, glyph.pos.x, glyph.advance_width))
+                .collect::<Vec<_>>();
+            let lines = {
+                let mut hyphen_at = |local: usize| {
+                    let char_index = char_start + local;
+                    format_at(char_index)
+                        .map(|format| hyphen_width(&format))
+                        .unwrap_or(0.0)
+                };
+                break_lines_with_hyphens(&shaped, width, &mut hyphen_at)
+            };
+            for line in lines {
+                let end = line.chars.end;
+                if line.hyphen
+                    && end > 0
+                    && let Some(format) = format_at(char_start + end - 1)
+                {
+                    let advance = hyphen_width(&format);
+                    marks.push(HyphenMark {
+                        row: row_index,
+                        format,
+                        advance,
+                    });
                 }
+                if end < count {
+                    breaks.push(char_start + end);
+                }
+                row_index += 1;
             }
         }
         char_start += count + 1;
     }
-    if breaks.is_empty() {
-        return job;
+    if breaks.is_empty() && marks.is_empty() {
+        return None;
     }
-    hard_wrapped_job(&job, &breaks)
+    let wrapped = if breaks.is_empty() {
+        job.clone()
+    } else {
+        hard_wrapped_job(job, &breaks)
+    };
+    Some((wrapped, marks))
 }
 
-/// 取出字形流做断行：`(字符, 行内左缘, 前进宽度)`。
-fn kinsoku_lines(glyphs: &[egui::epaint::text::Glyph], width: f32) -> Vec<Range<usize>> {
-    let shaped = glyphs
-        .iter()
-        .map(|glyph| (glyph.chr, glyph.pos.x, glyph.advance_width))
-        .collect::<Vec<_>>();
-    break_lines(&shaped, width)
+/// 给断词行补画行尾连字符：连字符只进行的网格，不进 `glyphs`，因此字符/字形
+/// 下标与点击映射完全不变。居中、右对齐的行按多出的连字符宽度回移，避免出血。
+fn apply_hyphens(
+    ui: &egui::Ui,
+    galley: Arc<egui::Galley>,
+    marks: &[HyphenMark],
+) -> Arc<egui::Galley> {
+    let mut galley = Arc::unwrap_or_clone(galley);
+    let halign = galley.job.halign;
+    let mut added_vertices = 0usize;
+    let mut added_indices = 0usize;
+    for mark in marks {
+        let Some(placed) = galley.rows.get_mut(mark.row) else {
+            continue;
+        };
+        // 用与上一字相同的 TextFormat 排一个连字符，取它的网格与前进宽度。
+        let mut hyphen_job = LayoutJob::default();
+        hyphen_job.append("-", 0.0, mark.format.clone());
+        let hyphen = ui.ctx().fonts_mut(|fonts| fonts.layout_job(hyphen_job));
+        let Some(hyphen_row) = hyphen.rows.first() else {
+            continue;
+        };
+        let mut mesh = hyphen_row.visuals.mesh.clone();
+        let row = Arc::make_mut(&mut placed.row);
+        let Some(last) = row.glyphs.last() else {
+            continue;
+        };
+        let start_x = last.max_x();
+        for vertex in &mut mesh.vertices {
+            vertex.pos.x += start_x;
+        }
+        let bounds = mesh.calc_bounds();
+        if bounds.is_positive() {
+            row.visuals.mesh_bounds = row.visuals.mesh_bounds.union(bounds);
+        }
+        added_vertices += mesh.vertices.len();
+        added_indices += mesh.indices.len();
+        row.visuals.mesh.append_ref(&mesh);
+        row.size.x = row.size.x.max(start_x + mark.advance);
+        let shift = match halign {
+            egui::Align::LEFT => 0.0,
+            egui::Align::Center => mark.advance / 2.0,
+            egui::Align::RIGHT => mark.advance,
+        };
+        if shift != 0.0 {
+            placed.pos.x -= shift;
+        }
+    }
+    galley.num_vertices += added_vertices;
+    galley.num_indices += added_indices;
+    // 重新外扩整张 galley 的边界（右对齐可能是负坐标）。
+    let mut rect = galley.rect;
+    let mut mesh_bounds = galley.mesh_bounds;
+    for placed in &galley.rows {
+        let row_rect =
+            egui::Rect::from_min_size(placed.pos, egui::vec2(placed.row.size.x, placed.row.size.y));
+        rect |= row_rect;
+        mesh_bounds |= placed
+            .row
+            .visuals
+            .mesh_bounds
+            .translate(placed.pos.to_vec2());
+    }
+    galley.rect = rect;
+    galley.mesh_bounds = mesh_bounds;
+    Arc::new(galley)
 }
 
 /// 避头尾断行的纯逻辑：给定逐字（字符 + 左缘 + 前进宽度）与行宽，返回每行的字符
 /// 区间。贪心填满一行后，从行尾往前找最近的合法断点；避头点会被连同前一个字一起
-/// 挤到下一行（追出），避尾点则自己挪到下一行。
+/// 挤到下一行（追出），避尾点则自己挪到下一行。整行都找不到断点的长英文词/长串
+/// 按音节（无音节时按兜底间隔）从中间断开并标记行尾补连字符，不再让单词撑出格宽。
+#[cfg(test)]
 fn break_lines(shaped: &[(char, f32, f32)], width: f32) -> Vec<Range<usize>> {
+    break_lines_with_hyphens(shaped, width, |_| 0.5)
+        .into_iter()
+        .map(|line| line.chars)
+        .collect()
+}
+
+fn break_lines_with_hyphens(
+    shaped: &[(char, f32, f32)],
+    width: f32,
+    mut hyphen_width: impl FnMut(usize) -> f32,
+) -> Vec<BrokenLine> {
     let count = shaped.len();
     let mut lines = Vec::new();
     let mut start = 0usize;
@@ -563,12 +722,18 @@ fn break_lines(shaped: &[(char, f32, f32)], width: f32) -> Vec<Range<usize>> {
         }
         if end == start {
             // 一个字的宽度就超过整行（畸形输入）：独占一行，保证循环前进。
-            lines.push(start..start + 1);
+            lines.push(BrokenLine {
+                chars: start..start + 1,
+                hyphen: false,
+            });
             start += 1;
             continue;
         }
         if end >= count {
-            lines.push(start..count);
+            lines.push(BrokenLine {
+                chars: start..count,
+                hyphen: false,
+            });
             break;
         }
         // 从行尾往前找最近的合法断点。
@@ -581,20 +746,119 @@ fn break_lines(shaped: &[(char, f32, f32)], width: f32) -> Vec<Range<usize>> {
             }
             candidate -= 1;
         }
-        let break_at = match break_at {
-            Some(at) => at,
-            None => {
-                // 整段都找不到断点（长西文串、长数字）：向后让这一行溢出到下一个
-                // 断点，宁可放宽一点也不把单词、数字拦腰切开。
-                let mut at = end + 1;
-                while at < count && !can_break_between(shaped[at - 1].0, shaped[at].0) {
-                    at += 1;
+        if let Some(at) = break_at {
+            // 断点后面紧跟一个放不下的英文长词时，按音节在行尾断开并补连字符，
+            // 不把整个词甩到下一行（两端对齐时行尾也不会空出一大截）。
+            let mut hyphenated = None;
+            if at < end && shaped[at].0.is_ascii_alphanumeric() && !shaped[at].0.is_ascii_digit() {
+                let mut token_end = at + 1;
+                while token_end < count
+                    && !can_break_between(shaped[token_end - 1].0, shaped[token_end].0)
+                {
+                    token_end += 1;
                 }
-                at.min(count)
+                let token = shaped[at..token_end]
+                    .iter()
+                    .map(|(ch, _, _)| *ch)
+                    .collect::<String>();
+                let hyphenatable = token.chars().count() >= 6
+                    && token.chars().any(|ch| ch.is_ascii_alphabetic())
+                    && token.chars().all(|ch| {
+                        ch.is_ascii_alphanumeric()
+                            || matches!(
+                                ch,
+                                '-' | '_'
+                                    | '.'
+                                    | '/'
+                                    | ':'
+                                    | '@'
+                                    | '#'
+                                    | '%'
+                                    | '&'
+                                    | '?'
+                                    | '='
+                                    | '+'
+                                    | '~'
+                            )
+                    });
+                if hyphenatable {
+                    let hw = hyphen_width(token_end - 1);
+                    if let Some(cut) = typeset::choose_word_cut(&token, width, hw, |cut| {
+                        let absolute = at + cut - 1;
+                        shaped[absolute].1 + shaped[absolute].2 - line_start
+                    }) && cut >= 2
+                        && cut + 2 <= token.chars().count()
+                        && at + cut <= end
+                    {
+                        hyphenated = Some(at + cut);
+                    }
+                }
             }
-        };
-        lines.push(start..break_at);
-        start = break_at;
+            if let Some(break_at) = hyphenated {
+                lines.push(BrokenLine {
+                    chars: start..break_at,
+                    hyphen: true,
+                });
+                start = break_at;
+                continue;
+            }
+            lines.push(BrokenLine {
+                chars: start..at,
+                hyphen: false,
+            });
+            start = at;
+            continue;
+        }
+        // 整行找不到断点：这是一个长英文词或长串，尝试在词中间断并补连字符。
+        let mut token_end = end + 1;
+        while token_end < count && !can_break_between(shaped[token_end - 1].0, shaped[token_end].0)
+        {
+            token_end += 1;
+        }
+        token_end = token_end.min(count);
+        let token = shaped[start..token_end]
+            .iter()
+            .map(|(ch, _, _)| *ch)
+            .collect::<String>();
+        let hyphenatable = token.chars().any(|ch| ch.is_ascii_alphanumeric())
+            && token.chars().all(|ch| {
+                ch.is_ascii_alphanumeric()
+                    || matches!(
+                        ch,
+                        '-' | '_' | '.' | '/' | ':' | '@' | '#' | '%' | '&' | '?' | '=' | '+' | '~'
+                    )
+            });
+        let cut = hyphenatable
+            .then(|| {
+                let hw = hyphen_width(token_end - 1);
+                typeset::choose_word_cut(&token, width, hw, |cut| {
+                    let at = start + cut - 1;
+                    shaped[at].1 + shaped[at].2 - line_start
+                })
+            })
+            .flatten();
+        if let Some(cut) = cut
+            && start + cut < token_end
+        {
+            let break_at = start + cut;
+            lines.push(BrokenLine {
+                chars: start..break_at,
+                hyphen: true,
+            });
+            start = break_at;
+            continue;
+        }
+        // 窄到连一个字加连字符都放不下：退回原来的溢出策略，保证循环前进。
+        let mut at = end + 1;
+        while at < count && !can_break_between(shaped[at - 1].0, shaped[at].0) {
+            at += 1;
+        }
+        let at = at.min(count);
+        lines.push(BrokenLine {
+            chars: start..at,
+            hyphen: false,
+        });
+        start = at;
     }
     lines
 }
@@ -863,15 +1127,30 @@ pub(crate) fn justified_rows(
 ) -> Vec<Arc<egui::Galley>> {
     let width = job.wrap.max_width;
     let ranges = row_byte_ranges(job, base);
+    let marks = kinsoku_wrap(ui, job)
+        .map(|(_, marks)| marks)
+        .unwrap_or_default();
     let row_count = base.rows.len();
     let mut galleys = Vec::with_capacity(row_count);
     for (index, row) in base.rows.iter().enumerate() {
-        let extra = if index + 1 == row_count || !width.is_finite() {
-            0.0
-        } else {
-            row_extra_spacing(row, width)
-        };
-        galleys.push(layout(ui, row_job(job, ranges[index].clone(), extra)));
+        let hyphen = marks.iter().find(|mark| mark.row == index);
+        let row_text = row.glyphs.iter().map(|glyph| glyph.chr).collect::<String>();
+        let extra =
+            if index + 1 == row_count || !width.is_finite() || !typeset::contains_han(&row_text) {
+                0.0
+            } else {
+                row_extra_spacing(row, width, hyphen.map_or(0.0, |mark| mark.advance))
+            };
+        let mut galley = layout(ui, row_job(job, ranges[index].clone(), extra));
+        if let Some(mark) = hyphen {
+            let single = HyphenMark {
+                row: 0,
+                format: mark.format.clone(),
+                advance: mark.advance,
+            };
+            galley = apply_hyphens(ui, galley, std::slice::from_ref(&single));
+        }
+        galleys.push(galley);
     }
     galleys
 }
@@ -924,7 +1203,7 @@ fn row_byte_ranges(job: &LayoutJob, base: &egui::Galley) -> Vec<Range<usize>> {
 
 /// 这一行要补多少字距才能撑满 `width`。行末空白不算进已用宽度，
 /// 行首缩进算——缩进本来就占版心，只有它后面的字需要摊掉余量。
-fn row_extra_spacing(row: &egui::epaint::text::PlacedRow, width: f32) -> f32 {
+fn row_extra_spacing(row: &egui::epaint::text::PlacedRow, width: f32, hyphen_advance: f32) -> f32 {
     let glyphs = &row.glyphs;
     let end = glyphs
         .iter()
@@ -934,7 +1213,7 @@ fn row_extra_spacing(row: &egui::epaint::text::PlacedRow, width: f32) -> f32 {
         return 0.0;
     }
     let natural = glyphs[end - 1].pos.x + glyphs[end - 1].advance_width - glyphs[0].pos.x;
-    let slack = width - natural;
+    let slack = width - natural - hyphen_advance;
     // 补不动（整行已经排满甚至溢出）时就不动，避免负字距把字挤在一起。
     if slack <= 0.0 {
         return 0.0;
@@ -2012,7 +2291,11 @@ pub(crate) fn measure_table(
             // 字符下标却不产生字形，不换算就会在第二行起按字符下标索引字形而越界。
             let synthetic_bold_chars = glyph_ranges(&cell_job.text, &synthetic_bold_chars);
             let base = layout(ui, cell_job.clone());
-            let justified = if align == ColumnAlignment::Left && !group && base.rows.len() > 1 {
+            let justified = if align == ColumnAlignment::Left
+                && !group
+                && base.rows.len() > 1
+                && typeset::contains_han(&cell_job.text)
+            {
                 justified_rows(ui, &cell_job, &base)
             } else {
                 Vec::new()
@@ -3550,6 +3833,115 @@ mod tests {
         ];
         let glyphs = shaped(&chars);
         assert_eq!(break_lines(&glyphs, 1.6).first(), Some(&(0..3)));
+    }
+
+    /// 英文长词在窄行内按音节断开并标记行尾补连字符；长数字串/全大写编号
+    /// 没有音节断点时按兜底间隔断开，行尾同样补连字符，文字一个不丢。
+    #[test]
+    fn long_english_words_and_codes_break_with_hyphens() {
+        let word = "internationalization";
+        let chars = word.chars().map(|ch| (ch, 0.5)).collect::<Vec<_>>();
+        let glyphs = shaped(&chars);
+        let lines = break_lines_with_hyphens(&glyphs, 3.0, |_| 0.5);
+        assert!(lines.len() > 1, "{lines:?}");
+        assert!(lines[0].hyphen, "第一行行尾应补连字符：{lines:?}");
+        assert_eq!(lines.first().unwrap().chars.start, 0);
+        assert_eq!(lines.last().unwrap().chars.end, word.chars().count());
+        for pair in lines.windows(2) {
+            assert_eq!(pair[0].chars.end, pair[1].chars.start);
+        }
+        for line in &lines {
+            let last = &glyphs[line.chars.end - 1];
+            let used = last.1 + last.2 - glyphs[line.chars.start].1;
+            assert!(
+                used + if line.hyphen { 0.5 } else { 0.0 } <= 3.0 + 1e-6,
+                "行宽越界：{line:?}"
+            );
+        }
+
+        let code = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let chars = code.chars().map(|ch| (ch, 0.5)).collect::<Vec<_>>();
+        let glyphs = shaped(&chars);
+        let lines = break_lines_with_hyphens(&glyphs, 4.0, |_| 0.5);
+        assert!(lines.len() > 2, "{lines:?}");
+        assert!(
+            lines[..lines.len() - 1].iter().all(|line| line.hyphen),
+            "除末行外都应在行尾补连字符：{lines:?}"
+        );
+        assert_eq!(lines.last().unwrap().chars.end, code.chars().count());
+    }
+
+    #[test]
+    fn layout_paints_hyphen_without_changing_text_or_indices() {
+        let ctx = egui::Context::default();
+        theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+        let metrics = Metrics::new(1000.0, Some(1.0));
+        let _ = crate::test_support::run_ui(&ctx, egui::RawInput::default(), |ui| {
+            let mut task = job(80.0);
+            task.append(
+                "internationalization",
+                0.0,
+                text_format(metrics.body_font(), metrics.line),
+            );
+            let galley = layout(ui, task);
+            assert_eq!(galley.text().replace('\n', ""), "internationalization");
+            assert!(galley.rows.len() > 1, "长词应折成两行以上");
+            let first = &galley.rows[0];
+            let last_glyph = first.glyphs.last().expect("首行有字");
+            assert!(
+                first.visuals.mesh_bounds.max.x > last_glyph.max_x() + 0.1,
+                "行尾应画出连字符网格"
+            );
+            assert!(
+                first.visuals.mesh_bounds.max.x <= 80.5,
+                "行尾连字符不能越出栏宽：{}",
+                first.visuals.mesh_bounds.max.x
+            );
+        });
+    }
+
+    #[test]
+    fn narrow_table_cell_breaks_long_token_instead_of_overflowing() {
+        let ctx = egui::Context::default();
+        theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+        let metrics = Metrics::new(1000.0, Some(1.0));
+        let rows = vec![
+            vec!["术语".to_string()],
+            vec!["ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".to_string()],
+        ];
+        let aligns = [export::ColumnAlign::Left];
+        let mut measured = None;
+        let _ = crate::test_support::run_ui(&ctx, egui::RawInput::default(), |ui| {
+            let table = measure_table(ui, &metrics, &rows, &aligns, &[], 1, false, 120.0)
+                .expect("表格应排出");
+            let all = (0..table.row_heights.len()).collect::<Vec<_>>();
+            table.paint_rows(ui.painter(), &metrics, egui::pos2(0.0, 0.0), &all);
+            measured = Some(table);
+        });
+        let table = measured.expect("表格应排出");
+        let cell = table
+            .cells
+            .iter()
+            .find(|cell| cell.row == 1)
+            .expect("正文格");
+        assert!(cell.galley.rows.len() > 1, "长串应在格内折行");
+        for row in &cell.galley.rows {
+            assert!(
+                row.visuals.mesh_bounds.max.x <= row.size.x + 0.5,
+                "字形网格不能超出行宽"
+            );
+        }
+        let max_right = cell
+            .galley
+            .rows
+            .iter()
+            .map(|row| row.visuals.mesh_bounds.max.x)
+            .fold(0.0_f32, f32::max);
+        let inner = table.widths[0] - 2.0 * cell.horizontal_padding;
+        assert!(
+            max_right <= inner + 1.0,
+            "长串越出格宽：{max_right} > {inner}"
+        );
     }
 
     #[test]

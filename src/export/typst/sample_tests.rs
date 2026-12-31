@@ -849,6 +849,45 @@ fn typst_samples() {
     }
 }
 
+/// 中英文混排断词样张：直接用仓库里的真实 Markdown 测试稿排 PDF 与 Word，
+/// 并把 PDF 每页渲染成 PNG，供中文英文断词与表格不越格的目视检查。
+///
+/// ```text
+/// cargo test --locked typst_samples_english_hyphenation -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "依赖本机 runtime 字体，手动运行"]
+fn typst_samples_english_hyphenation() {
+    if crate::portable_runtime::find_font_dir().is_none() {
+        return;
+    }
+    let markdown = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/中英文混排断词测试稿.md"),
+    )
+    .expect("读取中英文混排测试稿");
+    let dir = sample_dir().join("english-hyphenation");
+    std::fs::create_dir_all(&dir).unwrap();
+    let fonts = FontConfig::default();
+    let display = UnitDisplay::new(&[]);
+    let numbering = NumberingConfig::default();
+    let input = base_input(TemplateKind::PlainDocument);
+    let _ = std::fs::remove_file(dir.join("word.docx"));
+    crate::export::docx::write_docx(&dir.join("word.docx"), &input, &markdown, &display).unwrap();
+    let outcome = super::write_pdf_with_base(
+        &dir.join("typst.pdf"),
+        &input,
+        &markdown,
+        &display,
+        &fonts,
+        &numbering,
+        &ElementMarks::default(),
+        &dir,
+    )
+    .unwrap();
+    save_page_images(&outcome.pdf, &dir);
+    eprintln!("english-hyphenation: {} 页", outcome.pages);
+}
+
 /// 把 PDF 每页渲染成 `page-N.png`（宽 1240 像素，约 150dpi）。
 fn save_page_images(pdf: &[u8], dir: &Path) {
     use hayro::RenderCache;

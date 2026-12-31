@@ -69,7 +69,8 @@ fn font_for_base(base: &str) -> &'static EnclosedFont {
 pub(crate) fn pack(xml: XMLDocx) -> Result<Vec<u8>> {
     let mut cursor = Cursor::new(Vec::new());
     xml.pack(&mut cursor).context("生成 DOCX 包失败")?;
-    embed_enclosed_fonts(cursor.into_inner())
+    let embedded = embed_enclosed_fonts(cursor.into_inner())?;
+    rewrite_hyphenation_parts(embedded)
 }
 
 fn embed_enclosed_fonts(source: Vec<u8>) -> Result<Vec<u8>> {
@@ -98,7 +99,7 @@ fn embed_enclosed_fonts(source: Vec<u8>) -> Result<Vec<u8>> {
         return Ok(source);
     }
 
-    // 老版 runtime 可能还没生成子集字体：保持原文档原样，不写入失效字体名。
+    // 老版 runtime 可能还没生成子集字体：不写入失效字体名。
     let Some(font_dir) = crate::portable_runtime::find_font_dir() else {
         return Ok(source);
     };
@@ -166,14 +167,10 @@ fn embed_enclosed_fonts(source: Vec<u8>) -> Result<Vec<u8>> {
         replacements.insert(part, bytes);
     }
 
-    // settings.xml：打开「嵌入 TrueType 字体」。
+    // settings.xml：打开「嵌入 TrueType 字体」与自动断词。
     if let Some((_, bytes)) = entries.iter().find(|(name, _)| name == "word/settings.xml") {
         let settings = String::from_utf8(bytes.clone()).context("word/settings.xml 不是 UTF-8")?;
-        let settings = if settings.contains("w:embedTrueTypeFonts") {
-            settings
-        } else {
-            insert_before(&settings, "</w:settings>", "<w:embedTrueTypeFonts />")
-        };
+        let settings = patch_settings_xml(&settings, true);
         replacements.insert("word/settings.xml".to_owned(), settings.into_bytes());
     }
 
@@ -220,6 +217,140 @@ fn embed_enclosed_fonts(source: Vec<u8>) -> Result<Vec<u8>> {
             output.start_file(name.as_str(), options)?;
             output.write_all(bytes)?;
         }
+    }
+    Ok(output.finish()?.into_inner())
+}
+
+/// 打开 Word 的自动断词，并把断词区设成 0，让窄表格格子里也能按连字符断词。
+/// 嵌入字体不是每次都需要，所以单独的设置修补也要能写回包。
+fn patch_settings_xml(settings: &str, embed_fonts: bool) -> String {
+    let mut out = if embed_fonts && !settings.contains("w:embedTrueTypeFonts") {
+        insert_before(settings, "</w:settings>", "<w:embedTrueTypeFonts />")
+    } else {
+        settings.to_string()
+    };
+    let mut additions = String::new();
+    if !out.contains("w:autoHyphenation") {
+        additions.push_str("<w:autoHyphenation />");
+    }
+    if !out.contains("w:hyphenationZone") {
+        additions.push_str("<w:hyphenationZone w:val=\"0\" />");
+    }
+    if !additions.is_empty() {
+        let at = out.find("<w:compat").unwrap_or(out.len());
+        out.insert_str(at, &additions);
+    }
+    out
+}
+
+/// Word 的软连字符用 OOXML 的 `<w:softHyphen />` 元素表示；直接把 U+00AD
+/// 写进 `<w:t>` 在部分办公软件里会显示成可见连字符。这里把 run 文本里的
+/// U+00AD 拆成文本片段与 `<w:softHyphen />` 元素。
+fn expand_soft_hyphens(document: &str) -> String {
+    if !document.contains('\u{00AD}') {
+        return document.to_string();
+    }
+    static TEXT: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let text_re = TEXT
+        .get_or_init(|| Regex::new(r#"<w:t([^>]*)>([^<]*\u{00AD}[^<]*)</w:t>"#).expect("文本正则"));
+    text_re
+        .replace_all(document, |caps: &regex::Captures<'_>| {
+            let attrs = caps.get(1).map_or("", |m| m.as_str());
+            let text = caps.get(2).map_or("", |m| m.as_str());
+            let mut out = String::new();
+            for (index, piece) in text.split('\u{00AD}').enumerate() {
+                if index > 0 {
+                    out.push_str("<w:softHyphen />");
+                }
+                if !piece.is_empty() {
+                    out.push_str(&format!("<w:t{attrs}>{piece}</w:t>"));
+                }
+            }
+            out
+        })
+        .into_owned()
+}
+
+/// 在默认文字属性里补英文语言，Word 才会对英文词使用英语断词词典。
+fn ensure_latin_language(styles: &str) -> String {
+    if styles.contains("<w:lang") {
+        return styles.to_string();
+    }
+    let lang = r#"<w:lang w:val="en-US" w:eastAsia="zh-CN" />"#;
+    let replaced = styles.replacen(
+        "<w:rPrDefault><w:rPr />",
+        &format!("<w:rPrDefault><w:rPr>{lang}</w:rPr>"),
+        1,
+    );
+    if replaced != styles {
+        return replaced;
+    }
+    styles.replacen(
+        "<w:rPrDefault><w:rPr>",
+        &format!("<w:rPrDefault><w:rPr>{lang}"),
+        1,
+    )
+}
+
+/// 统一在打包后改写若干部件：
+/// - `word/document.xml`：软连字符 U+00AD 换成 `<w:softHyphen />`；
+/// - `word/settings.xml`：打开自动断词、断词区设为 0；
+/// - `word/styles.xml`：默认西文语言设为 en-US，供 Word 选英语断词词典。
+fn rewrite_hyphenation_parts(source: Vec<u8>) -> Result<Vec<u8>> {
+    let original = source.clone();
+    let mut archive = zip::ZipArchive::new(Cursor::new(source)).context("读取 DOCX 读取失败")?;
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(archive.len());
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).context("读取 DOCX 成员失败")?;
+        let name = entry.name()?.to_string();
+        let mut bytes = Vec::new();
+        entry
+            .read_to_end(&mut bytes)
+            .context("读取 DOCX 成员失败")?;
+        entries.push((name, bytes));
+    }
+    let mut changed = false;
+    for (name, bytes) in &mut entries {
+        match name.as_str() {
+            "word/document.xml" => {
+                let xml =
+                    String::from_utf8(bytes.clone()).context("word/document.xml 不是 UTF-8")?;
+                let updated = expand_soft_hyphens(&xml);
+                if updated != xml {
+                    *bytes = updated.into_bytes();
+                    changed = true;
+                }
+            }
+            "word/settings.xml" => {
+                let xml =
+                    String::from_utf8(bytes.clone()).context("word/settings.xml 不是 UTF-8")?;
+                let updated = patch_settings_xml(&xml, false);
+                if updated != xml {
+                    *bytes = updated.into_bytes();
+                    changed = true;
+                }
+            }
+            "word/styles.xml" => {
+                let xml = String::from_utf8(bytes.clone()).context("word/styles.xml 不是 UTF-8")?;
+                let updated = ensure_latin_language(&xml);
+                if updated != xml {
+                    *bytes = updated.into_bytes();
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !changed {
+        return Ok(original);
+    }
+    let output = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let mut output = output;
+    for (name, bytes) in entries {
+        output.start_file(name.as_str(), options)?;
+        output.write_all(&bytes)?;
     }
     Ok(output.finish()?.into_inner())
 }

@@ -71,6 +71,10 @@ pub enum Breakpoint {
     /// An opportunity for hyphenating and how many chars are before/after it
     /// in the word.
     Hyphen(u8, u8),
+    /// A forced break inside a word that is wider than the line (no dictionary
+    /// hyphenation point fits). Renders a hyphen like `Hyphen`, with a much
+    /// higher cost so dictionary syllable breaks are preferred.
+    Emergency(u8, u8),
 }
 
 impl Breakpoint {
@@ -118,13 +122,13 @@ impl Breakpoint {
             }
 
             // Trim nothing.
-            Self::Hyphen(..) => Trim::uniform(start + line.len()),
+            Self::Hyphen(..) | Self::Emergency(..) => Trim::uniform(start + line.len()),
         }
     }
 
     /// Whether this is a hyphen breakpoint.
     pub fn is_hyphen(self) -> bool {
-        matches!(self, Self::Hyphen(..))
+        matches!(self, Self::Hyphen(..) | Self::Emergency(..))
     }
 }
 
@@ -171,21 +175,25 @@ fn linebreak_simple<'a>(
 ) -> Vec<Line<'a>> {
     let mut lines = Vec::with_capacity(16);
     let mut start = 0;
-    let mut last = None;
+    let mut last_normal = None;
+    let mut last_emergency = None;
 
-    breakpoints(p, |end, breakpoint| {
+    breakpoints(engine, p, width, |end, breakpoint| {
         // Compute the line and its size.
         let mut attempt = line(engine, p, start..end, breakpoint, lines.last());
+        let emergency = matches!(breakpoint, Breakpoint::Emergency(..));
 
         // If the line doesn't fit anymore, we push the last fitting attempt
-        // into the stack and rebuild the line from the attempt's end. The
-        // resulting line cannot be broken up further.
-        if !width.fits(attempt.width)
-            && let Some((last_attempt, last_end)) = last.take()
-        {
-            lines.push(last_attempt);
-            start = last_end;
-            attempt = line(engine, p, start..end, breakpoint, lines.last());
+        // into the stack and rebuild the line from the attempt's end. Prefer
+        // a dictionary hyphenation point over an emergency break.
+        if !width.fits(attempt.width) {
+            let last = last_normal.take().or_else(|| last_emergency.take());
+            last_emergency = None;
+            if let Some((last_attempt, last_end)) = last {
+                lines.push(last_attempt);
+                start = last_end;
+                attempt = line(engine, p, start..end, breakpoint, lines.last());
+            }
         }
 
         // Finish the current line if there is a mandatory line break (i.e. due
@@ -194,13 +202,16 @@ fn linebreak_simple<'a>(
         if breakpoint == Breakpoint::Mandatory || !width.fits(attempt.width) {
             lines.push(attempt);
             start = end;
-            last = None;
+            last_normal = None;
+            last_emergency = None;
+        } else if emergency {
+            last_emergency = Some((attempt, end));
         } else {
-            last = Some((attempt, end));
+            last_normal = Some((attempt, end));
         }
     });
 
-    if let Some((line, _)) = last {
+    if let Some((line, _)) = last_normal.or(last_emergency) {
         lines.push(line);
     }
 
@@ -264,7 +275,7 @@ fn linebreak_optimized_bounded<'a>(
     let mut active = 0;
     let mut prev_end = 0;
 
-    breakpoints(p, |end, breakpoint| {
+    breakpoints(engine, p, width, |end, breakpoint| {
         // Find the optimal predecessor.
         let mut best: Option<Entry> = None;
 
@@ -411,7 +422,7 @@ fn linebreak_optimized_approximate(
     let mut active = 0;
     let mut prev_end = 0;
 
-    breakpoints(p, |end, breakpoint| {
+    breakpoints(engine, p, width, |end, breakpoint| {
         // Find the optimal predecessor.
         let mut best: Option<Entry> = None;
         for (pred_index, pred) in table.iter().enumerate().skip(active) {
@@ -656,15 +667,21 @@ fn raw_cost(
         penalty += metrics.runt_cost;
     }
 
-    // Penalize hyphenation.
-    if let Breakpoint::Hyphen(l, r) = breakpoint {
+    // Penalize hyphenation. Emergency breaks inside an overlong word get a
+    // much higher cost so dictionary syllable breaks win whenever they fit.
+    if let Breakpoint::Hyphen(l, r) | Breakpoint::Emergency(l, r) = breakpoint {
         // We penalize hyphenations close to the edges of the word (< LIMIT
         // chars) extra. For each step of distance from the limit, we add 15%
         // to the cost.
         const LIMIT: u8 = 5;
         let steps = LIMIT.saturating_sub(l) + LIMIT.saturating_sub(r);
         let extra = 0.15 * steps as f64;
-        penalty += (1.0 + extra) * metrics.hyph_cost;
+        let factor = if matches!(breakpoint, Breakpoint::Emergency(..)) {
+            12.0
+        } else {
+            1.0
+        };
+        penalty += (1.0 + extra) * metrics.hyph_cost * factor;
     }
 
     // Penalize two consecutive dashes extra (not necessarily hyphens).
@@ -690,7 +707,12 @@ fn raw_cost(
 /// This is an internal instead of an external iterator because it makes the
 /// code much simpler and the consumers of this function don't need the
 /// composability and flexibility of external iteration anyway.
-fn breakpoints(p: &Preparation, mut f: impl FnMut(usize, Breakpoint)) {
+fn breakpoints(
+    engine: &Engine,
+    p: &Preparation,
+    width: Abs,
+    mut f: impl FnMut(usize, Breakpoint),
+) {
     let text = p.text;
 
     // Single breakpoint at the end for empty text.
@@ -765,19 +787,90 @@ fn breakpoints(p: &Preparation, mut f: impl FnMut(usize, Breakpoint)) {
             }
         };
 
+        let segment_start = last;
+        let mut breaks: Vec<(usize, Breakpoint)> = Vec::new();
+
         // Hyphenate between the last and current breakpoint.
-        if hyphenate && last < point {
-            for segment in text[last..point].split_word_bounds() {
+        if hyphenate && segment_start < point {
+            let mut segment_offset = segment_start;
+            for segment in text[segment_start..point].split_word_bounds() {
                 if !segment.is_empty() && segment.chars().all(char::is_alphabetic) {
-                    hyphenations(p, last, segment, &mut f);
+                    hyphenations(p, segment_offset, segment, &mut |offset, bp| {
+                        breaks.push((offset, bp));
+                    });
                 }
-                last += segment.len();
+                segment_offset += segment.len();
             }
+        }
+
+        // Emergency hyphenation: a single token wider than the line (long
+        // uppercase code, URL-ish run, or a syllable chunk still too wide)
+        // gets breakpoints between every pair of adjacent characters. The
+        // caller renders them with a hyphen; normal dictionary points stay
+        // preferred by cost / simple-mode selection.
+        //
+        // UAX segments may include trailing spaces (`word ` before the space
+        // breakpoint), so scan each non-whitespace ASCII token inside the
+        // segment instead of requiring the whole segment to be one token.
+        let segment = &text[segment_start..point];
+        let bytes = segment.as_bytes();
+        let mut at = 0usize;
+        while at < bytes.len() {
+            let is_token = |b: u8| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b'#' | b'%' | b'&' | b'?'
+                            | b'=' | b'+' | b'~'
+                    )
+            };
+            while at < bytes.len() && !is_token(bytes[at]) {
+                at += 1;
+            }
+            let start = at;
+            while at < bytes.len() && is_token(bytes[at]) {
+                at += 1;
+            }
+            if at.saturating_sub(start) < 2 {
+                continue;
+            }
+            let token = &segment[start..at];
+            if !token.bytes().any(|b| b.is_ascii_alphanumeric()) {
+                continue;
+            }
+            let range = segment_start + start..segment_start + at;
+            let token_width = line(engine, p, range.clone(), Breakpoint::Normal, None).width;
+            if !width.fits(token_width) {
+                let total = token.chars().count();
+                let mut chars = 0usize;
+                for (offset, _) in token.char_indices() {
+                    if chars > 0 && chars < total - 1 {
+                        let l = chars.min(u8::MAX as usize) as u8;
+                        let r = (total - chars).min(u8::MAX as usize) as u8;
+                        breaks.push((
+                            range.start + offset,
+                            Breakpoint::Emergency(l, r),
+                        ));
+                    }
+                    chars += 1;
+                }
+            }
+        }
+
+        // Emit all word-internal breakpoints in text order; if a dictionary
+        // point and an emergency point coincide, keep the dictionary one.
+        breaks.sort_by_key(|(offset, bp)| {
+            (*offset, matches!(bp, Breakpoint::Emergency(..)))
+        });
+        breaks.dedup_by_key(|(offset, _)| *offset);
+        for (offset, bp) in breaks {
+            f(offset, bp);
         }
 
         // Call `f` for the UAX #14 break opportunity.
         f(point, breakpoint);
         last = point;
+        let _ = segment_start;
     }
 }
 
@@ -788,7 +881,14 @@ fn hyphenations(
     word: &str,
     mut f: impl FnMut(usize, Breakpoint),
 ) {
-    let Some(lang) = lang_at(p, offset) else { return };
+    let Some(lang) = lang_at(p, offset).or_else(|| {
+        // 中文段落的 lang 是 zh，hypher 没有中文音节表；英文单词改用英语模式。
+        word.chars()
+            .all(|c| c.is_ascii_alphabetic())
+            .then_some(hypher::Lang::English)
+    }) else {
+        return;
+    };
     let count = word.chars().count();
     let end = offset + word.len();
 

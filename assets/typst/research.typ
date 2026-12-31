@@ -273,7 +273,7 @@
 
 #set text(font: if official { fs } else { song }, fill: ink, size: body-size, lang: "zh", region: "cn", top-edge: top-edge,
   // 正文逐行利用页尾空间；标题单挂交给实测审校提示，供人工精调。
-  bottom-edge: -bottom-edge, overhang: false, tracking: 0pt,
+  bottom-edge: -bottom-edge, overhang: false, tracking: 0pt, hyphenate: true,
   cjk-latin-spacing: if official { none } else { auto },
   costs: (runt: 0%, orphan: 0%, widow: 0%))
 #set par(justify: true, leading: pitch - body-size, spacing: pitch - body-size,
@@ -557,6 +557,13 @@
       + if body != none { text(font: if official { fs } else { song }, body) } + keep-end)))
 
 // ---------------- 表格（longtblr） ----------------
+// 表格格拿纯文本判断有没有汉字：纯英文格不做两端对齐，长词断行后不把字母排散。
+#let run-plain(r) = {
+  if r.t == "s" { r.v }
+  else if r.t == "code" or r.t == "link" or r.t == "list-label" { r.v }
+  else if "c" in r { r.c.map(run-plain).join() }
+  else { "" }
+}
 #let col-sep = 6 * texpt
 #let rule-w = 0.4 * texpt
 #let table-size = if official { 14pt } else { 12pt }
@@ -586,7 +593,10 @@
     if header { body = text(font: if official { o-hei } else { hei }, fill: if terminal { cyan } else { ink }, body) }
     // 序号表的分组行（kai）：只换楷体，字号仍是表格的小四。
     else if c.at("kai", default: false) { body = text(font: if official { o-kai } else { kai }, body) }
-    if not header and not c.at("kai", default: false) and c.align == "l" { body = par(justify: true, body) }
+    if not header and not c.at("kai", default: false) and c.align == "l" {
+      let plain = if "lines" in c { c.lines.map(rs => rs.map(run-plain).join()).join("") } else { c.c.map(run-plain).join() }
+      body = par(justify: plain.match(regex("[\p{Han}]")) != none, body)
+    }
     table.cell(..args, align: al(c.align) + horizon, body)
   }
   let cell-or-skip(c, header) = if c == none { () } else { (mk(c, header),) }
@@ -614,7 +624,8 @@
       anchor(t.label, t.number)
       // \fontsize{12bp}{18pt}：每行一个 18pt 的支柱（基线上 0.7、下 0.3）；
       // 公文格式按公文表格四号 14pt / 21pt 行距。
-      set text(size: table-size, top-edge: 0.7 * table-line, bottom-edge: -0.3 * table-line)
+      set text(size: table-size, top-edge: 0.7 * table-line, bottom-edge: -0.3 * table-line,
+        hyphenate: true)
       set par(leading: 0pt, spacing: 0pt, first-line-indent: 0pt, justify: false)
       table(
         columns: widths,

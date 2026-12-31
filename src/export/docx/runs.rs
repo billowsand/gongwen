@@ -30,6 +30,7 @@ pub(crate) fn apply_bold(run: Run, bold: BoldFont<'_>) -> Run {
 }
 
 pub(crate) fn body_run(text: impl Into<String>) -> Run {
+    let text = crate::typeset::soft_hyphenate(&text.into());
     Run::new()
         .add_text(text)
         .fonts(chinese_fonts(body_font()))
@@ -283,7 +284,7 @@ pub(crate) fn table_run_sized(text: &str, header: bool, kai: bool, size: usize) 
 /// 表格纯文本 run：text 已剥过行内标记，不再二次 plain_text。
 pub(crate) fn table_plain_run(text: &str, header: bool, kai: bool, size: usize) -> Run {
     Run::new()
-        .add_text(text)
+        .add_text(crate::typeset::soft_hyphenate(text))
         .fonts(chinese_fonts(table_family(header, kai)))
         .size(size)
 }

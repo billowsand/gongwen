@@ -140,6 +140,7 @@ mod test_support;
 mod text_file;
 mod theme;
 mod time_util;
+mod typeset;
 mod typst_engine;
 #[cfg(test)]
 mod ui_snapshot;

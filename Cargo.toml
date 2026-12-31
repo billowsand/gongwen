@@ -77,6 +77,8 @@ encoding_rs = "0.8.41"
 # 文献著录预览：与 Typst 排 PDF 参考文献表同一个库、同一份 GB/T 7714 样式，
 # 版本钉在 typst 所用的 0.10.1，不多编一份。
 hayagriva = "0.10.1"
+# 中英文混排断词：预览与 Word 软连字符用英语音节模式，与 Typst 的 hypher 同源。
+hypher = { version = "0.1.8", default-features = false, features = ["english", "alloc"] }
 hayro = { version = "0.10.0", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 jieba-rs = "0.12.0"

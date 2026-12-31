@@ -111,6 +111,8 @@
   }
 }
 #let plain-of(rs) = rs.filter(r => "t" in r).map(r => r.t).join()
+// 纯英文表格格不做两端对齐：一个长词断行后只剩一个词，拉伸字距会把字母排散。
+#let contains-han(text) = text.match(regex("[\p{Han}]")) != none
 
 // 横向压窄：只压字宽、字高不变（TeX 的 \scalebox{s}[1]）。先按自然宽度排成一行再压；
 // 外层再包 box——scale(reflow) 是块级元素，直接放进段落会被丢掉。
@@ -220,7 +222,9 @@
   if header { body = text(font: hei, body) }
   // 序号表的分组行（kai）：只换楷体，字号仍是表格的四号 14pt。
   else if c.at("kai", default: false) { body = text(font: kai, body) }
-  if not header and not c.at("kai", default: false) and c.align == "l" { body = par(justify: true, body) }
+  if not header and not c.at("kai", default: false) and c.align == "l" {
+    body = par(justify: contains-han(plain-of(c.runs)), body)
+  }
   squeeze(c.at("scale", default: 1), body)
 }
 #let continued-note = text(size: 14pt)[下一页继续]
@@ -239,7 +243,8 @@
   if after-table { v(table-sep, weak: false) }
   block(above: table-sep, below: table-sep, {
     // \fontsize{14bp}{21bp}：每行一个 21bp 的支柱（基线上 0.7、下 0.3），行距即 21bp。
-    set text(font: fs, size: 14pt, tracking: 0pt, top-edge: 0.7 * 21pt, bottom-edge: -0.3 * 21pt)
+    set text(font: fs, size: 14pt, tracking: 0pt, top-edge: 0.7 * 21pt, bottom-edge: -0.3 * 21pt,
+      hyphenate: true)
     set par(leading: 0pt, spacing: 0pt, first-line-indent: 0pt, justify: false)
     // 表题排在表格上方，不随跨页重复（续页只有表头与「下一页继续」）。
     // block 不给 width 会收缩成内容宽，居中随之失效，必须占满版心。
@@ -298,7 +303,7 @@
   background: portrait-number)
 
 #set text(font: body-font, size: body-size, lang: "zh", region: "cn", top-edge: asc, bottom-edge: -desc,
-  tracking: 0pt, overhang: false, cjk-latin-spacing: none,
+  tracking: 0pt, overhang: false, cjk-latin-spacing: none, hyphenate: true,
   // TeX 不罚段末孤字（xeCJK CheckSingle 只管极窄的情形，见 cls 注释）；Typst 默认罚，会为躲
   // 末行单字把前面几行的断点全部挪动。孤行改由探针报到审校面板。
   // 不为段首段尾预留两行，页尾放得下一行就继续排；标题单挂交给实测审校提示。

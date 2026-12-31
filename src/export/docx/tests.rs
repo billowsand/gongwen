@@ -1388,6 +1388,54 @@ fn multi_row_header_is_bold_and_merged() {
     assert!(!body.contains("w:eastAsia=\"黑体\""), "{body}");
 }
 
+/// 中英文混排断词：Word 设置打开自动断词与 0 断词区；正文与表格里的长英文词
+/// 与无音节长串预置软连字符（U+00AD），Word 打开时按连字符断行而不是撑宽表格。
+#[test]
+fn english_long_words_get_hyphenation_settings_and_soft_hyphens() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("hyphenation.docx");
+    let mut input = DraftInput::default();
+    input.kind = TemplateKind::PlainDocument;
+    let word = "internationalization";
+    let code = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let markdown = format!(
+        "# 中英文混排测试\n\n<!-- [正文] -->\n\n正文包含 {word} 与 {code}。\n\n| 术语 | 说明 |\n| --- | --- |\n| {word} | 表格窄列断词测试 |\n| {code} | 连续编号强制断词 |\n"
+    );
+    write_docx_ok(&path, &input, &markdown).unwrap();
+    let settings = zip_text(&path, "word/settings.xml");
+    assert!(settings.contains("w:autoHyphenation"), "{settings}");
+    assert!(
+        settings.contains("w:hyphenationZone w:val=\"0\""),
+        "{settings}"
+    );
+    let styles = zip_text(&path, "word/styles.xml");
+    assert!(styles.contains("w:lang w:val=\"en-US\""), "{styles}");
+    let xml = zip_text(&path, "word/document.xml");
+    assert!(xml.contains("<w:softHyphen />"), "长英文词应带软连字符元素");
+    assert!(!xml.contains('\u{00AD}'), "软连字符不能以可见字符写进 w:t");
+    let visible = Regex::new(r"<w:t[^>]*>([^<]*)</w:t>")
+        .unwrap()
+        .captures_iter(&xml)
+        .map(|caps| caps[1].to_string())
+        .collect::<String>();
+    assert!(visible.contains(word), "软连字符不应改变可见文字");
+    assert!(visible.contains(code), "长编号文字应完整保留");
+    let body = paragraph_containing(&xml, "正文包含");
+    assert!(body.contains("<w:softHyphen />"), "{body}");
+    let table_xml = &xml[xml.find("<w:tbl>").expect("应有表格")..];
+    let cell = table_cell_containing(table_xml, "in</w:t><w:softHyphen />");
+    assert!(
+        cell.contains("<w:softHyphen />"),
+        "表格里的英文长词也要能断词：{cell}"
+    );
+    let code_cell = table_cell_containing(table_xml, "ABCD</w:t><w:softHyphen />");
+    assert!(
+        code_cell.contains("<w:softHyphen />"),
+        "长编号也要能断词：{code_cell}"
+    );
+    assert!(visible.matches(code).count() >= 2, "长编号文字应完整保留");
+}
+
 #[test]
 fn table_cell_breaks_become_soft_returns_in_one_paragraph() {
     let temp = tempfile::tempdir().unwrap();

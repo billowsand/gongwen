@@ -2727,6 +2727,7 @@ dependencies = [
  "hayagriva",
  "hayro 0.10.0",
  "hmac 0.13.0",
+ "hypher",
  "image",
  "insta",
  "jieba-rs",
