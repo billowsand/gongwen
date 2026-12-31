@@ -13,6 +13,10 @@ struct TruncCache {
 
 pub(crate) const ROW_H: f32 = 38.0;
 pub(crate) const HEADER_H: f32 = 34.0;
+/// 单元格左右留白；截断与换行共用，行高估算也按同一净宽计算。
+const CELL_PAD_X: f32 = 8.0;
+/// 自动换行时上下各留的净空，避免末行贴着分隔线。
+const WRAP_PAD_Y: f32 = 7.0;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Col {
@@ -56,8 +60,34 @@ pub(crate) fn fit_widths(cols: &[Col], available: f32) -> Vec<f32> {
         .collect()
 }
 
-pub(crate) fn scaled_cols(cols: &[Col], available: f32) -> Vec<Col> {
-    fit_widths(cols, available)
+/// 宽度足够时按权重铺满；窄窗口下各列不压到低于可读宽度，超出部分交给
+/// 外层横向滚动。`minimums` 必须与 `cols` 等长。
+pub(crate) fn scaled_cols_min(cols: &[Col], available: f32, minimums: &[f32]) -> Vec<Col> {
+    debug_assert_eq!(cols.len(), minimums.len());
+    let mut widths: Vec<f32> = fit_widths(cols, available)
+        .into_iter()
+        .zip(cols.iter())
+        .zip(minimums.iter().copied())
+        .map(|((width, _), minimum)| width.max(minimum))
+        .collect();
+    let mut total: f32 = widths.iter().sum();
+    if total > available {
+        // 等比结果越过可用宽度时，只要各列保底宽度之和还能放下，就退回保底再摊余量；
+        // 这比按列各自取 max（会多出零碎宽度、触发整表横向滚动）更稳。
+        let minimum_total: f32 = minimums.iter().sum();
+        if minimum_total <= available {
+            widths = minimums.to_vec();
+            total = minimum_total;
+        }
+    }
+    if total < available && total > 0.0 {
+        // 保底宽度之和仍小于可用宽度时，把余量按权重摊回去，避免表格右侧留下空隙。
+        let weights: f32 = cols.iter().map(|col| col.width).sum();
+        for (width, col) in widths.iter_mut().zip(cols.iter()) {
+            *width += (available - total) * col.width / weights;
+        }
+    }
+    widths
         .into_iter()
         .zip(cols.iter())
         .map(|(width, col)| Col {
@@ -68,27 +98,52 @@ pub(crate) fn scaled_cols(cols: &[Col], available: f32) -> Vec<Col> {
         .collect()
 }
 
-/// 估算一个单元格在给定宽度下需要的高度（截断模式下按显式换行数计）。
+/// 估算一个单元格在给定整格宽度下需要的高度。宽度必须传整格宽，函数内部统一扣除
+/// 与 [`text_cell_mode`] 相同的左右留白；截断模式按显式换行数计，换行模式按真实排版
+/// 结果计，避免估算偏乐观把最后一行裁掉。
 pub(crate) fn measure_height(
-    ui: &mut egui::Ui,
+    ui: &egui::Ui,
     text: &str,
-    width: f32,
+    cell_width: f32,
     wrap: bool,
+    base: f32,
+) -> f32 {
+    measure_height_styled(ui, text, cell_width, wrap, false, base)
+}
+
+/// 与 [`measure_height`] 相同，但按加粗字号估算，用于任务名、编号等加粗单元格。
+pub(crate) fn measure_height_bold(
+    ui: &egui::Ui,
+    text: &str,
+    cell_width: f32,
+    wrap: bool,
+    base: f32,
+) -> f32 {
+    measure_height_styled(ui, text, cell_width, wrap, true, base)
+}
+
+fn measure_height_styled(
+    ui: &egui::Ui,
+    text: &str,
+    cell_width: f32,
+    wrap: bool,
+    bold: bool,
     base: f32,
 ) -> f32 {
     let text = text.trim();
     if text.is_empty() {
         return base;
     }
-    let font = egui::FontId::proportional(12.5);
+    let font = egui::FontId::proportional(if bold { 13.0 } else { 12.5 });
     if wrap {
+        let max_w = (cell_width - CELL_PAD_X * 2.0).max(8.0);
         let galley = ui
             .painter()
-            .layout(text.to_string(), font, theme::text(), width);
-        return (galley.size().y + 14.0).max(base);
+            .layout(text.to_string(), font, theme::text(), max_w);
+        return (galley.size().y + WRAP_PAD_Y * 2.0).max(base);
     }
     let lines = text.split('\n').count().max(1) as f32;
-    (lines * 20.0 + 10.0).max(base)
+    (lines * 21.0 + 12.0).max(base)
 }
 
 pub(crate) fn text_cell_mode(
@@ -106,14 +161,13 @@ pub(crate) fn text_cell_mode(
         if full.is_empty() {
             return response;
         }
-        let font = egui::FontId::proportional(12.5);
-        let inset = 8.0;
-        let max_w = (rect.width() - inset * 2.0).max(16.0);
+        let font = egui::FontId::proportional(if bold { 13.0 } else { 12.5 });
+        let max_w = (rect.width() - CELL_PAD_X * 2.0).max(8.0);
         let galley = ui.painter().layout(full.to_string(), font, color, max_w);
         let x = if center {
             rect.center().x - galley.size().x / 2.0
         } else {
-            rect.left() + inset
+            rect.left() + CELL_PAD_X
         };
         let y = rect.center().y - galley.size().y / 2.0;
         ui.painter().galley(egui::pos2(x, y), galley, color);
@@ -143,7 +197,7 @@ fn text_cell_inner(
     } else {
         egui::FontId::proportional(12.5)
     };
-    let inset = if center { 4.0 } else { 8.0 };
+    let inset = if center { 4.0 } else { CELL_PAD_X };
     let max_w = (rect.width() - inset * 2.0).max(8.0);
     let galley = ui
         .painter()
@@ -290,4 +344,35 @@ pub(crate) fn column_x(widths: &[f32], origin_x: f32) -> Vec<f32> {
         out.push(out.last().copied().unwrap_or(origin_x) + *width);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_tables_keep_readable_minimums_and_wide_tables_fill() {
+        let cols = [
+            Col::new("任务", 300.0, false),
+            Col::new("状态", 100.0, true),
+        ];
+        let minimums = [260.0, 140.0];
+        let narrow = scaled_cols_min(&cols, 400.0, &minimums);
+        let narrow_total: f32 = narrow.iter().map(|col| col.width).sum();
+        assert!(
+            (narrow_total - 400.0).abs() < 0.01,
+            "保底之和能放下时仍铺满"
+        );
+        assert!(narrow[0].width >= minimums[0] && narrow[1].width >= minimums[1]);
+        let too_narrow = scaled_cols_min(&cols, 350.0, &minimums);
+        let too_narrow_total: f32 = too_narrow.iter().map(|col| col.width).sum();
+        assert!(
+            too_narrow_total > 350.0,
+            "保底之和放不下时才交给外层横向滚动"
+        );
+        let wide = scaled_cols_min(&cols, 800.0, &minimums);
+        let total: f32 = wide.iter().map(|col| col.width).sum();
+        assert!((total - 800.0).abs() < 0.01);
+        assert!(wide[0].width >= minimums[0] && wide[1].width >= minimums[1]);
+    }
 }

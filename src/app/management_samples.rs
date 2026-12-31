@@ -1121,68 +1121,115 @@ fn work_plan_samples() {
     app.tabs = vec![TabRef::Page(NavPage::Manuscript)];
     app.active_tab = 0;
     let mut canvas = crate::ui_snapshot::Canvas::default();
-    for (index, scene) in [
-        "library",
-        "road",
-        "road_wrap",
-        "week",
-        "matrix",
-        "timeline",
-        "node_modal",
-        "week_modal",
-        "import_preview",
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    let scenes: &[(&str, f32, f32)] = &[
+        ("library", 1280.0, 900.0),
+        ("library_weekly", 1280.0, 900.0),
+        ("import_preview", 1280.0, 900.0),
+        ("import_weekly", 1280.0, 900.0),
+        ("road", 1280.0, 900.0),
+        ("road_wrap", 1280.0, 900.0),
+        ("week", 1280.0, 900.0),
+        ("week_wrap", 1280.0, 900.0),
+        ("matrix", 1280.0, 900.0),
+        ("matrix_wrap", 1280.0, 900.0),
+        ("timeline", 1280.0, 900.0),
+        ("timeline_wrap", 1280.0, 900.0),
+        ("node_modal", 1280.0, 900.0),
+        ("week_modal", 1280.0, 900.0),
+        ("road_meta_modal", 1280.0, 900.0),
+        ("road_category_modal", 1280.0, 900.0),
+        ("road_task_modal", 1280.0, 900.0),
+        ("week_meta_modal", 1280.0, 900.0),
+        ("week_group_modal", 1280.0, 900.0),
+        ("versions_modal", 1280.0, 900.0),
+        ("export_modal", 1280.0, 900.0),
+        ("road_compact", 840.0, 578.0),
+        ("road_wrap_compact", 840.0, 578.0),
+        ("week_compact", 840.0, 578.0),
+        ("week_wrap_compact", 840.0, 578.0),
+        ("matrix_compact", 840.0, 578.0),
+        ("matrix_wrap_compact", 840.0, 578.0),
+        ("timeline_compact", 840.0, 578.0),
+        ("timeline_wrap_compact", 840.0, 578.0),
+        ("node_modal_compact", 840.0, 578.0),
+        ("week_modal_compact", 840.0, 578.0),
+        ("export_modal_compact", 840.0, 578.0),
+    ];
+    let only = std::env::var("WORK_PLAN_SAMPLES_ONLY").ok();
+    for (index, &(scene, width, height)) in scenes.iter().enumerate() {
+        if only
+            .as_deref()
+            .is_some_and(|filter| !scene.contains(filter))
+        {
+            continue;
+        }
+        let base = scene.strip_suffix("_compact").unwrap_or(scene);
         app.work_plan_ui = crate::work_plan_ui::State::default();
         app.manuscript_section = work_plan::ManuscriptSection::Manuscripts;
-        match scene {
-            "library" | "import_preview" => {
+        match base {
+            "library" | "import_preview" | "library_weekly" | "import_weekly" => {
                 app.tabs = vec![TabRef::Page(NavPage::Manuscript)];
                 app.active_tab = 0;
-                app.manuscript_section = work_plan::ManuscriptSection::Roadmap;
-                if scene == "import_preview" {
+                let weekly = matches!(base, "library_weekly" | "import_weekly");
+                app.manuscript_section = if weekly {
+                    work_plan::ManuscriptSection::Weekly
+                } else {
+                    work_plan::ManuscriptSection::Roadmap
+                };
+                if base == "import_preview" {
                     app.work_plan_ui.import_preview =
                         Some(crate::work_plan::xlsx::parse_import(&road_bytes).unwrap());
+                } else if base == "import_weekly" {
+                    app.work_plan_ui.import_preview =
+                        Some(crate::work_plan::xlsx::parse_import(&week_bytes).unwrap());
                 }
             }
-            "road_wrap" => {
+            "road" | "road_wrap" => {
                 app.tabs = vec![TabRef::Plan(road_ms)];
                 app.active_tab = 0;
                 app.work_plan_ui.debug_open = Some("road_wrap");
+                if base == "road" {
+                    app.work_plan_ui.debug_open = None;
+                }
             }
-            "road" => {
+            "week" | "week_wrap" | "matrix" | "matrix_wrap" | "timeline" | "timeline_wrap" => {
+                app.tabs = vec![TabRef::Plan(week_ms)];
+                app.active_tab = 0;
+                match base {
+                    "week" => {}
+                    "week_wrap" => app.work_plan_ui.debug_open = Some("week_wrap"),
+                    "matrix" => app.work_plan_ui.debug_open = Some("matrix"),
+                    "matrix_wrap" => app.work_plan_ui.debug_open = Some("matrix_wrap"),
+                    "timeline" => {
+                        app.work_plan_ui.debug_open = Some("timeline");
+                        app.work_plan_ui.debug_task_code = "1-1".into();
+                    }
+                    "timeline_wrap" => {
+                        app.work_plan_ui.debug_open = Some("timeline_wrap");
+                        app.work_plan_ui.debug_task_code = "1-1".into();
+                    }
+                    _ => {}
+                }
+            }
+            "node_modal" | "road_meta_modal" | "road_category_modal" | "road_task_modal" => {
                 app.tabs = vec![TabRef::Plan(road_ms)];
                 app.active_tab = 0;
+                app.work_plan_ui.debug_open = Some(match base {
+                    "node_modal" => "node_modal",
+                    "road_meta_modal" => "road_meta_modal",
+                    "road_category_modal" => "road_category_modal",
+                    _ => "road_task_modal",
+                });
             }
-            "week" => {
+            "week_modal" | "week_meta_modal" | "week_group_modal" | "versions_modal"
+            | "export_modal" => {
                 app.tabs = vec![TabRef::Plan(week_ms)];
                 app.active_tab = 0;
-            }
-            "matrix" => {
-                app.tabs = vec![TabRef::Plan(week_ms)];
-                app.active_tab = 0;
-                app.work_plan_ui.debug_open_week_matrix(week_ms);
-            }
-            "timeline" => {
-                app.tabs = vec![TabRef::Plan(week_ms)];
-                app.active_tab = 0;
-                app.work_plan_ui.debug_open_week_timeline(week_ms, "2-2");
-            }
-            "node_modal" => {
-                app.tabs = vec![TabRef::Plan(road_ms)];
-                app.active_tab = 0;
-                app.work_plan_ui.debug_open_node_modal(road_ms);
-            }
-            "week_modal" => {
-                app.tabs = vec![TabRef::Plan(week_ms)];
-                app.active_tab = 0;
-                app.work_plan_ui.debug_open_week_modal(week_ms);
+                app.work_plan_ui.debug_open = Some(base);
             }
             _ => {}
         }
-        let size = egui::vec2(1280.0, 900.0);
+        let size = egui::vec2(width, height);
         for frame in 0..3 {
             let mut output = ctx.run_ui(
                 egui::RawInput {

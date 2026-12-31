@@ -2,8 +2,8 @@
 
 use super::grid::{self, Col, HEADER_H, ROW_H};
 use super::{
-    Action, LoadedDoc, Modal, ModalChoice, PlanTab, State, filter_tag, floating_modal,
-    modal_buttons,
+    Action, LoadedDoc, Modal, ModalChoice, PlanTab, State, filter_tag, fixed_text_area,
+    floating_modal, modal_body_height, modal_buttons,
 };
 use crate::theme;
 use crate::work_plan::{
@@ -22,6 +22,9 @@ const ROAD_COLS: [Col; 8] = [
     Col::new("检验标准（勾选表示已达成）", 330.0, false),
     Col::new("责任单位 · 责任人", 190.0, false),
 ];
+
+/// 840 宽紧凑窗口仍能完整放下八列的可读下限；再窄时改由横向滚动承载。
+const ROAD_MIN_COLS: [f32; 8] = [40.0, 58.0, 92.0, 108.0, 64.0, 84.0, 194.0, 128.0];
 
 pub(super) fn show(ui: &mut egui::Ui, store: &mut Store, tab: &mut PlanTab, state: &mut State) {
     let mut pending_modal: Option<Modal> = None;
@@ -448,7 +451,7 @@ fn info_strip(
                 }
             });
             ui.add_space(6.0);
-            ui.weak("双击编辑 · 勾选标准确认");
+            ui.weak("双击编辑 · 勾选确认");
         });
     });
     ui.add_space(4.0);
@@ -532,132 +535,186 @@ fn grid_table(
     toggle_request: &mut Option<(String, usize)>,
 ) {
     let avail_w = (ui.available_width() - 16.0).max(300.0);
-    let scaled = grid::scaled_cols(&ROAD_COLS, avail_w);
+    let scaled = grid::scaled_cols_min(&ROAD_COLS, avail_w, &ROAD_MIN_COLS);
     let widths: Vec<f32> = scaled.iter().map(|c| c.width).collect();
     let total_w: f32 = widths.iter().sum();
-    let avail_h = (ui.available_height() - HEADER_H - 8.0).max(120.0);
-
-    grid::header_row(ui, &scaled, HEADER_H);
-    egui::ScrollArea::vertical()
-        .id_salt("road_table_v")
-        .max_height(avail_h)
-        .auto_shrink([false, false])
+    let needs_hscroll = total_w > avail_w + 0.5;
+    let scrollbar_room = if needs_hscroll { 12.0 } else { 0.0 };
+    let avail_h = (ui.available_height() - HEADER_H - 8.0 - scrollbar_room).max(120.0);
+    egui::ScrollArea::horizontal()
+        .id_salt("road_table_h")
+        .scroll_bar_visibility(if needs_hscroll {
+            egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+        } else {
+            egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden
+        })
+        .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.set_width(total_w);
-            ui.set_min_width(total_w);
-            let mut task_order: Vec<usize> = Vec::new();
-            for (ti, _, _) in visible_nodes {
-                if !task_order.contains(ti) {
-                    task_order.push(*ti);
-                }
-            }
-            if task_order.is_empty() {
-                ui.weak(if filter_empty {
+            grid::header_row(ui, &scaled, HEADER_H);
+            egui::ScrollArea::vertical()
+                .id_salt("road_table_v")
+                .scroll([false, true])
+                .max_height(avail_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(total_w);
+                    ui.set_min_width(total_w);
+                    let mut task_order: Vec<usize> = Vec::new();
+                    for (ti, _, _) in visible_nodes {
+                        if !task_order.contains(ti) {
+                            task_order.push(*ti);
+                        }
+                    }
+                    if task_order.is_empty() {
+                        ui.weak(if filter_empty {
                     "这个类别下还没有重点任务。双击上方类别 tab 可编辑类别，右键 tab 新建重点任务。"
                 } else {
                     "当前筛选条件下没有节点。"
                 });
-                return;
-            }
-            for (row_index, ti) in task_order.iter().enumerate() {
-                let task = &category.tasks[*ti];
-                let nodes_for_task: Vec<(usize, &RoadNode)> = visible_nodes
-                    .iter()
-                    .filter(|(t, _, _)| t == ti)
-                    .map(|(_, ni, node)| (*ni, *node))
-                    .collect();
-                // 每个节点一行（高度由自身文本与检验标准条数决定）。
-                let node_heights: Vec<f32> = nodes_for_task
-                    .iter()
-                    .map(|(_, node)| {
-                        let items = node.acceptance_list();
-                        let accept_text = if wrap {
-                            String::new()
-                        } else {
-                            (0..items.len().max(1))
-                                .map(|_| "x")
+                        return;
+                    }
+                    for (row_index, ti) in task_order.iter().enumerate() {
+                        let task = &category.tasks[*ti];
+                        let nodes_for_task: Vec<(usize, &RoadNode)> = visible_nodes
+                            .iter()
+                            .filter(|(t, _, _)| t == ti)
+                            .map(|(_, ni, node)| (*ni, *node))
+                            .collect();
+                        let responsible_text = |node: &RoadNode| {
+                            node.responsible
+                                .iter()
+                                .map(|pair| match (pair.unit.trim(), pair.owner.trim()) {
+                                    ("", "") => String::new(),
+                                    (u, "") => u.to_string(),
+                                    ("", o) => o.to_string(),
+                                    (u, o) => format!("{u} / {o}"),
+                                })
+                                .filter(|line| !line.is_empty())
                                 .collect::<Vec<_>>()
                                 .join("\n")
                         };
-                        if wrap {
-                            let mut h =
-                                grid::measure_height(ui, &node.name, widths[3] - 14.0, true, ROW_H);
-                            h = h.max(grid::measure_height(
-                                ui,
-                                &node.deliverable,
-                                widths[5] - 12.0,
-                                true,
-                                ROW_H,
-                            ));
-                            let item_h: f32 = items
-                                .iter()
-                                .map(|item| {
-                                    grid::measure_height(
+                        // 每个节点一行。换行模式按各列真实排版高度取最大值；截断模式按检验
+                        // 标准条数计，其余各列单行省略。
+                        let mut node_heights: Vec<f32> = nodes_for_task
+                            .iter()
+                            .map(|(_, node)| {
+                                let items = node.acceptance_list();
+                                if wrap {
+                                    let mut h = grid::measure_height_bold(
+                                        ui, &node.name, widths[3], true, ROW_H,
+                                    );
+                                    h = h.max(grid::measure_height(
                                         ui,
-                                        &item.text,
-                                        (widths[6] - 34.0).max(30.0),
+                                        &node.deliverable,
+                                        widths[5],
                                         true,
-                                        24.0,
-                                    )
-                                })
-                                .sum::<f32>()
-                                + 8.0;
-                            h = h.max(item_h);
-                            h
+                                        ROW_H,
+                                    ));
+                                    let item_h: f32 = items
+                                        .iter()
+                                        .map(|item| {
+                                            grid::measure_height(
+                                                ui,
+                                                &item.text,
+                                                (widths[6] - 27.0).max(30.0),
+                                                true,
+                                                24.0,
+                                            )
+                                        })
+                                        .sum::<f32>()
+                                        + 12.0;
+                                    h = h.max(item_h);
+                                    h = h.max(grid::measure_height(
+                                        ui,
+                                        &responsible_text(node),
+                                        widths[7],
+                                        true,
+                                        ROW_H,
+                                    ));
+                                    h
+                                } else {
+                                    let lines = items
+                                        .iter()
+                                        .filter(|item| !item.text.trim().is_empty())
+                                        .count()
+                                        .max(1)
+                                        as f32;
+                                    (lines * 21.0 + 12.0).max(ROW_H)
+                                }
+                            })
+                            .collect();
+                        let mut group_h: f32 = node_heights.iter().sum::<f32>().max(ROW_H);
+                        // 合并绘制的编号 / 子类别 / 重点任务也要换行出完整高度；不足时补到
+                        // 最后一个节点，让右侧节点列与左侧合并单元格同底。
+                        let task_text_h = if wrap {
+                            [
+                                grid::measure_height_bold(
+                                    ui,
+                                    task.code.trim(),
+                                    widths[0],
+                                    true,
+                                    ROW_H,
+                                ),
+                                grid::measure_height(
+                                    ui,
+                                    task.subcategory.trim(),
+                                    widths[1],
+                                    true,
+                                    ROW_H,
+                                ),
+                                grid::measure_height_bold(
+                                    ui,
+                                    task.name.trim(),
+                                    widths[2],
+                                    true,
+                                    ROW_H,
+                                ),
+                            ]
+                            .into_iter()
+                            .fold(ROW_H, f32::max)
                         } else {
-                            let pair_lines = node.responsible.len().max(1) as f32;
-                            let line_count = ((accept_text.split('\n').count().max(items.len()))
-                                as f32)
-                                .max(pair_lines)
-                                .max(1.0);
-                            let line_h = line_count * 20.0 + 12.0;
-                            line_h.max(ROW_H)
+                            ROW_H
+                        };
+                        if task_text_h > group_h
+                            && let Some(last) = node_heights.last_mut()
+                        {
+                            *last += task_text_h - group_h;
+                            group_h = task_text_h;
                         }
-                    })
-                    .collect();
-                let group_h: f32 = node_heights.iter().sum::<f32>().max(ROW_H);
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(total_w, group_h), egui::Sense::hover());
-                grid::row_background(ui, rect, row_index % 2 == 1, false);
-                let xs = grid::column_x(&widths, rect.left());
-                for (col_index, text) in [
-                    (0usize, task.code.trim()),
-                    (1, task.subcategory.trim()),
-                    (2, task.name.trim()),
-                ] {
-                    let cell_rect = egui::Rect::from_min_max(
-                        egui::pos2(xs[col_index], rect.top()),
-                        egui::pos2(xs[col_index + 1], rect.bottom()),
-                    );
-                    grid::text_cell_mode(
-                        ui,
-                        cell_rect,
-                        text,
-                        ROAD_COLS[col_index].center,
-                        col_index != 1,
-                        theme::text(),
-                        wrap,
-                    );
-                }
-                let parent_rect =
-                    egui::Rect::from_min_max(rect.min, egui::pos2(xs[3], rect.bottom()));
-                let parent_resp = ui.interact(
-                    parent_rect,
-                    egui::Id::unique(("road_parent_cell", task.id.as_str(), row_index)),
-                    egui::Sense::click(),
-                );
-                if !archived && parent_resp.double_clicked() {
-                    *pending_modal = Some(Modal::RoadTask {
-                        category: ci_real,
-                        editing: Some(*ti),
-                        code: task.code.clone(),
-                        subcategory: task.subcategory.clone(),
-                        name: task.name.clone(),
-                    });
-                }
-                if !archived {
-                    egui::Popup::context_menu(&parent_resp).show(|ui| {
-                        if ui.button("编辑重点任务").clicked() {
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(total_w, group_h),
+                            egui::Sense::hover(),
+                        );
+                        grid::row_background(ui, rect, row_index % 2 == 1, false);
+                        let xs = grid::column_x(&widths, rect.left());
+                        for (col_index, text) in [
+                            (0usize, task.code.trim()),
+                            (1, task.subcategory.trim()),
+                            (2, task.name.trim()),
+                        ] {
+                            let cell_rect = egui::Rect::from_min_max(
+                                egui::pos2(xs[col_index], rect.top()),
+                                egui::pos2(xs[col_index + 1], rect.bottom()),
+                            );
+                            grid::text_cell_mode(
+                                ui,
+                                cell_rect,
+                                text,
+                                ROAD_COLS[col_index].center,
+                                col_index != 1,
+                                theme::text(),
+                                wrap,
+                            );
+                        }
+                        let parent_rect =
+                            egui::Rect::from_min_max(rect.min, egui::pos2(xs[3], rect.bottom()));
+                        let parent_resp = ui.interact(
+                            parent_rect,
+                            egui::Id::unique(("road_parent_cell", task.id.as_str(), row_index)),
+                            egui::Sense::click(),
+                        );
+                        if !archived && parent_resp.double_clicked() {
                             *pending_modal = Some(Modal::RoadTask {
                                 category: ci_real,
                                 editing: Some(*ti),
@@ -665,130 +722,136 @@ fn grid_table(
                                 subcategory: task.subcategory.clone(),
                                 name: task.name.clone(),
                             });
-                            ui.close();
                         }
-                    });
-                }
+                        if !archived {
+                            egui::Popup::context_menu(&parent_resp).show(|ui| {
+                                if ui.button("编辑重点任务").clicked() {
+                                    *pending_modal = Some(Modal::RoadTask {
+                                        category: ci_real,
+                                        editing: Some(*ti),
+                                        code: task.code.clone(),
+                                        subcategory: task.subcategory.clone(),
+                                        name: task.name.clone(),
+                                    });
+                                    ui.close();
+                                }
+                            });
+                        }
 
-                let mut y = rect.top();
-                for (offset, (ni, node)) in nodes_for_task.iter().enumerate() {
-                    let row_h = node_heights[offset];
-                    let row_rect = egui::Rect::from_min_max(
-                        egui::pos2(xs[3], y),
-                        egui::pos2(rect.right(), y + row_h),
-                    );
-                    let status = node.effective_status();
-                    let color = status_color(status);
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_size(
-                            egui::pos2(xs[3] + 1.0, y + 4.0),
-                            egui::vec2(3.0, row_h - 8.0),
-                        ),
-                        0.0,
-                        color,
-                    );
-                    // 节点任务 / 时间节点 / 成果形式。
-                    let due = week::format_due_short(&node.due_ym);
-                    for (col_index, value) in [
-                        (3usize, node.name.trim()),
-                        (4, due.as_str()),
-                        (5, node.deliverable.trim()),
-                    ] {
-                        let cell_rect = egui::Rect::from_min_size(
-                            egui::pos2(xs[col_index], y),
-                            egui::vec2(xs[col_index + 1] - xs[col_index], row_h),
-                        );
-                        grid::text_cell_mode(
-                            ui,
-                            cell_rect,
-                            value,
-                            ROAD_COLS[col_index].center,
-                            col_index == 3,
-                            theme::text(),
-                            wrap,
-                        );
-                    }
-                    // 检验标准逐条：复选框 + 文本。
-                    let accept_rect = egui::Rect::from_min_max(
-                        egui::pos2(xs[6], y),
-                        egui::pos2(xs[7], y + row_h),
-                    );
-                    paint_acceptance(
-                        ui,
-                        accept_rect,
-                        &node.acceptance_list(),
-                        wrap,
-                        &node.id,
-                        archived,
-                        toggle_request,
-                    );
-                    // 责任单位与责任人合并为一列，保持对应关系：「单位 → 责任人」。
-                    let pairs_text = node
-                        .responsible
-                        .iter()
-                        .map(|pair| match (pair.unit.trim(), pair.owner.trim()) {
-                            ("", "") => String::new(),
-                            (u, "") => u.to_string(),
-                            ("", o) => o.to_string(),
-                            (u, o) => format!("{u} / {o}"),
-                        })
-                        .filter(|line| !line.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let pair_cell = egui::Rect::from_min_max(
-                        egui::pos2(xs[7], y),
-                        egui::pos2(rect.right(), y + row_h),
-                    );
-                    grid::text_cell_mode(
-                        ui,
-                        pair_cell,
-                        &pairs_text,
-                        false,
-                        false,
-                        theme::text(),
-                        true, // 保持逐对换行对应
-                    );
-                    let node_resp = ui.interact(
-                        row_rect,
-                        egui::Id::unique(("road_node_row", node.id.as_str(), row_index, *ni)),
-                        egui::Sense::click(),
-                    );
-                    if !archived && node_resp.double_clicked() {
-                        *pending_modal = Some(Modal::Node {
-                            category: ci_real,
-                            task: *ti,
-                            editing: Some(*ni),
-                            node: (*node).clone(),
-                        });
-                    }
-                    if !archived {
-                        egui::Popup::context_menu(&node_resp).show(|ui| {
-                            if ui.button("编辑节点").clicked() {
+                        let mut y = rect.top();
+                        for (offset, (ni, node)) in nodes_for_task.iter().enumerate() {
+                            let row_h = node_heights[offset];
+                            let row_rect = egui::Rect::from_min_max(
+                                egui::pos2(xs[3], y),
+                                egui::pos2(rect.right(), y + row_h),
+                            );
+                            let status = node.effective_status();
+                            let color = status_color(status);
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(xs[3] + 1.0, y + 4.0),
+                                    egui::vec2(3.0, row_h - 8.0),
+                                ),
+                                0.0,
+                                color,
+                            );
+                            // 节点任务 / 时间节点 / 成果形式。
+                            let due = week::format_due_short(&node.due_ym);
+                            for (col_index, value) in [
+                                (3usize, node.name.trim()),
+                                (4, due.as_str()),
+                                (5, node.deliverable.trim()),
+                            ] {
+                                let cell_rect = egui::Rect::from_min_size(
+                                    egui::pos2(xs[col_index], y),
+                                    egui::vec2(xs[col_index + 1] - xs[col_index], row_h),
+                                );
+                                grid::text_cell_mode(
+                                    ui,
+                                    cell_rect,
+                                    value,
+                                    ROAD_COLS[col_index].center,
+                                    col_index == 3,
+                                    theme::text(),
+                                    wrap,
+                                );
+                            }
+                            // 检验标准逐条：复选框 + 文本。
+                            let accept_rect = egui::Rect::from_min_max(
+                                egui::pos2(xs[6], y),
+                                egui::pos2(xs[7], y + row_h),
+                            );
+                            paint_acceptance(
+                                ui,
+                                accept_rect,
+                                &node.acceptance_list(),
+                                wrap,
+                                &node.id,
+                                archived,
+                                toggle_request,
+                            );
+                            // 责任单位与责任人合并为一列，保持对应关系：「单位 → 责任人」。
+                            let pairs_text = responsible_text(node);
+                            let pair_cell = egui::Rect::from_min_max(
+                                egui::pos2(xs[7], y),
+                                egui::pos2(rect.right(), y + row_h),
+                            );
+                            grid::text_cell_mode(
+                                ui,
+                                pair_cell,
+                                &pairs_text,
+                                false,
+                                false,
+                                theme::text(),
+                                wrap,
+                            );
+                            let node_resp = ui.interact(
+                                row_rect,
+                                egui::Id::unique((
+                                    "road_node_row",
+                                    node.id.as_str(),
+                                    row_index,
+                                    *ni,
+                                )),
+                                egui::Sense::click(),
+                            );
+                            if !archived && node_resp.double_clicked() {
                                 *pending_modal = Some(Modal::Node {
                                     category: ci_real,
                                     task: *ti,
                                     editing: Some(*ni),
                                     node: (*node).clone(),
                                 });
-                                ui.close();
                             }
-                        });
+                            if !archived {
+                                egui::Popup::context_menu(&node_resp).show(|ui| {
+                                    if ui.button("编辑节点").clicked() {
+                                        *pending_modal = Some(Modal::Node {
+                                            category: ci_real,
+                                            task: *ti,
+                                            editing: Some(*ni),
+                                            node: (*node).clone(),
+                                        });
+                                        ui.close();
+                                    }
+                                });
+                            }
+                            y += row_h;
+                            grid::line(ui, xs[3], y, rect.right(), y, theme::border());
+                        }
+                        grid::line(
+                            ui,
+                            rect.left(),
+                            rect.bottom(),
+                            rect.right(),
+                            rect.bottom(),
+                            theme::border(),
+                        );
+                        for x in &xs[1..xs.len()] {
+                            grid::line(ui, *x, rect.top(), *x, rect.bottom(), theme::border());
+                        }
                     }
-                    y += row_h;
-                    grid::line(ui, xs[3], y, rect.right(), y, theme::border());
-                }
-                grid::line(
-                    ui,
-                    rect.left(),
-                    rect.bottom(),
-                    rect.right(),
-                    rect.bottom(),
-                    theme::border(),
-                );
-                for x in &xs[1..xs.len()] {
-                    grid::line(ui, *x, rect.top(), *x, rect.bottom(), theme::border());
-                }
-            }
+                });
         });
 }
 
@@ -812,8 +875,10 @@ fn paint_acceptance(
         if item.text.trim().is_empty() && items.len() == 1 {
             return;
         }
+        // 复选框占 5 + 13 + 5，右侧留 4；高度估算与绘制使用同一段文字净宽。
+        let text_cell_width = (rect.width() - 27.0).max(30.0);
         let item_h = if wrap {
-            grid::measure_height(ui, &item.text, (rect.width() - 34.0).max(30.0), true, 24.0)
+            grid::measure_height(ui, &item.text, text_cell_width, true, 24.0)
         } else {
             21.0
         };
@@ -998,10 +1063,13 @@ fn metadata_modal(
             ui.add(egui::TextEdit::singleline(&mut title).desired_width(f32::INFINITY));
             ui.add_space(6.0);
             ui.label("备注");
-            ui.add(
-                egui::TextEdit::multiline(&mut note)
-                    .desired_rows(4)
-                    .desired_width(f32::INFINITY),
+            fixed_text_area(
+                ui,
+                ("road_meta_note", tab.manuscript_id),
+                4,
+                ui.available_width(),
+                &mut note,
+                "",
             );
             ui.add_space(6.0);
             ui.label("版本说明（可选）");
@@ -1128,18 +1196,34 @@ fn task_modal(
         },
         560.0,
         |ui| {
-            ui.horizontal(|ui| {
-                ui.label("编号");
-                ui.add(egui::TextEdit::singleline(&mut code).desired_width(70.0));
-                ui.label("子类别");
-                ui.add(egui::TextEdit::singleline(&mut subcategory).desired_width(150.0));
+            ui.horizontal_top(|ui| {
+                let spacing = ui.spacing().item_spacing.x;
+                let total = ui.available_width();
+                let code_width = (total * 0.22).clamp(84.0, 120.0);
+                let subcategory_width = (total - code_width - spacing).max(140.0);
+                ui.vertical(|ui| {
+                    ui.set_width(code_width);
+                    ui.label("编号");
+                    ui.add(egui::TextEdit::singleline(&mut code).desired_width(code_width));
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(subcategory_width);
+                    ui.label("子类别");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut subcategory)
+                            .desired_width(subcategory_width),
+                    );
+                });
             });
             ui.add_space(6.0);
             ui.label("重点任务名称");
-            ui.add(
-                egui::TextEdit::multiline(&mut name)
-                    .desired_rows(2)
-                    .desired_width(f32::INFINITY),
+            fixed_text_area(
+                ui,
+                ("road_task_name", tab.manuscript_id),
+                2,
+                ui.available_width(),
+                &mut name,
+                "",
             );
             if editing.is_some() {
                 ui.add_space(8.0);
@@ -1242,14 +1326,25 @@ fn node_modal(
         },
         720.0,
         |ui| {
+            let body_height = modal_body_height(&ctx, 512.0);
             egui::ScrollArea::vertical()
                 .id_salt("road_node_modal_scroll")
-                .max_height((ctx.content_rect().height() * 0.62).max(240.0))
+                .scroll([false, true])
+                .auto_shrink([false, false])
+                .max_height(body_height)
+                .min_scrolled_height(body_height)
                 .show(ui, |ui| {
                     ui.label("节点任务");
-                    ui.add(egui::TextEdit::singleline(&mut node.name).desired_width(f32::INFINITY));
+                    fixed_text_area(
+                        ui,
+                        "road_node_name_field",
+                        2,
+                        ui.available_width(),
+                        &mut node.name,
+                        "",
+                    );
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("时间节点");
                         ui.add(
                             egui::TextEdit::singleline(&mut node.due_ym)
@@ -1268,9 +1363,13 @@ fn node_modal(
                     });
                     ui.add_space(6.0);
                     ui.label("成果形式");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut node.deliverable)
-                            .desired_width(f32::INFINITY),
+                    fixed_text_area(
+                        ui,
+                        "road_node_deliverable_field",
+                        2,
+                        ui.available_width(),
+                        &mut node.deliverable,
+                        "",
                     );
                     ui.add_space(6.0);
                     if node.acceptance_items.is_empty() {
@@ -1279,12 +1378,25 @@ fn node_modal(
                     ui.label("检验标准（逐条维护与确认；达成情况自动决定节点状态）");
                     let mut remove_item: Option<usize> = None;
                     for (ii, item) in node.acceptance_items.iter_mut().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut item.done, "");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut item.text)
-                                    .hint_text("一条可检验的标准")
-                                    .desired_width(f32::INFINITY),
+                        ui.horizontal_top(|ui| {
+                            // 复选框与输入框首行基线相齐，避免多行标准时沉到文字中部。
+                            ui.vertical(|ui| {
+                                ui.add_space(7.0);
+                                ui.checkbox(&mut item.done, "");
+                            });
+                            let spacing = ui.spacing().item_spacing.x;
+                            // 图标按钮实际占位 36（含主题的内边距与斜面），预留少了会让
+                            // 第一行把父布局挤宽 8px，第二行的输入框和删除按钮就跟着右移。
+                            let remove_width = 36.0;
+                            let edit_width =
+                                (ui.available_width() - spacing - remove_width).max(120.0);
+                            fixed_text_area(
+                                ui,
+                                ("road_node_acceptance_field", ii),
+                                2,
+                                edit_width,
+                                &mut item.text,
+                                "一条可检验的标准",
                             );
                             if theme::icon_button(ui, theme::Icon::X, "删除这条标准").clicked()
                             {
@@ -1302,16 +1414,29 @@ fn node_modal(
                     ui.label("责任单位 / 责任人（一一对应）");
                     for (pi, pair) in node.responsible.iter_mut().enumerate() {
                         ui.horizontal(|ui| {
+                            let spacing = ui.spacing().item_spacing.x;
+                            let remove_width = 36.0;
+                            let between_width = 26.0;
+                            let fields_width = (ui.available_width()
+                                - remove_width
+                                - between_width
+                                - spacing * 3.0)
+                                .max(180.0);
+                            let unit_width = (fields_width * 0.58).max(96.0);
+                            let owner_width = (fields_width - unit_width).max(80.0);
                             ui.add(
                                 egui::TextEdit::singleline(&mut pair.unit)
                                     .hint_text("责任单位")
-                                    .desired_width(220.0),
+                                    .desired_width(unit_width),
                             );
-                            ui.weak("对应");
+                            ui.add_sized(
+                                egui::vec2(between_width, 30.0),
+                                egui::Label::new(egui::RichText::new("对应").weak()),
+                            );
                             ui.add(
                                 egui::TextEdit::singleline(&mut pair.owner)
                                     .hint_text("责任人")
-                                    .desired_width(130.0),
+                                    .desired_width(owner_width),
                             );
                             if theme::icon_button(ui, theme::Icon::X, "移除这对").clicked() {
                                 remove_pair = Some(pi);
@@ -1323,7 +1448,13 @@ fn node_modal(
                     }
                     if editing.is_some() {
                         ui.add_space(8.0);
-                        if ui.add(egui::Button::new("删除这个节点")).clicked() {
+                        if ui
+                            .add(theme::warning_icon_button(
+                                theme::Icon::Trash,
+                                "删除这个节点",
+                            ))
+                            .clicked()
+                        {
                             delete = true;
                         }
                     }
@@ -1437,12 +1568,11 @@ fn versions_modal(
                 .max_height(320.0)
                 .show(ui, |ui| {
                     for version in list.iter().rev() {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 egui::RichText::new(format!("第 {} 版", version.version_number))
                                     .strong(),
                             );
-                            ui.label(version.name.trim());
                             if version.is_latest {
                                 ui.colored_label(theme::accent(), "当前");
                             }
@@ -1454,12 +1584,27 @@ fn versions_modal(
                                     .replace('T', " "),
                             );
                         });
+                        if !version.name.trim().is_empty() {
+                            ui.add(
+                                egui::Label::new(version.name.trim())
+                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
+                        }
                         if !version.comment.trim().is_empty() {
-                            ui.weak(format!("说明：{}", version.comment.trim()));
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "说明：{}",
+                                        version.comment.trim()
+                                    ))
+                                    .weak(),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
                         }
                         if !version.is_latest && !tab.archived {
                             if *confirm == Some(version.version_number) {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.colored_label(
                                         theme::warn(),
                                         "确定回退到这个版本？当前内容会作为旧版本保留。",
@@ -1478,11 +1623,12 @@ fn versions_modal(
                         ui.separator();
                     }
                 });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("关闭").clicked() {
-                    ui.close();
-                }
-            });
+            if let Some(error) = tab.modal_error.as_deref() {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(error).color(theme::warn()))
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+            }
             ModalChoice::None
         },
     );
