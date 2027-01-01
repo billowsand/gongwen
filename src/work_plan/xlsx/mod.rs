@@ -728,3 +728,431 @@ pub(crate) fn write_synthetic_samples() {
     std::fs::write("examples/工作计划_周报表_测试样例.xlsx", &bytes).unwrap();
     std::fs::write("tests/fixtures/work-plan/周报表测试样例.xlsx", &bytes).unwrap();
 }
+
+/// 生成大规模测试数据：用于验证新视图的分页、懒加载 / 展开、长文本与多类别。
+#[cfg(test)]
+fn large_roadmap_for_test() -> crate::work_plan::model::RoadmapDoc {
+    use crate::work_plan::model::*;
+
+    const CATEGORIES: [&str; 6] = [
+        "课程建设",
+        "队伍发展",
+        "数字校园",
+        "科研与社会服务",
+        "校园文化",
+        "后勤保障",
+    ];
+    const SHORT_NAMES: [&str; 6] = ["课程", "队伍", "数字校园", "科研服务", "文化", "保障"];
+    const ACTIONS: [&str; 20] = [
+        "现状调研",
+        "方案研制",
+        "制度建设",
+        "试点推进",
+        "平台升级",
+        "队伍建设",
+        "流程优化",
+        "质量评估",
+        "协同联动",
+        "成果推广",
+        "风险排查",
+        "资源整合",
+        "标准修订",
+        "能力培训",
+        "专项督查",
+        "数据治理",
+        "品牌培育",
+        "长效机制",
+        "案例评选",
+        "年度验收",
+    ];
+    const SUBCATEGORIES: [&str; 4] = ["规划统筹", "实施推进", "质量评估", "支持保障"];
+    const PEOPLE: [(&str, &str); 8] = [
+        ("教务处（课程建设与教学运行科）", "周明（课程建设负责人）"),
+        ("教务处（课程建设与教学运行科）", "林悦（课程开发专员）"),
+        ("学生工作处（学生发展中心）", "陈晨（学生工作科）"),
+        ("信息化建设与管理中心", "高远（信息化建设负责人）"),
+        ("后勤管理处（综合保障科）", "吴桐（后勤保障科）"),
+        ("党委宣传部（校园文化科）", "赵岚（校园文化科）"),
+        ("质量监控与评估中心", "孙宁（质量评估科）"),
+        ("科研处（成果转化办公室）", "钱程（科研管理科）"),
+    ];
+    fn add_months((year, month): (i32, u32), offset: i32) -> String {
+        let zero = year * 12 + month as i32 - 1 + offset;
+        format!("{:04}-{:02}", zero.div_euclid(12), zero.rem_euclid(12) + 1)
+    }
+
+    let mut doc = RoadmapDoc::blank("中心2026—2027年度重点工作推进路线图（大规模测试数据）");
+    doc.note = "6个类别、120项重点任务、240个节点；名称、节点、成果与验收内容按长短分档，全部为虚构测试数据。".into();
+    for (ci, category_name) in CATEGORIES.iter().enumerate() {
+        let mut tasks = Vec::with_capacity(20);
+        for local in 0..20usize {
+            let action = ACTIONS[local];
+            let short = SHORT_NAMES[ci];
+            let task_name = match local % 4 {
+                0 => format!("{short}·{action}"),
+                1 => format!("{short}重点{action}专项"),
+                2 => format!("围绕{short}开展{action}，梳理问题清单并形成阶段改进台账"),
+                _ => format!(
+                    "统筹推进{short}领域{action}，同步完善跨部门协同、过程留痕与结果复核机制"
+                ),
+            };
+            let mut nodes = Vec::with_capacity(2);
+            for ni in 0..2usize {
+                let seq = local * 2 + ni;
+                let node_name = match seq % 4 {
+                    0 => format!("{action}方案"),
+                    1 => format!("完成{action}阶段任务"),
+                    2 => format!("开展{action}现状调研并形成问题清单、需求分析与实施建议"),
+                    _ => format!("完成{action}阶段成果编制并组织专题论证、意见征求与修订完善"),
+                };
+                let start = (local + ci * 2) % 10;
+                let due_offset = if ni == 0 {
+                    start
+                } else {
+                    (start + 2 + ((ci + local + ni) % 5)).min(15)
+                };
+                let deliverable = match seq % 3 {
+                    0 => "工作方案".to_string(),
+                    1 => "阶段工作方案与任务台账".to_string(),
+                    _ => format!("《{action}阶段工作方案》、问题清单、任务台账及配套说明材料"),
+                };
+                let item_count = 1 + ((ci + local + ni) % 3);
+                let acceptance = (0..item_count)
+                    .map(|ai| {
+                        let text = match (seq + ai) % 3 {
+                            0 => "形成阶段成果".to_string(),
+                            1 => "阶段成果经责任部门审核通过并完成归档".to_string(),
+                            _ => {
+                                let count = 2 + ((ci + local + ai) % 4);
+                                format!(
+                                    "覆盖不少于{count}个重点场景，形成问题清单、整改台账和复核意见，经专题会议审议通过并明确下一阶段责任分工"
+                                )
+                            }
+                        };
+                        format!("{}.{text}", ai + 1)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let pair_count = 1 + ((local + ni) % 3);
+                let primary = (ci * 3 + local + ni) % PEOPLE.len();
+                let responsible = (0..pair_count)
+                    .map(|offset| {
+                        let person = PEOPLE[(primary + offset * 2) % PEOPLE.len()];
+                        Responsible {
+                            unit: person.0.into(),
+                            owner: person.1.into(),
+                        }
+                    })
+                    .collect();
+                nodes.push(RoadNode {
+                    id: format!("large-road-{ci}-{local}-{ni}"),
+                    name: node_name,
+                    due_ym: add_months((2026, 3), due_offset as i32),
+                    deliverable,
+                    acceptance,
+                    acceptance_items: Vec::new(),
+                    responsible,
+                    status: NodeStatus::None,
+                });
+            }
+            tasks.push(RoadTask {
+                id: format!("large-road-task-{ci}-{local}"),
+                code: format!("{}-{:02}", ci + 1, local + 1),
+                subcategory: SUBCATEGORIES[local % SUBCATEGORIES.len()].into(),
+                name: task_name,
+                nodes,
+            });
+        }
+        doc.categories.push(RoadCategory {
+            id: format!("large-road-cat-{ci}"),
+            name: (*category_name).into(),
+            tasks,
+        });
+    }
+    doc
+}
+
+#[cfg(test)]
+fn large_weekly_for_test() -> crate::work_plan::model::WeeklyDoc {
+    use crate::work_plan::model::*;
+
+    const GROUPS: [(&str, [&str; 4]); 6] = [
+        (
+            "教学运行",
+            [
+                "周明（教学运行科）",
+                "林悦（教务值班）",
+                "高远（教务科）",
+                "孙宁（综合协调科）",
+            ],
+        ),
+        (
+            "学生发展",
+            [
+                "陈晨（学生工作科）",
+                "何静（学生工作科）",
+                "高远（教务科）",
+                "钱程（质量建设科）",
+            ],
+        ),
+        (
+            "后勤保障",
+            [
+                "吴桐（后勤保障科）",
+                "鲁宁（后勤保障科）",
+                "孙宁（综合协调科）",
+                "赵岚（安全保卫科）",
+            ],
+        ),
+        (
+            "安全保卫",
+            [
+                "赵岚（安全保卫科）",
+                "沈安（安全保卫科）",
+                "孙宁（综合协调科）",
+                "钱程（质量建设科）",
+            ],
+        ),
+        (
+            "综合协调",
+            [
+                "孙宁（综合协调科）",
+                "钱程（质量建设科）",
+                "周明（教学运行科）",
+                "高远（教务科）",
+            ],
+        ),
+        (
+            "质量建设",
+            [
+                "钱程（质量建设科）",
+                "何静（学生工作科）",
+                "林悦（教务值班）",
+                "鲁宁（后勤保障科）",
+            ],
+        ),
+    ];
+    const FOCUS: [[&str; 10]; 6] = [
+        [
+            "课表编排",
+            "教学检查",
+            "实训排课",
+            "考务组织",
+            "跨校区协调",
+            "课堂质量",
+            "教材选用",
+            "教学档案",
+            "选课服务",
+            "教研活动",
+        ],
+        [
+            "新生入学",
+            "班团建设",
+            "心理健康",
+            "生涯规划",
+            "就业帮扶",
+            "宿舍文化",
+            "资助育人",
+            "家校沟通",
+            "社会实践",
+            "学生议事",
+        ],
+        [
+            "餐饮服务",
+            "设施维修",
+            "绿化养护",
+            "能源管理",
+            "校产台账",
+            "宿舍维修",
+            "通勤保障",
+            "采购验收",
+            "节约校园",
+            "应急抢修",
+        ],
+        [
+            "消防演练",
+            "门禁管理",
+            "隐患排查",
+            "夜间巡逻",
+            "访客登记",
+            "校园周边",
+            "反诈宣传",
+            "应急预案",
+            "实验室安全",
+            "大型活动安保",
+        ],
+        [
+            "会议组织",
+            "督查督办",
+            "信息报送",
+            "值班调度",
+            "印章管理",
+            "接待联络",
+            "文件流转",
+            "制度清理",
+            "跨部门会商",
+            "年度要点",
+        ],
+        [
+            "质量监测",
+            "督导听课",
+            "专业评估",
+            "教学诊改",
+            "数据采集",
+            "满意度调查",
+            "标准修订",
+            "成果验收",
+            "案例评选",
+            "内控制度",
+        ],
+    ];
+    const SOURCES: [&str; 8] = [
+        "年度工作要点",
+        "学期教学运行专项安排",
+        "上级通知",
+        "专项工作",
+        "部门年度计划",
+        "师生诉求",
+        "校长办公会纪要",
+        "质量监测反馈",
+    ];
+    const WEEKS: [&str; 7] = [
+        "2026-11-02",
+        "2026-11-09",
+        "2026-11-16",
+        "2026-11-23",
+        "2026-11-30",
+        "2026-12-07",
+        "2026-12-14",
+    ];
+
+    let mut doc = WeeklyDoc::blank("中心办公室周工作任务统筹推进表（大规模测试数据）");
+    doc.note =
+        "6个组别、120项任务、7周填报；任务名称与每周计划、执行长短混排，全部为虚构测试数据。"
+            .into();
+    for (gi, (name, _)) in GROUPS.iter().enumerate() {
+        doc.groups.push(WeekGroup {
+            id: format!("large-week-group-{gi}"),
+            name: (*name).into(),
+        });
+    }
+    for ti in 0..120usize {
+        let gi = ti / 20;
+        let local = ti % 20;
+        let base = FOCUS[gi][local % FOCUS[gi].len()];
+        let phase = if local < 10 { "启动" } else { "深化" };
+        let task_name = match local % 4 {
+            0 => format!("{phase}{base}"),
+            1 => format!("{phase}{base}专项工作"),
+            2 => format!("{phase}{base}，同步完善跨科室协同、过程留痕与结果复核机制"),
+            _ => format!(
+                "围绕年度重点工作{phase}{base}，分阶段形成问题清单、整改台账和可检验的阶段成果"
+            ),
+        };
+        let group_owners = &GROUPS[gi].1;
+        let mut owners = vec![group_owners[0], group_owners[1]];
+        if local % 3 == 0 {
+            owners.push(group_owners[2]);
+        }
+        if local % 5 == 0 {
+            owners.push(group_owners[3]);
+        }
+        if local % 7 == 0 {
+            owners = group_owners.to_vec();
+        }
+        owners.sort();
+        owners.dedup();
+        let task_id = format!("large-week-task-{ti}");
+        doc.tasks.push(WeekTask {
+            id: task_id.clone(),
+            group_id: format!("large-week-group-{gi}"),
+            code: format!("{}-{:02}", gi + 1, local + 1),
+            name: task_name,
+            source: SOURCES[ti % SOURCES.len()].into(),
+            owners: owners.into_iter().map(str::to_string).collect(),
+            archived: false,
+        });
+        for (wi, week_start) in WEEKS.iter().enumerate() {
+            let plan = match (ti + wi * 2) % 4 {
+                0 => format!("推进{base}本周节点"),
+                1 => format!("完成{base}阶段核对，更新任务台账与问题清单"),
+                2 => format!(
+                    "围绕{base}细化任务分工，完成材料收集、现场核对和跨科室会商，形成本周可检查的阶段成果"
+                ),
+                _ => format!(
+                    "持续推进{base}，重点核对关键节点、责任分工和风险清单，完成资料归档并提出下一周改进安排与协同需求"
+                ),
+            };
+            let exec = match (ti + wi * 3) % 4 {
+                0 => "已完成本周安排".to_string(),
+                1 => format!("已按计划推进{base}，相关资料归档"),
+                2 => format!(
+                    "已围绕{base}完成任务分解和现场核对，形成问题清单与整改台账，相关材料已归档"
+                ),
+                _ => format!("{base}已完成阶段核对，两项跨科室事项仍需协调，已约定期限复核"),
+            };
+            let status = match (ti * 7 + wi * 3) % 13 {
+                0 | 1 => WeekStatus::Lag,
+                2..=4 => WeekStatus::Watch,
+                _ => WeekStatus::Normal,
+            };
+            doc.entries.push(WeekEntry {
+                task_id: task_id.clone(),
+                week_start: (*week_start).into(),
+                plan,
+                exec,
+                status,
+            });
+        }
+    }
+    doc
+}
+
+#[test]
+#[ignore = "写出包含 5+ 类 / 100+ 项及长短文本的大规模测试 Excel 到 dist/test-data/"]
+fn write_large_work_plan_testbooks() {
+    use std::path::PathBuf;
+
+    let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dist/test-data");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let roadmap = large_roadmap_for_test();
+    let roadmap_bytes = export_roadmap_xlsx(&roadmap, &RoadmapFilter::default()).unwrap();
+    let roadmap_path = out_dir.join("路线图_大规模测试_6类120任务_240节点.xlsx");
+    std::fs::write(&roadmap_path, &roadmap_bytes).unwrap();
+    let preview = parse_import(&roadmap_bytes).unwrap();
+    assert!(preview.warnings.is_empty(), "{:?}", preview.warnings);
+    let (categories, tasks, nodes) = match &preview.doc {
+        ImportedDoc::Roadmap(doc) => {
+            let (tasks, nodes) = doc.counts();
+            (doc.categories.len(), tasks, nodes)
+        }
+        _ => panic!("应识别为路线图"),
+    };
+    assert_eq!((categories, tasks, nodes), (6, 120, 240));
+    println!("{}：{}", roadmap_path.display(), preview.summary());
+    println!("路线图文件 {} 字节", roadmap_bytes.len());
+
+    let weekly = large_weekly_for_test();
+    let weeks = weekly.used_weeks();
+    let weekly_bytes = export_weekly_xlsx(
+        &weekly,
+        &WeeklyExportOptions {
+            weeks: weeks.clone(),
+            filter: WeeklyFilter::default(),
+        },
+    )
+    .unwrap();
+    let weekly_path = out_dir.join("周工作计划_大规模测试_6组120任务_7周.xlsx");
+    std::fs::write(&weekly_path, &weekly_bytes).unwrap();
+    let preview = parse_import(&weekly_bytes).unwrap();
+    assert!(preview.warnings.is_empty(), "{:?}", preview.warnings);
+    let (groups, tasks, imported_weeks) = match &preview.doc {
+        ImportedDoc::Weekly(doc) => (doc.groups.len(), doc.tasks.len(), doc.used_weeks().len()),
+        _ => panic!("应识别为周工作计划"),
+    };
+    assert_eq!((groups, tasks, imported_weeks), (6, 120, 7));
+    assert_eq!(weekly.entries.len(), 840);
+    println!("{}：{}", weekly_path.display(), preview.summary());
+    println!("周工作计划文件 {} 字节", weekly_bytes.len());
+}
