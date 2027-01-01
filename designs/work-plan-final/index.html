@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>工作计划终稿 · 两个 MDEX 工作台</title>
+  <meta name="description" content="周工作计划工作台与年度重点工作路线图工作台，四个视图共用 MDEX 纸墨主题。">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/mdex.css">
+  <link rel="stylesheet" href="assets/landing.css">
+</head>
+<body class="l-body">
+  <header class="l-top">
+    <a class="l-brand" href="index.html"><span class="wf-mark">文</span><span>公文助手</span><i></i><span>工作计划 · 终稿</span></a>
+    <div class="l-top-right"><span class="wf-theme-tag"><i></i>MDEX 纸墨</span><a class="wf-top-link" href="../work-plan-interfaces/index.html">回看 20 套探索</a></div>
+  </header>
+
+  <main>
+    <section class="l-hero" aria-labelledby="lHeadline">
+      <div class="l-hero-copy">
+        <h1 id="lHeadline">八个视图，两个工作台，<br>一套 MDEX 纸墨。</h1>
+        <p>把 <b>W02 / W05 / W06 / W09</b> 与 <b>R01 / R05 / R07 / R10</b> 八套候选，从各自独立的配色里收回来：同一套米白纸面、墨黑文字、终端绿强调、直角细线与无投影控件；再用不同的信息结构，解决「一项任务」「一周」「一整年」三种尺度的问题。</p>
+        <div class="l-facts"><span><b>75</b>项周任务 / 5 个组 / 7 周</span><span><b>120</b>项路线任务 / 147 个节点 / 6 个类别</span></div>
+        <div class="l-btn-row">
+          <a class="md-btn primary" href="weekly.html#chain"><span data-icon="flow"></span>打开周工作计划工作台</a>
+          <a class="md-btn primary" href="roadmap.html#gantt"><span data-icon="gantt"></span>打开路线图工作台</a>
+          <a class="md-btn ghost" href="weekly.html#taskbook">直接看任务册</a>
+          <a class="md-btn ghost" href="roadmap.html#grid">直接看可编辑网格</a>
+        </div>
+      </div>
+      <aside class="l-rules" aria-label="统一规则">
+        <div class="l-rules-head"><b>四个视图共用的规则</b><span>MDEX / 纸墨</span></div>
+        <ol>
+          <li><span>01</span><div><b>一套 MDEX 设计令牌</b><p>米白画布、墨黑文字、终端绿、细边直角与无阴影控件，全部由 src/theme/mdex.rs 的色值而来，不再保留八套独立配色。</p></div></li>
+          <li><span>02</span><div><b>筛选上下文跨视图保留</b><p>组别 / 类别、周次、责任人、状态、搜索词一起切换；在推进链里筛出的关注项，切到周棋盘仍保留。</p></div></li>
+          <li><span>03</span><div><b>大体量先收窄，再展开</b><p>按组或类别分页；看板每列先看 4 项再展开；责任矩阵聚合到「人 × 月」；宽表按任务分页并支持内部滚动，缩放后仍不裁切操作区。</p></div></li>
+          <li><span>04</span><div><b>编辑、弹窗与状态只有一套规则</b><p>周任务支持行内 / 托盘 / 居中弹窗编辑，路线节点在弹窗内编辑；验收与到期月份推导状态，改动自动写入本机草稿，不提供清空式重置。</p></div></li>
+        </ol>
+        <div class="l-tokens" aria-label="MDEX 主题色">
+          <span><i style="background:#F3F1EA"></i>canvas #F3F1EA</span>
+          <span><i style="background:#FAF8F2"></i>surface #FAF8F2</span>
+          <span><i style="background:#20221F"></i>ink #20221F</span>
+          <span><i style="background:#216B45"></i>accent #216B45</span>
+          <span><i style="background:#976218"></i>warn #976218</span>
+          <span><i style="background:#AD3E36"></i>danger #AD3E36</span>
+        </div>
+      </aside>
+    </section>
+
+    <div class="l-main">
+      <section class="l-chapter" id="weekly" aria-labelledby="weeklyTitle">
+        <header class="l-chapter-head">
+          <div>
+            <div class="l-chapter-id">终稿 A / 周工作计划工作台</div>
+            <h2 id="weeklyTitle">一周的工作，四个看法。</h2>
+            <div class="l-scale"><i></i>规模演示：5 个组 × 15 项 = 75 项任务 · 7 周记录</div>
+          </div>
+          <p>四个视图共享组别、周次、责任人、状态与搜索条件。每套都可以从右上角切换实时编辑；你的改动只保存在本机浏览器草稿里。<br><a class="l-view-open" style="margin:0;padding:0;border:0" href="weekly.html#chain">打开完整工作台 →</a></p>
+        </header>
+        <div class="l-view-grid">
+          <a class="l-view-card" href="weekly.html#chain"><span class="l-view-shot"><img src="screenshots/weekly-chain.webp" alt="推进链视图：计划、执行、下周承接三列" width="900" height="625" loading="lazy"></span><div class="l-view-body"><div class="l-view-no"><span>W02 / CHAIN</span><em>默认视图</em></div><h3>推进链</h3><p>按组分页的三阶段链：本周计划 → 执行情况 → 下周承接；文字在行内直接编辑。</p><span class="l-view-open">查看这一视图 <span data-icon="arrow-right"></span></span></div></a>
+          <a class="l-view-card" href="weekly.html#matrix"><span class="l-view-shot"><img src="screenshots/weekly-matrix.webp" alt="周棋盘视图：七周横向矩阵与底部托盘" width="900" height="625" loading="lazy"></span><div class="l-view-body"><div class="l-view-no"><span>W05 / BOARD</span><em>批量核对</em></div><h3>周棋盘</h3><p>7 周横向矩阵，每页 6 项任务；点周格在底部托盘展开本周计划与执行，适合补录。</p><span class="l-view-open">查看这一视图 <span data-icon="arrow-right"></span></span></div></a>
+          <a class="l-view-card" href="weekly.html#taskbook"><span class="l-view-shot"><img src="screenshots/weekly-taskbook.webp" alt="任务册视图：左侧任务索引与右侧七周记录" width="900" height="625" loading="lazy"></span><div class="l-view-body"><div class="l-view-no"><span>W06 / TASKBOOK</span><em>单任务深读</em></div><h3>任务册</h3><p>75 项任务索引按 15 项分页；右侧一次展开选中任务的七周计划与执行，不必来回切换周次。</p><span class="l-view-open">查看这一视图 <span data-icon="arrow-right"></span></span></div></a>
+          <a class="l-view-card" href="weekly.html#owner"><span class="l-view-shot"><img src="screenshots/weekly-owner.webp" alt="责任人视图：六个责任人列与任务卡片" width="900" height="625" loading="lazy"></span><div class="l-view-body"><div class="l-view-no"><span>W09 / OWNERS</span><em>人员视角</em></div><h3>责任人</h3><p>全员时每个责任人列先看 5 项；进入个人视图按 6 项分页，优先露出异常与重点项目。</p><span class="l-view-open">查看这一视图 <span data-icon="arrow-right"></span></span></div></a>
+        </div>
+      </section>
+
+      <section class="l-chapter" id="roadmap" aria-labelledby="roadmapTitle">
+        <header class="l-chapter-head">
+          <div>
+            <div class="l-chapter-id">终稿 B / 年度重点工作路线图工作台</div>
+            <h2 id="roadmapTitle">一年的大事，四个看法。</h2>
+            <div class="l-scale"><i></i>规模演示：6 个类别 × 20 项 = 120 项任务 · 约 24–25 个节点/类</div>
+          </div>
+          <p>类别、责任人、状态与搜索条件跨视图保留。每类约 20 项任务、25 个节点；宽表按任务分页，长列按需展开，责任矩阵聚合到人 × 月。<br><a class="l-view-open" style="margin:0;padding:0;border:0" href="roadmap.html#gantt">打开完整工作台 →</a></p>
+        </header>
+        <div class="l-view-grid">
+          <a class="l-view-card" href="roadmap.html#gantt"><span class="l-view-shot"><img src="screenshots/roadmap-gantt.webp" alt="战略全景视图：十六个月时间轴与方形节点刻度" width="900" height="625" loading="lazy"></span><div class="l-view-body"><div class="l-view-no"><span>R01 / PORTFOLIO</span><em>默认视图</em></div><h3>战略全景</h3><p>按 10 项任务分页，16 个月时间轴上的方形节点刻度以到期月份落位；点刻度可改节点。</p><span class="l-view-open">查看这一视图 <span data-icon="arrow-right"></span></span></div></a>
+          <a class="l-view-card" href="roadmap.html#matrix"><span class="l-view-shot"><img src="screenshots/roadmap-matrix.webp" alt="责任矩阵视图：责任人乘月份聚合表与右侧明细" width="900" height="625" loading="lazy"></span><div class="l-view-body"><div class="l-view-no"><span>R05 / RESPONSIBILITY</span><em>责任视角</em></div><h3>责任矩阵</h3><p>6 位责任人 × 16 个月聚合；格内显示节点数与主责 / 协作拆分，点击格子在右侧展开当月明细。</p><span class="l-view-open">查看这一视图 <span data-icon="arrow-right"></span></span></div></a>
+          <a class="l-view-card" href="roadmap.html#kanban"><span class="l-view-shot"><img src="screenshots/roadmap-kanban.webp" alt="推进看板视图：四个状态列与节点卡" width="900" height="625" loading="lazy"></span><div class="l-view-body"><div class="l-view-no"><span>R07 / KANBAN</span><em>周例会</em></div><h3>推进看板</h3><p>四列状态过节点：每列先展示 4 项，可按列展开全部；点节点卡直接编辑并即时移列。</p><span class="l-view-open">查看这一视图 <span data-icon="arrow-right"></span></span></div></a>
+          <a class="l-view-card" href="roadmap.html#grid"><span class="l-view-shot"><img src="screenshots/roadmap-grid.webp" alt="可编辑网格视图：任务分页表格与验收勾选" width="900" height="625" loading="lazy"></span><div class="l-view-body"><div class="l-view-no"><span>R10 / GRID</span><em>批量编辑</em></div><h3>可编辑网格</h3><p>每页 6 项任务，列宽固定、内部可滚；格内改文字与勾选验收，行点击打开节点详情。</p><span class="l-view-open">查看这一视图 <span data-icon="arrow-right"></span></span></div></a>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="l-footer">
+    <div class="l-footer-inner">
+      <div><b>规模演示说明</b><p>周报保留 11 项原始样例任务作为种子，其余补齐为 5 组 × 15 项；路线图保留 6 项原始样例任务作为种子，其余补齐为 6 类 × 20 项。所有合成的任务、节点、验收进度都是界面评审用的演示数据，界面内已标记为「规模演示」。</p></div>
+      <div class="l-footer-meta">MDEX 纸墨 · 直角细线 / 无投影<br>桌面工作台 · 1440 × 1000 基准 · 100%–200% 缩放复核<br>离线 HTML / 零外部依赖</div>
+    </div>
+  </footer>
+
+  <script src="assets/common.js"></script>
+  <script>
+    document.querySelectorAll("[data-icon]").forEach((el) => {
+      el.innerHTML = GW.icon(el.dataset.icon, 14, 1.7);
+      el.classList.add("ico-wrap");
+    });
+  </script>
+</body>
+</html>

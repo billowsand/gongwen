@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>工作计划界面方向展 · 20 个可操作方案 · 公文助手</title>
+  <meta name="description" content="基于真实周报表与路线图样例的 20 个 HTML 界面方向，十种周报表布局与十种路线图布局，全部支持查看和编辑。">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/base.css">
+  <link rel="stylesheet" href="assets/gallery.css">
+</head>
+<body class="g-body">
+  <header class="g-top">
+    <a class="g-brand" href="index.html" aria-label="公文助手界面方向展首页"><span class="brand-mark">文</span><span>公文助手</span><em>工作计划 · 界面方向展</em></a>
+    <div class="g-top-meta"><span>两份样例表</span><span>二十个界面方向</span><span>2027 / 01</span></div>
+  </header>
+
+  <section class="g-hero" aria-labelledby="gHeadline">
+    <div class="g-hero-copy">
+      <h1 id="gHeadline">周报表与路线图，<br><span>二十种看法。</span></h1>
+      <p>从两份真实的样例表出发，保留 <b>组别、计划、执行、下周</b> 与 <b>任务、节点、成果、验收、责任人</b> 这些数据关系，把同一件事放进二十种不同的界面里。不是换一张皮，而是换一种看清工作的方式。</p>
+      <div class="g-hero-facts"><span><b>10</b> 种周报表布局</span><i></i><span><b>10</b> 种路线图布局</span><i></i><span><b>20</b> 套均可查看与编辑</span></div>
+    </div>
+    <aside class="g-guide" aria-label="使用指引">
+      <div class="g-guide-head"><b>怎么挑</b><span>FIND YOUR DIRECTION</span></div>
+      <ol>
+        <li><span>01</span><div><b>先扫一眼，凭直觉选几个</b><p>不急着读说明，看哪一张让你更愿意每天打开。</p></div></li>
+        <li><span>02</span><div><b>点进去，试一次编辑</b><p>每套都能在右下角切换查看与编辑，改动只保存在本机浏览器。</p></div></li>
+        <li><span>03</span><div><b>加入候选，再对比清单</b><p>候选会记在浏览器里。选好后，再决定往哪个方向演进。</p></div></li>
+      </ol>
+      <div class="g-guide-foot">演示基准：2026 年第 47 周（11.16—11.22）与 2026.11 月。验收勾选状态为演示值。</div>
+    </aside>
+  </section>
+
+  <nav class="g-filter-bar" aria-label="筛选方案">
+    <div class="g-filter-tabs" role="group" aria-label="按报告类型筛选">
+      <button type="button" data-gkind="all" class="is-active" aria-pressed="true">全部 <em id="gCountAll">20</em></button>
+      <button type="button" data-gkind="weekly" aria-pressed="false">周报表 <em id="gCountWeekly">10</em></button>
+      <button type="button" data-gkind="roadmap" aria-pressed="false">路线图 <em id="gCountRoadmap">10</em></button>
+    </div>
+    <div class="g-filter-right">
+      <span id="gResultCount" aria-live="polite">共 20 个方案</span>
+      <button type="button" class="g-cand-filter" id="gShowCand" aria-pressed="false">只看候选 <em id="gCandCount">0</em></button>
+    </div>
+  </nav>
+
+  <main class="g-main">
+    <div id="groot"></div>
+    <section class="g-empty" id="gEmpty" aria-live="polite">
+      <span id="gEmptyIcon"></span>
+      <b>候选单里还没有方案</b>
+      <p>回到全部方案，点任意一张卡片右下角的“加入候选”。把几个方向放在一起，才更容易看出自己到底偏好什么。</p>
+      <button type="button" id="gEmptyReset">查看全部方案</button>
+    </section>
+  </main>
+
+  <footer class="g-footer">
+    <div class="g-footer-inner">
+      <div>
+        <b>原型说明</b>
+        <p>周报表按组别、编号、任务、来源、责任人、七周计划与执行组织，三色状态取自 Excel 单元格填色；路线图按类别、重点任务、节点、到期月、成果形式、验收标准、责任单位与责任人组织。分组、状态、进度、责任归属均由原始数据推导。</p>
+        <p style="margin-top:8px">新增的摘要、优先级、分组建议与验收演示状态属于界面原型数据，不写回应用数据库。所有编辑只保存在当前浏览器的本地草稿中。</p>
+      </div>
+      <div class="g-footer-meta">公文助手 · 工作计划<br>2026 样例 → 2027.01 设计探索<br>离线 HTML · 无外部依赖</div>
+    </div>
+  </footer>
+
+  <div class="g-cand-dock" id="gCandDock" aria-label="候选名单">
+    <span>候选名单 <b id="gDockCount">0</b> / 20</span>
+    <button type="button" id="gDockToggle">只看候选</button>
+    <button type="button" id="gDockCopy" disabled>复制清单</button>
+  </div>
+  <div class="g-toast-host" id="gToastHost" aria-live="polite"></div>
+
+  <script src="assets/catalog.js"></script>
+  <script src="assets/core.js"></script>
+  <script>document.getElementById("gEmptyIcon").innerHTML = GW.icon("bookmark", 24);</script>
+  <script src="assets/gallery.js"></script>
+</body>
+</html>
