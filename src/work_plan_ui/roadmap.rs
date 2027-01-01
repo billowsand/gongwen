@@ -2,14 +2,17 @@
 
 use super::grid::{self, Col, HEADER_H, ROW_H};
 use super::{
-    Action, LoadedDoc, Modal, ModalChoice, PlanTab, State, filter_tag, fixed_text_area,
-    floating_modal, modal_body_height, modal_buttons,
+    Action, DeleteTarget, LoadedDoc, Modal, ModalChoice, PlanTab, State, filter_tag,
+    fixed_text_area, floating_modal, modal_body_height, modal_buttons, modal_delete_buttons,
 };
 use crate::theme;
 use crate::work_plan::{
     AcceptItem, NodeStatus, Responsible, RoadNode, RoadTask, RoadmapDoc, RoadmapFilter, Store, week,
 };
+use crate::work_plan_ui::RoadmapView;
 use eframe::egui;
+
+mod overview;
 
 /// 列宽权重；实际渲染时按页面可用宽度等比缩放，铺满页面、不产生横向滚动条。
 const ROAD_COLS: [Col; 8] = [
@@ -26,11 +29,87 @@ const ROAD_COLS: [Col; 8] = [
 /// 840 宽紧凑窗口仍能完整放下八列的可读下限；再窄时改由横向滚动承载。
 const ROAD_MIN_COLS: [f32; 8] = [40.0, 58.0, 92.0, 108.0, 64.0, 84.0, 194.0, 128.0];
 
+pub(super) fn blank_node() -> RoadNode {
+    RoadNode {
+        id: uuid::Uuid::new_v4().to_string(),
+        ..Default::default()
+    }
+}
+
+/// 复制为同一重点任务下的新节点：新 id、名称加“（副本）”，保留成果、负责人和
+/// 已达成条目；状态在保存时仍由 `effective_status` 重新推导。
+pub(super) fn copied_node(node: &RoadNode) -> RoadNode {
+    let mut copy = node.clone();
+    copy.id = uuid::Uuid::new_v4().to_string();
+    copy.name = format!("{}（副本）", node.name.trim());
+    copy.acceptance_items = node.acceptance_list();
+    copy.sync_acceptance_text();
+    copy.status = copy.effective_status();
+    copy
+}
+
+fn apply_delete_target(doc: &mut RoadmapDoc, target: &DeleteTarget) -> bool {
+    match target {
+        DeleteTarget::RoadmapCategory { index } => {
+            *index < doc.categories.len() && {
+                doc.categories.remove(*index);
+                true
+            }
+        }
+        DeleteTarget::RoadmapTask { category, task } => {
+            doc.categories.get_mut(*category).is_some_and(|category| {
+                *task < category.tasks.len() && {
+                    category.tasks.remove(*task);
+                    true
+                }
+            })
+        }
+        DeleteTarget::RoadmapNode {
+            category,
+            task,
+            node,
+        } => doc
+            .categories
+            .get_mut(*category)
+            .and_then(|category| category.tasks.get_mut(*task))
+            .is_some_and(|task| {
+                *node < task.nodes.len() && {
+                    task.nodes.remove(*node);
+                    true
+                }
+            }),
+        DeleteTarget::WeeklyGroup { .. } | DeleteTarget::WeeklyTask { .. } => false,
+    }
+}
+
+fn visible_task_order(
+    category: &crate::work_plan::RoadCategory,
+    visible_nodes: &[(usize, usize, &RoadNode)],
+    filter_empty: bool,
+) -> Vec<usize> {
+    if filter_empty {
+        (0..category.tasks.len()).collect()
+    } else {
+        let mut order: Vec<usize> = Vec::new();
+        for (ti, _, _) in visible_nodes {
+            if !order.contains(ti) {
+                order.push(*ti);
+            }
+        }
+        order
+    }
+}
+
 pub(super) fn show(ui: &mut egui::Ui, store: &mut Store, tab: &mut PlanTab, state: &mut State) {
     let mut pending_modal: Option<Modal> = None;
     let mut want_export = false;
     let mut toggle_request: Option<(String, usize)> = None;
     let did_toggle;
+    let previous_view = tab.roadmap_view;
+    let mut road_view = previous_view;
+    let mut gantt_page = tab.gantt_page;
+    let mut matrix_cell = tab.matrix_cell.clone();
+    let mut kanban_expanded = tab.kanban_expanded;
     let category_count = match &tab.doc {
         LoadedDoc::Roadmap(doc) => doc.categories.len(),
         _ => 0,
@@ -46,63 +125,96 @@ pub(super) fn show(ui: &mut egui::Ui, store: &mut Store, tab: &mut PlanTab, stat
             return;
         };
         toolbar(ui, doc, tab.archived, &mut pending_modal, &mut want_export);
+        view_bar(ui, &mut road_view);
         ui.add_space(4.0);
-        filter_bar(ui, &mut tab.filter);
+        let categories: Vec<String> = doc.categories.iter().map(|c| c.name.clone()).collect();
+        filter_bar(
+            ui,
+            &mut tab.filter,
+            &categories,
+            road_view != RoadmapView::Grid,
+        );
+        if road_view == RoadmapView::Grid && previous_view != RoadmapView::Grid {
+            let selected = tab.filter.category.trim();
+            if !selected.is_empty()
+                && let Some(index) = doc
+                    .categories
+                    .iter()
+                    .position(|category| category.name.trim() == selected)
+            {
+                tab.category_tab = index;
+            }
+            tab.filter.category.clear();
+        }
         ui.add_space(4.0);
-        let mut selected_tab = tab.category_tab;
-        category_tabs(ui, doc, &mut selected_tab, tab.archived, &mut pending_modal);
-        tab.category_tab = selected_tab;
-        ui.add_space(4.0);
-        let filter_empty = tab.filter.is_empty();
-        if doc.categories.is_empty() {
-            egui::Frame::new()
-                .fill(theme::surface_sunk())
-                .inner_margin(egui::Margin::same(16))
-                .show(ui, |ui| {
-                    ui.weak("这份路线图还没有类别。可新建类别或直接导入 Excel。");
-                    if ui.small_button("新建第一个类别").clicked() {
-                        pending_modal = Some(Modal::Category {
-                            editing: None,
-                            name: String::new(),
-                        });
-                    }
-                });
+        if road_view == RoadmapView::Grid {
+            let mut selected_tab = tab.category_tab;
+            category_tabs(ui, doc, &mut selected_tab, tab.archived, &mut pending_modal);
+            tab.category_tab = selected_tab;
+            ui.add_space(4.0);
+            let filter_empty = tab.filter.is_empty();
+            if doc.categories.is_empty() {
+                egui::Frame::new()
+                    .fill(theme::surface_sunk())
+                    .inner_margin(egui::Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.weak("这份路线图还没有类别。可新建类别或直接导入 Excel。");
+                        if ui.small_button("新建第一个类别").clicked() {
+                            pending_modal = Some(Modal::Category {
+                                editing: None,
+                                name: String::new(),
+                            });
+                        }
+                    });
+            } else {
+                let selected = tab.category_tab.min(doc.categories.len() - 1);
+                let category = &doc.categories[selected];
+                let visible_nodes: Vec<(usize, usize, &RoadNode)> = category
+                    .tasks
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(ti, task)| {
+                        task.nodes
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, node)| {
+                                filter_empty || node_matches_filter(&tab.filter, task, node)
+                            })
+                            .map(move |(ni, node)| (ti, ni, node))
+                    })
+                    .collect();
+                let mut wrap_text = tab.wrap_text;
+                info_strip(
+                    ui,
+                    category,
+                    &visible_nodes,
+                    &mut tab.filter,
+                    &mut wrap_text,
+                );
+                tab.wrap_text = wrap_text;
+                grid_table(
+                    ui,
+                    selected,
+                    category,
+                    &visible_nodes,
+                    tab.archived,
+                    filter_empty,
+                    wrap_text,
+                    &mut pending_modal,
+                    &mut toggle_request,
+                );
+            }
         } else {
-            let selected = tab.category_tab.min(doc.categories.len() - 1);
-            let category = &doc.categories[selected];
-            let visible_nodes: Vec<(usize, usize, &RoadNode)> = category
-                .tasks
-                .iter()
-                .enumerate()
-                .flat_map(|(ti, task)| {
-                    task.nodes
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, node)| {
-                            filter_empty || node_matches_filter(&tab.filter, task, node)
-                        })
-                        .map(move |(ni, node)| (ti, ni, node))
-                })
-                .collect();
-            let mut wrap_text = tab.wrap_text;
-            info_strip(
+            overview::show_view(
                 ui,
-                category.name.trim(),
-                &visible_nodes,
+                doc,
+                road_view,
                 &mut tab.filter,
-                &mut wrap_text,
-            );
-            tab.wrap_text = wrap_text;
-            grid_table(
-                ui,
-                selected,
-                category,
-                &visible_nodes,
-                tab.archived,
-                filter_empty,
-                wrap_text,
+                &mut gantt_page,
+                &mut matrix_cell,
+                &mut kanban_expanded,
                 &mut pending_modal,
-                &mut toggle_request,
+                tab.archived,
             );
         }
 
@@ -133,6 +245,10 @@ pub(super) fn show(ui: &mut egui::Ui, store: &mut Store, tab: &mut PlanTab, stat
             }
         }
     }
+    tab.roadmap_view = road_view;
+    tab.gantt_page = gantt_page;
+    tab.matrix_cell = matrix_cell;
+    tab.kanban_expanded = kanban_expanded;
     if did_toggle {
         let _ = tab.reload(store);
     }
@@ -160,86 +276,199 @@ fn toolbar(
     pending_modal: &mut Option<Modal>,
     want_export: &mut bool,
 ) {
-    ui.horizontal(|ui| {
-        let title = if doc.title.trim().is_empty() {
-            "未命名路线图"
-        } else {
-            doc.title.trim()
-        };
-        ui.label(egui::RichText::new(title).heading());
-        theme::chip(ui, "路线图", theme::accent(), theme::accent_soft());
-        if archived {
-            ui.colored_label(theme::text_muted(), "已归档");
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add(theme::secondary_icon_button(
-                    theme::Icon::HardDriveDownload,
-                    "导出",
-                ))
-                .clicked()
-            {
-                *want_export = true;
-            }
-            if ui
-                .add(theme::secondary_icon_button(theme::Icon::History, "版本"))
-                .on_hover_text("历史版本与回退")
-                .clicked()
-            {
-                *pending_modal = Some(Modal::Versions {
-                    list: Vec::new(),
-                    confirm: None,
-                });
-            }
-            if !archived
-                && ui
-                    .add(theme::secondary_icon_button(theme::Icon::Edit, "元数据"))
-                    .on_hover_text("编辑标题与备注")
-                    .clicked()
-            {
-                *pending_modal = Some(Modal::Metadata {
-                    title: doc.title.clone(),
-                    note: doc.note.clone(),
-                });
+    // 路线图标题往往比周台账长。紧凑窗口把标题行与操作按钮分两行，避免长标题
+    // 压到右侧“元数据 / 版本 / 导出”；宽窗口仍保持原来的一行。
+    let stacked = ui.available_width() < 980.0;
+    if stacked {
+        ui.horizontal_wrapped(|ui| draw_toolbar_title(ui, doc, archived));
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                draw_toolbar_actions(ui, doc, archived, pending_modal, want_export);
+            });
+        });
+    } else {
+        ui.horizontal(|ui| {
+            draw_toolbar_title(ui, doc, archived);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                draw_toolbar_actions(ui, doc, archived, pending_modal, want_export);
+            });
+        });
+    }
+}
+
+fn draw_toolbar_title(ui: &mut egui::Ui, doc: &RoadmapDoc, archived: bool) {
+    let title = if doc.title.trim().is_empty() {
+        "未命名路线图"
+    } else {
+        doc.title.trim()
+    };
+    ui.label(egui::RichText::new(title).heading());
+    theme::chip(ui, "路线图", theme::accent(), theme::accent_soft());
+    if archived {
+        ui.colored_label(theme::text_muted(), "已归档");
+    }
+}
+
+fn draw_toolbar_actions(
+    ui: &mut egui::Ui,
+    doc: &RoadmapDoc,
+    archived: bool,
+    pending_modal: &mut Option<Modal>,
+    want_export: &mut bool,
+) {
+    if ui
+        .add(theme::secondary_icon_button(
+            theme::Icon::HardDriveDownload,
+            "导出",
+        ))
+        .clicked()
+    {
+        *want_export = true;
+    }
+    if ui
+        .add(theme::secondary_icon_button(theme::Icon::History, "版本"))
+        .on_hover_text("历史版本与回退")
+        .clicked()
+    {
+        *pending_modal = Some(Modal::Versions {
+            list: Vec::new(),
+            confirm: None,
+        });
+    }
+    if !archived
+        && ui
+            .add(theme::secondary_icon_button(theme::Icon::Edit, "元数据"))
+            .on_hover_text("编辑标题与备注")
+            .clicked()
+    {
+        *pending_modal = Some(Modal::Metadata {
+            title: doc.title.clone(),
+            note: doc.note.clone(),
+        });
+    }
+}
+
+fn view_bar(ui: &mut egui::Ui, view: &mut RoadmapView) {
+    ui.horizontal_wrapped(|ui| {
+        ui.weak("视图");
+        theme::segmented(ui, |ui| {
+            for value in [
+                RoadmapView::Grid,
+                RoadmapView::Gantt,
+                RoadmapView::Matrix,
+                RoadmapView::Kanban,
+            ] {
+                if ui.selectable_label(*view == value, value.label()).clicked() {
+                    *view = value;
+                }
             }
         });
     });
 }
 
-fn filter_bar(ui: &mut egui::Ui, filter: &mut RoadmapFilter) {
+/// 标签与输入框作为一块参与换行，窗口收窄时不会出现标签留在上一行、
+/// 输入框掉到下一行的孤标签。块宽按标签实际排版宽度加输入框宽度计算。
+#[allow(clippy::too_many_arguments)]
+fn labeled_text_filter(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut String,
+    hint: &str,
+    width: f32,
+    hover: Option<&str>,
+) {
+    let label_width = ui
+        .painter()
+        .layout_no_wrap(
+            label.to_string(),
+            egui::FontId::proportional(14.0),
+            theme::text(),
+        )
+        .size()
+        .x;
+    let gap = ui.spacing().item_spacing.x;
+    let group_width = label_width + gap + width + 4.0;
+    ui.allocate_ui_with_layout(
+        egui::vec2(group_width, 30.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            filter_tag(ui, label);
+            let response = ui.add(
+                egui::TextEdit::singleline(value)
+                    .hint_text(hint)
+                    .desired_width(width),
+            );
+            if let Some(text) = hover {
+                response.on_hover_text(text);
+            }
+        },
+    );
+}
+
+fn filter_bar(
+    ui: &mut egui::Ui,
+    filter: &mut RoadmapFilter,
+    categories: &[String],
+    show_category: bool,
+) {
     ui.horizontal_wrapped(|ui| {
         filter_tag(ui, "筛选");
-        filter_tag(ui, "开始年月");
-        ui.add(
-            egui::TextEdit::singleline(&mut filter.due_from)
-                .hint_text("2026-01")
-                .desired_width(84.0),
-        )
-        .on_hover_text("含当月：可填 2026-07、2026年7月，或只填年份 2026（按 1 月算）");
-        filter_tag(ui, "结束年月");
-        ui.add(
-            egui::TextEdit::singleline(&mut filter.due_to)
-                .hint_text("2026-12")
-                .desired_width(84.0),
-        )
-        .on_hover_text("含当月：可填 2026-07、2026年7月，或只填年份 2026（按 12 月算）");
-        filter_tag(ui, "子类别");
-        ui.add(egui::TextEdit::singleline(&mut filter.subcategory).desired_width(84.0));
-        filter_tag(ui, "责任人");
-        ui.add(egui::TextEdit::singleline(&mut filter.owner).desired_width(70.0));
-        filter_tag(ui, "单位");
-        ui.add(egui::TextEdit::singleline(&mut filter.unit).desired_width(80.0));
-        filter_tag(ui, "状态");
+        if show_category {
+            egui::ComboBox::from_id_salt("roadmap_filter_category")
+                .selected_text(if filter.category.trim().is_empty() {
+                    "全部类别".to_string()
+                } else {
+                    filter.category.clone()
+                })
+                .width(128.0)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(filter.category.trim().is_empty(), "全部类别")
+                        .clicked()
+                    {
+                        filter.category.clear();
+                    }
+                    for category in categories {
+                        if ui
+                            .selectable_label(filter.category == *category, category)
+                            .clicked()
+                        {
+                            filter.category = category.clone();
+                        }
+                    }
+                });
+        }
+        labeled_text_filter(
+            ui,
+            "开始年月",
+            &mut filter.due_from,
+            "2026-01",
+            84.0,
+            Some("含当月：可填 2026-07、2026年7月，或只填年份 2026（按 1 月算）"),
+        );
+        labeled_text_filter(
+            ui,
+            "结束年月",
+            &mut filter.due_to,
+            "2026-12",
+            84.0,
+            Some("含当月：可填 2026-07、2026年7月，或只填年份 2026（按 12 月算）"),
+        );
+        labeled_text_filter(ui, "子类别", &mut filter.subcategory, "", 84.0, None);
+        labeled_text_filter(ui, "责任人", &mut filter.owner, "", 70.0, None);
+        labeled_text_filter(ui, "单位", &mut filter.unit, "", 80.0, None);
+        // 状态直接写在选择框里，不再有一个会单独掉到上一行的“状态”标签。
+        // 这也与周台账的“全部状态”选择框保持同一说法。
         egui::ComboBox::from_id_salt("roadmap_filter_status")
             .selected_text(if filter.status.is_empty() {
-                "全部"
+                "全部状态"
             } else {
                 filter.status.as_str()
             })
-            .width(72.0)
+            .width(86.0)
             .show_ui(ui, |ui| {
                 if ui
-                    .selectable_label(filter.status.is_empty(), "全部")
+                    .selectable_label(filter.status.is_empty(), "全部状态")
                     .clicked()
                 {
                     filter.status.clear();
@@ -367,6 +596,15 @@ fn category_tabs(
                                 });
                                 ui.close();
                             }
+                            if ui
+                                .add(theme::menu_danger_item(theme::Icon::Trash, "删除类别…"))
+                                .clicked()
+                            {
+                                *pending_modal = Some(Modal::ConfirmDelete {
+                                    target: DeleteTarget::RoadmapCategory { index: ci },
+                                });
+                                ui.close();
+                            }
                         });
                     }
                 }
@@ -388,7 +626,7 @@ fn category_tabs(
 
 fn info_strip(
     ui: &mut egui::Ui,
-    category_name: &str,
+    category: &crate::work_plan::RoadCategory,
     nodes: &[(usize, usize, &RoadNode)],
     filter: &mut RoadmapFilter,
     wrap_text: &mut bool,
@@ -402,7 +640,16 @@ fn info_strip(
             status_counts[i] += 1;
         }
     }
-    let task_count: std::collections::HashSet<usize> = nodes.iter().map(|(ti, _, _)| *ti).collect();
+    let category_name = category.name.trim();
+    let task_count = if filter.is_empty() {
+        category.tasks.len()
+    } else {
+        nodes
+            .iter()
+            .map(|(ti, _, _)| *ti)
+            .collect::<std::collections::HashSet<usize>>()
+            .len()
+    };
     ui.horizontal_wrapped(|ui| {
         ui.weak(format!(
             "{} · {} 项重点任务 · {} 个节点",
@@ -411,7 +658,7 @@ fn info_strip(
             } else {
                 category_name
             },
-            task_count.len(),
+            task_count,
             nodes.len()
         ));
         ui.separator();
@@ -451,7 +698,7 @@ fn info_strip(
                 }
             });
             ui.add_space(6.0);
-            ui.weak("双击编辑 · 勾选确认");
+            ui.weak("双击编辑 · 勾选确认 · 右键更多");
         });
     });
     ui.add_space(4.0);
@@ -556,12 +803,9 @@ fn grid_table(
                 .show(ui, |ui| {
                     ui.set_width(total_w);
                     ui.set_min_width(total_w);
-                    let mut task_order: Vec<usize> = Vec::new();
-                    for (ti, _, _) in visible_nodes {
-                        if !task_order.contains(ti) {
-                            task_order.push(*ti);
-                        }
-                    }
+                    // 无筛选时按任务顺序列出全部重点任务，包含尚未添加节点的任务。
+                    // 否则新建的空任务在表格里看不见，也就无法通过右键给它添加第一个节点。
+                    let task_order = visible_task_order(category, visible_nodes, filter_empty);
                     if task_order.is_empty() {
                         ui.weak(if filter_empty {
                     "这个类别下还没有重点任务。双击上方类别 tab 可编辑类别，右键 tab 新建重点任务。"
@@ -672,10 +916,10 @@ fn grid_table(
                         } else {
                             ROW_H
                         };
-                        if task_text_h > group_h
-                            && let Some(last) = node_heights.last_mut()
-                        {
-                            *last += task_text_h - group_h;
+                        if task_text_h > group_h {
+                            if let Some(last) = node_heights.last_mut() {
+                                *last += task_text_h - group_h;
+                            }
                             group_h = task_text_h;
                         }
                         let (rect, _) = ui.allocate_exact_size(
@@ -731,7 +975,46 @@ fn grid_table(
                                     });
                                     ui.close();
                                 }
+                                if ui.button("在此任务下新建节点…").clicked() {
+                                    *pending_modal = Some(Modal::Node {
+                                        category: ci_real,
+                                        task: *ti,
+                                        editing: None,
+                                        node: blank_node(),
+                                    });
+                                    ui.close();
+                                }
+                                if ui
+                                    .add(theme::menu_danger_item(
+                                        theme::Icon::Trash,
+                                        "删除这项重点任务…",
+                                    ))
+                                    .clicked()
+                                {
+                                    *pending_modal = Some(Modal::ConfirmDelete {
+                                        target: DeleteTarget::RoadmapTask {
+                                            category: ci_real,
+                                            task: *ti,
+                                        },
+                                    });
+                                    ui.close();
+                                }
                             });
+                        }
+                        if nodes_for_task.is_empty() && !archived {
+                            let hint_rect = egui::Rect::from_min_max(
+                                egui::pos2(xs[3], rect.top()),
+                                egui::pos2(rect.right(), rect.bottom()),
+                            );
+                            grid::text_cell_mode(
+                                ui,
+                                hint_rect,
+                                "暂无节点 · 右键任务名新建第一个节点",
+                                false,
+                                true,
+                                theme::text_muted(),
+                                wrap,
+                            );
                         }
 
                         let mut y = rect.top();
@@ -827,6 +1110,40 @@ fn grid_table(
                                             task: *ti,
                                             editing: Some(*ni),
                                             node: (*node).clone(),
+                                        });
+                                        ui.close();
+                                    }
+                                    if ui.button("在此任务下新建节点…").clicked() {
+                                        *pending_modal = Some(Modal::Node {
+                                            category: ci_real,
+                                            task: *ti,
+                                            editing: None,
+                                            node: blank_node(),
+                                        });
+                                        ui.close();
+                                    }
+                                    if ui.button("复制节点…").clicked() {
+                                        *pending_modal = Some(Modal::Node {
+                                            category: ci_real,
+                                            task: *ti,
+                                            editing: None,
+                                            node: copied_node(node),
+                                        });
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .add(theme::menu_danger_item(
+                                            theme::Icon::Trash,
+                                            "删除节点…",
+                                        ))
+                                        .clicked()
+                                    {
+                                        *pending_modal = Some(Modal::ConfirmDelete {
+                                            target: DeleteTarget::RoadmapNode {
+                                                category: ci_real,
+                                                task: *ti,
+                                                node: *ni,
+                                            },
                                         });
                                         ui.close();
                                     }
@@ -988,6 +1305,7 @@ fn handle_modal(
             editing,
             node,
         } => node_modal(&ctx, store, tab, state, category, task, editing, node),
+        Modal::ConfirmDelete { target } => delete_confirm_modal(&ctx, store, tab, state, target),
         Modal::Versions {
             mut list,
             mut confirm,
@@ -1038,6 +1356,107 @@ fn save_and_reload(
         "已保存（内容无变化，未产生新版本）"
     });
     Ok(())
+}
+
+/// 删除前统一确认。与旧版“在编辑弹窗里一按就删”不同，所有删除入口都先落到这里，
+/// 并把连带影响（子任务 / 节点 / 检验标准）和版本可回退一起说清楚。
+fn delete_confirm_modal(
+    ctx: &egui::Context,
+    store: &mut Store,
+    tab: &mut PlanTab,
+    state: &mut State,
+    target: DeleteTarget,
+) -> Option<Modal> {
+    let (comment, title, detail) = {
+        let LoadedDoc::Roadmap(doc) = &tab.doc else {
+            return None;
+        };
+        match &target {
+            DeleteTarget::RoadmapCategory { index } => {
+                let category = doc.categories.get(*index)?;
+                let nodes = category
+                    .tasks
+                    .iter()
+                    .map(|task| task.nodes.len())
+                    .sum::<usize>();
+                (
+                    "删除类别",
+                    format!("类别「{}」", category.name.trim()),
+                    format!(
+                        "其下 {} 项重点任务、{} 个节点会一并删除。",
+                        category.tasks.len(),
+                        nodes
+                    ),
+                )
+            }
+            DeleteTarget::RoadmapTask { category, task } => {
+                let road_task = doc
+                    .categories
+                    .get(*category)
+                    .and_then(|category| category.tasks.get(*task))?;
+                (
+                    "删除重点任务",
+                    format!("重点任务「{}」", road_task.name.trim()),
+                    format!("其下 {} 个节点会一并删除。", road_task.nodes.len()),
+                )
+            }
+            DeleteTarget::RoadmapNode {
+                category,
+                task,
+                node,
+            } => {
+                let road_node = doc
+                    .categories
+                    .get(*category)
+                    .and_then(|category| category.tasks.get(*task))
+                    .and_then(|task| task.nodes.get(*node))?;
+                (
+                    "删除节点",
+                    format!("节点「{}」", road_node.name.trim()),
+                    format!(
+                        "其 {} 条检验标准与责任单位 / 责任人对应会一并删除。",
+                        road_node.acceptance_list().len()
+                    ),
+                )
+            }
+            DeleteTarget::WeeklyGroup { .. } | DeleteTarget::WeeklyTask { .. } => return None,
+        }
+    };
+    let (choice, dismissed) = floating_modal(
+        ctx,
+        egui::Id::unique(("road_delete_confirm", tab.manuscript_id)),
+        "确认删除",
+        460.0,
+        |ui| {
+            ui.colored_label(theme::warn(), format!("确定删除{title}？"));
+            ui.add(egui::Label::new(detail).wrap_mode(egui::TextWrapMode::Wrap));
+            ui.add_space(6.0);
+            ui.weak("删除后会立即保存并提交新版本，可在「版本」中回退。");
+            modal_delete_buttons(ui, tab.modal_error.as_deref(), true)
+        },
+    );
+    if dismissed || choice == ModalChoice::Cancel {
+        tab.modal_error = None;
+        return None;
+    }
+    if choice == ModalChoice::Save {
+        let removed = {
+            let LoadedDoc::Roadmap(doc) = &mut tab.doc else {
+                return None;
+            };
+            apply_delete_target(doc, &target)
+        };
+        if !removed {
+            tab.modal_error = Some("待删除的内容已不存在，可能已被其他窗口删除。".into());
+            return Some(Modal::ConfirmDelete { target });
+        }
+        if save_and_reload(store, tab, state, comment).is_ok() {
+            tab.modal_error = None;
+            return None;
+        }
+        return Some(Modal::ConfirmDelete { target });
+    }
+    Some(Modal::ConfirmDelete { target })
 }
 
 fn metadata_modal(
@@ -1120,7 +1539,10 @@ fn category_modal(
             if editing.is_some() {
                 ui.add_space(8.0);
                 if ui
-                    .add(egui::Button::new("删除这个类别（连同其下任务与节点）"))
+                    .add(theme::warning_icon_button(
+                        theme::Icon::Trash,
+                        "删除这个类别（连同其下任务与节点）",
+                    ))
                     .clicked()
                 {
                     delete = true;
@@ -1134,14 +1556,12 @@ fn category_modal(
         return None;
     }
     if delete {
-        if let LoadedDoc::Roadmap(doc) = &mut tab.doc
-            && let Some(index) = editing
-            && index < doc.categories.len()
-        {
-            doc.categories.remove(index);
+        if let Some(index) = editing {
+            tab.modal_error = None;
+            return Some(Modal::ConfirmDelete {
+                target: DeleteTarget::RoadmapCategory { index },
+            });
         }
-        let _ = save_and_reload(store, tab, state, "删除类别");
-        tab.modal_error = None;
         return None;
     }
     if choice == ModalChoice::Save {
@@ -1224,7 +1644,10 @@ fn task_modal(
             if editing.is_some() {
                 ui.add_space(8.0);
                 if ui
-                    .add(egui::Button::new("删除这项重点任务（连同其下节点）"))
+                    .add(theme::warning_icon_button(
+                        theme::Icon::Trash,
+                        "删除这项重点任务（连同其下节点）",
+                    ))
                     .clicked()
                 {
                     delete = true;
@@ -1238,15 +1661,15 @@ fn task_modal(
         return None;
     }
     if delete {
-        if let LoadedDoc::Roadmap(doc) = &mut tab.doc
-            && let Some(index) = editing
-            && let Some(cat) = doc.categories.get_mut(category)
-            && index < cat.tasks.len()
-        {
-            cat.tasks.remove(index);
+        if let Some(index) = editing {
+            tab.modal_error = None;
+            return Some(Modal::ConfirmDelete {
+                target: DeleteTarget::RoadmapTask {
+                    category,
+                    task: index,
+                },
+            });
         }
-        let _ = save_and_reload(store, tab, state, "删除重点任务");
-        tab.modal_error = None;
         return None;
     }
     if choice == ModalChoice::Save {
@@ -1466,16 +1889,16 @@ fn node_modal(
         return None;
     }
     if delete {
-        if let LoadedDoc::Roadmap(doc) = &mut tab.doc
-            && let Some(cat) = doc.categories.get_mut(category)
-            && let Some(task) = cat.tasks.get_mut(task)
-            && let Some(index) = editing
-            && index < task.nodes.len()
-        {
-            task.nodes.remove(index);
+        if let Some(index) = editing {
+            tab.modal_error = None;
+            return Some(Modal::ConfirmDelete {
+                target: DeleteTarget::RoadmapNode {
+                    category,
+                    task,
+                    node: index,
+                },
+            });
         }
-        let _ = save_and_reload(store, tab, state, "删除节点");
-        tab.modal_error = None;
         return None;
     }
     if choice == ModalChoice::Save {
@@ -1659,4 +2082,117 @@ fn versions_modal(
         list: list.to_vec(),
         confirm: *confirm,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::work_plan::{RoadCategory, RoadmapDoc};
+
+    fn node(id: &str, name: &str) -> RoadNode {
+        RoadNode {
+            id: id.to_string(),
+            name: name.to_string(),
+            acceptance_items: vec![AcceptItem {
+                text: "完成验收".into(),
+                done: true,
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn roadmap_fixture() -> RoadmapDoc {
+        let mut doc = RoadmapDoc::blank("测试路线图");
+        doc.categories = vec![
+            RoadCategory {
+                id: "c1".into(),
+                name: "课程建设".into(),
+                tasks: vec![RoadTask {
+                    id: "t1".into(),
+                    code: "1".into(),
+                    subcategory: "课程".into(),
+                    name: "重点任务一".into(),
+                    nodes: vec![node("n1", "节点一")],
+                }],
+            },
+            RoadCategory {
+                id: "c2".into(),
+                name: "队伍发展".into(),
+                tasks: vec![RoadTask {
+                    id: "t2".into(),
+                    code: "2".into(),
+                    subcategory: "队伍".into(),
+                    name: "重点任务二".into(),
+                    nodes: vec![node("n2", "节点二"), node("n3", "节点三")],
+                }],
+            },
+        ];
+        doc
+    }
+
+    #[test]
+    fn copied_node_gets_new_identity_and_keeps_contents() {
+        let source = node("n1", "节点一");
+        let copy = copied_node(&source);
+        assert_ne!(copy.id, source.id);
+        assert_eq!(copy.name, "节点一（副本）");
+        assert_eq!(copy.acceptance_list(), source.acceptance_list());
+        assert_eq!(copy.effective_status(), source.effective_status());
+    }
+
+    #[test]
+    fn empty_task_is_listed_for_adding_first_node_only_without_filters() {
+        let mut doc = roadmap_fixture();
+        doc.categories[0].tasks.push(RoadTask {
+            id: "t-empty".into(),
+            code: "1-空".into(),
+            subcategory: "课程".into(),
+            name: "尚未添加节点的重点任务".into(),
+            nodes: Vec::new(),
+        });
+        let category = &doc.categories[0];
+        let visible = vec![(0usize, 0usize, &category.tasks[0].nodes[0])];
+        assert_eq!(visible_task_order(category, &visible, true), vec![0, 1]);
+        assert_eq!(visible_task_order(category, &visible, false), vec![0]);
+    }
+
+    #[test]
+    fn delete_targets_remove_expected_roadmap_children() {
+        let mut doc = roadmap_fixture();
+        assert!(apply_delete_target(
+            &mut doc,
+            &DeleteTarget::RoadmapNode {
+                category: 1,
+                task: 0,
+                node: 1,
+            }
+        ));
+        assert_eq!(doc.categories[1].tasks[0].nodes.len(), 1);
+        assert_eq!(doc.categories[1].tasks[0].nodes[0].id, "n2");
+
+        assert!(apply_delete_target(
+            &mut doc,
+            &DeleteTarget::RoadmapTask {
+                category: 0,
+                task: 0,
+            }
+        ));
+        assert!(doc.categories[0].tasks.is_empty());
+
+        assert!(apply_delete_target(
+            &mut doc,
+            &DeleteTarget::RoadmapCategory { index: 1 }
+        ));
+        assert_eq!(doc.categories.len(), 1);
+        assert_eq!(doc.categories[0].id, "c1");
+
+        assert!(!apply_delete_target(
+            &mut doc,
+            &DeleteTarget::RoadmapCategory { index: 9 }
+        ));
+        assert!(!apply_delete_target(
+            &mut doc,
+            &DeleteTarget::WeeklyTask { index: 0 }
+        ));
+    }
 }

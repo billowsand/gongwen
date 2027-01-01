@@ -1127,6 +1127,11 @@ fn work_plan_samples() {
         ("import_preview", 1280.0, 900.0),
         ("import_weekly", 1280.0, 900.0),
         ("road", 1280.0, 900.0),
+        ("road_gantt", 1280.0, 900.0),
+        ("road_matrix", 1280.0, 900.0),
+        ("road_kanban", 1280.0, 900.0),
+        ("road_kanban_expanded", 1280.0, 900.0),
+        ("road_empty_task", 1280.0, 900.0),
         ("road_wrap", 1280.0, 900.0),
         ("week", 1280.0, 900.0),
         ("week_wrap", 1280.0, 900.0),
@@ -1134,16 +1139,29 @@ fn work_plan_samples() {
         ("matrix_wrap", 1280.0, 900.0),
         ("timeline", 1280.0, 900.0),
         ("timeline_wrap", 1280.0, 900.0),
+        ("owner", 1280.0, 900.0),
+        ("owner_focus", 1280.0, 900.0),
         ("node_modal", 1280.0, 900.0),
+        ("road_node_new_modal", 1280.0, 900.0),
+        ("road_node_copy_modal", 1280.0, 900.0),
+        ("road_node_delete_modal", 1280.0, 900.0),
         ("week_modal", 1280.0, 900.0),
+        ("week_copy_modal", 1280.0, 900.0),
+        ("week_delete_modal", 1280.0, 900.0),
         ("road_meta_modal", 1280.0, 900.0),
         ("road_category_modal", 1280.0, 900.0),
         ("road_task_modal", 1280.0, 900.0),
         ("week_meta_modal", 1280.0, 900.0),
         ("week_group_modal", 1280.0, 900.0),
+        ("week_group_manage_modal", 1280.0, 900.0),
         ("versions_modal", 1280.0, 900.0),
         ("export_modal", 1280.0, 900.0),
         ("road_compact", 840.0, 578.0),
+        ("road_gantt_compact", 840.0, 578.0),
+        ("road_matrix_compact", 840.0, 578.0),
+        ("road_kanban_compact", 840.0, 578.0),
+        ("road_kanban_expanded_compact", 840.0, 578.0),
+        ("road_empty_task_compact", 840.0, 578.0),
         ("road_wrap_compact", 840.0, 578.0),
         ("week_compact", 840.0, 578.0),
         ("week_wrap_compact", 840.0, 578.0),
@@ -1151,8 +1169,15 @@ fn work_plan_samples() {
         ("matrix_wrap_compact", 840.0, 578.0),
         ("timeline_compact", 840.0, 578.0),
         ("timeline_wrap_compact", 840.0, 578.0),
+        ("owner_compact", 840.0, 578.0),
+        ("owner_focus_compact", 840.0, 578.0),
         ("node_modal_compact", 840.0, 578.0),
+        ("road_node_new_modal_compact", 840.0, 578.0),
+        ("road_node_copy_modal_compact", 840.0, 578.0),
+        ("road_node_delete_modal_compact", 840.0, 578.0),
         ("week_modal_compact", 840.0, 578.0),
+        ("week_copy_modal_compact", 840.0, 578.0),
+        ("week_delete_modal_compact", 840.0, 578.0),
         ("export_modal_compact", 840.0, 578.0),
     ];
     let only = std::env::var("WORK_PLAN_SAMPLES_ONLY").ok();
@@ -1184,15 +1209,29 @@ fn work_plan_samples() {
                         Some(crate::work_plan::xlsx::parse_import(&week_bytes).unwrap());
                 }
             }
-            "road" | "road_wrap" => {
+            "road"
+            | "road_empty_task"
+            | "road_wrap"
+            | "road_gantt"
+            | "road_matrix"
+            | "road_kanban"
+            | "road_kanban_expanded" => {
                 app.tabs = vec![TabRef::Plan(road_ms)];
                 app.active_tab = 0;
                 app.work_plan_ui.debug_open = Some("road_wrap");
-                if base == "road" {
+                if base == "road_empty_task" {
+                    app.work_plan_ui.debug_open = Some("road_empty_task");
+                } else if base == "road" {
                     app.work_plan_ui.debug_open = None;
+                } else if matches!(
+                    base,
+                    "road_gantt" | "road_matrix" | "road_kanban" | "road_kanban_expanded"
+                ) {
+                    app.work_plan_ui.debug_open = Some(base);
                 }
             }
-            "week" | "week_wrap" | "matrix" | "matrix_wrap" | "timeline" | "timeline_wrap" => {
+            "week" | "week_wrap" | "matrix" | "matrix_wrap" | "timeline" | "timeline_wrap"
+            | "owner" | "owner_focus" => {
                 app.tabs = vec![TabRef::Plan(week_ms)];
                 app.active_tab = 0;
                 match base {
@@ -1208,21 +1247,37 @@ fn work_plan_samples() {
                         app.work_plan_ui.debug_open = Some("timeline_wrap");
                         app.work_plan_ui.debug_task_code = "1-1".into();
                     }
+                    "owner" | "owner_focus" => app.work_plan_ui.debug_open = Some(base),
                     _ => {}
                 }
             }
-            "node_modal" | "road_meta_modal" | "road_category_modal" | "road_task_modal" => {
+            "node_modal"
+            | "road_node_new_modal"
+            | "road_node_copy_modal"
+            | "road_node_delete_modal"
+            | "road_meta_modal"
+            | "road_category_modal"
+            | "road_task_modal" => {
                 app.tabs = vec![TabRef::Plan(road_ms)];
                 app.active_tab = 0;
                 app.work_plan_ui.debug_open = Some(match base {
                     "node_modal" => "node_modal",
+                    "road_node_new_modal" => "road_node_new_modal",
+                    "road_node_copy_modal" => "road_node_copy_modal",
+                    "road_node_delete_modal" => "road_node_delete_modal",
                     "road_meta_modal" => "road_meta_modal",
                     "road_category_modal" => "road_category_modal",
                     _ => "road_task_modal",
                 });
             }
-            "week_modal" | "week_meta_modal" | "week_group_modal" | "versions_modal"
-            | "export_modal" => {
+            "week_modal"
+            | "week_meta_modal"
+            | "week_group_modal"
+            | "versions_modal"
+            | "export_modal"
+            | "week_copy_modal"
+            | "week_delete_modal"
+            | "week_group_manage_modal" => {
                 app.tabs = vec![TabRef::Plan(week_ms)];
                 app.active_tab = 0;
                 app.work_plan_ui.debug_open = Some(base);
