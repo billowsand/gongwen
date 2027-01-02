@@ -3,7 +3,9 @@
 //! 版式照着 `examples/工作计划_路线图_测试样例.xlsx` 的「路线图 (汇总)」页：大标题、两行合并表头
 //! （「重点任务」跨 C:D 两列）、类别通栏「一、能力线(15项任务，42个节点)」、同一重点
 //! 任务的编号 / 子类别 / 重点任务纵向合并、时间节点写成「2026年\n6月」、责任单位与
-//! 责任人按行一一对应。导入时反过来按这些特征还原层级；勾选状态、备注、空任务边界等
+//! 责任人按行一一对应。同一重点任务内连续且归一化责任相同的节点，责任两列分别纵向合并
+//! （合并值覆盖整段，导入时每一行都读到完整责任对）；整格空的责任列按列沿用上方最近一条
+//! 已接收节点的文本。导入时反过来按这些特征还原层级；勾选状态、备注、空任务边界等
 //! 可见表格表达不了的信息放在隐藏 `_gongwen_plan_meta` 表，可见文本仍是用户修改的权威。
 
 use super::meta::{
@@ -490,11 +492,22 @@ pub fn export_roadmap_xlsx_with_granularity(
                     continue;
                 }
 
+                // 责任段按本任务节点顺序切分，绝不跨重点任务合并。
+                let runs = responsible_runs(task.nodes.iter());
+                let mut run_of_node = vec![0usize; task.nodes.len()];
+                for (run_index, run) in runs.iter().enumerate() {
+                    for slot in &mut run_of_node[run.start..run.end] {
+                        *slot = run_index;
+                    }
+                }
                 for (ni, node) in task.nodes.iter().enumerate() {
                     let r = first + ni as u32;
                     let node_ctx = format!("{task_ctx}/节点「{}」", node.name.trim());
                     let due = due_export_text(&node.due_date);
-                    let (units, owners) = responsible_columns(&node.responsible);
+                    let run = &runs[run_of_node[ni]];
+                    let (units, owners) = run.columns();
+                    let run_first = first + run.start as u32;
+                    let run_last = first + run.end as u32 - 1;
                     let raw_items = node.acceptance_list();
                     let meta_items: Vec<MetaAcceptItem> = raw_items
                         .iter()
@@ -513,13 +526,11 @@ pub fn export_roadmap_xlsx_with_granularity(
                     } else {
                         node.acceptance.trim().to_string()
                     };
-                    let fields: [(usize, &str, &Format, &str); 6] = [
+                    let fields: [(usize, &str, &Format, &str); 4] = [
                         (3, node.name.trim(), &body_format, "节点任务名称"),
                         (4, due.as_str(), &center_format, "时间节点"),
                         (5, node.deliverable.trim(), &body_format, "成果形式"),
                         (6, visible_acceptance.as_str(), &body_format, "检验标准"),
-                        (7, units.as_str(), &body_format, "责任单位"),
-                        (8, owners.as_str(), &body_format, "责任人"),
                     ];
                     for (col, text, format, field_name) in fields {
                         write_cell(
@@ -530,6 +541,54 @@ pub fn export_roadmap_xlsx_with_granularity(
                             format,
                             &format!("{node_ctx}的{field_name}"),
                         )?;
+                    }
+                    // 同任务内连续且归一化责任相同的节点：责任两列分别纵向合并，值写在段首行；
+                    // 空列逐行写空单元格保留边框，不制造无意义的空合并；非合并段保持单格写法。
+                    if run.mergeable() {
+                        if ni == run.start {
+                            for (col, text, field_name) in [
+                                (7usize, units.as_str(), "责任单位"),
+                                (8, owners.as_str(), "责任人"),
+                            ] {
+                                if text.trim().is_empty() {
+                                    for rr in run_first..=run_last {
+                                        write_cell(
+                                            sheet,
+                                            rr,
+                                            col as u16,
+                                            "",
+                                            &body_format,
+                                            &format!("{node_ctx}的{field_name}"),
+                                        )?;
+                                    }
+                                } else {
+                                    merge_cell(
+                                        sheet,
+                                        run_first,
+                                        col as u16,
+                                        run_last,
+                                        col as u16,
+                                        text,
+                                        &body_format,
+                                        &format!("{node_ctx}的{field_name}"),
+                                    )?;
+                                }
+                            }
+                        }
+                    } else {
+                        for (col, text, field_name) in [
+                            (7usize, units.as_str(), "责任单位"),
+                            (8, owners.as_str(), "责任人"),
+                        ] {
+                            write_cell(
+                                sheet,
+                                r,
+                                col as u16,
+                                text,
+                                &body_format,
+                                &format!("{node_ctx}的{field_name}"),
+                            )?;
+                        }
                     }
                     meta.roadmap_rows.push(RoadRowMeta {
                         row: r,
@@ -573,25 +632,6 @@ pub fn export_roadmap_xlsx_with_granularity(
     }
     super::meta::write_meta_sheet(&mut workbook, &meta)?;
     Ok(workbook.save_to_buffer()?)
-}
-
-/// 单位与责任人按非「全空 pair」同步过滤，保证两列行数与顺序一一对应。
-fn responsible_columns(pairs: &[Responsible]) -> (String, String) {
-    let kept: Vec<&Responsible> = pairs
-        .iter()
-        .filter(|pair| !(pair.unit.trim().is_empty() && pair.owner.trim().is_empty()))
-        .collect();
-    let units = kept
-        .iter()
-        .map(|pair| pair.unit.trim())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let owners = kept
-        .iter()
-        .map(|pair| pair.owner.trim())
-        .collect::<Vec<_>>()
-        .join("\n");
-    (units, owners)
 }
 
 /// 估算单元格按列宽折行后的行数：一个汉字按 2 个字符宽算。
@@ -764,6 +804,8 @@ pub fn import_roadmap_sheet(sheet: &Sheet, meta_all: Option<&PlanMeta>) -> Resul
     let mut carry_code = String::new();
     let mut carry_sub = String::new();
     let mut carry_task = String::new();
+    let mut carry_unit = String::new();
+    let mut carry_owner = String::new();
     let mut supplement_month = 0usize;
     let mut supplement_quarter = 0usize;
     let mut supplement_year = 0usize;
@@ -827,11 +869,11 @@ pub fn import_roadmap_sheet(sheet: &Sheet, meta_all: Option<&PlanMeta>) -> Resul
         // 责任列绝不能整体 trim：首尾换行代表首/尾行的空单位或空责任人位置。
         let units_raw = header
             .col_unit
-            .map(|c| sheet.raw_text(r, c).to_string())
+            .map(|c| sheet.text(r, c))
             .unwrap_or_default();
         let owners_raw = header
             .col_owner
-            .map(|c| sheet.raw_text(r, c).to_string())
+            .map(|c| sheet.text(r, c))
             .unwrap_or_default();
 
         let has_node_content = !node_name.is_empty()
@@ -1012,6 +1054,10 @@ pub fn import_roadmap_sheet(sheet: &Sheet, meta_all: Option<&PlanMeta>) -> Resul
             ));
             due_raw.replace(['\n', '\r'], " ").trim().to_string()
         };
+        // 真正接收的节点行才更新沿用值；整格空值按列沿用上方最近一条已接收节点的文本，
+        // 合并区覆盖的每一行已由 sheet.text 取到左上角原值。首行无上方则保持空。
+        let units_raw = carry_responsible_column(units_raw, &mut carry_unit);
+        let owners_raw = carry_responsible_column(owners_raw, &mut carry_owner);
         let units = split_lines(&units_raw);
         let owners = split_lines(&owners_raw);
         let count = units.len().max(owners.len());
@@ -1118,6 +1164,17 @@ fn truncate_for_warning(text: &str) -> String {
         format!("{}…", text.chars().take(60).collect::<String>())
     } else {
         text.to_string()
+    }
+}
+
+/// 责任列整格为空时沿用上方最近一条已接收节点的整格文本；本轮非空则更新沿用值。
+/// 只按 `trim().is_empty()` 判断整格空，保留单元格内部用于对齐的空行。
+fn carry_responsible_column(cell: String, carried: &mut String) -> String {
+    if cell.trim().is_empty() {
+        carried.clone()
+    } else {
+        *carried = cell.clone();
+        cell
     }
 }
 
@@ -1825,6 +1882,422 @@ mod tests {
         }
     }
 
+    fn write_roadmap_headers(sheet: &mut rust_xlsxwriter::Worksheet) {
+        for (col, text) in [
+            (0u16, "编号"),
+            (1, "类别"),
+            (2, "重点任务"),
+            (4, "时间节点"),
+            (5, "成果形式"),
+            (6, "检验标准"),
+            (7, "责任单位"),
+            (8, "责任人"),
+        ] {
+            sheet.write_string(1, col, text).unwrap();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_tabular_node_row(
+        sheet: &mut rust_xlsxwriter::Worksheet,
+        row: u32,
+        code: &str,
+        sub: &str,
+        task: &str,
+        node: &str,
+        due: &str,
+        units: &str,
+        owners: &str,
+    ) {
+        for (col, text) in [
+            (0u16, code),
+            (1, sub),
+            (2, task),
+            (3, node),
+            (4, due),
+            (7, units),
+            (8, owners),
+        ] {
+            if !text.is_empty() {
+                sheet.write_string(row, col, text).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn import_merged_and_merged_single_column_responsibility_fills_covered_nodes() {
+        let mut workbook = Workbook::new();
+        let sheet = workbook.add_worksheet();
+        write_roadmap_headers(sheet);
+        sheet.write_string(2, 0, "一、能力线").unwrap();
+        for (row, node) in [(3u32, "节点一"), (4, "节点二"), (5, "节点三")] {
+            write_tabular_node_row(sheet, row, "1", "子类", "任务甲", node, "", "", "");
+        }
+        let plain = Format::new();
+        // 两列都合并：覆盖的每一行都要拿到完整的两对责任。
+        sheet
+            .merge_range(3, 7, 5, 7, "教务处\n科研处", &plain)
+            .unwrap();
+        sheet.merge_range(3, 8, 5, 8, "张三\n李四", &plain).unwrap();
+        for (row, node, owner) in [(6u32, "节点四", "王五"), (7, "节点五", "赵六")] {
+            write_tabular_node_row(sheet, row, "2", "子类二", "任务乙", node, "", "", owner);
+        }
+        // 只有责任单位列合并，责任人列逐行各自不同。
+        sheet.merge_range(6, 7, 7, 7, "质量办", &plain).unwrap();
+        let bytes = workbook.save_to_buffer().unwrap();
+        let sheets = read_workbook(&bytes).unwrap();
+        let parsed = import_roadmap(&sheets).unwrap();
+        assert!(
+            parsed.warnings.is_empty(),
+            "合并单元格导入不应产生警告：{:?}",
+            parsed.warnings
+        );
+        let tasks = &parsed.doc.categories[0].tasks;
+        assert_eq!(tasks.len(), 2);
+        let wanted = vec![
+            Responsible {
+                unit: "教务处".into(),
+                owner: "张三".into(),
+            },
+            Responsible {
+                unit: "科研处".into(),
+                owner: "李四".into(),
+            },
+        ];
+        assert_eq!(tasks[0].nodes.len(), 3);
+        for (index, node) in tasks[0].nodes.iter().enumerate() {
+            assert_eq!(
+                node.responsible,
+                wanted,
+                "合并区第 {} 个节点应拿到完整责任对",
+                index + 1
+            );
+        }
+        assert_eq!(tasks[1].nodes.len(), 2);
+        for (node, owner) in tasks[1].nodes.iter().zip(["王五", "赵六"]) {
+            assert_eq!(
+                node.responsible,
+                vec![Responsible {
+                    unit: "质量办".into(),
+                    owner: owner.into(),
+                }],
+                "只合并责任单位列时，责任人列按各自单元格读取"
+            );
+        }
+    }
+
+    #[test]
+    fn import_blank_responsibility_columns_carry_above_without_band_bad_row_or_placeholder_pollution()
+     {
+        let mut workbook = Workbook::new();
+        let sheet = workbook.add_worksheet();
+        write_roadmap_headers(sheet);
+        sheet.write_string(2, 0, "一、能力线").unwrap();
+        // 首行两列都空：没有上方可沿用，保持空责任。
+        write_tabular_node_row(
+            sheet,
+            3,
+            "1",
+            "课程",
+            "任务甲",
+            "首行空",
+            "2026年6月",
+            "",
+            "",
+        );
+        write_tabular_node_row(
+            sheet,
+            4,
+            "1",
+            "课程",
+            "任务甲",
+            "节点二",
+            "2026年7月",
+            "教务处",
+            "张三",
+        );
+        // 责任单位整格空：只沿用上方责任单位，责任人用本行值。
+        write_tabular_node_row(
+            sheet,
+            5,
+            "1",
+            "课程",
+            "任务甲",
+            "节点三",
+            "2026年8月",
+            "",
+            "李四",
+        );
+        // 责任人整格空：只沿用上方责任人，责任单位更新为本行值。
+        write_tabular_node_row(
+            sheet,
+            6,
+            "1",
+            "课程",
+            "任务甲",
+            "节点四",
+            "2026年9月",
+            "科研处",
+            "",
+        );
+        write_tabular_node_row(
+            sheet,
+            7,
+            "1",
+            "课程",
+            "任务甲",
+            "节点五",
+            "2026年10月",
+            "",
+            "",
+        );
+        // 缺节点名的坏行：即使填了责任也不能污染沿用值。
+        for (col, text) in [
+            (0u16, "999"),
+            (1, "坏子类"),
+            (2, "坏任务"),
+            (4, "2026年11月"),
+            (7, "污染单位"),
+            (8, "污染人"),
+        ] {
+            sheet.write_string(8, col, text).unwrap();
+        }
+        // 空任务占位行：不得更新沿用值。
+        for (col, text) in [
+            (0u16, "1"),
+            (1, "课程"),
+            (2, "空任务"),
+            (3, EMPTY_NODE_PLACEHOLDER),
+        ] {
+            sheet.write_string(9, col, text).unwrap();
+        }
+        // 类别通栏：不得更新沿用值，沿用也不因换类别 / 换重点任务重置。
+        sheet.write_string(10, 0, "二、保障线").unwrap();
+        write_tabular_node_row(
+            sheet,
+            11,
+            "2",
+            "保障",
+            "保障任务",
+            "跨类沿用节点",
+            "2026年12月",
+            "",
+            "",
+        );
+        // 首尾空行对齐的半空责任对：整格文本非空，原样进入解析；下方的空整格沿用其整格文本。
+        write_tabular_node_row(
+            sheet,
+            12,
+            "2",
+            "保障",
+            "保障任务",
+            "对齐节点A",
+            "2027年1月",
+            "\n工程办",
+            "赵六\n",
+        );
+        write_tabular_node_row(
+            sheet,
+            13,
+            "2",
+            "保障",
+            "保障任务",
+            "对齐沿用",
+            "2027年2月",
+            "",
+            "",
+        );
+        let bytes = workbook.save_to_buffer().unwrap();
+        let sheets = read_workbook(&bytes).unwrap();
+        let parsed = import_roadmap(&sheets).unwrap();
+        let find_node = |name: &str| -> &RoadNode {
+            parsed
+                .doc
+                .categories
+                .iter()
+                .flat_map(|category| category.tasks.iter())
+                .flat_map(|task| task.nodes.iter())
+                .find(|node| node.name == name)
+                .unwrap_or_else(|| panic!("应导入节点「{name}」"))
+        };
+        let pair = |unit: &str, owner: &str| Responsible {
+            unit: unit.into(),
+            owner: owner.into(),
+        };
+
+        assert!(
+            find_node("首行空").responsible.is_empty(),
+            "首行无上方保持空"
+        );
+        assert_eq!(
+            find_node("节点二").responsible,
+            vec![pair("教务处", "张三")]
+        );
+        assert_eq!(
+            find_node("节点三").responsible,
+            vec![pair("教务处", "李四")],
+            "责任单位整格空只沿用该列"
+        );
+        assert_eq!(
+            find_node("节点四").responsible,
+            vec![pair("科研处", "李四")],
+            "责任人整格空只沿用该列"
+        );
+        assert_eq!(
+            find_node("节点五").responsible,
+            vec![pair("科研处", "李四")],
+            "两列都空沿用上方完整责任"
+        );
+        assert_eq!(
+            find_node("跨类沿用节点").responsible,
+            vec![pair("科研处", "李四")],
+            "坏行、空任务占位与类别通栏不污染沿用值，换任务 / 换类别也不重置"
+        );
+        let aligned = vec![pair("", "赵六"), pair("工程办", "")];
+        assert_eq!(find_node("对齐节点A").responsible, aligned);
+        assert_eq!(
+            find_node("对齐沿用").responsible,
+            aligned,
+            "沿用整格文本必须保留首尾对齐空行"
+        );
+
+        assert_eq!(parsed.doc.categories.len(), 2);
+        assert_eq!(parsed.doc.categories[0].name, "能力线");
+        assert_eq!(parsed.doc.categories[1].name, "保障线");
+        assert!(
+            parsed.doc.categories[0]
+                .tasks
+                .iter()
+                .any(|task| task.name == "空任务" && task.nodes.is_empty()),
+            "空任务占位行仍建立 0 节点任务"
+        );
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("缺少节点任务名称")),
+            "坏行仍按原逻辑提示：{:?}",
+            parsed.warnings
+        );
+        assert!(
+            !parsed
+                .doc
+                .categories
+                .iter()
+                .flat_map(|category| category.tasks.iter())
+                .flat_map(|task| task.nodes.iter())
+                .any(|node| node
+                    .responsible
+                    .iter()
+                    .any(|pair| pair.unit.contains("污染") || pair.owner.contains("污染"))),
+            "坏行责任不得进入任何节点"
+        );
+    }
+
+    fn responsibility_snapshot(doc: &RoadmapDoc) -> Vec<(String, Vec<Responsible>)> {
+        doc.categories
+            .iter()
+            .flat_map(|category| category.tasks.iter())
+            .flat_map(|task| task.nodes.iter())
+            .map(|node| (node.name.clone(), node.responsible.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn export_merges_same_responsibility_within_task_never_across_tasks_and_roundtrips() {
+        let mut doc = RoadmapDoc::blank("责任合并导出测试");
+        let r_unit_only = [("质量办", "")];
+        let r_two_pairs = [("教务处", "张三"), ("科研处", "李四")];
+        let r_other = [("宣传部", "王五")];
+        doc.categories.push(RoadCategory {
+            id: "c1".into(),
+            name: "职责类别".into(),
+            tasks: vec![
+                RoadTask {
+                    id: "t1".into(),
+                    code: "1".into(),
+                    subcategory: "子类甲".into(),
+                    name: "任务甲".into(),
+                    nodes: vec![
+                        node_with_items("甲一", "2098-06", &[], &r_unit_only),
+                        node_with_items("甲二", "2098-06", &[], &r_unit_only),
+                        node_with_items("甲三", "2098-06", &[], &r_two_pairs),
+                    ],
+                },
+                RoadTask {
+                    id: "t2".into(),
+                    code: "2".into(),
+                    subcategory: "子类乙".into(),
+                    name: "任务乙".into(),
+                    nodes: vec![
+                        // 与上一重点任务末节点甲三责任相同，但不得跨任务合并。
+                        node_with_items("乙一", "2098-06", &[], &r_two_pairs),
+                        node_with_items("乙二", "2098-06", &[], &r_two_pairs),
+                        node_with_items("乙三", "2098-06", &[], &r_other),
+                    ],
+                },
+            ],
+        });
+        let bytes = export_roadmap_xlsx(&doc, &RoadmapFilter::default()).unwrap();
+        let sheets = read_workbook(&bytes).unwrap();
+        let visible = sheets.iter().find(|sheet| !sheet.hidden).unwrap();
+        // 表头 0–1 行、类别通栏 2 行；任务甲节点占 3–5 行，任务乙节点占 6–8 行。
+        let responsibility_merges: Vec<(usize, usize, usize)> = visible
+            .merged
+            .iter()
+            .filter(|rect| rect.c1 == rect.c2 && matches!(rect.c1, 7 | 8))
+            .map(|rect| (rect.c1, rect.r1, rect.r2))
+            .collect();
+        assert!(
+            responsibility_merges.contains(&(7, 3, 4)),
+            "甲一/甲二责任单位合并：{responsibility_merges:?}"
+        );
+        assert!(
+            !responsibility_merges.contains(&(8, 3, 4)),
+            "责任人为空的列不制造空合并：{responsibility_merges:?}"
+        );
+        assert!(
+            responsibility_merges.contains(&(7, 6, 7)),
+            "乙一/乙二责任单位合并：{responsibility_merges:?}"
+        );
+        assert!(
+            responsibility_merges.contains(&(8, 6, 7)),
+            "乙一/乙二责任人合并：{responsibility_merges:?}"
+        );
+        assert!(
+            !responsibility_merges
+                .iter()
+                .any(|&(_, r1, r2)| r1 <= 5 && r2 >= 6),
+            "相邻重点任务首尾责任相同也不得跨任务合并：{responsibility_merges:?}"
+        );
+        assert_eq!(responsibility_merges.len(), 3, "{responsibility_merges:?}");
+        // 合并区覆盖的每一行都取到段首值；段内后续行不再写责任两列。
+        assert_eq!(visible.text(3, 7), "质量办");
+        assert_eq!(visible.text(4, 7), "质量办");
+        assert!(visible.raw_text(4, 7).is_empty());
+        assert!(visible.text(3, 8).is_empty() && visible.text(4, 8).is_empty());
+        assert_eq!(visible.raw_text(5, 7), "教务处\n科研处");
+        assert_eq!(visible.raw_text(5, 8), "张三\n李四");
+        assert_eq!(visible.text(6, 7), "教务处\n科研处");
+        assert_eq!(visible.text(7, 8), "张三\n李四");
+        assert!(visible.raw_text(7, 7).is_empty());
+        assert!(visible.raw_text(7, 8).is_empty());
+        assert_eq!(visible.raw_text(8, 7), "宣传部");
+        assert_eq!(visible.raw_text(8, 8), "王五");
+
+        let preview = parse_import(&bytes).unwrap();
+        assert!(preview.warnings.is_empty(), "{:?}", preview.warnings);
+        let ImportedDoc::Roadmap(back) = preview.doc else {
+            panic!("应为路线图");
+        };
+        assert_eq!(back.categories[0].tasks.len(), 2);
+        assert_eq!(
+            responsibility_snapshot(&back),
+            responsibility_snapshot(&doc),
+            "导出后再导入，每个节点的 responsible 与源数据一致"
+        );
+    }
+
     #[test]
     fn roadmap_meta_roundtrip_preserves_done_status_note_and_empty_tasks() {
         let mut doc = RoadmapDoc::blank("闭环状态测试路线图");
@@ -2205,6 +2678,10 @@ mod tests {
         let nodes1 = &parsed.doc.categories[0].tasks[1].nodes;
         assert_eq!(nodes1.len(), 1);
         assert_eq!(nodes1[0].due_date, "待定", "无法识别的时间原文原样保留");
+        assert_eq!(
+            nodes1[0].responsible, nodes0[0].responsible,
+            "后一节点整格空责任按列沿用上方节点，沿用不因换重点任务重置"
+        );
         assert!(parsed.warnings.iter().any(|w| w.contains("原样保留")));
     }
 

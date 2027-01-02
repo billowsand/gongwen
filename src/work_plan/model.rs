@@ -79,6 +79,75 @@ pub struct Responsible {
     pub owner: String,
 }
 
+/// 归一化后的责任对：去掉单位和责任人都为空的整空行，两侧文本去掉首尾空白，
+/// 半空行与多行对应关系保持不变。导入、导出与明细网格共用这一口径。
+pub fn normalized_responsible(pairs: &[Responsible]) -> Vec<Responsible> {
+    pairs
+        .iter()
+        .filter(|pair| !(pair.unit.trim().is_empty() && pair.owner.trim().is_empty()))
+        .map(|pair| Responsible {
+            unit: pair.unit.trim().to_string(),
+            owner: pair.owner.trim().to_string(),
+        })
+        .collect()
+}
+
+/// 同一重点任务内连续节点的一段责任：`start..end` 为传入节点顺序的下标区间（end 不含），
+/// `pairs` 为这一段归一化后的责任对。空责任节点各自成段，不参与合并。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResponsibleRun {
+    pub start: usize,
+    pub end: usize,
+    pub pairs: Vec<Responsible>,
+}
+
+impl ResponsibleRun {
+    /// 连续多个节点共享同一组非空责任时，才值得在表格里纵向合并。
+    pub fn mergeable(&self) -> bool {
+        self.end.saturating_sub(self.start) > 1 && !self.pairs.is_empty()
+    }
+
+    /// 责任单位、责任人两列的导出文本：按行拼接归一化后的非空责任对；空列返回空串。
+    pub fn columns(&self) -> (String, String) {
+        let units = self
+            .pairs
+            .iter()
+            .map(|pair| pair.unit.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let owners = self
+            .pairs
+            .iter()
+            .map(|pair| pair.owner.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (units, owners)
+    }
+}
+
+/// 按传入顺序把节点切成连续责任段：相邻节点归一化责任相同且非空才合并，
+/// 空责任节点各自成段。调用方传一个重点任务的节点切片，因此段天然不跨重点任务。
+pub fn responsible_runs<'a>(nodes: impl IntoIterator<Item = &'a RoadNode>) -> Vec<ResponsibleRun> {
+    let mut runs: Vec<ResponsibleRun> = Vec::new();
+    for (index, node) in nodes.into_iter().enumerate() {
+        let pairs = normalized_responsible(&node.responsible);
+        if let Some(last) = runs.last_mut()
+            && !pairs.is_empty()
+            && last.pairs == pairs
+            && last.end == index
+        {
+            last.end = index + 1;
+            continue;
+        }
+        runs.push(ResponsibleRun {
+            start: index,
+            end: index + 1,
+            pairs,
+        });
+    }
+    runs
+}
+
 /// 检验标准的一条细项：能否打勾确认是判断节点完成的最小粒度。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcceptItem {
@@ -735,6 +804,80 @@ mod tests {
         };
         assert_eq!(road_node_owner_names(&node), vec!["张三", "李四"]);
         assert_eq!(node.responsible.len(), 2, "不改存储责任行数");
+    }
+
+    #[test]
+    fn responsible_projection_normalizes_pairs_and_splits_runs() {
+        let pairs = vec![
+            Responsible {
+                unit: " 教务处 ".into(),
+                owner: " 张三 ".into(),
+            },
+            Responsible::default(),
+            Responsible {
+                unit: String::new(),
+                owner: "李四".into(),
+            },
+        ];
+        assert_eq!(
+            normalized_responsible(&pairs),
+            vec![
+                Responsible {
+                    unit: "教务处".into(),
+                    owner: "张三".into(),
+                },
+                Responsible {
+                    unit: String::new(),
+                    owner: "李四".into(),
+                },
+            ],
+            "去掉整空对、两侧 trim，半空对与顺序保留"
+        );
+
+        let node = |pairs: Vec<Responsible>| RoadNode {
+            responsible: pairs,
+            ..Default::default()
+        };
+        let teach = vec![Responsible {
+            unit: "教务处".into(),
+            owner: "张三".into(),
+        }];
+        let nodes = [
+            node(teach.clone()),
+            node(vec![Responsible {
+                unit: " 教务处 ".into(),
+                owner: "张三 ".into(),
+            }]),
+            node(Vec::new()),
+            node(Vec::new()),
+            node(vec![Responsible {
+                unit: "教务处".into(),
+                owner: String::new(),
+            }]),
+            node(vec![Responsible {
+                unit: "教务处".into(),
+                owner: String::new(),
+            }]),
+        ];
+        let runs = responsible_runs(nodes.iter());
+        let spans: Vec<(usize, usize)> = runs.iter().map(|run| (run.start, run.end)).collect();
+        assert_eq!(spans, vec![(0, 2), (2, 3), (3, 4), (4, 6)]);
+        assert!(runs[0].mergeable());
+        assert_eq!(runs[0].columns(), ("教务处".into(), "张三".into()));
+        assert!(!runs[1].mergeable(), "空责任节点各自成段且不合并");
+        assert_eq!(runs[1].columns(), (String::new(), String::new()));
+        assert!(!runs[2].mergeable());
+        assert!(runs[3].mergeable());
+        assert_eq!(runs[3].columns(), ("教务处".into(), String::new()));
+
+        // 调用方按单个重点任务切片，相邻任务首尾同责任也不会共享责任段。
+        let pair = [node(teach.clone()), node(teach)];
+        let task_a = responsible_runs(pair[..1].iter());
+        let task_b = responsible_runs(pair[1..].iter());
+        assert_eq!(task_a.len(), 1);
+        assert_eq!(task_b.len(), 1);
+        assert!(!task_a[0].mergeable(), "单节点任务段不产生合并");
+        assert!(!task_b[0].mergeable());
     }
 
     #[test]
