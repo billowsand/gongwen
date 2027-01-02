@@ -5,7 +5,9 @@
 //! 任务的编号 / 子类别 / 重点任务纵向合并、时间节点写成「2026年\n6月」、责任单位与
 //! 责任人按行一一对应。同一重点任务内连续且归一化责任相同的节点，责任两列分别纵向合并
 //! （合并值覆盖整段，导入时每一行都读到完整责任对）；整格空的责任列按列沿用上方最近一条
-//! 已接收节点的文本。导入时反过来按这些特征还原层级；勾选状态、备注、空任务边界等
+//! 已接收节点的文本。导出责任人列只写姓名（两字姓名中间加全角空格，不写职务括注），
+//! 责任单位列保留单位原文（可带单位括注）；导入时责任人逐行清洗两字姓名空格，单位不清洗。
+//! 导入时反过来按这些特征还原层级；勾选状态、备注、空任务边界等
 //! 可见表格表达不了的信息放在隐藏 `_gongwen_plan_meta` 表，可见文本仍是用户修改的权威。
 
 use super::meta::{
@@ -1059,7 +1061,11 @@ pub fn import_roadmap_sheet(sheet: &Sheet, meta_all: Option<&PlanMeta>) -> Resul
         let units_raw = carry_responsible_column(units_raw, &mut carry_unit);
         let owners_raw = carry_responsible_column(owners_raw, &mut carry_owner);
         let units = split_lines(&units_raw);
-        let owners = split_lines(&owners_raw);
+        // 责任人列逐行清洗两字姓名空格；空行仍为空，行数与两列对齐关系不变。单位不做姓名空格清洗。
+        let owners: Vec<String> = split_lines(&owners_raw)
+            .into_iter()
+            .map(|owner| normalize_owner_spacing(&owner))
+            .collect();
         let count = units.len().max(owners.len());
         let unit_positions = line_positions(&units_raw);
         let owner_positions = line_positions(&owners_raw);
@@ -1402,7 +1408,37 @@ mod tests {
     fn export_roundtrip_preserves_structure() {
         let sheets = read_workbook(&sample()).unwrap();
         let doc = import_roadmap(&sheets).unwrap().doc;
+        assert!(
+            doc.categories
+                .iter()
+                .flat_map(|category| category.tasks.iter())
+                .flat_map(|task| task.nodes.iter())
+                .flat_map(|node| node.responsible.iter())
+                .any(|pair| pair.owner.contains('（')),
+            "样张源数据责任人应带职务括注，测试才覆盖导出剥离"
+        );
         let bytes = export_roadmap_xlsx(&doc, &RoadmapFilter::default()).unwrap();
+        let exported = read_workbook(&bytes).unwrap();
+        let visible = exported.iter().find(|sheet| !sheet.hidden).expect("可见表");
+        assert_eq!(
+            visible.raw_text(3, 7),
+            "教务处（课程建设与教学运行科）\n教研中心（课程与教材研究室）",
+            "责任单位列保留单位原文与单位括注"
+        );
+        assert_eq!(
+            visible.raw_text(3, 8),
+            "周　明\n林　悦",
+            "导出责任人列只写姓名，两字姓名中间加全角空格"
+        );
+        assert_eq!(visible.raw_text(4, 8), "周　明");
+        for row in 2..visible.max_row {
+            let owners = visible.raw_text(row, 8);
+            assert!(
+                !owners.contains('（') && !owners.contains('('),
+                "导出责任人列不得出现职务括注：第 {} 行「{owners}」",
+                row + 1
+            );
+        }
         let preview = parse_import(&bytes).unwrap();
         assert!(preview.warnings.is_empty(), "{:?}", preview.warnings);
         let ImportedDoc::Roadmap(back) = preview.doc else {
@@ -1424,10 +1460,49 @@ mod tests {
                     assert_eq!(na.due_date, nb.due_date, "按日导出再导入日期分毫不差");
                     assert_eq!(na.deliverable, nb.deliverable);
                     assert_eq!(na.acceptance, nb.acceptance);
-                    assert_eq!(na.responsible, nb.responsible);
+                    let expected: Vec<Responsible> = na
+                        .responsible
+                        .iter()
+                        .map(|pair| Responsible {
+                            unit: pair.unit.trim().to_string(),
+                            owner: pair
+                                .owner
+                                .split(['（', '('])
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .to_string(),
+                        })
+                        .collect();
+                    assert_eq!(
+                        nb.responsible, expected,
+                        "导出责任人只写姓名（两字加全角空格），回导为无空格无括注姓名；单位保留原文"
+                    );
                 }
             }
         }
+        assert_eq!(
+            back.categories[0].tasks[0].nodes[0].responsible,
+            vec![
+                Responsible {
+                    unit: "教务处（课程建设与教学运行科）".into(),
+                    owner: "周明".into(),
+                },
+                Responsible {
+                    unit: "教研中心（课程与教材研究室）".into(),
+                    owner: "林悦".into(),
+                },
+            ],
+            "带职务括注的样张责任人导出只写姓名，回导后括注与两字全角空格都不再出现"
+        );
+        assert_eq!(
+            back.categories[0].tasks[0].nodes[1].responsible,
+            vec![Responsible {
+                unit: "教务处（课程建设与教学运行科）".into(),
+                owner: "周明".into(),
+            }],
+            "单责任对同样回导为无空格无括注姓名"
+        );
     }
 
     #[test]
@@ -1987,6 +2062,144 @@ mod tests {
     }
 
     #[test]
+    fn import_cleans_two_char_owner_spacing_keeps_annotations_and_alignment() {
+        let mut workbook = Workbook::new();
+        let sheet = workbook.add_worksheet();
+        write_roadmap_headers(sheet);
+        sheet.write_string(2, 0, "一、能力线").unwrap();
+        // 合并责任区：全角空格 + 职务括注、多人分隔符；被覆盖的三个节点都读到清洗后的同一组责任对。
+        for (row, node) in [(3u32, "合并一"), (4, "合并二"), (5, "合并三")] {
+            write_tabular_node_row(sheet, row, "1", "子类", "任务甲", node, "", "", "");
+        }
+        let plain = Format::new();
+        sheet
+            .merge_range(3, 7, 5, 7, "教务处\n科研处", &plain)
+            .unwrap();
+        sheet
+            .merge_range(3, 8, 5, 8, "张　三（教务处长）\n李　四、王　五", &plain)
+            .unwrap();
+        // 普通节点：半角单空格、连续空格、带职务括注原样保留、内部对齐空行。
+        write_tabular_node_row(
+            sheet,
+            6,
+            "2",
+            "子类二",
+            "任务乙",
+            "单空格",
+            "",
+            "质量办",
+            "张 三",
+        );
+        write_tabular_node_row(
+            sheet,
+            7,
+            "2",
+            "子类二",
+            "任务乙",
+            "连续空格",
+            "",
+            "人事处",
+            "李  四",
+        );
+        write_tabular_node_row(
+            sheet,
+            8,
+            "2",
+            "子类二",
+            "任务乙",
+            "带括注",
+            "",
+            "办公室",
+            "周明（课程建设负责人）",
+        );
+        write_tabular_node_row(
+            sheet,
+            9,
+            "2",
+            "子类二",
+            "任务乙",
+            "对齐空行",
+            "",
+            "工程办\n教务处",
+            "\n王　五",
+        );
+        let bytes = workbook.save_to_buffer().unwrap();
+        let sheets = read_workbook(&bytes).unwrap();
+        let parsed = import_roadmap(&sheets).unwrap();
+        assert!(
+            parsed.warnings.is_empty(),
+            "清洗两字姓名空格不应产生额外警告：{:?}",
+            parsed.warnings
+        );
+        assert_eq!(parsed.doc.categories.len(), 1);
+        let tasks = &parsed.doc.categories[0].tasks;
+        assert_eq!(tasks.len(), 2);
+        let merged = vec![
+            Responsible {
+                unit: "教务处".into(),
+                owner: "张三（教务处长）".into(),
+            },
+            Responsible {
+                unit: "科研处".into(),
+                owner: "李四、王五".into(),
+            },
+        ];
+        assert_eq!(tasks[0].nodes.len(), 3);
+        for (index, node) in tasks[0].nodes.iter().enumerate() {
+            assert_eq!(
+                node.responsible,
+                merged,
+                "合并区第 {} 个节点应拿到相同的清洗后责任对",
+                index + 1
+            );
+        }
+        let expected = [
+            (
+                "单空格",
+                vec![Responsible {
+                    unit: "质量办".into(),
+                    owner: "张三".into(),
+                }],
+            ),
+            (
+                "连续空格",
+                vec![Responsible {
+                    unit: "人事处".into(),
+                    owner: "李四".into(),
+                }],
+            ),
+            (
+                "带括注",
+                vec![Responsible {
+                    unit: "办公室".into(),
+                    owner: "周明（课程建设负责人）".into(),
+                }],
+            ),
+            (
+                "对齐空行",
+                vec![
+                    Responsible {
+                        unit: "工程办".into(),
+                        owner: String::new(),
+                    },
+                    Responsible {
+                        unit: "教务处".into(),
+                        owner: "王五".into(),
+                    },
+                ],
+            ),
+        ];
+        assert_eq!(tasks[1].nodes.len(), expected.len());
+        for (node, (name, pairs)) in tasks[1].nodes.iter().zip(expected) {
+            assert_eq!(node.name, name);
+            assert_eq!(
+                node.responsible, pairs,
+                "节点「{name}」的姓名空格应清洗、空行与两列对齐应保留"
+            );
+        }
+    }
+
+    #[test]
     fn import_blank_responsibility_columns_carry_above_without_band_bad_row_or_placeholder_pollution()
      {
         let mut workbook = Workbook::new();
@@ -2277,13 +2490,13 @@ mod tests {
         assert!(visible.raw_text(4, 7).is_empty());
         assert!(visible.text(3, 8).is_empty() && visible.text(4, 8).is_empty());
         assert_eq!(visible.raw_text(5, 7), "教务处\n科研处");
-        assert_eq!(visible.raw_text(5, 8), "张三\n李四");
+        assert_eq!(visible.raw_text(5, 8), "张　三\n李　四");
         assert_eq!(visible.text(6, 7), "教务处\n科研处");
-        assert_eq!(visible.text(7, 8), "张三\n李四");
+        assert_eq!(visible.text(7, 8), "张　三\n李　四");
         assert!(visible.raw_text(7, 7).is_empty());
         assert!(visible.raw_text(7, 8).is_empty());
         assert_eq!(visible.raw_text(8, 7), "宣传部");
-        assert_eq!(visible.raw_text(8, 8), "王五");
+        assert_eq!(visible.raw_text(8, 8), "王　五");
 
         let preview = parse_import(&bytes).unwrap();
         assert!(preview.warnings.is_empty(), "{:?}", preview.warnings);
@@ -2295,6 +2508,28 @@ mod tests {
             responsibility_snapshot(&back),
             responsibility_snapshot(&doc),
             "导出后再导入，每个节点的 responsible 与源数据一致"
+        );
+        assert_eq!(
+            back.categories[0].tasks[0].nodes[2].responsible,
+            vec![
+                Responsible {
+                    unit: "教务处".into(),
+                    owner: "张三".into(),
+                },
+                Responsible {
+                    unit: "科研处".into(),
+                    owner: "李四".into(),
+                },
+            ],
+            "纯两字姓名导出时加全角空格，回导清回无空格原文"
+        );
+        assert_eq!(
+            back.categories[0].tasks[1].nodes[2].responsible,
+            vec![Responsible {
+                unit: "宣传部".into(),
+                owner: "王五".into(),
+            }],
+            "单个两字姓名同样回导为无空格原文"
         );
     }
 

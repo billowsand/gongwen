@@ -79,7 +79,8 @@ pub struct Responsible {
     pub owner: String,
 }
 
-/// 归一化后的责任对：去掉单位和责任人都为空的整空行，两侧文本去掉首尾空白，
+/// 归一化后的责任对：去掉单位和责任人都为空的整空行，单位去掉首尾空白；
+/// 责任人去掉首尾空白并清洗两字姓名空格（保留职务括注，存储统一用无空格姓名）。
 /// 半空行与多行对应关系保持不变。导入、导出与明细网格共用这一口径。
 pub fn normalized_responsible(pairs: &[Responsible]) -> Vec<Responsible> {
     pairs
@@ -87,7 +88,7 @@ pub fn normalized_responsible(pairs: &[Responsible]) -> Vec<Responsible> {
         .filter(|pair| !(pair.unit.trim().is_empty() && pair.owner.trim().is_empty()))
         .map(|pair| Responsible {
             unit: pair.unit.trim().to_string(),
-            owner: pair.owner.trim().to_string(),
+            owner: normalize_owner_spacing(pair.owner.trim()),
         })
         .collect()
 }
@@ -108,6 +109,8 @@ impl ResponsibleRun {
     }
 
     /// 责任单位、责任人两列的导出文本：按行拼接归一化后的非空责任对；空列返回空串。
+    /// 责任单位列保留单位原文（可带单位括注）换行拼接；责任人列只写姓名，按展示口径给
+    /// 两字姓名加全角空格、三字及以上姓名不加空格，也不写职务括注。
     pub fn columns(&self) -> (String, String) {
         let units = self
             .pairs
@@ -118,7 +121,7 @@ impl ResponsibleRun {
         let owners = self
             .pairs
             .iter()
-            .map(|pair| pair.owner.as_str())
+            .map(|pair| owner_display_name(&pair.owner))
             .collect::<Vec<_>>()
             .join("\n");
         (units, owners)
@@ -253,13 +256,19 @@ pub const UNASSIGNED_OWNER_KEY: &str = "\u{1e}unassigned";
 /// 未分组周任务的稳定筛选键（空 `group_id` 本身同时代表“不限组别”，故用显式键区分）。
 pub const UNGROUPED_GROUP_KEY: &str = "\u{1e}ungrouped";
 
+/// 从第一个职务括注起始符处切开责任人文本：`.0` 为姓名部分，`.1` 为从括注起原样保留的后缀；
+/// 没有括注时 `.1` 为空。姓名与括注的切分口径对短名、职务与空格清洗一致。
+fn split_owner_annotation(raw: &str) -> (&str, &str) {
+    match raw.find(['（', '(']) {
+        Some(index) => (&raw[..index], &raw[index..]),
+        None => (raw, ""),
+    }
+}
+
 /// 责任人显示名：去掉表格里常见的“（职务 / 单位）”括注，保留可辨认的姓名。
 pub fn owner_short_name(raw: &str) -> String {
     let raw = raw.trim();
-    let short = raw
-        .split_once(['（', '('])
-        .map(|(name, _)| name.trim())
-        .unwrap_or(raw);
+    let short = split_owner_annotation(raw).0.trim();
     if short.is_empty() {
         raw.to_string()
     } else {
@@ -270,15 +279,77 @@ pub fn owner_short_name(raw: &str) -> String {
 /// 责任人括注里的职务 / 单位；没有括注时返回空串。
 pub fn owner_role(raw: &str) -> String {
     let raw = raw.trim();
-    raw.split_once(['（', '('])
-        .map(|(_, role)| {
-            role.strip_suffix('）')
-                .or_else(|| role.strip_suffix(')'))
-                .unwrap_or(role)
-                .trim()
-                .to_string()
-        })
-        .unwrap_or_default()
+    let (_, annotation) = split_owner_annotation(raw);
+    let role = annotation
+        .strip_prefix('（')
+        .or_else(|| annotation.strip_prefix('('))
+        .unwrap_or(annotation);
+    role.strip_suffix('）')
+        .or_else(|| role.strip_suffix(')'))
+        .unwrap_or(role)
+        .trim()
+        .to_string()
+}
+
+/// 姓名部分里的常见多人分隔符；只在这些字符处切 token，分隔符原样保留。
+const OWNER_NAME_SEPARATORS: [char; 8] = ['、', '，', ',', '；', ';', '/', '\n', '\r'];
+
+/// 按多人分隔符切分姓名部分，并用 `map_token` 改写每个姓名 token；分隔符原样保留。
+fn map_owner_name_tokens(name: &str, mut map_token: impl FnMut(&str) -> String) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut token = String::new();
+    for ch in name.chars() {
+        if OWNER_NAME_SEPARATORS.contains(&ch) {
+            out.push_str(&map_token(&token));
+            token.clear();
+            out.push(ch);
+        } else {
+            token.push(ch);
+        }
+    }
+    out.push_str(&map_token(&token));
+    out
+}
+
+/// 非空白字符恰好两个的两字姓名返回（首字，次字）；其余 token 返回 `None`。
+fn two_char_owner_name(token: &str) -> Option<(char, char)> {
+    let mut chars = token.chars().filter(|ch| !ch.is_whitespace());
+    let first = chars.next()?;
+    let second = chars.next()?;
+    chars.next().is_none().then_some((first, second))
+}
+
+/// 改写单个姓名 token：两字姓名用 `joiner` 连接两个字（存储传空串、展示 / 导出传全角空格），
+/// 其余 token 只去首尾空白。
+fn rewrite_owner_token(token: &str, joiner: &str) -> String {
+    match two_char_owner_name(token) {
+        Some((first, second)) => format!("{first}{joiner}{second}"),
+        None => token.trim().to_string(),
+    }
+}
+
+/// 清洗责任人存储文本里的两字姓名空格：只处理第一个职务括注之前的姓名部分，括注原文原样保留；
+/// 姓名部分按多人分隔符切 token，非空白字符恰好两个的 token 去掉所有空白拼成两字，其余仅去首尾空白。
+/// 空串或全空白返回空串。
+///
+/// 两字姓名的全角空格只用于展示与导出，存储统一用无空格姓名。
+pub fn normalize_owner_spacing(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let (name, annotation) = split_owner_annotation(raw);
+    let name = map_owner_name_tokens(name, |token| rewrite_owner_token(token, ""));
+    format!("{name}{annotation}")
+}
+
+/// 展示 / 导出用责任人姓名：先沿用 `owner_short_name` 去掉职务括注，再按同样分隔符切 token；
+/// 非空白字符恰好两个的 token 输出「首字 + 全角空格 + 次字」，其余仅去首尾空白；空串返回空串。
+///
+/// 两字姓名的全角空格只用于展示与导出，存储统一用无空格姓名；三字及以上姓名不加空格。
+pub fn owner_display_name(raw: &str) -> String {
+    let short = owner_short_name(raw);
+    map_owner_name_tokens(&short, |token| rewrite_owner_token(token, "\u{3000}"))
 }
 
 /// 负责人分组的稳定身份键：同名不同职务/单位不串人，完全相同的「姓名+括注」归为一组。
@@ -807,16 +878,83 @@ mod tests {
     }
 
     #[test]
+    fn owner_spacing_normalization_cleans_two_char_name_whitespace_only() {
+        for (raw, expected) in [
+            ("周明（课程建设负责人）", "周明（课程建设负责人）"),
+            ("张　三（教务处长）", "张三（教务处长）"),
+            ("张　三、李　四", "张三、李四"),
+            ("王敏华", "王敏华"),
+            ("张　三", "张三"),
+            ("张  三", "张三"),
+            ("张 三", "张三"),
+            ("张\t三", "张三"),
+            (" 张　三 ", "张三"),
+            ("张　三(教务处长)", "张三(教务处长)"),
+            ("张　三（教务处长、学工处长）", "张三（教务处长、学工处长）"),
+            ("张三（教 务 处）", "张三（教 务 处）"),
+            (
+                "张　三，李　四,王　五；赵　六;孙　七/周　八\n钱　九",
+                "张三，李四,王五；赵六;孙七/周八\n钱九",
+            ),
+            ("王 敏 华", "王 敏 华"),
+            ("  王敏华  ", "王敏华"),
+            ("", ""),
+            ("   \t　", ""),
+        ] {
+            assert_eq!(
+                normalize_owner_spacing(raw),
+                expected,
+                "normalize_owner_spacing({raw:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn owner_display_name_adds_fullwidth_space_to_two_char_names_only() {
+        for (raw, expected) in [
+            ("周明（课程建设负责人）", "周　明"),
+            ("张　三（教务处长）", "张　三"),
+            ("张三", "张　三"),
+            ("张　三", "张　三"),
+            ("张  三", "张　三"),
+            ("张 三", "张　三"),
+            ("张\t三", "张　三"),
+            ("王敏华", "王敏华"),
+            ("张三、李四", "张　三、李　四"),
+            (
+                "张三，李四,王五；赵六;孙七/周八\n钱九",
+                "张　三，李　四,王　五；赵　六;孙　七/周　八\n钱　九",
+            ),
+            (" 王 敏 华 ", "王 敏 华"),
+            ("王　敏　华", "王　敏　华"),
+            ("", ""),
+            ("   ", ""),
+        ] {
+            assert_eq!(
+                owner_display_name(raw),
+                expected,
+                "owner_display_name({raw:?})"
+            );
+        }
+        assert_eq!(
+            owner_short_name("周明（课程建设负责人）"),
+            "周明",
+            "展示口径不改写现有短名语义"
+        );
+        assert_eq!(owner_role("周明（课程建设负责人）"), "课程建设负责人");
+    }
+
+    #[test]
     fn responsible_projection_normalizes_pairs_and_splits_runs() {
         let pairs = vec![
             Responsible {
                 unit: " 教务处 ".into(),
-                owner: " 张三 ".into(),
+                owner: " 张　三 ".into(),
             },
             Responsible::default(),
             Responsible {
                 unit: String::new(),
-                owner: "李四".into(),
+                owner: "李　四".into(),
             },
         ];
         assert_eq!(
@@ -831,7 +969,7 @@ mod tests {
                     owner: "李四".into(),
                 },
             ],
-            "去掉整空对、两侧 trim，半空对与顺序保留"
+            "去掉整空对、两侧 trim，两字姓名空格清洗为无空格存储，半空对与顺序保留"
         );
 
         let node = |pairs: Vec<Responsible>| RoadNode {
@@ -846,7 +984,7 @@ mod tests {
             node(teach.clone()),
             node(vec![Responsible {
                 unit: " 教务处 ".into(),
-                owner: "张三 ".into(),
+                owner: "张　三 ".into(),
             }]),
             node(Vec::new()),
             node(Vec::new()),
@@ -863,7 +1001,11 @@ mod tests {
         let spans: Vec<(usize, usize)> = runs.iter().map(|run| (run.start, run.end)).collect();
         assert_eq!(spans, vec![(0, 2), (2, 3), (3, 4), (4, 6)]);
         assert!(runs[0].mergeable());
-        assert_eq!(runs[0].columns(), ("教务处".into(), "张三".into()));
+        assert_eq!(
+            runs[0].columns(),
+            ("教务处".into(), "张　三".into()),
+            "「张　三」与「张三」归一为同责任后合并，导出责任人只写姓名并按两字加全角空格"
+        );
         assert!(!runs[1].mergeable(), "空责任节点各自成段且不合并");
         assert_eq!(runs[1].columns(), (String::new(), String::new()));
         assert!(!runs[2].mergeable());
@@ -878,6 +1020,40 @@ mod tests {
         assert_eq!(task_b.len(), 1);
         assert!(!task_a[0].mergeable(), "单节点任务段不产生合并");
         assert!(!task_b[0].mergeable());
+    }
+
+    #[test]
+    fn responsible_columns_export_units_verbatim_and_owner_names_only() {
+        let run = ResponsibleRun {
+            start: 0,
+            end: 2,
+            pairs: normalized_responsible(&[
+                Responsible {
+                    unit: " 教务处（课程建设与教学运行科） ".into(),
+                    owner: " 周明（课程建设负责人） ".into(),
+                },
+                Responsible {
+                    unit: "教研中心".into(),
+                    owner: "张　三、李　四".into(),
+                },
+                Responsible {
+                    unit: "办公室".into(),
+                    owner: "王敏华".into(),
+                },
+                Responsible {
+                    unit: "质量办".into(),
+                    owner: "高 远".into(),
+                },
+            ]),
+        };
+        assert_eq!(
+            run.columns(),
+            (
+                "教务处（课程建设与教学运行科）\n教研中心\n办公室\n质量办".to_string(),
+                "周　明\n张　三、李　四\n王敏华\n高　远".to_string(),
+            ),
+            "导出责任人列只写姓名（两字加全角空格），单位保留原文与单位括注，责任对仍逐行对应"
+        );
     }
 
     #[test]
