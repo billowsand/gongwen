@@ -1668,7 +1668,7 @@ impl GongwenApp {
                     }
                     #[cfg(feature = "task-assistant")]
                     TabRef::Plan(manuscript_id) => {
-                        theme::smartisan::management_page(&mut content_ui, |ui| {
+                        theme::smartisan::management_page_dense(&mut content_ui, |ui| {
                             self.plan_tab_ui(ui, manuscript_id)
                         })
                     }
@@ -1745,6 +1745,9 @@ impl GongwenApp {
         self.disposal_forms_window(&ctx);
         // 压缩包密码框既服务稿件库页，也服务设置页的备份导出/恢复，放在全局窗口这层。
         self.zip_password_window(&ctx);
+        self.import_package_dialogs(&ctx);
+        #[cfg(feature = "task-assistant")]
+        self.pump_work_plan_import_dialogs(&ctx);
         // 损坏配置、崩溃日志、备份恢复都是全局提示，不依附任何标签页。
         self.data_safety_windows(&ctx);
         self.export_windows_ui(&ctx);

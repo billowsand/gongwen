@@ -6,8 +6,8 @@
 use crate::app::accent;
 use crate::app::file_dialog::FileDialogSpec;
 use crate::app::manuscript_ui::{
-    ManuscriptAction, archive_form, batch_delete_dialog, import_preview_form, large_dialog_size,
-    open_manuscript_label, pending_merge_form, single_delete_dialog,
+    ManuscriptAction, archive_form, batch_delete_dialog, open_manuscript_label,
+    single_delete_dialog,
 };
 use crate::app::{
     FORM_CONTROL_HEIGHT, GongwenApp, centered_cell_text, centered_header, empty_cell_placeholder,
@@ -635,44 +635,6 @@ impl GongwenApp {
                     }
                 },
             );
-        }
-
-        if !self.manuscript_import_busy
-            && let Some(preview) = self.manuscript_import_preview.as_mut()
-        {
-            let (width, body) = large_dialog_size(ui.ctx());
-            // 逐篇选好的处理方式重来一遍要再输一次密码，只认按钮，Esc、遮罩都不关。
-            let dialog = modal::dialog(
-                ui.ctx(),
-                egui::Id::unique("manuscript_import_preview"),
-                "导入预览",
-                width,
-                Dismiss::ButtonsOnly,
-                |ui| import_preview_form(ui, preview, &self.config, body),
-            );
-            match dialog.inner {
-                Some(true) => self.confirm_import(),
-                Some(false) => self.manuscript_import_preview = None,
-                None => {}
-            }
-        }
-
-        if let Some(merge) = self.pending_merge.as_mut() {
-            let (width, body) = large_dialog_size(ui.ctx());
-            // 「稍后处理」只是关框，分支仍暂存在库里，Esc 同样处理；点遮罩不关。
-            let dialog = modal::dialog(
-                ui.ctx(),
-                egui::Id::unique("manuscript_pending_merge"),
-                "继续合并待处理分支",
-                width,
-                Dismiss::EscOnly,
-                |ui| pending_merge_form(ui, merge, &self.config, body),
-            );
-            if dialog.inner {
-                self.confirm_pending_merge();
-            } else if dialog.dismissed {
-                self.pending_merge = None;
-            }
         }
     }
 

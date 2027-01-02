@@ -8,7 +8,8 @@ use crate::app::file_dialog::FileDialogSpec;
 use crate::app::import_flow::WorkspaceGuard;
 use crate::app::manuscript_ui::{
     ImportAutoProbe, ImportPreparation, ImportPreview, ImportProbeEvent, ManuscriptImportJob,
-    PendingMergeDialog, ZipPasswordDialog, ZipPasswordPurpose,
+    PendingMergeDialog, ZipPasswordDialog, ZipPasswordPurpose, import_preview_form,
+    large_dialog_size, pending_merge_form,
 };
 use crate::app::{GongwenApp, NavPage, WorkerResult};
 use crate::doc_import;
@@ -520,19 +521,42 @@ impl GongwenApp {
         }
     }
 
+    #[cfg(feature = "task-assistant")]
+    fn in_plan_excel_import_context(&self) -> bool {
+        let on_plan_tab = matches!(
+            self.tabs.get(self.active_tab),
+            Some(crate::app::TabRef::Plan(_))
+        );
+        let on_plan_library = matches!(
+            self.tabs.get(self.active_tab),
+            Some(crate::app::TabRef::Page(NavPage::Manuscript))
+        ) && !matches!(
+            self.manuscript_section,
+            crate::app::work_plan::ManuscriptSection::Manuscripts
+        );
+        should_route_xlsx_to_plan(on_plan_tab, on_plan_library)
+    }
+
     /// 每帧调用：接收拖进窗口的稿件包与文档。稿件包（`.gwx` / `.zip` / `.7z`）
     /// 进稿件导入队列，Markdown / Word / 纯文本等文档按「从文件新建文档」在后台
-    /// 转换后打开为新的稿件标签；悬停时盖一层对应的整窗提示。
     pub(crate) fn receive_dropped_files(&mut self, ctx: &egui::Context) {
-        let (hover_package, hover_documents, dropped) = ctx.input(|input| {
+        #[cfg(feature = "task-assistant")]
+        let plan_excel_context = self.in_plan_excel_import_context();
+        #[cfg(not(feature = "task-assistant"))]
+        let plan_excel_context = false;
+
+        let (hover_package, hover_documents, hover_plan_excels, dropped) = ctx.input(|input| {
             let mut hover_package = false;
             let mut hover_documents = Vec::new();
+            let mut hover_plan_excels = Vec::new();
             for file in &input.raw.hovered_files {
                 let Some(path) = file.path.as_deref() else {
                     continue;
                 };
                 if package_file::is_package_path(path) {
                     hover_package = true;
+                } else if plan_excel_context && is_xlsx_path(path) {
+                    hover_plan_excels.push(doc_import::file_label(path));
                 } else if doc_import::is_document_path(path) {
                     hover_documents.push(doc_import::file_label(path));
                 }
@@ -544,9 +568,10 @@ impl GongwenApp {
                 .map(|file| file.path())
                 .map(PathBuf::from)
                 .collect::<Vec<_>>();
-            (hover_package, hover_documents, dropped)
+            (hover_package, hover_documents, hover_plan_excels, dropped)
         });
-        let document_hovering = !hover_documents.is_empty();
+        let plan_only_hover = !hover_plan_excels.is_empty() && hover_documents.is_empty();
+        let document_hovering = !hover_documents.is_empty() || !hover_plan_excels.is_empty();
         let fade = ctx.animate_bool_with_time(
             egui::Id::unique("gw-document-drop-fade"),
             document_hovering,
@@ -555,33 +580,65 @@ impl GongwenApp {
         if hover_package {
             paint_drop_hint(ctx);
         } else if document_hovering || fade > 0.0 {
-            paint_document_drop_hint(ctx, &hover_documents, fade);
+            if plan_only_hover {
+                paint_document_drop_hint(ctx, &hover_plan_excels, fade, true);
+            } else {
+                paint_document_drop_hint(ctx, &hover_documents, fade, false);
+            }
             if document_hovering {
                 ctx.request_repaint();
             }
         }
         if !dropped.is_empty() {
-            self.receive_dropped_paths(ctx, dropped);
+            self.receive_dropped_paths(ctx, dropped, plan_excel_context);
         }
     }
 
-    /// 把一次拖放的文件按类型分流：稿件包走导入，文档排队新建稿件，其余给出提示。
-    fn receive_dropped_paths(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+    fn receive_dropped_paths(
+        &mut self,
+        ctx: &egui::Context,
+        paths: Vec<PathBuf>,
+        route_xlsx_to_plan: bool,
+    ) {
         let DroppedPaths {
             packages,
+            plan_excels,
             documents,
             unsupported,
-        } = classify_dropped_paths(paths);
-        if !unsupported.is_empty() && packages.is_empty() && documents.is_empty() {
-            self.status = format!(
-                "不支持拖入的文件：{}。可拖入 Markdown、Word、纯文本等文档，或 .gwx 稿件包。",
-                unsupported.join("、")
-            );
+        } = classify_dropped_paths(paths, route_xlsx_to_plan);
+        if !unsupported.is_empty()
+            && packages.is_empty()
+            && plan_excels.is_empty()
+            && documents.is_empty()
+        {
+            self.status = if route_xlsx_to_plan {
+                format!(
+                    "不支持拖入的文件：{}。可拖入 .xlsx 工作计划表或 .gwx 稿件包。",
+                    unsupported.join("、")
+                )
+            } else {
+                format!(
+                    "不支持拖入的文件：{}。可拖入 Markdown、Word、纯文本等文档，或 .gwx 稿件包。",
+                    unsupported.join("、")
+                )
+            };
             return;
         }
         for path in packages {
             self.receive_import_package(path);
         }
+        #[cfg(feature = "task-assistant")]
+        if !plan_excels.is_empty() {
+            let remaining = plan_excels.len() - 1;
+            self.start_work_plan_import(ctx.clone(), plan_excels[0].clone());
+            if remaining > 0 {
+                self.status = format!(
+                    "一次先预览一份 Excel，已先打开第 1 份的导入预览；其余 {remaining} 份请在本次确认或取消后再逐个拖入。"
+                );
+            }
+        }
+        #[cfg(not(feature = "task-assistant"))]
+        let _ = plan_excels;
         if !documents.is_empty() {
             for path in documents {
                 self.enqueue_document_import(path, WorkspaceGuard::capture());
@@ -926,6 +983,44 @@ impl GongwenApp {
             }
         }
         self.pump_document_imports(ctx);
+    }
+
+    pub(crate) fn import_package_dialogs(&mut self, ctx: &egui::Context) {
+        if !self.manuscript_import_busy
+            && let Some(preview) = self.manuscript_import_preview.as_mut()
+        {
+            let (width, body) = large_dialog_size(ctx);
+            let dialog = modal::dialog(
+                ctx,
+                egui::Id::unique("manuscript_import_preview"),
+                "导入预览",
+                width,
+                Dismiss::ButtonsOnly,
+                |ui| import_preview_form(ui, preview, &self.config, body),
+            );
+            match dialog.inner {
+                Some(true) => self.confirm_import(),
+                Some(false) => self.manuscript_import_preview = None,
+                None => {}
+            }
+        }
+
+        if let Some(merge) = self.pending_merge.as_mut() {
+            let (width, body) = large_dialog_size(ctx);
+            let dialog = modal::dialog(
+                ctx,
+                egui::Id::unique("manuscript_pending_merge"),
+                "继续合并待处理分支",
+                width,
+                Dismiss::EscOnly,
+                |ui| pending_merge_form(ui, merge, &self.config, body),
+            );
+            if dialog.inner {
+                self.confirm_pending_merge();
+            } else if dialog.dismissed {
+                self.pending_merge = None;
+            }
+        }
     }
 
     /// 口令框、导入预览或待处理分支合并框是否开着。开着时新来的包先排队。
@@ -1800,16 +1895,31 @@ fn purge_staged_print_files() -> std::io::Result<()> {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct DroppedPaths {
     packages: Vec<PathBuf>,
+    plan_excels: Vec<PathBuf>,
     documents: Vec<PathBuf>,
     unsupported: Vec<String>,
 }
 
+fn is_xlsx_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"))
+}
+
+pub(crate) fn should_route_xlsx_to_plan(
+    active_tab_is_plan: bool,
+    manuscript_section_is_plan: bool,
+) -> bool {
+    active_tab_is_plan || manuscript_section_is_plan
+}
+
 /// 文件扩展名优先认稿件包；文档要求是存在的普通文件（拖入文件夹不当作文档）。
-fn classify_dropped_paths(paths: Vec<PathBuf>) -> DroppedPaths {
+fn classify_dropped_paths(paths: Vec<PathBuf>, route_xlsx_to_plan: bool) -> DroppedPaths {
     let mut out = DroppedPaths::default();
     for path in paths {
         if package_file::is_package_path(&path) {
             out.packages.push(path);
+        } else if route_xlsx_to_plan && is_xlsx_path(&path) && path.is_file() {
+            out.plan_excels.push(path);
         } else if doc_import::is_document_path(&path) && path.is_file() {
             out.documents.push(path);
         } else {
@@ -1832,7 +1942,7 @@ fn scaled_alpha(alpha: u8, opacity: f32) -> u8 {
 /// 拖入文档悬停在窗口上时的整窗设计：暗化遮罩 + 强调色取景框 + 居中卡片。
 /// 卡片上依次是图标徽章、标题与说明、三种常用格式的小卡片、正在拖动的文件名
 /// 和底部提示；按 `opacity`（0–1）淡入并轻微上浮。
-fn paint_document_drop_hint(ctx: &egui::Context, names: &[String], opacity: f32) {
+fn paint_document_drop_hint(ctx: &egui::Context, names: &[String], opacity: f32, plan_excel: bool) {
     if opacity <= 0.01 {
         return;
     }
@@ -1877,19 +1987,33 @@ fn paint_document_drop_hint(ctx: &egui::Context, names: &[String], opacity: f32)
                 egui::StrokeKind::Inside,
             );
 
+            let title_text = if plan_excel {
+                "松开导入工作计划 Excel（先预览后确认）"
+            } else {
+                "松开即新建文档"
+            };
             let title = painter.layout_no_wrap(
-                "松开即新建文档".to_owned(),
+                title_text.to_owned(),
                 egui::FontId::new(24.0, egui::FontFamily::Name(theme::FONT_BOLD.into())),
                 title_color,
             );
             let subtitle = painter.layout(
-                "按「从文件新建文档」打开为独立的新稿件标签，自动转换并保留原文件".to_owned(),
+                if plan_excel {
+                    "识别年度路线图或周工作计划工作簿，先展示导入预览，确认后才写入计划库"
+                        .to_owned()
+                } else {
+                    "按「从文件新建文档」打开为独立的新稿件标签，自动转换并保留原文件".to_owned()
+                },
                 egui::FontId::proportional(13.0),
                 soft_color,
                 text_w,
             );
             let formats = painter.layout_no_wrap(
-                "也支持 PDF、Excel、PPT、RTF、EPUB 等文档格式".to_owned(),
+                if plan_excel {
+                    "支持 .xlsx 周工作计划、单周报表与年度路线图工作簿".to_owned()
+                } else {
+                    "也支持 PDF、Excel、PPT、RTF、EPUB 等文档格式".to_owned()
+                },
                 egui::FontId::proportional(11.5),
                 muted_color,
             );
@@ -1897,14 +2021,24 @@ fn paint_document_drop_hint(ctx: &egui::Context, names: &[String], opacity: f32)
                 None
             } else {
                 let text = if names.len() == 1 {
-                    format!("将打开：{}", truncate_file_name(&names[0], 40))
+                    if plan_excel {
+                        format!("将预览：{}", truncate_file_name(&names[0], 40))
+                    } else {
+                        format!("将打开：{}", truncate_file_name(&names[0], 40))
+                    }
+                } else if plan_excel {
+                    format!("将先预览第 1 份（共 {} 份 Excel）", names.len())
                 } else {
                     format!("将打开 {} 个文件，分别建为新文档", names.len())
                 };
                 Some(painter.layout_no_wrap(text, egui::FontId::proportional(13.0), accent_color))
             };
             let hint = painter.layout_no_wrap(
-                "松开鼠标开始转换 · 可同时拖入多个文件".to_owned(),
+                if plan_excel {
+                    "松开鼠标打开导入预览 · 非计划页拖入 Excel 仍按公文文档处理".to_owned()
+                } else {
+                    "松开鼠标开始转换 · 可同时拖入多个文件".to_owned()
+                },
                 egui::FontId::proportional(11.5),
                 muted_color,
             );
@@ -2418,18 +2552,56 @@ mod document_drop_tests {
             std::fs::write(file, b"test").unwrap();
         }
         std::fs::create_dir(&folder).unwrap();
-        let classified = classify_dropped_paths(vec![
-            md.clone(),
-            package.clone(),
-            folder,
-            docx.clone(),
-            image,
-            txt.clone(),
-        ]);
+        let classified = classify_dropped_paths(
+            vec![
+                md.clone(),
+                package.clone(),
+                folder,
+                docx.clone(),
+                image,
+                txt.clone(),
+            ],
+            false,
+        );
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(classified.documents, vec![md, docx, txt]);
         assert_eq!(classified.packages, vec![package]);
+        assert!(classified.plan_excels.is_empty());
         assert_eq!(classified.unsupported, vec!["文件夹.md", "图片.png"]);
+    }
+
+    #[test]
+    fn xlsx_drops_route_to_plan_preview_only_in_plan_context() {
+        assert!(should_route_xlsx_to_plan(true, false));
+        assert!(should_route_xlsx_to_plan(false, true));
+        assert!(!should_route_xlsx_to_plan(false, false));
+
+        let root =
+            std::env::temp_dir().join(format!("gongwen-xlsx-drop-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let xlsx = root.join("周工作计划.xlsx");
+        let docx = root.join("通知.docx");
+        std::fs::write(&xlsx, b"xlsx").unwrap();
+        std::fs::write(&docx, b"docx").unwrap();
+
+        let plan_ctx = classify_dropped_paths(vec![xlsx.clone(), docx.clone()], true);
+        assert_eq!(plan_ctx.plan_excels, vec![xlsx.clone()]);
+        assert_eq!(
+            plan_ctx.documents,
+            vec![docx.clone()],
+            "Word 文档仍走文档导入"
+        );
+        assert!(plan_ctx.unsupported.is_empty());
+
+        let doc_ctx = classify_dropped_paths(vec![xlsx.clone()], false);
+        assert_eq!(
+            doc_ctx.documents,
+            vec![xlsx.clone()],
+            "非计划上下文保留原公文导入行为"
+        );
+        assert!(doc_ctx.plan_excels.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2667,5 +2839,183 @@ mod export_helper_tests {
         assert!(detail.contains("稿件5：原因5"));
         assert!(!detail.contains("稿件6：原因6"));
         assert!(detail.contains("另有 2 篇原因略。"));
+    }
+}
+
+#[cfg(test)]
+mod global_package_dialog_tests {
+    use super::*;
+    use crate::app::management_samples::fixture;
+    use crate::models::{TemplateKind, TemplateProfile};
+    use egui_kittest::kittest::Queryable;
+
+    fn sample_import_preview() -> ImportPreview {
+        use manuscript_io::sync::{ImportAction, RecordPreview, Relationship};
+        let record = manuscript_io::ManifestRecord {
+            id: 101,
+            title: "待导入通知".into(),
+            kind: TemplateKind::OfficialLetter,
+            status: ManuscriptStatus::Draft,
+            doc_number: String::new(),
+            doc_date: "2027-01-02".into(),
+            notes: String::new(),
+            content_markdown: "# 待导入通知\n\n正文。\n".into(),
+            snapshot: crate::models::DraftInput {
+                profile: TemplateProfile::default(),
+                ..Default::default()
+            },
+            created_at: String::new(),
+            updated_at: String::new(),
+            published_at: None,
+            archived_at: None,
+            pdfs: Vec::new(),
+            document_uuid: None,
+            aliases: Vec::new(),
+            head_revision_uuid: None,
+            revisions: Vec::new(),
+            send_package: None,
+            document_type: None,
+        };
+        ImportPreview {
+            manifest: manuscript_io::Manifest {
+                schema: 2,
+                exported_at: String::new(),
+                records: vec![record],
+                assets: Vec::new(),
+            },
+            zip_path: PathBuf::from("测试包.gwx"),
+            selected: vec![true],
+            keyword: String::new(),
+            relations: vec![RecordPreview {
+                relationship: Relationship::New,
+                local_id: None,
+                local_head: None,
+                local_status: None,
+                attachments_changed: false,
+                candidates: Vec::new(),
+                base: None,
+                proposal: None,
+                local_hash: None,
+                local_markdown: None,
+                incoming_hash: "0".repeat(64),
+            }],
+            actions: vec![ImportAction::New],
+            reviews: vec![None],
+            manifest_hash: String::new(),
+            package_diffs: vec![None],
+            focused: None,
+            vocabulary: None,
+            vocabulary_error: None,
+            merge_vocabulary: true,
+            password: String::new(),
+            notice: None,
+        }
+    }
+
+    fn sample_pending_merge() -> PendingMergeDialog {
+        let snapshot = crate::models::DraftInput {
+            title_hint: "本机标题".into(),
+            ..Default::default()
+        };
+        let proposal = crate::manuscript::merge::MergeProposal::manual(
+            (&snapshot, "# 本机正文", ""),
+            (&snapshot, "# 分支正文", ""),
+        )
+        .unwrap();
+        let choices = vec![false; proposal.conflict_count()];
+        let incoming = crate::manuscript::sync::SyncRevision::new(
+            Vec::new(),
+            snapshot,
+            "# 分支正文".into(),
+            String::new(),
+            "导入分支".into(),
+            String::new(),
+            None,
+        )
+        .unwrap();
+        PendingMergeDialog {
+            manuscript_id: 101,
+            preview: manuscript_io::sync::PendingPreview {
+                head: incoming.revision_uuid.clone(),
+                local_head: None,
+                local_hash: "local".into(),
+                local_status: ManuscriptStatus::Draft,
+                base: None,
+                incoming,
+                imported_status: None,
+                proposal,
+            },
+            choices,
+            markdown_override: None,
+            take_status: false,
+            review: None,
+            notice: None,
+        }
+    }
+
+    #[test]
+    fn gwx_import_preview_renders_on_weekly_section_and_cancel_unblocks_queue() {
+        let mut app = fixture();
+        app.tabs = vec![crate::app::TabRef::Page(NavPage::Manuscript)];
+        app.active_tab = 0;
+        app.manuscript_section = crate::app::work_plan::ManuscriptSection::Weekly;
+        app.manuscript_import_preview = Some(sample_import_preview());
+        assert!(app.import_dialog_open(), "预览开着时后续包应排队");
+
+        let mut harness = crate::test_support::harness_ui_state(
+            |ui, app: &mut crate::app::GongwenApp| {
+                app.manuscript_ui(ui);
+                app.import_package_dialogs(ui.ctx());
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(1400.0, 950.0));
+        harness.run_steps(4);
+        assert_eq!(
+            harness.query_all_by_label("确认所选处理").count(),
+            1,
+            "计划子分类下 .gwx 导入预览仍应全局渲染且只渲染一次"
+        );
+        harness.get_by_label("取消").click();
+        harness.run_steps(3);
+        assert!(harness.state().manuscript_import_preview.is_none());
+        assert!(
+            !harness.state().import_dialog_open(),
+            "取消预览后队列闸门必须放开，后续包不再被永久卡住"
+        );
+        assert_eq!(
+            harness.state().manuscript_section,
+            crate::app::work_plan::ManuscriptSection::Weekly,
+            "处理 .gwx 预览不应强行改写用户所在的计划分类"
+        );
+    }
+
+    #[test]
+    fn pending_merge_renders_on_weekly_section_and_dismiss_unblocks_queue() {
+        let mut app = fixture();
+        app.tabs = vec![crate::app::TabRef::Page(NavPage::Manuscript)];
+        app.active_tab = 0;
+        app.manuscript_section = crate::app::work_plan::ManuscriptSection::Weekly;
+        app.pending_merge = Some(sample_pending_merge());
+        assert!(app.import_dialog_open());
+
+        let mut harness = crate::test_support::harness_ui_state(
+            |ui, app: &mut crate::app::GongwenApp| {
+                app.manuscript_ui(ui);
+                app.import_package_dialogs(ui.ctx());
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(1400.0, 950.0));
+        harness.run_steps(4);
+        assert_eq!(
+            harness.query_all_by_label("确认生成合并版本").count(),
+            1,
+            "计划子分类下待处理分支合并框仍应全局渲染"
+        );
+        harness.get_by_label("稍后处理").click();
+        harness.run_steps(3);
+        assert!(harness.state().pending_merge.is_none());
+        assert!(!harness.state().import_dialog_open());
     }
 }

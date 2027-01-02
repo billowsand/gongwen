@@ -59,6 +59,14 @@ pub(super) enum CommandId {
     OpenIssueLedger,
     ImportPackageGwx,
     NewFromFile,
+    #[cfg(feature = "task-assistant")]
+    NewWeeklyPlan,
+    #[cfg(feature = "task-assistant")]
+    NewRoadmapPlan,
+    #[cfg(feature = "task-assistant")]
+    ImportPlanExcel,
+    #[cfg(feature = "task-assistant")]
+    ExportCurrentPlanExcel,
 }
 
 pub(super) struct CommandSpec {
@@ -501,6 +509,46 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         true,
         false
     ),
+    #[cfg(feature = "task-assistant")]
+    spec!(
+        NewWeeklyPlan,
+        "新建周工作计划",
+        "工作计划",
+        "新建周计划 周工作 周台账 新计划 weekly new",
+        Icon::Plus,
+        false,
+        false
+    ),
+    #[cfg(feature = "task-assistant")]
+    spec!(
+        NewRoadmapPlan,
+        "新建路线图",
+        "工作计划",
+        "新建年度路线图 年度路线图 路线图 路线 roadmap new",
+        Icon::Plus,
+        false,
+        false
+    ),
+    #[cfg(feature = "task-assistant")]
+    spec!(
+        ImportPlanExcel,
+        "导入工作计划 Excel",
+        "工作计划",
+        "导入excel 导入表格 xlsx 导入周计划 导入路线图 excel daoru",
+        Icon::Import,
+        false,
+        false
+    ),
+    #[cfg(feature = "task-assistant")]
+    spec!(
+        ExportCurrentPlanExcel,
+        "导出当前计划 Excel",
+        "工作计划",
+        "导出excel 导出表格 xlsx 导出周计划 导出路线图 export",
+        Icon::FileDown,
+        false,
+        false
+    ),
 ];
 
 impl CommandId {
@@ -628,6 +676,34 @@ pub(super) fn availability(id: CommandId, app: &GongwenApp) -> Result<(), &'stat
         && doc.generated_markdown.trim().is_empty()
     {
         return Err("正文为空，没有可校验的内容。");
+    }
+    #[cfg(feature = "task-assistant")]
+    match id {
+        CommandId::NewWeeklyPlan | CommandId::NewRoadmapPlan => {
+            if app.work_plan_store.is_none() {
+                return Err("工作计划数据库不可用。");
+            }
+        }
+        CommandId::ImportPlanExcel => {
+            if app.work_plan_store.is_none() {
+                return Err("工作计划数据库不可用。");
+            }
+            if app.work_plan_ui.import_busy {
+                return Err("已有 Excel 导入任务正在执行，请稍后再试。");
+            }
+        }
+        CommandId::ExportCurrentPlanExcel => {
+            if !matches!(
+                app.tabs.get(app.active_tab),
+                Some(crate::app::TabRef::Plan(_))
+            ) {
+                return Err("请先打开一份工作计划标签页，再导出当前计划。");
+            }
+            if app.work_plan_store.is_none() {
+                return Err("工作计划数据库不可用。");
+            }
+        }
+        _ => {}
     }
     if id == CommandId::CopyFullSystem
         && let Some(doc) = target_doc
@@ -840,6 +916,21 @@ pub(super) fn run(app: &mut GongwenApp, id: CommandId, ctx: &egui::Context) {
         }
         CommandId::ImportPackageGwx => app.start_import_manuscript(),
         CommandId::NewFromFile => app.new_manuscript_from_document(ctx),
+        #[cfg(feature = "task-assistant")]
+        CommandId::NewWeeklyPlan => app.create_plan_and_open(crate::work_plan::DocKind::Weekly),
+        #[cfg(feature = "task-assistant")]
+        CommandId::NewRoadmapPlan => app.create_plan_and_open(crate::work_plan::DocKind::Roadmap),
+        #[cfg(feature = "task-assistant")]
+        CommandId::ImportPlanExcel => {
+            app.work_plan_ui.request_import_target_ms = None;
+            app.work_plan_ui.request_import = true;
+        }
+        #[cfg(feature = "task-assistant")]
+        CommandId::ExportCurrentPlanExcel => {
+            if let Some(crate::app::TabRef::Plan(id)) = app.tabs.get(app.active_tab).copied() {
+                app.export_plan_excel_for_tab(id, ctx);
+            }
+        }
     }
 }
 

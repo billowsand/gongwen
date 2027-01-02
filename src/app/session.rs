@@ -572,6 +572,8 @@ impl GongwenApp {
         let mut docs: Vec<DraftSession> = Vec::new();
         let mut next_key = 0;
         let mut restored_active = 0;
+        #[cfg(feature = "task-assistant")]
+        let mut restored_section: Option<crate::app::work_plan::ManuscriptSection> = None;
         for (ord, tab) in saved.iter().enumerate() {
             let item = match tab {
                 manuscript::OpenTab::Manuscript(id) => {
@@ -594,10 +596,24 @@ impl GongwenApp {
                     docs.push(session);
                     TabRef::Doc(key)
                 }
-                manuscript::OpenTab::Page(name) => match NavPage::from_key(name) {
-                    Some(page) => TabRef::Page(page),
-                    None => continue,
-                },
+                manuscript::OpenTab::Page(name) => {
+                    let (key, query) = name
+                        .split_once('?')
+                        .map(|(key, query)| (key, Some(query)))
+                        .unwrap_or((name.as_str(), None));
+                    #[cfg(feature = "task-assistant")]
+                    if key == NavPage::Manuscript.key()
+                        && let Some(section) = query
+                            .and_then(|q| q.strip_prefix("section="))
+                            .and_then(crate::app::work_plan::ManuscriptSection::parse)
+                    {
+                        restored_section = Some(section);
+                    }
+                    match NavPage::from_key(key) {
+                        Some(page) => TabRef::Page(page),
+                        None => continue,
+                    }
+                }
                 manuscript::OpenTab::Plan(id) => {
                     // 只恢复稿件行仍存在且确实是计划壳（roadmap / weekly）的计划标签。
                     let Some(store) = self.manuscript_store.as_ref() else {
@@ -623,6 +639,10 @@ impl GongwenApp {
         self.docs = docs;
         self.tabs = tabs;
         self.next_doc_key = next_key;
+        #[cfg(feature = "task-assistant")]
+        if let Some(section) = restored_section {
+            self.manuscript_section = section;
+        }
         self.activate_tab(restored_active.min(self.tabs.len() - 1));
         for index in 0..self.docs.len() {
             self.refresh_committed_baseline(index);
@@ -633,6 +653,17 @@ impl GongwenApp {
 
     /// 把当前标签写进稿件库，供下次启动恢复。未入库的新稿没有身份，跳过。
     pub(crate) fn remember_session(&mut self) {
+        let page_open_tab = |page: NavPage| -> manuscript::OpenTab {
+            #[cfg(feature = "task-assistant")]
+            if page == NavPage::Manuscript {
+                return manuscript::OpenTab::Page(format!(
+                    "{}?section={}",
+                    page.key(),
+                    self.manuscript_section.as_str()
+                ));
+            }
+            manuscript::OpenTab::Page(page.key().to_string())
+        };
         let tabs: Vec<manuscript::OpenTab> = self
             .tabs
             .iter()
@@ -642,7 +673,7 @@ impl GongwenApp {
                     let id = self.docs[index].manuscript_id?;
                     Some(manuscript::OpenTab::Manuscript(id))
                 }
-                TabRef::Page(page) => Some(manuscript::OpenTab::Page(page.key().to_string())),
+                TabRef::Page(page) => Some(page_open_tab(*page)),
                 TabRef::Plan(id) => Some(manuscript::OpenTab::Plan(*id)),
                 TabRef::Pdf(_) | TabRef::DraftPdf(_) => None,
             })
@@ -661,9 +692,10 @@ impl GongwenApp {
                 TabRef::Plan(id) => tabs
                     .iter()
                     .position(|t| *t == manuscript::OpenTab::Plan(*id)),
-                TabRef::Page(page) => tabs
-                    .iter()
-                    .position(|t| *t == manuscript::OpenTab::Page(page.key().to_string())),
+                TabRef::Page(page) => {
+                    let target = page_open_tab(*page);
+                    tabs.iter().position(|t| *t == target)
+                }
                 TabRef::Pdf(_) | TabRef::DraftPdf(_) => None,
             })
             .unwrap_or(0);
@@ -1019,7 +1051,7 @@ impl GongwenApp {
         }
 
         let save = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
-        if ctx.input_mut(|input| input.consume_shortcut(&save)) && self.showing_doc() {
+        if self.showing_doc() && ctx.input_mut(|input| input.consume_shortcut(&save)) {
             self.save_to_manuscript_library_with_ctx(ctx);
         }
 
@@ -1102,7 +1134,9 @@ impl GongwenApp {
             egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
             egui::Key::A,
         );
-        if ctx.input_mut(|input| input.consume_shortcut(&make_word)) {
+        if !ctx.egui_wants_keyboard_input()
+            && ctx.input_mut(|input| input.consume_shortcut(&make_word))
+        {
             let selected = ctx
                 .memory(|memory| memory.focused())
                 .and_then(|id| egui::TextEdit::load_state(ctx, id).map(|state| (id, state)))
@@ -1125,7 +1159,8 @@ impl GongwenApp {
         }
 
         let new_doc = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::N);
-        if ctx.input_mut(|input| input.consume_shortcut(&new_doc)) {
+        let on_plan_tab = matches!(self.tabs.get(self.active_tab), Some(TabRef::Plan(_)));
+        if !on_plan_tab && ctx.input_mut(|input| input.consume_shortcut(&new_doc)) {
             if matches!(
                 self.tabs.get(self.active_tab),
                 Some(TabRef::Page(NavPage::ImeTable))
@@ -1136,29 +1171,54 @@ impl GongwenApp {
             }
         }
 
-        if self.showing_doc() || matches!(self.tabs.get(self.active_tab), Some(TabRef::DraftPdf(_)))
-        {
-            let close = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::W);
-            if ctx.input_mut(|input| input.consume_shortcut(&close)) {
-                self.request_close_tab(self.active_tab);
+        let close = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::W);
+        if ctx.input_mut(|input| input.consume_shortcut(&close)) {
+            self.request_close_tab(self.active_tab);
+        }
+        if self.tabs.len() > 1 {
+            // macOS 的 Command+Tab 由系统用于切换应用，这里保留 Control+Tab / Control+Shift+Tab。
+            // 直接按 Event::Key 自带修饰键精确匹配：egui consume_shortcut 的 matches_logically 会忽略
+            // Shift，把 Ctrl+Shift+Tab 误当成 Ctrl+Tab；只凭 Event::Key 判断也避免依赖独立 ModifiersChanged。
+            let tab_dir = ctx.input_mut(|input| {
+                let mut dir: Option<i32> = None;
+                input.events.retain(|ev| {
+                    if let egui::Event::Key {
+                        key: egui::Key::Tab,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = ev
+                    {
+                        let plain_ctrl = modifiers.ctrl
+                            && !modifiers.shift
+                            && !modifiers.alt
+                            && !modifiers.mac_cmd;
+                        let shift_ctrl = modifiers.ctrl
+                            && modifiers.shift
+                            && !modifiers.alt
+                            && !modifiers.mac_cmd;
+                        if plain_ctrl {
+                            dir = Some(1);
+                            return false;
+                        }
+                        if shift_ctrl {
+                            dir = Some(-1);
+                            return false;
+                        }
+                    }
+                    true
+                });
+                dir
+            });
+            if let Some(dir) = tab_dir {
+                let target = if dir > 0 {
+                    (self.active_tab + 1) % self.tabs.len()
+                } else {
+                    (self.active_tab + self.tabs.len() - 1) % self.tabs.len()
+                };
+                self.activate_tab(target);
             }
         }
-        if self.showing_doc() && !self.docs.is_empty() {
-            // macOS 的 Command+Tab 由系统用于切换应用，因此稿件前后切换特意
-            // 保留 Control+Tab / Control+Shift+Tab；其他平台沿用原有组合。
-            let next = egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Tab);
-            if ctx.input_mut(|input| input.consume_shortcut(&next)) {
-                self.activate_doc((self.active_doc + 1) % self.docs.len());
-            }
-            let prev = egui::KeyboardShortcut::new(
-                egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
-                egui::Key::Tab,
-            );
-            if ctx.input_mut(|input| input.consume_shortcut(&prev)) {
-                self.activate_doc((self.active_doc + self.docs.len() - 1) % self.docs.len());
-            }
-        }
-        // 主快捷键+1..9 直达第 N 个标签，第 9 个固定指最后一篇。
         for (offset, key) in [
             egui::Key::Num1,
             egui::Key::Num2,
@@ -1174,13 +1234,13 @@ impl GongwenApp {
         .enumerate()
         {
             let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key);
-            if ctx.input_mut(|input| input.consume_shortcut(&shortcut)) && !self.docs.is_empty() {
+            if !self.tabs.is_empty() && ctx.input_mut(|input| input.consume_shortcut(&shortcut)) {
                 let index = if offset == 8 {
-                    self.docs.len() - 1
+                    self.tabs.len() - 1
                 } else {
-                    offset.min(self.docs.len() - 1)
+                    offset.min(self.tabs.len() - 1)
                 };
-                self.activate_doc(index);
+                self.activate_tab(index);
             }
         }
 
@@ -1617,5 +1677,254 @@ mod session_plan_tests {
             ]
         );
         assert_eq!(app.active_tab, 1);
+    }
+}
+
+#[cfg(all(test, feature = "task-assistant"))]
+mod shortcut_plan_tests {
+    use super::*;
+    use crate::app::management_samples::fixture;
+    use crate::app::work_plan::ManuscriptSection;
+
+    fn key_down(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn run_shortcut(app: &mut GongwenApp, ctx: &egui::Context, event: egui::Event) -> bool {
+        let tracked_key = match &event {
+            egui::Event::Key { key, .. } => Some(*key),
+            _ => None,
+        };
+        let consumed = std::cell::Cell::new(false);
+        crate::test_support::run_ui(
+            ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                events: vec![event],
+                ..Default::default()
+            },
+            |ui| {
+                app.handle_shortcuts(ui.ctx());
+                consumed.set(tracked_key.is_none_or(|k| {
+                    !ctx.input(|input| {
+                        input.events.iter().any(|e| {
+                            matches!(e, egui::Event::Key { key, pressed: true, .. } if *key == k)
+                        })
+                    })
+                }));
+            },
+        );
+        consumed.get()
+    }
+
+    #[test]
+    fn plan_tab_shortcuts_close_with_ctrl_w_but_keep_ctrl_s_n_f_for_plan() {
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        let (ms_a, ms_b) = {
+            let store = app.work_plan_store.as_mut().unwrap();
+            let a = store.create_weekly("周计划 A").unwrap().manuscript_id;
+            let b = store.create_roadmap("路线 B").unwrap().manuscript_id;
+            (a, b)
+        };
+        app.tabs = vec![
+            TabRef::Page(NavPage::Settings),
+            TabRef::Plan(ms_a),
+            TabRef::Plan(ms_b),
+        ];
+        app.active_tab = 1;
+        app.docs[0].generated_markdown = "未保存正文".into();
+
+        assert!(
+            !run_shortcut(
+                &mut app,
+                &ctx,
+                key_down(egui::Key::S, egui::Modifiers::COMMAND)
+            ),
+            "计划标签下 Ctrl+S 不应被全局处理吞掉"
+        );
+        assert!(
+            !run_shortcut(
+                &mut app,
+                &ctx,
+                key_down(egui::Key::N, egui::Modifiers::COMMAND)
+            ),
+            "计划标签下 Ctrl+N 应留给计划视图新建任务/节点"
+        );
+        assert_eq!(app.docs.len(), 1, "Ctrl+N 不应在计划标签下新建公文");
+        assert!(
+            !run_shortcut(
+                &mut app,
+                &ctx,
+                key_down(egui::Key::F, egui::Modifiers::COMMAND)
+            ),
+            "计划标签下 Ctrl+F 不应被公文查找吞掉"
+        );
+
+        assert!(
+            run_shortcut(
+                &mut app,
+                &ctx,
+                key_down(egui::Key::W, egui::Modifiers::COMMAND)
+            ),
+            "Ctrl+W 应关闭当前计划标签"
+        );
+        assert_eq!(
+            app.tabs,
+            vec![TabRef::Page(NavPage::Settings), TabRef::Plan(ms_b)],
+            "Ctrl+W 关闭当前计划标签后由后一格接管"
+        );
+        assert_eq!(app.active_tab, 1);
+    }
+
+    #[test]
+    fn ctrl_tab_and_ctrl_digits_follow_tab_strip_order_not_doc_index() {
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        let doc_key = app.docs[0].key;
+        app.tabs = vec![
+            TabRef::Doc(doc_key),
+            TabRef::Page(NavPage::Settings),
+            TabRef::Plan(77),
+            TabRef::Page(NavPage::Vocabulary),
+        ];
+        app.active_tab = 0;
+
+        assert!(run_shortcut(
+            &mut app,
+            &ctx,
+            key_down(egui::Key::Tab, egui::Modifiers::CTRL)
+        ));
+        assert_eq!(app.active_tab, 1, "Ctrl+Tab 应切到第 2 格页面标签");
+        assert!(run_shortcut(
+            &mut app,
+            &ctx,
+            key_down(egui::Key::Tab, egui::Modifiers::CTRL)
+        ));
+        assert_eq!(app.active_tab, 2, "Ctrl+Tab 应跨到第 3 格计划标签");
+        assert!(run_shortcut(
+            &mut app,
+            &ctx,
+            key_down(
+                egui::Key::Tab,
+                egui::Modifiers::CTRL | egui::Modifiers::SHIFT
+            )
+        ));
+        assert_eq!(app.active_tab, 1, "Ctrl+Shift+Tab 应回切一格");
+
+        assert!(run_shortcut(
+            &mut app,
+            &ctx,
+            key_down(egui::Key::Num2, egui::Modifiers::COMMAND)
+        ));
+        assert_eq!(
+            app.active_tab, 1,
+            "Ctrl+2 应激活 self.tabs 第 2 格（尽管 docs 里只有 1 篇公文）"
+        );
+        assert!(run_shortcut(
+            &mut app,
+            &ctx,
+            key_down(egui::Key::Num4, egui::Modifiers::COMMAND)
+        ));
+        assert_eq!(app.active_tab, 3, "Ctrl+4 应切到第 4 格页面标签");
+        assert!(run_shortcut(
+            &mut app,
+            &ctx,
+            key_down(egui::Key::Num9, egui::Modifiers::COMMAND)
+        ));
+        assert_eq!(app.active_tab, 3, "Ctrl+9 固定切到最后一格标签");
+    }
+
+    #[test]
+    fn make_word_shortcut_is_not_consumed_while_text_input_focused() {
+        let ctx = egui::Context::default();
+        let mut app = fixture();
+        crate::test_support::run_ui(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut app.work_plan_ui.library_query)
+                        .id(egui::Id::unique("test_focused_library_query")),
+                );
+                resp.request_focus();
+            },
+        );
+        crate::test_support::run_ui(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.work_plan_ui.library_query)
+                        .id(egui::Id::unique("test_focused_library_query")),
+                );
+            },
+        );
+        assert!(ctx.egui_wants_keyboard_input());
+        assert!(
+            !run_shortcut(
+                &mut app,
+                &ctx,
+                key_down(
+                    egui::Key::A,
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                ),
+            ),
+            "输入框聚焦时 Ctrl+Shift+A 造词不应被全局弹窗抢走"
+        );
+    }
+
+    #[test]
+    fn manuscript_section_roundtrips_in_session_and_active_index_survives() {
+        let mut app = fixture();
+        app.manuscript_section = ManuscriptSection::Weekly;
+        app.tabs = vec![
+            TabRef::Page(NavPage::Manuscript),
+            TabRef::Page(NavPage::Settings),
+        ];
+        app.active_tab = 0;
+        app.remember_session();
+
+        app.manuscript_section = ManuscriptSection::Roadmap;
+        app.tabs = vec![TabRef::Page(NavPage::Settings)];
+        app.active_tab = 0;
+        app.restore_session();
+        assert_eq!(app.manuscript_section, ManuscriptSection::Weekly);
+        assert_eq!(
+            app.tabs,
+            vec![
+                TabRef::Page(NavPage::Manuscript),
+                TabRef::Page(NavPage::Settings)
+            ]
+        );
+        assert_eq!(app.active_tab, 0);
+
+        app.tabs = vec![TabRef::Page(NavPage::Settings)];
+        app.active_tab = 0;
+        app.remember_session();
+        app.tabs = vec![TabRef::Page(NavPage::Manuscript)];
+        app.restore_session();
+        assert_eq!(app.tabs, vec![TabRef::Page(NavPage::Settings)]);
     }
 }

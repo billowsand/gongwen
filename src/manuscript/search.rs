@@ -192,6 +192,32 @@ impl ManuscriptStore {
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
+
+    pub(crate) fn search_plan_rows(&self) -> Result<Vec<PlanSearchRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, document_type, status FROM manuscripts \
+             WHERE document_type IN ('roadmap','weekly') ORDER BY updated_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let doc_type: String = row.get(2)?;
+            let status: String = row.get(3)?;
+            Ok(PlanSearchRow {
+                manuscript_id: row.get(0)?,
+                title: row.get(1)?,
+                is_weekly: doc_type == "weekly",
+                archived: str_to_status(&status) == Some(ManuscriptStatus::Archived),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlanSearchRow {
+    pub(crate) manuscript_id: i64,
+    pub(crate) title: String,
+    pub(crate) is_weekly: bool,
+    pub(crate) archived: bool,
 }
 
 fn snippets(title: &str, content: &str, tokens: &[String]) -> Vec<Snippet> {
@@ -392,5 +418,50 @@ mod tests {
             store.search_rows().unwrap()[0].number_label(),
             "〔2026〕3号"
         );
+    }
+
+    #[test]
+    fn search_plan_rows_returns_only_plan_shells_and_flags_weekly_and_archived() {
+        let mut store = ManuscriptStore::open(std::path::Path::new(":memory:")).unwrap();
+        let doc_id = store
+            .create(&content_manuscript("# 普通公文通知\n\n正文"), None)
+            .unwrap();
+        let road_id = store
+            .create_plan_shell("roadmap", "2027 年度路线图", "", "{}")
+            .unwrap();
+        let week_id = store
+            .create_plan_shell("weekly", "第 45 周工作计划", "", "{}")
+            .unwrap();
+        store
+            .set_status(week_id, ManuscriptStatus::Archived)
+            .unwrap();
+
+        let plans = store.search_plan_rows().unwrap();
+        let mut ids: Vec<i64> = plans.iter().map(|row| row.manuscript_id).collect();
+        ids.sort_unstable();
+        let mut expected = vec![road_id, week_id];
+        expected.sort_unstable();
+        assert_eq!(ids, expected, "计划搜索只收录计划壳，不收普通公文");
+        assert!(plans.iter().all(|row| row.manuscript_id != doc_id));
+        let road = plans
+            .iter()
+            .find(|row| row.manuscript_id == road_id)
+            .unwrap();
+        assert_eq!(
+            (road.title.as_str(), road.is_weekly, road.archived),
+            ("2027 年度路线图", false, false)
+        );
+        let week = plans
+            .iter()
+            .find(|row| row.manuscript_id == week_id)
+            .unwrap();
+        assert_eq!(
+            (week.title.as_str(), week.is_weekly, week.archived),
+            ("第 45 周工作计划", true, true)
+        );
+
+        let doc_rows = store.search_rows().unwrap();
+        assert_eq!(doc_rows.len(), 1);
+        assert_eq!(doc_rows[0].id, doc_id, "公文 search_rows 仍只返回普通公文");
     }
 }

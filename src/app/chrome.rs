@@ -310,13 +310,42 @@ fn muted_shortcut(text: &str) -> egui::RichText {
     egui::RichText::new(text).color(theme::text_muted()).small()
 }
 
+const TAB_STRIP_PLUS_RESERVED: f32 = 48.0;
+const TAB_STRIP_OVERFLOW_RESERVED: f32 = 50.0;
+
+fn shown_tabs_for_usable(desired: &[f32], active_tab: usize, usable: f32) -> Vec<usize> {
+    let mut shown: Vec<usize> = Vec::new();
+    let mut used = 0.0;
+    for (tab, width) in desired.iter().enumerate() {
+        if used + width > usable && !shown.is_empty() {
+            break;
+        }
+        used += width;
+        shown.push(tab);
+    }
+    if !shown.contains(&active_tab) && active_tab < desired.len() {
+        while used + desired[active_tab] > usable && shown.len() > 1 {
+            if let Some(last) = shown.pop() {
+                used -= desired[last];
+            }
+        }
+        shown.push(active_tab);
+        shown.sort_unstable();
+    }
+    shown
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TabMenuAction {
+    Close,
     CloseOthersSaved,
+    CloseOtherPlans,
     Save,
     Commit,
     ExportPdfOpen,
     LocateInLibrary,
+    #[cfg(feature = "task-assistant")]
+    LocatePlanInLibrary(i64),
 }
 
 impl GongwenApp {
@@ -1202,9 +1231,6 @@ impl GongwenApp {
 
     /// 标签栏：宽度不够时收进右端的溢出下拉，当前这格始终可见。
     pub(crate) fn tab_strip(&mut self, ui: &mut egui::Ui) {
-        // 右端固定占位：新建按钮，多格时还要留出溢出下拉。
-        let reserved = if self.tabs.len() > 1 { 104.0 } else { 48.0 };
-        let usable = (ui.available_width() - reserved).max(DOC_TAB_MIN_WIDTH);
         // 标签状态与标题每帧只算一次：宽度测量与绘制共用，不再各自重查脏标。
         let labels: Vec<(&'static str, String)> = (0..self.tabs.len())
             .map(|tab| self.tab_label(tab))
@@ -1213,25 +1239,21 @@ impl GongwenApp {
             .map(|tab| self.tab_width(ui, tab, &labels[tab].1))
             .collect();
 
-        // 从左往右塞，塞不下的收进溢出下拉；当前这格必须留在可见区。
-        let mut shown: Vec<usize> = Vec::new();
-        let mut used = 0.0;
-        for (tab, width) in desired.iter().enumerate() {
-            if used + width > usable && !shown.is_empty() {
-                break;
-            }
-            used += width;
-            shown.push(tab);
-        }
-        if !shown.contains(&self.active_tab) && self.active_tab < self.tabs.len() {
-            while used + desired[self.active_tab] > usable && shown.len() > 1 {
-                if let Some(last) = shown.pop() {
-                    used -= desired[last];
-                }
-            }
-            shown.push(self.active_tab);
-            shown.sort_unstable();
-        }
+        let avail = ui.available_width();
+        let probe = shown_tabs_for_usable(
+            &desired,
+            self.active_tab,
+            (avail - TAB_STRIP_PLUS_RESERVED).max(DOC_TAB_MIN_WIDTH),
+        );
+        let has_overflow = probe.len() < desired.len();
+        let reserved = TAB_STRIP_PLUS_RESERVED
+            + if has_overflow {
+                TAB_STRIP_OVERFLOW_RESERVED
+            } else {
+                0.0
+            };
+        let usable = (avail - reserved).max(DOC_TAB_MIN_WIDTH);
+        let shown = shown_tabs_for_usable(&desired, self.active_tab, usable);
         // 仍然超宽（比如只剩一格特别长的标题）就按比例压回去。
         let total: f32 = shown.iter().map(|&tab| desired[tab]).sum();
         let scale = if total > usable { usable / total } else { 1.0 };
@@ -1358,6 +1380,26 @@ impl GongwenApp {
             return;
         }
         match action {
+            TabMenuAction::Close => {
+                self.request_close_tab(tab);
+            }
+            TabMenuAction::CloseOtherPlans => {
+                let keep_ref = self.tabs.get(tab).cloned();
+                let mut indices: Vec<usize> = (0..self.tabs.len())
+                    .filter(|&idx| {
+                        idx != tab && matches!(self.tabs.get(idx), Some(TabRef::Plan(_)))
+                    })
+                    .collect();
+                indices.sort_unstable_by(|a, b| b.cmp(a));
+                for idx in indices {
+                    self.request_close_tab(idx);
+                }
+                if let Some(keep) = keep_ref
+                    && let Some(pos) = self.tabs.iter().position(|t| *t == keep)
+                {
+                    self.activate_tab(pos);
+                }
+            }
             TabMenuAction::CloseOthersSaved => {
                 // 只关闭「已保存且无任务在跑」的其它稿件标签；用 TabRef 比较识别保留项，
                 // 倒序删除时下标移动也不会关错标签。
@@ -1414,6 +1456,31 @@ impl GongwenApp {
                     self.open_page(NavPage::Manuscript);
                     self.refresh_detail(id);
                 }
+            }
+            #[cfg(feature = "task-assistant")]
+            TabMenuAction::LocatePlanInLibrary(id) => {
+                let doc_type = self
+                    .manuscript_store
+                    .as_ref()
+                    .and_then(|s| s.document_type_of(id).ok())
+                    .or_else(|| {
+                        self.work_plan_store
+                            .as_ref()
+                            .and_then(|s| s.open_plan(id).ok())
+                            .map(|plan| match plan {
+                                crate::work_plan::PlanDoc::Roadmap(_) => "roadmap".to_string(),
+                                crate::work_plan::PlanDoc::Weekly(_) => "weekly".to_string(),
+                            })
+                    });
+                self.manuscript_section = if doc_type.as_deref() == Some("weekly") {
+                    crate::app::work_plan::ManuscriptSection::Weekly
+                } else {
+                    crate::app::work_plan::ManuscriptSection::Roadmap
+                };
+                self.work_plan_ui.library_query.clear();
+                self.work_plan_ui.library_selected = Some(id);
+                self.open_page(NavPage::Manuscript);
+                self.remember_session();
             }
         }
     }
@@ -1864,10 +1931,9 @@ impl GongwenApp {
             closed = true;
         }
 
-        // 文档标签右键菜单：把标签动作收进标准右键入口（不再只有小叉或 Ctrl+W）。
-        let mut choice: Option<u8> = None;
+        let mut deferred: Option<TabMenuAction> = None;
         {
-            response.context_menu(|ui| {
+            response.container_context_menu(|ui| {
                 // 这些都是菜单专用状态，尤其 has_other_clean_doc 会遍历所有标签做
                 // 脏判定。放进菜单回调后，普通重绘不再为未打开的菜单付每帧成本。
                 let is_doc = matches!(self.tabs.get(tab), Some(TabRef::Doc(_)));
@@ -1902,7 +1968,7 @@ impl GongwenApp {
                     )
                     .clicked()
                 {
-                    choice = Some(1);
+                    deferred = Some(TabMenuAction::Close);
                     ui.close();
                 }
                 if ui
@@ -1915,7 +1981,7 @@ impl GongwenApp {
                     )
                     .clicked()
                 {
-                    choice = Some(2);
+                    deferred = Some(TabMenuAction::CloseOthersSaved);
                     ui.close();
                 }
                 if is_doc {
@@ -1927,7 +1993,7 @@ impl GongwenApp {
                         .add_enabled(!read_only, theme::menu_item(theme::Icon::Save, "保存"))
                         .clicked()
                     {
-                        choice = Some(3);
+                        deferred = Some(TabMenuAction::Save);
                         ui.close();
                     }
                     if ui
@@ -1938,7 +2004,7 @@ impl GongwenApp {
                         .on_disabled_hover_text("未保存到稿件库或稿件只读时不可提交")
                         .clicked()
                     {
-                        choice = Some(4);
+                        deferred = Some(TabMenuAction::Commit);
                         ui.close();
                     }
                     if ui
@@ -1948,7 +2014,7 @@ impl GongwenApp {
                         )
                         .clicked()
                     {
-                        choice = Some(5);
+                        deferred = Some(TabMenuAction::ExportPdfOpen);
                         ui.close();
                     }
                     if ui
@@ -1959,21 +2025,37 @@ impl GongwenApp {
                         .on_disabled_hover_text("这篇稿件尚未入库；先保存后可在稿件管理中查看")
                         .clicked()
                     {
-                        choice = Some(6);
+                        deferred = Some(TabMenuAction::LocateInLibrary);
+                        ui.close();
+                    }
+                }
+                #[cfg(feature = "task-assistant")]
+                if let Some(TabRef::Plan(id)) = self.tabs.get(tab).copied() {
+                    let has_other_plan = (0..self.tabs.len()).any(|other| {
+                        other != tab && matches!(self.tabs.get(other), Some(TabRef::Plan(_)))
+                    });
+                    if ui
+                        .add_enabled(
+                            has_other_plan,
+                            theme::menu_item(theme::Icon::X, "关闭其他计划标签"),
+                        )
+                        .on_disabled_hover_text("没有其他已打开的计划标签")
+                        .clicked()
+                    {
+                        deferred = Some(TabMenuAction::CloseOtherPlans);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui
+                        .add(theme::menu_item(theme::Icon::Files, "在稿件管理中定位"))
+                        .clicked()
+                    {
+                        deferred = Some(TabMenuAction::LocatePlanInLibrary(id));
                         ui.close();
                     }
                 }
             });
         }
-
-        let deferred = match choice {
-            Some(2) => Some(TabMenuAction::CloseOthersSaved),
-            Some(3) => Some(TabMenuAction::Save),
-            Some(4) => Some(TabMenuAction::Commit),
-            Some(5) => Some(TabMenuAction::ExportPdfOpen),
-            Some(6) => Some(TabMenuAction::LocateInLibrary),
-            _ => None,
-        };
 
         (clicked, closed, rect, deferred)
     }
@@ -2718,5 +2800,130 @@ mod tab_close_tests {
     fn the_tab_width_budget_covers_the_close_button() {
         let content_padding = CLOSE_MARGIN * 2.0;
         assert!(DOC_TAB_CHROME_WIDTH >= content_padding + CLOSE_HIT + CLOSE_GAP);
+    }
+}
+
+#[cfg(all(test, feature = "task-assistant"))]
+mod plan_tab_menu_tests {
+    use super::*;
+    use crate::app::management_samples::fixture;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    #[test]
+    fn overflow_width_is_reserved_only_when_there_are_hidden_tabs() {
+        let wide = vec![140.0; 4];
+        let avail = 760.0;
+        let probe = shown_tabs_for_usable(&wide, 0, avail - TAB_STRIP_PLUS_RESERVED);
+        assert_eq!(probe.len(), 4, "放得下时不应产生溢出");
+        let reserved = TAB_STRIP_PLUS_RESERVED;
+        let shown = shown_tabs_for_usable(&wide, 0, avail - reserved);
+        assert_eq!(shown.len(), 4, "无溢出时不多扣约 72px，4 格标签全部可见");
+
+        let wide2 = vec![200.0; 4];
+        let probe2 = shown_tabs_for_usable(&wide2, 3, avail - TAB_STRIP_PLUS_RESERVED);
+        assert_eq!(probe2.len(), 3, "第 4 格在不含溢出宽度时塞不下");
+        let usable = avail - TAB_STRIP_PLUS_RESERVED - TAB_STRIP_OVERFLOW_RESERVED;
+        let shown2 = shown_tabs_for_usable(&wide2, 3, usable);
+        assert!(shown2.contains(&3), "活动标签始终留在可见区");
+        assert!(shown2.len() < wide2.len(), "确有隐藏标签时保留溢出预留");
+    }
+
+    fn right_click_label(harness: &mut egui_kittest::Harness<'_, GongwenApp>, label: &str) {
+        let pos = harness.get_by_label(label).rect().center();
+        harness.event(egui::Event::PointerMoved(pos));
+        harness.run();
+        harness.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run();
+        harness.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(2);
+    }
+
+    #[test]
+    fn plan_tab_menu_opens_from_label_right_click_and_runs_plan_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("shared.db");
+        let mut app = fixture();
+        app.manuscript_store = Some(crate::manuscript::ManuscriptStore::open_ui(&db_path).unwrap());
+        app.work_plan_store = Some(crate::work_plan::Store::open(&db_path).unwrap());
+        let (w1, w2, r1) = {
+            let store = app.work_plan_store.as_mut().unwrap();
+            (
+                store.create_weekly("季度攻坚周计划").unwrap().manuscript_id,
+                store.create_weekly("第二周工作计划").unwrap().manuscript_id,
+                store
+                    .create_roadmap("三年改革路线图")
+                    .unwrap()
+                    .manuscript_id,
+            )
+        };
+        app.tabs = vec![
+            TabRef::Plan(w1),
+            TabRef::Plan(w2),
+            TabRef::Plan(r1),
+            TabRef::Page(NavPage::Settings),
+        ];
+        app.active_tab = 0;
+
+        let mut harness = crate::test_support::harness_ui_state(
+            |ui, app: &mut GongwenApp| app.tab_strip(ui),
+            app,
+        );
+        harness.set_size(egui::vec2(1200.0, 200.0));
+        harness.run_steps(2);
+
+        right_click_label(&mut harness, "季度攻坚周计划");
+        assert!(harness.query_by_label("关闭其他计划标签").is_some());
+        assert!(harness.query_by_label("在稿件管理中定位").is_some());
+
+        harness.get_by_label("在稿件管理中定位").click();
+        harness.run_steps(3);
+        let app = harness.state();
+        assert_eq!(
+            app.manuscript_section,
+            crate::app::work_plan::ManuscriptSection::Weekly
+        );
+        assert!(app.tabs.contains(&TabRef::Page(NavPage::Manuscript)));
+        assert_eq!(
+            app.tabs.get(app.active_tab),
+            Some(&TabRef::Page(NavPage::Manuscript))
+        );
+        assert_eq!(app.work_plan_ui.library_selected, Some(w1));
+
+        let app = harness.state_mut();
+        app.activate_tab(0);
+        harness.run_steps(2);
+        right_click_label(&mut harness, "季度攻坚周计划");
+        harness.get_by_label("关闭其他计划标签").click();
+        harness.run_steps(3);
+        assert_eq!(
+            harness.state().tabs,
+            vec![
+                TabRef::Plan(w1),
+                TabRef::Page(NavPage::Settings),
+                TabRef::Page(NavPage::Manuscript),
+            ],
+            "关闭其他计划标签只关其他 Plan，不动导航页标签"
+        );
+        assert_eq!(harness.state().active_tab, 0);
+
+        right_click_label(&mut harness, "季度攻坚周计划");
+        let close_item_label = harness
+            .query_all_by_role(egui::accesskit::Role::Button)
+            .filter_map(|n| n.accesskit_node().label().map(|s| s.to_string()))
+            .find(|l| l.starts_with("关闭标签"))
+            .expect("菜单中应有带 Ctrl+W 快捷键提示的关闭标签按钮");
+        harness.get_by_label(&close_item_label).click();
+        harness.run_steps(3);
+        assert!(!harness.state().tabs.contains(&TabRef::Plan(w1)));
     }
 }

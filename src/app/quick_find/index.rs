@@ -38,6 +38,8 @@ impl Entry {
                 Target::Command(cmd) => cmd.icon(),
                 #[cfg(feature = "task-assistant")]
                 Target::Task(_) => crate::theme::Icon::ListTodo,
+                #[cfg(feature = "task-assistant")]
+                Target::Plan(_) | Target::PlanLibrary { .. } => crate::theme::Icon::Calendar,
             },
             badge: None,
             enabled: true,

@@ -39,6 +39,12 @@ enum Target {
     Command(CommandId),
     #[cfg(feature = "task-assistant")]
     Task(String),
+    #[cfg(feature = "task-assistant")]
+    Plan(i64),
+    #[cfg(feature = "task-assistant")]
+    PlanLibrary {
+        weekly: bool,
+    },
 }
 
 pub(super) struct QuickFind {
@@ -309,6 +315,40 @@ impl GongwenApp {
                             },
                         );
                     }
+                    #[cfg(feature = "task-assistant")]
+                    if let Ok(plan_rows) = store.search_plan_rows() {
+                        for row in plan_rows {
+                            let id = row.manuscript_id;
+                            let is_weekly = row.is_weekly;
+                            let archived = row.archived;
+                            let title = row.title;
+                            let kind_label = if is_weekly {
+                                "周工作计划"
+                            } else {
+                                "路线图"
+                            };
+                            let title = if title.trim().is_empty() {
+                                format!("未命名{kind_label}")
+                            } else {
+                                title
+                            };
+                            let subtitle = if archived {
+                                format!("{kind_label} · 已归档")
+                            } else {
+                                kind_label.to_string()
+                            };
+                            let extra_aliases = if is_weekly {
+                                "周计划 周工作 周台账 台账 weekly"
+                            } else {
+                                "年度路线图 路线 roadmap"
+                            };
+                            let aliases = format!("{kind_label} 计划 {extra_aliases}");
+                            entries.push(
+                                Entry::new(title, subtitle, &aliases, Target::Plan(id))
+                                    .with_badge(if archived { "已归档" } else { "计划" }),
+                            );
+                        }
+                    }
                     None
                 }
                 Err(error) => Some(format!(
@@ -391,6 +431,22 @@ impl GongwenApp {
                 path.into(),
                 aliases,
                 Target::Page(page),
+            ));
+        }
+        #[cfg(feature = "task-assistant")]
+        for (weekly, title, aliases) in [
+            (
+                true,
+                "周工作计划",
+                "周计划 周工作 周台账 计划列表 计划分类 weekly",
+            ),
+            (false, "路线图", "年度路线图 路线 计划列表 计划分类 roadmap"),
+        ] {
+            entries.push(Entry::new(
+                title.into(),
+                "常用页面 · 稿件管理 · 计划分类".into(),
+                aliases,
+                Target::PlanLibrary { weekly },
             ));
         }
         entries.push(Entry::new(
@@ -585,6 +641,18 @@ impl GongwenApp {
             Target::Page(page) => self.open_page(page),
             Target::NewDocument => self.new_blank_manuscript(),
             Target::Command(id) => commands::run(self, id, ctx),
+            #[cfg(feature = "task-assistant")]
+            Target::Plan(id) => self.open_plan_tab(id),
+            #[cfg(feature = "task-assistant")]
+            Target::PlanLibrary { weekly } => {
+                self.manuscript_section = if weekly {
+                    crate::app::work_plan::ManuscriptSection::Weekly
+                } else {
+                    crate::app::work_plan::ManuscriptSection::Roadmap
+                };
+                self.open_page(NavPage::Manuscript);
+                self.remember_session();
+            }
             #[cfg(feature = "task-assistant")]
             Target::Task(id) => {
                 self.open_page(NavPage::TaskAssistant);
@@ -823,5 +891,202 @@ mod tests {
         let (enabled, subtitle) = bold_state(&app);
         assert!(enabled, "退回草稿后加粗命令恢复可用");
         assert!(!subtitle.contains("不可用"));
+    }
+
+    #[cfg(feature = "task-assistant")]
+    fn plan_fixture() -> (tempfile::TempDir, GongwenApp) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plans.db");
+        let mut app = crate::app::management_samples::fixture();
+        app.manuscript_store = Some(crate::manuscript::ManuscriptStore::open_ui(&path).unwrap());
+        app.work_plan_store = Some(crate::work_plan::Store::open(&path).unwrap());
+        (dir, app)
+    }
+
+    #[cfg(feature = "task-assistant")]
+    #[test]
+    fn quick_find_indexes_plans_and_opens_plan_tabs_and_plan_sections() {
+        use crate::app::work_plan::ManuscriptSection;
+        let (_dir, mut app) = plan_fixture();
+        let doc_id = app
+            .manuscript_store
+            .as_mut()
+            .unwrap()
+            .create(
+                &crate::manuscript::NewManuscript {
+                    content_markdown: "# 普通公文通知\n\n正文".into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let (weekly_ms, road_ms, archived_ms) = {
+            let store = app.work_plan_store.as_mut().unwrap();
+            let w = store
+                .create_weekly("安全生产周工作计划")
+                .unwrap()
+                .manuscript_id;
+            let r = store
+                .create_roadmap("数字化转型路线图")
+                .unwrap()
+                .manuscript_id;
+            let a = store.create_weekly("归档的旧周计划").unwrap().manuscript_id;
+            store.archive(a).unwrap();
+            (w, r, a)
+        };
+
+        app.open_quick_find();
+        let entries = &app.quick_find.as_ref().unwrap().entries;
+        assert!(entries.iter().any(|e| e.target == Target::Plan(weekly_ms)));
+        assert!(entries.iter().any(|e| e.target == Target::Plan(road_ms)));
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.target == Target::Plan(archived_ms)),
+            "已归档计划也应能在快捷查找中搜到定位"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.target == Target::Manuscript(doc_id))
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.target == Target::Manuscript(weekly_ms)
+                    || e.target == Target::Manuscript(road_ms)),
+            "计划壳不能作为普通公文 Target::Manuscript 出现"
+        );
+
+        {
+            let state = app.quick_find.as_mut().unwrap();
+            state.query = "周工作计划".into();
+            state.ranked_query.clear();
+            state.refresh_results();
+            let targets: Vec<Target> = state
+                .results
+                .iter()
+                .map(|&i| state.entries[i].target.clone())
+                .collect();
+            assert!(
+                targets.contains(&Target::PlanLibrary { weekly: true }),
+                "{targets:?}"
+            );
+            assert!(targets.contains(&Target::Plan(weekly_ms)), "{targets:?}");
+        }
+        {
+            let state = app.quick_find.as_mut().unwrap();
+            state.query = "路线图".into();
+            state.ranked_query.clear();
+            state.refresh_results();
+            let targets: Vec<Target> = state
+                .results
+                .iter()
+                .map(|&i| state.entries[i].target.clone())
+                .collect();
+            assert!(
+                targets.contains(&Target::PlanLibrary { weekly: false }),
+                "{targets:?}"
+            );
+            assert!(targets.contains(&Target::Plan(road_ms)), "{targets:?}");
+        }
+
+        app.quick_find = None;
+        let ctx = egui::Context::default();
+        app.open_quick_find_target(Target::Plan(weekly_ms), &ctx);
+        assert_eq!(
+            app.tabs.get(app.active_tab),
+            Some(&crate::app::TabRef::Plan(weekly_ms))
+        );
+
+        app.open_quick_find_target(Target::PlanLibrary { weekly: false }, &ctx);
+        assert_eq!(app.manuscript_section, ManuscriptSection::Roadmap);
+        assert_eq!(
+            app.tabs.get(app.active_tab),
+            Some(&crate::app::TabRef::Page(NavPage::Manuscript))
+        );
+
+        app.open_quick_find_target(Target::PlanLibrary { weekly: true }, &ctx);
+        assert_eq!(app.manuscript_section, ManuscriptSection::Weekly);
+        assert_eq!(
+            app.tabs.get(app.active_tab),
+            Some(&crate::app::TabRef::Page(NavPage::Manuscript))
+        );
+    }
+
+    #[cfg(feature = "task-assistant")]
+    #[test]
+    fn quick_find_plan_commands_create_open_and_request_import() {
+        let (_dir, mut app) = plan_fixture();
+        let ctx = egui::Context::default();
+        let weekly_before = app
+            .work_plan_store
+            .as_ref()
+            .unwrap()
+            .list(crate::work_plan::DocKind::Weekly)
+            .unwrap()
+            .len();
+        let roadmap_before = app
+            .work_plan_store
+            .as_ref()
+            .unwrap()
+            .list(crate::work_plan::DocKind::Roadmap)
+            .unwrap()
+            .len();
+
+        app.open_quick_find();
+        let has_cmd = |app: &GongwenApp, id: CommandId| {
+            app.quick_find
+                .as_ref()
+                .unwrap()
+                .entries
+                .iter()
+                .any(|e| e.target == Target::Command(id) && e.enabled)
+        };
+        assert!(has_cmd(&app, CommandId::NewWeeklyPlan));
+        assert!(has_cmd(&app, CommandId::NewRoadmapPlan));
+        assert!(has_cmd(&app, CommandId::ImportPlanExcel));
+        assert!(
+            !has_cmd(&app, CommandId::ExportCurrentPlanExcel),
+            "未在计划标签页时导出当前计划命令不可用"
+        );
+        app.quick_find = None;
+
+        app.open_quick_find_target(Target::Command(CommandId::NewWeeklyPlan), &ctx);
+        assert_eq!(
+            app.work_plan_store
+                .as_ref()
+                .unwrap()
+                .list(crate::work_plan::DocKind::Weekly)
+                .unwrap()
+                .len(),
+            weekly_before + 1
+        );
+        assert!(matches!(
+            app.tabs.get(app.active_tab),
+            Some(crate::app::TabRef::Plan(_))
+        ));
+
+        app.open_quick_find_target(Target::Command(CommandId::NewRoadmapPlan), &ctx);
+        assert_eq!(
+            app.work_plan_store
+                .as_ref()
+                .unwrap()
+                .list(crate::work_plan::DocKind::Roadmap)
+                .unwrap()
+                .len(),
+            roadmap_before + 1
+        );
+
+        assert!(commands::availability(CommandId::ExportCurrentPlanExcel, &app).is_ok());
+
+        app.open_page(NavPage::Settings);
+        app.open_quick_find_target(Target::Command(CommandId::ImportPlanExcel), &ctx);
+        assert!(app.work_plan_ui.request_import);
+        assert!(app.work_plan_ui.request_import_target_ms.is_none());
+        assert!(
+            app.pending_file_dialogs.is_empty(),
+            "命令本身不直接同步打开系统文件框"
+        );
     }
 }

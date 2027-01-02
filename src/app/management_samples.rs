@@ -1132,6 +1132,7 @@ fn work_plan_samples() {
         ("road_empty_task", 1280.0, 900.0),
         ("road_wrap", 1280.0, 900.0),
         ("week", 1280.0, 900.0),
+        ("week_inline_edit", 1280.0, 900.0),
         ("week_wrap", 1280.0, 900.0),
         ("matrix", 1280.0, 900.0),
         ("matrix_wrap", 1280.0, 900.0),
@@ -1162,6 +1163,7 @@ fn work_plan_samples() {
         ("road_empty_task_compact", 840.0, 578.0),
         ("road_wrap_compact", 840.0, 578.0),
         ("week_compact", 840.0, 578.0),
+        ("week_inline_edit_compact", 840.0, 578.0),
         ("week_wrap_compact", 840.0, 578.0),
         ("matrix_compact", 840.0, 578.0),
         ("matrix_wrap_compact", 840.0, 578.0),
@@ -1231,12 +1233,13 @@ fn work_plan_samples() {
                     app.work_plan_ui.debug_open = Some(base);
                 }
             }
-            "week" | "week_wrap" | "matrix" | "matrix_wrap" | "timeline" | "timeline_wrap"
-            | "owner" | "owner_focus" => {
+            "week" | "week_wrap" | "week_inline_edit" | "matrix" | "matrix_wrap" | "timeline"
+            | "timeline_wrap" | "owner" | "owner_focus" => {
                 app.tabs = vec![TabRef::Plan(week_ms)];
                 app.active_tab = 0;
                 match base {
                     "week" => {}
+                    "week_inline_edit" => app.work_plan_ui.debug_open = Some("week_inline_edit"),
                     "week_wrap" => app.work_plan_ui.debug_open = Some("week_wrap"),
                     "matrix" => app.work_plan_ui.debug_open = Some("matrix"),
                     "matrix_wrap" => app.work_plan_ui.debug_open = Some("matrix_wrap"),
@@ -1293,23 +1296,38 @@ fn work_plan_samples() {
                     time: Some((index * 4 + frame) as f64),
                     ..Default::default()
                 },
-                |ui| match app.tabs.get(app.active_tab).copied() {
-                    Some(TabRef::Plan(id)) => {
-                        theme::smartisan::management_page(ui, |ui| app.plan_tab_ui(ui, id));
-                    }
-                    _ => {
-                        if app.manuscript_section != work_plan::ManuscriptSection::Weekly {
-                            app.manuscript_section = work_plan::ManuscriptSection::Roadmap;
+                |ui| {
+                    match app.tabs.get(app.active_tab).copied() {
+                        Some(TabRef::Plan(id)) => {
+                            theme::smartisan::management_page_dense(ui, |ui| {
+                                app.plan_tab_ui(ui, id)
+                            });
                         }
-                        app.manuscript_section_switch(ui);
-                        let kind = match app.manuscript_section {
-                            work_plan::ManuscriptSection::Weekly => {
-                                crate::work_plan::DocKind::Weekly
-                            }
-                            _ => crate::work_plan::DocKind::Roadmap,
-                        };
-                        app.work_plan_library_ui(ui, kind);
+                        _ => {
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin::symmetric(14, 10))
+                                .show(ui, |ui| {
+                                    theme::smartisan::management_page(ui, |ui| {
+                                        if app.manuscript_section
+                                            != work_plan::ManuscriptSection::Weekly
+                                        {
+                                            app.manuscript_section =
+                                                work_plan::ManuscriptSection::Roadmap;
+                                        }
+                                        app.manuscript_section_switch(ui);
+                                        ui.add_space(4.0);
+                                        let kind = match app.manuscript_section {
+                                            work_plan::ManuscriptSection::Weekly => {
+                                                crate::work_plan::DocKind::Weekly
+                                            }
+                                            _ => crate::work_plan::DocKind::Roadmap,
+                                        };
+                                        app.work_plan_library_ui(ui, kind);
+                                    });
+                                });
+                        }
                     }
+                    app.pump_work_plan_import_dialogs(ui.ctx());
                 },
             );
             if frame < 2 {
@@ -1346,6 +1364,9 @@ enum VisualTarget {
     WeekLong(i64),
     Library,
     ImportPreview,
+    ImportMergeRoad,
+    ImportReplaceRoad,
+    ImportMergeWeek,
 }
 
 #[cfg(feature = "task-assistant")]
@@ -2348,6 +2369,30 @@ fn work_plan_visual_matrix() {
             target: TG::ImportPreview,
             debug: None,
         },
+        VisualCase {
+            name: "import-merge-road-mw-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::ImportMergeRoad,
+            debug: None,
+        },
+        VisualCase {
+            name: "import-replace-nord-1280",
+            theme: VT::Named(T::Nord),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::ImportReplaceRoad,
+            debug: None,
+        },
+        VisualCase {
+            name: "import-merge-week-mw-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::ImportMergeWeek,
+            debug: None,
+        },
     ];
 
     let only = std::env::var("WORK_PLAN_VISUAL_ONLY").unwrap_or_default();
@@ -2420,12 +2465,41 @@ fn work_plan_visual_matrix() {
                     app.work_plan_ui.import_preview = Some(preview);
                 }
             }
+            TG::ImportMergeRoad | TG::ImportReplaceRoad | TG::ImportMergeWeek => {
+                let weekly_target = matches!(case.target, TG::ImportMergeWeek);
+                app.manuscript_section = if weekly_target {
+                    work_plan::ManuscriptSection::Weekly
+                } else {
+                    work_plan::ManuscriptSection::Roadmap
+                };
+                let bytes = if weekly_target {
+                    &week_bytes
+                } else {
+                    &road_bytes
+                };
+                let preview = crate::work_plan::xlsx::parse_import(bytes).unwrap();
+                app.work_plan_ui.import_title = match &preview.doc {
+                    crate::work_plan::ImportedDoc::Roadmap(doc) => doc.title.clone(),
+                    crate::work_plan::ImportedDoc::Weekly(doc) => doc.title.clone(),
+                };
+                app.work_plan_ui.import_preview = Some(preview);
+                app.work_plan_ui.import_target =
+                    Some(if weekly_target { week_ms } else { road_ms });
+            }
         }
 
         let size = egui::vec2(case.width, case.height);
         let click_calendar = case.name.contains("calendar");
         let btn_rect_id = egui::Id::unique("test_due_calendar_btn_rect");
         for frame in 0..8u32 {
+            let import_mode = if matches!(case.target, TG::ImportReplaceRoad) {
+                crate::work_plan::ImportWriteMode::ReplaceAll
+            } else {
+                crate::work_plan::ImportWriteMode::Merge
+            };
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::unique("work_plan_import_write_mode"), import_mode);
+            });
             let mut events: Vec<egui::Event> = Vec::new();
             if click_calendar {
                 let btn_center = ctx
@@ -2519,7 +2593,15 @@ fn work_plan_visual_matrix() {
                             .layout(egui::Layout::top_down(egui::Align::Min)),
                     );
                     child.set_clip_rect(inner_rect.intersect(root));
-                    theme::smartisan::management_page(&mut child, |ui| match case.target {
+                    let is_plan_target = matches!(
+                        case.target,
+                        TG::Road(_)
+                            | TG::RoadLong(_)
+                            | TG::Week(_)
+                            | TG::WeekEdge(_)
+                            | TG::WeekLong(_)
+                    );
+                    let render_target = |ui: &mut egui::Ui| match case.target {
                         TG::Road(ms)
                         | TG::RoadLong(ms)
                         | TG::Week(ms)
@@ -2531,7 +2613,22 @@ fn work_plan_visual_matrix() {
                             app.manuscript_section_switch(ui);
                             app.work_plan_library_ui(ui, crate::work_plan::DocKind::Roadmap);
                         }
-                    });
+                        TG::ImportMergeRoad | TG::ImportReplaceRoad | TG::ImportMergeWeek => {
+                            app.manuscript_section_switch(ui);
+                            let kind = if matches!(case.target, TG::ImportMergeWeek) {
+                                crate::work_plan::DocKind::Weekly
+                            } else {
+                                crate::work_plan::DocKind::Roadmap
+                            };
+                            app.work_plan_library_ui(ui, kind);
+                        }
+                    };
+                    if is_plan_target {
+                        theme::smartisan::management_page_dense(&mut child, render_target);
+                    } else {
+                        theme::smartisan::management_page(&mut child, render_target);
+                    }
+                    app.pump_work_plan_import_dialogs(ui.ctx());
                 },
             );
             if frame < 7 {

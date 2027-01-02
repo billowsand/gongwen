@@ -385,6 +385,19 @@ pub fn source_frame() -> egui::Frame {
 
 /// 管理页承托在一整张档案纸上，留出底板与纸边，长列表仍由原来的滚动区虚拟化。
 pub fn management_page(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    management_page_with_margin(ui, 12, 14, add);
+}
+
+pub fn management_page_dense(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    management_page_with_margin(ui, 4, 8, add);
+}
+
+fn management_page_with_margin(
+    ui: &mut egui::Ui,
+    outer_margin: i8,
+    inner_margin: i8,
+    add: impl FnOnce(&mut egui::Ui),
+) {
     if !active() {
         add(ui);
         return;
@@ -401,8 +414,8 @@ pub fn management_page(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
         .stroke(Stroke::new(1.0, Color32::from_rgb(202, 182, 160)))
         .corner_radius(super::chrome_radius(8))
         .shadow(super::paper_shadow(28))
-        .outer_margin(egui::Margin::same(12))
-        .inner_margin(egui::Margin::same(14))
+        .outer_margin(egui::Margin::same(outer_margin))
+        .inner_margin(egui::Margin::same(inner_margin))
         .show(ui, |ui| {
             let paper = ui.available_rect_before_wrap();
             ui.set_min_size(paper.size());

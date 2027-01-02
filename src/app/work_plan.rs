@@ -10,9 +10,10 @@ use crate::app::file_dialog::FileDialogSpec;
 use crate::app::tabs::TabRef;
 use crate::export::pipeline::policy::Sensitivity;
 use crate::export::pipeline::seal::SealMode;
+use crate::models::ManuscriptStatus;
 use crate::theme;
-use crate::work_plan::{DocKind, ImportedDoc};
-use crate::work_plan_ui::Action;
+use crate::work_plan::{DocKind, ImportDiffSummary, ImportWriteMode, ImportedDoc, PlanDoc};
+use crate::work_plan_ui::{Action, LibraryStatusFilter};
 use eframe::egui;
 
 /// 稿件管理页顶部三分类。
@@ -22,6 +23,56 @@ pub(crate) enum ManuscriptSection {
     Manuscripts,
     Roadmap,
     Weekly,
+}
+
+impl ManuscriptSection {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Manuscripts => "manuscripts",
+            Self::Roadmap => "roadmap",
+            Self::Weekly => "weekly",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "manuscripts" => Some(Self::Manuscripts),
+            "roadmap" => Some(Self::Roadmap),
+            "weekly" => Some(Self::Weekly),
+            _ => None,
+        }
+    }
+}
+
+type ImportDiffCacheEntry = ((i64, ImportWriteMode), Result<ImportDiffSummary, String>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LibraryCardAction {
+    Open,
+    Rename,
+    ExportPackage,
+    Archive,
+    Unarchive,
+    Delete,
+}
+
+fn import_write_mode_key() -> egui::Id {
+    egui::Id::unique("work_plan_import_write_mode")
+}
+
+fn import_destructive_ack_key() -> egui::Id {
+    egui::Id::unique("work_plan_import_destructive_ack")
+}
+
+fn import_diff_cache_key() -> egui::Id {
+    egui::Id::unique("work_plan_import_diff_cache")
+}
+
+fn clear_import_diff_state(ctx: &egui::Context) {
+    ctx.data_mut(|data| {
+        data.insert_temp(import_destructive_ack_key(), false);
+        data.insert_temp::<Option<ImportDiffCacheEntry>>(import_diff_cache_key(), None);
+    });
 }
 
 impl GongwenApp {
@@ -46,8 +97,10 @@ impl GongwenApp {
                     label,
                 )
                 .clicked()
+                    && self.manuscript_section != section
                 {
                     self.manuscript_section = section;
+                    self.remember_session();
                 }
             }
         });
@@ -71,24 +124,56 @@ impl GongwenApp {
                 return;
             }
         };
-        let existing_titles: Vec<String> = rows.iter().map(|row| row.title.clone()).collect();
 
-        // 切换分类或修改搜索词后清掉行内确认状态，避免确认提示被隐藏到别处后又突然出现。
-        let confirm_scope = format!("{}|{}", kind.as_str(), self.work_plan_ui.library_query);
+        let status_filter = self.work_plan_ui.library_status_filter;
+        let confirm_scope = format!(
+            "{}|{:?}|{}",
+            kind.as_str(),
+            status_filter,
+            self.work_plan_ui.library_query
+        );
         if self.work_plan_ui.library_confirm_scope != confirm_scope {
             self.work_plan_ui.library_confirm_scope = confirm_scope;
             self.work_plan_ui.library_confirm_delete = None;
             self.work_plan_ui.library_confirm_archive = None;
+            self.work_plan_ui.library_rename = None;
+        }
+
+        let query = self.work_plan_ui.library_query.trim().to_lowercase();
+        let status_filtered: Vec<&crate::work_plan::DocSummary> = rows
+            .iter()
+            .filter(|row| plan_status_filter_matches(row.status, status_filter))
+            .collect();
+        let export_ids = filtered_plan_ids(
+            status_filtered
+                .iter()
+                .map(|row| (row.manuscript_id, row.title.as_str())),
+            &query,
+        );
+        let filtered: Vec<&crate::work_plan::DocSummary> = status_filtered
+            .iter()
+            .copied()
+            .filter(|row| plan_title_matches_query(&row.title, &query))
+            .collect();
+        if let Some(selected) = self.work_plan_ui.library_selected
+            && !rows.iter().any(|row| row.manuscript_id == selected)
+        {
+            self.work_plan_ui.library_selected = None;
         }
 
         let mut want_new = false;
-        let mut created_ms: Option<i64> = None;
         let mut want_export_package = false;
         let mut want_import_package = false;
+        let mut next_status_filter: Option<LibraryStatusFilter> = None;
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             ui.label(
-                egui::RichText::new(format!("{}（共 {} 份）", kind.label(), rows.len())).heading(),
+                egui::RichText::new(format!("{}（共 {} 份）", kind.label(), rows.len()))
+                    .size(19.0)
+                    .strong()
+                    .color(theme::text()),
             );
+            ui.add_space(6.0);
             if theme::primary_icon_button(
                 ui,
                 theme::Icon::Plus,
@@ -102,20 +187,15 @@ impl GongwenApp {
             {
                 want_new = true;
             }
-            let export_ids = filtered_plan_ids(
-                rows.iter()
-                    .map(|row| (row.manuscript_id, row.title.as_str())),
-                &self.work_plan_ui.library_query,
-            );
-            let export_hover = if self.work_plan_ui.library_query.trim().is_empty() {
+            let export_hover = if query.is_empty() && status_filter == LibraryStatusFilter::All {
                 format!(
-                    "导出当前分类下 {} 份{}（含归档与版本链）为 .gwx",
+                    "导出当前分类下 {} 份{}（含历史版本）为 .gwx 计划备份包",
                     export_ids.len(),
                     kind.label()
                 )
             } else {
                 format!(
-                    "按当前搜索筛选导出 {} 份{}（含归档与版本链）为 .gwx",
+                    "按当前搜索与状态筛选导出 {} 份{}（含历史版本）为 .gwx 计划备份包",
                     export_ids.len(),
                     kind.label()
                 )
@@ -123,7 +203,7 @@ impl GongwenApp {
             if ui
                 .add_enabled(
                     !export_ids.is_empty(),
-                    theme::secondary_icon_button(theme::Icon::Package, "导出稿件包（.gwx）"),
+                    theme::secondary_icon_button(theme::Icon::Package, "导出计划备份包（.gwx）"),
                 )
                 .on_hover_text(export_hover)
                 .clicked()
@@ -133,9 +213,12 @@ impl GongwenApp {
             if ui
                 .add_enabled(
                     !self.work_plan_ui.import_busy,
-                    theme::secondary_icon_button(theme::Icon::PackageOpen, "导入稿件包（.gwx）"),
+                    theme::secondary_icon_button(
+                        theme::Icon::PackageOpen,
+                        "导入计划备份包（.gwx）",
+                    ),
                 )
-                .on_hover_text("从 .gwx 稿件包导入工作计划或公文，先预览后确认")
+                .on_hover_text("导入 .gwx 备份包（可导入工作计划），先预览后确认")
                 .clicked()
             {
                 want_import_package = true;
@@ -148,7 +231,7 @@ impl GongwenApp {
                         if self.work_plan_ui.import_busy {
                             "正在导入…"
                         } else {
-                            "导入 Excel…"
+                            "导入 Excel"
                         },
                     ),
                 )
@@ -160,49 +243,55 @@ impl GongwenApp {
                 .clicked()
             {
                 self.work_plan_ui.request_import = true;
+                self.work_plan_ui.request_import_target_ms = None;
             }
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            theme::segmented(ui, |ui| {
+                for (value, label) in [
+                    (LibraryStatusFilter::All, "全部"),
+                    (LibraryStatusFilter::Active, "进行中"),
+                    (LibraryStatusFilter::Archived, "已归档"),
+                ] {
+                    if crate::work_plan_ui::selected_label(ui, status_filter == value, label)
+                        .clicked()
+                    {
+                        next_status_filter = Some(value);
+                    }
+                }
+            });
+            ui.add_space(8.0);
             ui.label("搜索");
             ui.add(
                 egui::TextEdit::singleline(&mut self.work_plan_ui.library_query)
                     .hint_text("按标题筛选")
-                    .desired_width(160.0),
+                    .desired_width(180.0),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "显示 {} 份 · 单击选中，双击打开，右键更多操作",
+                    filtered.len()
+                ))
+                .size(theme::font_sizes::SMALL)
+                .color(theme::text_soft()),
             );
         });
 
         if want_new {
-            let base = if kind == DocKind::Roadmap {
-                "新建路线图"
-            } else {
-                "新建周工作台账"
-            };
-            let title = unique_plan_title(&existing_titles, base);
-            let result = if let Some(store) = self.work_plan_store.as_mut() {
-                match kind {
-                    DocKind::Roadmap => store.create_roadmap(&title).map(|doc| doc.manuscript_id),
-                    DocKind::Weekly => store.create_weekly(&title).map(|doc| doc.manuscript_id),
-                }
-            } else {
-                Err(anyhow::anyhow!("工作计划数据库不可用"))
-            };
-            match result {
-                Ok(id) => {
-                    created_ms = Some(id);
-                    self.work_plan_ui.ok(format!("已新建「{title}」"));
-                }
-                Err(error) => self.work_plan_ui.fail(format!("新建失败：{error:#}")),
-            }
+            self.create_plan_and_open(kind);
         }
-
+        if let Some(value) = next_status_filter {
+            self.work_plan_ui.library_status_filter = value;
+            self.work_plan_ui.library_confirm_delete = None;
+            self.work_plan_ui.library_confirm_archive = None;
+        }
         if want_import_package {
             self.start_import_manuscript();
         }
-
         if want_export_package {
-            let export_ids = filtered_plan_ids(
-                rows.iter()
-                    .map(|row| (row.manuscript_id, row.title.as_str())),
-                &self.work_plan_ui.library_query,
-            );
             self.export_plan_ids_package(export_ids, kind.label());
         }
 
@@ -211,16 +300,19 @@ impl GongwenApp {
         }
         ui.add_space(6.0);
 
-        let query = self.work_plan_ui.library_query.trim().to_lowercase();
-        let filtered: Vec<&crate::work_plan::DocSummary> = rows
-            .iter()
-            .filter(|row| plan_title_matches_query(&row.title, &query))
-            .collect();
-
-        let mut delete_id: Option<i64> = None;
-        let mut archive_id: Option<i64> = None;
+        let row_h = ui.spacing().interact_size.y.max(26.0);
+        let pad_x = 12.0;
+        let pad_y = 7.0;
+        let card_h = pad_y * 2.0 + row_h * 2.0 + 4.0;
+        let mut rename_draft = self.work_plan_ui.library_rename.clone();
+        let mut rename_save: Option<(i64, String)> = None;
+        let mut rename_cancel = false;
         let mut open_id: Option<i64> = None;
+        let mut unarchive_id: Option<i64> = None;
+        let mut export_one: Option<(i64, String)> = None;
+        let mut card_actions: Vec<(i64, LibraryCardAction, String)> = Vec::new();
         let mut clear_search = false;
+
         egui::ScrollArea::vertical()
             .id_salt(("work_plan_library", kind.as_str()))
             .auto_shrink([false, false])
@@ -234,7 +326,7 @@ impl GongwenApp {
                             ui.label(
                                 egui::RichText::new(if query.is_empty() {
                                     format!(
-                                        "这里还没有{}。点上方「新建」或「导入 Excel…」开始。",
+                                        "当前筛选下还没有{}。可切换上方「全部」或点「新建」、拖入 Excel 开始。",
                                         kind.label()
                                     )
                                 } else {
@@ -249,14 +341,91 @@ impl GongwenApp {
                 }
                 for row in &filtered {
                     let ms_id = row.manuscript_id;
-                    egui::Frame::new()
-                        .fill(theme::surface())
-                        .stroke(egui::Stroke::new(1.0, theme::border()))
-                        .corner_radius(theme::chrome_radius(6))
-                        .inner_margin(egui::Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
+                    let archived = row.status == ManuscriptStatus::Archived;
+                    let selected = self.work_plan_ui.library_selected == Some(ms_id);
+                    let (card_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), card_h),
+                        egui::Sense::hover(),
+                    );
+                    let card_bg = ui.interact(
+                        card_rect,
+                        egui::Id::unique(("work_plan_library_card", ms_id)),
+                        egui::Sense::click(),
+                    );
+                    card_bg.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::Role::Button,
+                            true,
+                            selected,
+                            format!("计划卡片：{}", row.title),
+                        )
+                    });
+                    if card_bg.clicked() || card_bg.secondary_clicked() {
+                        self.work_plan_ui.library_selected = Some(ms_id);
+                    }
+                    if card_bg.double_clicked() {
+                        open_id = Some(ms_id);
+                    }
+
+                    let fill = if selected {
+                        theme::accent_soft()
+                    } else if card_bg.hovered() {
+                        theme::surface_hover()
+                    } else {
+                        theme::surface()
+                    };
+                    let stroke_color = if selected {
+                        theme::accent()
+                    } else {
+                        theme::border()
+                    };
+                    ui.painter().rect(
+                        card_rect,
+                        theme::chrome_radius(6),
+                        fill,
+                        egui::Stroke::new(if selected { 1.5 } else { 1.0 }, stroke_color),
+                        egui::StrokeKind::Inside,
+                    );
+
+                    let inner_rect = card_rect.shrink2(egui::vec2(pad_x, pad_y));
+                    let inner_w = inner_rect.width();
+                    let mut card_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(inner_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    card_ui.set_clip_rect(card_rect.intersect(ui.clip_rect()));
+                    card_ui.spacing_mut().item_spacing.y = 4.0;
+
+                    card_ui.allocate_ui_with_layout(
+                        egui::vec2(inner_w, row_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            if let Some((_, buf)) =
+                                rename_draft.as_mut().filter(|(id, _)| *id == ms_id)
+                            {
+                                let edit = ui.add(
+                                    egui::TextEdit::singleline(buf)
+                                        .id(egui::Id::unique((
+                                            "work_plan_rename_input",
+                                            ms_id,
+                                        )))
+                                        .desired_width((inner_w * 0.55).max(140.0)),
+                                );
+                                let enter_save = edit.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                let save_click = ui.small_button("保存").clicked();
+                                let cancel_click = ui.small_button("取消").clicked();
+                                if save_click || enter_save {
+                                    if let Some((_, buf)) =
+                                        rename_draft.as_ref().filter(|(id, _)| *id == ms_id)
+                                    {
+                                        rename_save = Some((ms_id, buf.clone()));
+                                    }
+                                } else if cancel_click {
+                                    rename_cancel = true;
+                                }
+                            } else {
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(&row.title)
@@ -265,7 +434,7 @@ impl GongwenApp {
                                     )
                                     .truncate(),
                                 );
-                                if row.status == crate::models::ManuscriptStatus::Archived {
+                                if archived {
                                     crate::work_plan_ui::status_badge(
                                         ui,
                                         "已归档",
@@ -277,7 +446,7 @@ impl GongwenApp {
                                 } else {
                                     crate::work_plan_ui::status_badge(
                                         ui,
-                                        "草稿",
+                                        "进行中",
                                         theme::text_soft(),
                                         theme::accent_soft(),
                                         false,
@@ -303,103 +472,311 @@ impl GongwenApp {
                                     .size(theme::font_sizes::SMALL)
                                     .color(theme::text_soft()),
                                 );
-                            });
-                            ui.add_space(4.0);
-                            if self.work_plan_ui.library_confirm_delete == Some(ms_id) {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "永久删除？版本与同步记录一起删除，不能通过「版本」回退。",
-                                        )
-                                        .color(theme::text()),
-                                    );
-                                    if ui
-                                        .add(theme::warning_icon_button(
-                                            theme::Icon::Trash,
-                                            "确认删除",
-                                        ))
-                                        .clicked()
-                                    {
-                                        delete_id = Some(ms_id);
-                                    }
-                                    if ui.button("不删了").clicked() {
-                                        self.work_plan_ui.library_confirm_delete = None;
-                                    }
-                                });
-                            } else if self.work_plan_ui.library_confirm_archive == Some(ms_id) {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("归档后不可再编辑、回退或删除。")
-                                            .color(theme::text()),
-                                    );
-                                    if ui.button("确认归档").clicked() {
-                                        archive_id = Some(ms_id);
-                                    }
-                                    if ui.button("取消").clicked() {
-                                        self.work_plan_ui.library_confirm_archive = None;
-                                    }
-                                });
-                            } else {
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .add(theme::secondary_icon_button(
-                                            theme::Icon::FileText,
-                                            "打开",
-                                        ))
-                                        .clicked()
-                                    {
-                                        open_id = Some(ms_id);
-                                    }
-                                    if row.status != crate::models::ManuscriptStatus::Archived {
-                                        if ui.button("归档").clicked() {
-                                            self.work_plan_ui.library_confirm_archive =
-                                                Some(ms_id);
-                                            self.work_plan_ui.library_confirm_delete = None;
-                                        }
-                                        if ui.button("删除…").clicked() {
-                                            self.work_plan_ui.library_confirm_delete = Some(ms_id);
-                                            self.work_plan_ui.library_confirm_archive = None;
-                                        }
-                                    }
-                                });
                             }
-                        });
+                        },
+                    );
+                    card_ui.allocate_ui_with_layout(
+                        egui::vec2(inner_w, row_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            if ui
+                                .add(theme::secondary_icon_button(
+                                    theme::Icon::FileText,
+                                    "打开",
+                                ))
+                                .clicked()
+                            {
+                                open_id = Some(ms_id);
+                            }
+                            if !archived {
+                                if ui.small_button("重命名").clicked() {
+                                    card_actions
+                                        .push((ms_id, LibraryCardAction::Rename, row.title.clone()));
+                                }
+                                if ui.small_button("归档").clicked() {
+                                    card_actions
+                                        .push((ms_id, LibraryCardAction::Archive, String::new()));
+                                }
+                                if ui.small_button("删除…").clicked() {
+                                    card_actions
+                                        .push((ms_id, LibraryCardAction::Delete, String::new()));
+                                }
+                            } else if ui.small_button("取消归档").clicked() {
+                                unarchive_id = Some(ms_id);
+                            }
+                        },
+                    );
+
+                    card_bg.container_context_menu(|ui| {
+                        ui.set_min_width(210.0);
+                        if ui
+                            .add(theme::menu_item(theme::Icon::FileText, "打开"))
+                            .clicked()
+                        {
+                            card_actions
+                                .push((ms_id, LibraryCardAction::Open, String::new()));
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                !archived,
+                                theme::menu_item(theme::Icon::Edit, "重命名…"),
+                            )
+                            .on_disabled_hover_text("已归档计划不可改名，请先取消归档")
+                            .clicked()
+                        {
+                            card_actions
+                                .push((ms_id, LibraryCardAction::Rename, row.title.clone()));
+                            ui.close();
+                        }
+                        if ui
+                            .add(theme::menu_item(
+                                theme::Icon::Package,
+                                "导出这一份计划包 (.gwx)…",
+                            ))
+                            .clicked()
+                        {
+                            card_actions.push((
+                                ms_id,
+                                LibraryCardAction::ExportPackage,
+                                row.title.clone(),
+                            ));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if archived {
+                            if ui
+                                .add(theme::menu_item(
+                                    theme::Icon::ArchiveRestore,
+                                    "取消归档",
+                                ))
+                                .clicked()
+                            {
+                                card_actions
+                                    .push((ms_id, LibraryCardAction::Unarchive, String::new()));
+                                ui.close();
+                            }
+                        } else {
+                            if ui
+                                .add(theme::menu_item(theme::Icon::Archive, "归档"))
+                                .clicked()
+                            {
+                                card_actions
+                                    .push((ms_id, LibraryCardAction::Archive, String::new()));
+                                ui.close();
+                            }
+                            if ui
+                                .add(theme::menu_item(theme::Icon::Trash, "删除…"))
+                                .clicked()
+                            {
+                                card_actions
+                                    .push((ms_id, LibraryCardAction::Delete, String::new()));
+                                ui.close();
+                            }
+                        }
+                    });
                     ui.add_space(4.0);
                 }
             });
+
+        let modal_or_popup = ui.ctx().memory(|m| m.top_modal_layer().is_some())
+            || ui.ctx().any_popup_open()
+            || self.work_plan_ui.library_confirm_archive.is_some()
+            || self.work_plan_ui.library_confirm_delete.is_some()
+            || self.work_plan_ui.import_preview.is_some();
+        if !modal_or_popup {
+            if rename_draft.is_some() {
+                if ui
+                    .ctx()
+                    .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                {
+                    rename_cancel = true;
+                }
+            } else if !ui.ctx().egui_wants_keyboard_input()
+                && let Some(selected) = self
+                    .work_plan_ui
+                    .library_selected
+                    .filter(|id| filtered.iter().any(|row| row.manuscript_id == *id))
+                && ui
+                    .ctx()
+                    .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+            {
+                open_id = Some(selected);
+            }
+        }
 
         if clear_search {
             self.work_plan_ui.library_query.clear();
             self.work_plan_ui.library_confirm_delete = None;
             self.work_plan_ui.library_confirm_archive = None;
         }
-        if let Some(ms_id) = archive_id {
-            self.work_plan_ui.library_confirm_archive = None;
-            self.work_plan_ui.library_confirm_delete = None;
-            if let Some(store) = self.work_plan_store.as_mut() {
+        if rename_cancel {
+            self.work_plan_ui.library_rename = None;
+        } else if let Some((ms_id, text)) = rename_save {
+            let text = rename_draft
+                .as_ref()
+                .filter(|(id, _)| *id == ms_id)
+                .map(|(_, b)| b.as_str())
+                .unwrap_or(text.as_str());
+            match self.rename_plan(ms_id, text) {
+                Ok(_) => {
+                    self.work_plan_ui.library_rename = None;
+                    self.work_plan_ui.ok("已重命名计划");
+                }
+                Err(error) => {
+                    self.work_plan_ui.library_rename = rename_draft.clone();
+                    self.work_plan_ui.fail(format!("重命名失败：{error:#}"));
+                }
+            }
+        } else if !rename_cancel {
+            self.work_plan_ui.library_rename = rename_draft;
+        }
+        for (ms_id, action, payload) in card_actions {
+            match action {
+                LibraryCardAction::Open => open_id = Some(ms_id),
+                LibraryCardAction::Rename => {
+                    self.work_plan_ui.library_rename = Some((ms_id, payload));
+                    let rename_id = egui::Id::unique(("work_plan_rename_input", ms_id));
+                    ui.ctx().memory_mut(|m| m.request_focus(rename_id));
+                }
+                LibraryCardAction::ExportPackage => export_one = Some((ms_id, payload)),
+                LibraryCardAction::Archive => {
+                    self.work_plan_ui.library_confirm_archive = Some(ms_id);
+                    self.work_plan_ui.library_confirm_delete = None;
+                    self.work_plan_ui.library_rename = None;
+                }
+                LibraryCardAction::Unarchive => unarchive_id = Some(ms_id),
+                LibraryCardAction::Delete => {
+                    self.work_plan_ui.library_confirm_delete = Some(ms_id);
+                    self.work_plan_ui.library_confirm_archive = None;
+                    self.work_plan_ui.library_rename = None;
+                }
+            }
+        }
+
+        if let Some(ms_id) = unarchive_id
+            && let Some(store) = self.work_plan_store.as_mut()
+        {
+            match store.unarchive(ms_id) {
+                Ok(()) => {
+                    self.work_plan_ui.reload_tabs(store, Some(&[ms_id]));
+                    self.work_plan_ui.ok("已取消归档，可继续编辑");
+                }
+                Err(error) => self.work_plan_ui.fail(format!("取消归档失败：{error:#}")),
+            }
+        }
+        if let Some((ms_id, title)) = export_one {
+            self.export_plan_ids_package(vec![ms_id], &title);
+        }
+        if let Some(ms_id) = open_id {
+            self.open_plan_tab(ms_id);
+        }
+        self.drain_plan_status();
+    }
+
+    pub(crate) fn plan_library_confirm_dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(ms_id) = self.work_plan_ui.library_confirm_archive {
+            let title = self
+                .work_plan_store
+                .as_ref()
+                .and_then(|store| store.title_of(ms_id))
+                .unwrap_or_else(|| "所选计划".to_string());
+            let mut confirm = false;
+            let dialog = crate::modal::dialog(
+                ctx,
+                egui::Id::unique("work_plan_library_archive_confirm"),
+                "归档工作计划",
+                440.0,
+                crate::modal::Dismiss::EscOrBackdrop,
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "归档「{title}」后计划进入只读封存状态；如需继续编辑可在列表点「取消归档」恢复。"
+                            ))
+                            .color(theme::text()),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::primary_icon_button(ui, theme::Icon::Archive, "确认归档")
+                                .clicked()
+                            {
+                                confirm = true;
+                            }
+                            if ui.button("取消").clicked() {
+                                ui.close();
+                            }
+                        });
+                    });
+                },
+            );
+            if confirm && let Some(store) = self.work_plan_store.as_mut() {
                 match store.archive(ms_id) {
                     Ok(()) => {
-                        if let Some(store) = self.work_plan_store.as_ref() {
-                            self.work_plan_ui.reload_tabs(store, Some(&[ms_id]));
-                        }
+                        self.work_plan_ui.reload_tabs(store, Some(&[ms_id]));
                         self.work_plan_ui.ok("已归档工作计划");
                     }
                     Err(error) => self.work_plan_ui.fail(format!("归档失败：{error:#}")),
                 }
             }
+            if confirm || dialog.dismissed {
+                self.work_plan_ui.library_confirm_archive = None;
+            }
+            self.drain_plan_status();
+            return;
         }
-        if let Some(ms_id) = delete_id {
-            self.work_plan_ui.library_confirm_delete = None;
-            self.work_plan_ui.library_confirm_archive = None;
-            let target = self
+
+        if let Some(ms_id) = self.work_plan_ui.library_confirm_delete {
+            let info = self
                 .work_plan_store
                 .as_ref()
-                .and_then(|store| store.list(kind).ok())
-                .and_then(|rows| rows.into_iter().find(|row| row.manuscript_id == ms_id));
-            if let Some(row) = target
-                && let Some(store) = self.work_plan_store.as_mut()
-            {
-                match store.delete(kind, &row.id) {
+                .and_then(|store| store.open_plan(ms_id).ok())
+                .map(|plan| match plan {
+                    PlanDoc::Roadmap(doc) => (DocKind::Roadmap, doc.id, doc.title),
+                    PlanDoc::Weekly(doc) => (DocKind::Weekly, doc.id, doc.title),
+                });
+            let Some((kind, doc_id, title)) = info else {
+                self.work_plan_ui.library_confirm_delete = None;
+                return;
+            };
+            let mut confirm = false;
+            let dialog = crate::modal::dialog(
+                ctx,
+                egui::Id::unique("work_plan_library_delete_confirm"),
+                "删除工作计划",
+                460.0,
+                crate::modal::Dismiss::EscOrBackdrop,
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "永久删除「{title}」？版本与同步记录一起删除，不能通过「版本」回退。"
+                            ))
+                            .color(theme::text()),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(theme::warning_icon_button(theme::Icon::Trash, "确认删除"))
+                                .clicked()
+                            {
+                                confirm = true;
+                            }
+                            if ui.button("不删了").clicked() {
+                                ui.close();
+                            }
+                        });
+                    });
+                },
+            );
+            if confirm && let Some(store) = self.work_plan_store.as_mut() {
+                match store.delete(kind, &doc_id) {
                     Ok(()) => {
                         self.close_plan_tab(ms_id);
                         self.work_plan_ui.ok("已永久删除工作计划");
@@ -407,27 +784,99 @@ impl GongwenApp {
                     Err(error) => self.work_plan_ui.fail(format!("删除失败：{error:#}")),
                 }
             }
-        }
-        if let Some(ms_id) = open_id.or(created_ms) {
-            self.open_plan_tab(ms_id);
-        }
-
-        self.import_preview_window(ui);
-        self.drain_plan_status();
-        if std::mem::take(&mut self.work_plan_ui.request_import) {
-            let ctx = ui.ctx().clone();
-            self.request_file(
-                FileDialogSpec::pick_file().filter("Excel 工作簿", &["xlsx"]),
-                move |app, path| {
-                    if let Some(path) = path {
-                        app.start_work_plan_import(ctx, path);
-                    }
-                },
-            );
+            if confirm || dialog.dismissed {
+                self.work_plan_ui.library_confirm_delete = None;
+            }
+            self.drain_plan_status();
         }
     }
 
-    fn import_preview_window(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn create_plan_and_open(&mut self, kind: DocKind) {
+        let Some(store) = self.work_plan_store.as_mut() else {
+            self.work_plan_ui.fail("工作计划数据库不可用");
+            return;
+        };
+        let existing: Vec<String> = store
+            .list(kind)
+            .map(|rows| rows.into_iter().map(|row| row.title).collect())
+            .unwrap_or_default();
+        let base = match kind {
+            DocKind::Roadmap => "新建路线图",
+            DocKind::Weekly => "新建周工作台账",
+        };
+        let title = unique_plan_title(&existing, base);
+        let result = match kind {
+            DocKind::Roadmap => store.create_roadmap(&title).map(|doc| doc.manuscript_id),
+            DocKind::Weekly => store.create_weekly(&title).map(|doc| doc.manuscript_id),
+        };
+        match result {
+            Ok(id) => {
+                self.work_plan_ui.ok(format!("已新建「{title}」"));
+                self.open_plan_tab(id);
+            }
+            Err(error) => self.work_plan_ui.fail(format!("新建失败：{error:#}")),
+        }
+    }
+
+    pub(crate) fn rename_plan(&mut self, ms_id: i64, new_title: &str) -> anyhow::Result<bool> {
+        let trimmed = new_title.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("计划名称不能为空");
+        }
+        let store = self
+            .work_plan_store
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("工作计划数据库不可用"))?;
+        let changed = match store.open_plan(ms_id)? {
+            PlanDoc::Roadmap(mut doc) => {
+                doc.title = trimmed.to_string();
+                store.save_roadmap_with_comment(&mut doc, "重命名计划")?
+            }
+            PlanDoc::Weekly(mut doc) => {
+                doc.title = trimmed.to_string();
+                store.save_weekly_with_comment(&mut doc, "重命名计划")?
+            }
+        };
+        if changed {
+            let store_ref = self.work_plan_store.as_ref().expect("已检查可用");
+            self.work_plan_ui.reload_tabs(store_ref, Some(&[ms_id]));
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn pump_work_plan_import_dialogs(&mut self, ctx: &egui::Context) {
+        self.pump_work_plan_import_dialogs_with(ctx, |app, ctx, preset_target| {
+            app.open_work_plan_import_picker(ctx, preset_target);
+        });
+    }
+
+    fn pump_work_plan_import_dialogs_with(
+        &mut self,
+        ctx: &egui::Context,
+        open_picker: impl FnOnce(&mut Self, &egui::Context, Option<i64>),
+    ) {
+        let request = std::mem::take(&mut self.work_plan_ui.request_import);
+        let preset_target = self.work_plan_ui.request_import_target_ms.take();
+        if request {
+            open_picker(self, ctx, preset_target);
+        }
+        self.plan_library_confirm_dialogs(ctx);
+        self.import_preview_window(ctx);
+    }
+
+    fn open_work_plan_import_picker(&mut self, ctx: &egui::Context, preset_target: Option<i64>) {
+        let ctx = ctx.clone();
+        self.request_file(
+            FileDialogSpec::pick_file().filter("Excel 工作簿", &["xlsx"]),
+            move |app, path| {
+                if let Some(path) = path {
+                    app.start_work_plan_import_with_target(ctx, path, preset_target);
+                }
+            },
+        );
+    }
+
+    fn import_preview_window(&mut self, ctx: &egui::Context) {
         let Some(preview) = self.work_plan_ui.import_preview.as_ref() else {
             return;
         };
@@ -435,6 +884,7 @@ impl GongwenApp {
             ImportedDoc::Roadmap(_) => DocKind::Roadmap,
             ImportedDoc::Weekly(_) => DocKind::Weekly,
         };
+        let preview_doc = preview.doc.clone();
         let summary = preview.summary();
         let warnings = preview.warnings.clone();
         let notes = preview.notes.clone();
@@ -449,7 +899,7 @@ impl GongwenApp {
             .and_then(|store| store.list(kind).ok())
             .unwrap_or_default()
             .into_iter()
-            .filter(|row| row.status != crate::models::ManuscriptStatus::Archived)
+            .filter(|row| row.status != ManuscriptStatus::Archived)
             .map(|row| {
                 let same = row.title.trim() == original_doc_title;
                 (row.manuscript_id, row.title, same)
@@ -480,72 +930,99 @@ impl GongwenApp {
             title_draft = original_doc_title.clone();
         }
         let mut target_draft = self.work_plan_ui.import_target;
+        let mut mode = ctx.data(|data| {
+            data.get_temp::<ImportWriteMode>(import_write_mode_key())
+                .unwrap_or_default()
+        });
+        let mut ack = ctx.data(|data| {
+            data.get_temp::<bool>(import_destructive_ack_key())
+                .unwrap_or(false)
+        });
         let busy = self.work_plan_ui.import_busy;
         let modal_error = self.work_plan_ui.import_modal_error.clone();
-        let ctx = ui.ctx().clone();
-        let body_h = crate::work_plan_ui::modal_body_height(&ctx, 360.0);
+        let desired_body_h = if target_draft.is_some() { 600.0 } else { 420.0 };
+        let body_h = crate::work_plan_ui::modal_body_height(ctx, desired_body_h);
+        let store_ref = self.work_plan_store.as_ref();
         let mut confirm = false;
         let mut cancel = false;
+        let mut diff_scope_changed = false;
+        let mut needs_ack = false;
 
         let (_, dismissed) = crate::work_plan_ui::floating_modal(
-            &ctx,
+            ctx,
             egui::Id::unique("work_plan_import_preview"),
             if busy {
                 "正在导入工作计划…"
             } else {
                 "导入预览"
             },
-            560.0,
+            580.0,
             |ui| {
+                let mut diff_failed = false;
                 egui::ScrollArea::vertical()
                     .id_salt("work_plan_import_preview_body")
                     .max_height(body_h)
-                    .min_scrolled_height(body_h)
-                    .auto_shrink([false, false])
+                    .auto_shrink([false, true])
                     .scroll([false, true])
                     .show(ui, |ui| {
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(&summary)
-                                    .strong()
-                                    .color(theme::text()),
+                                egui::RichText::new(&summary).strong().color(theme::text()),
                             )
                             .wrap(),
                         );
                         ui.add_space(6.0);
-                        ui.label("导入后的计划标题：");
-                        // 自绘清晰内凹输入框外框（surface_sunk 底 + border_strong 描边），避免暗色主题下
-                        // 默认 TextEdit 底色与弹窗 surface 同色而看不出是可编辑输入框。
-                        let box_w = ui.available_width();
-                        let (box_rect, _) = ui.allocate_exact_size(
-                            egui::vec2(box_w, 32.0),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter().rect(
-                            box_rect,
-                            theme::chrome_radius(6),
-                            theme::surface_sunk(),
-                            egui::Stroke::new(1.0, theme::border_strong()),
-                            egui::StrokeKind::Inside,
-                        );
-                        let inner_rect = box_rect.shrink2(egui::vec2(4.0, 1.0));
-                        let mut inner_ui = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(inner_rect)
-                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                        );
-                        inner_ui.set_clip_rect(inner_rect);
-                        inner_ui.add_enabled(
-                            !busy,
-                            egui::TextEdit::singleline(&mut title_draft)
-                                .frame(egui::Frame::NONE)
-                                .margin(egui::Margin::symmetric(6, 2))
-                                .desired_width(inner_rect.width() - 12.0),
-                        );
+                        if target_draft.is_some() && mode == ImportWriteMode::Merge {
+                            ui.label("目标计划名称：");
+                            let target_title = candidates
+                                .iter()
+                                .find(|(id, _, _)| Some(*id) == target_draft)
+                                .map(|(_, title, _)| title.as_str())
+                                .unwrap_or(original_doc_title.as_str());
+                            egui::Frame::new()
+                                .fill(theme::surface_sunk())
+                                .stroke(egui::Stroke::new(1.0, theme::border_strong()))
+                                .corner_radius(theme::chrome_radius(6))
+                                .inner_margin(egui::Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(target_title).color(theme::text()),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        } else {
+                            ui.label("导入后的计划标题：");
+                            let box_w = ui.available_width();
+                            let (box_rect, _) =
+                                ui.allocate_exact_size(egui::vec2(box_w, 32.0), egui::Sense::hover());
+                            ui.painter().rect(
+                                box_rect,
+                                theme::chrome_radius(6),
+                                theme::surface_sunk(),
+                                egui::Stroke::new(1.0, theme::border_strong()),
+                                egui::StrokeKind::Inside,
+                            );
+                            let inner_rect = box_rect.shrink2(egui::vec2(4.0, 1.0));
+                            let mut inner_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(inner_rect)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            inner_ui.set_clip_rect(inner_rect);
+                            inner_ui.add_enabled(
+                                !busy,
+                                egui::TextEdit::singleline(&mut title_draft)
+                                    .frame(egui::Frame::NONE)
+                                    .margin(egui::Margin::symmetric(6, 2))
+                                    .desired_width(inner_rect.width() - 12.0),
+                            );
+                        }
+
                         ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new("导入方式（写入位置）：").color(theme::text()),
-                        );
+                        ui.label(egui::RichText::new("导入方式：").color(theme::text()));
                         let selected_label_text = options
                             .iter()
                             .find(|(value, _)| *value == target_draft)
@@ -563,30 +1040,197 @@ impl GongwenApp {
                                     )
                                     .clicked()
                                     {
+                                        if target_draft != *value {
+                                            diff_scope_changed = true;
+                                        }
                                         target_draft = *value;
                                         ui.close();
                                     }
                                 }
                             });
                         ui.add_space(4.0);
-                        let note = if target_draft.is_some() {
-                            "将用这份表格的内容更新所选现有计划：保留稿件 ID 与历史版本，自动追加一个新版本，可在「版本」中回退。"
-                                .to_string()
-                        } else if same_title_count > 0 {
-                            format!(
-                                "库中已有 {same_title_count} 份同名计划。默认新建独立副本、不覆盖现有数据；如需替换原稿并保留回退版本，请在上方选择「更新到现有计划」。"
-                            )
-                        } else {
-                            "将作为一份全新的工作计划写入当前分类并生成第 1 版。".to_string()
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(note)
+
+                        if let Some(target_id) = target_draft {
+                            ui.label(
+                                egui::RichText::new("写入方式：")
                                     .size(theme::font_sizes::SMALL)
-                                    .color(theme::text_soft()),
-                            )
-                            .wrap(),
-                        );
+                                    .color(theme::text()),
+                            );
+                            if ui
+                                .radio_value(
+                                    &mut mode,
+                                    ImportWriteMode::Merge,
+                                    "合并更新（保留表中未列出的原有内容）",
+                                )
+                                .changed()
+                            {
+                                diff_scope_changed = true;
+                            }
+                            if ui
+                                .radio_value(
+                                    &mut mode,
+                                    ImportWriteMode::ReplaceAll,
+                                    "整表替换（用表格内容完全替换原计划）",
+                                )
+                                .changed()
+                            {
+                                diff_scope_changed = true;
+                            }
+                            ui.add_space(4.0);
+
+                            let merge_hint = "将按周/编号合并更新，未列出的原有内容保留";
+                            let note = if mode == ImportWriteMode::Merge {
+                                format!("{merge_hint}。保留原计划标识与历史版本，自动追加一个新版本，可在「版本」中回退；合并更新保留原计划名称。")
+                            } else {
+                                "整表替换会用表格内容完全替换原计划，未列出的原有内容将被移除；保留原计划标识与历史版本，可在「版本」中回退。".to_string()
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(note)
+                                        .size(theme::font_sizes::SMALL)
+                                        .color(theme::text_soft()),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(6.0);
+
+                            let diff_result = {
+                                let key = (target_id, mode);
+                                let cached = ctx.data(|data| {
+                                    data.get_temp::<Option<ImportDiffCacheEntry>>(import_diff_cache_key())
+                                        .flatten()
+                                });
+                                match cached {
+                                    Some((cached_key, result)) if cached_key == key => result,
+                                    _ => {
+                                        let result = compute_import_diff(
+                                            store_ref,
+                                            target_id,
+                                            &preview_doc,
+                                            mode,
+                                        );
+                                        ctx.data_mut(|data| {
+                                            data.insert_temp::<Option<ImportDiffCacheEntry>>(
+                                                import_diff_cache_key(),
+                                                Some((key, result.clone())),
+                                            );
+                                        });
+                                        result
+                                    }
+                                }
+                            };
+                            match diff_result {
+                                Ok(diff) => {
+                                    let destructive = mode == ImportWriteMode::ReplaceAll
+                                        || diff.removed_count > 0
+                                        || diff.is_destructive();
+                                    needs_ack = destructive;
+                                    egui::Frame::new()
+                                        .fill(if destructive {
+                                            theme::danger_soft()
+                                        } else {
+                                            theme::surface_sunk()
+                                        })
+                                        .stroke(egui::Stroke::new(1.0, theme::border()))
+                                        .corner_radius(theme::chrome_radius(6))
+                                        .inner_margin(egui::Margin::same(10))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            ui.horizontal_wrapped(|ui| {
+                                                if destructive {
+                                                    theme::Icon::TriangleAlert
+                                                        .image_sized(14.0)
+                                                        .tint(theme::danger())
+                                                        .paint_at(
+                                                            ui,
+                                                            egui::Rect::from_center_size(
+                                                                ui.cursor().left_center()
+                                                                    + egui::vec2(7.0, 0.0),
+                                                                egui::vec2(14.0, 14.0),
+                                                            ),
+                                                        );
+                                                    let _ = ui.allocate_exact_size(
+                                                        egui::vec2(14.0, 18.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                }
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(diff.headline())
+                                                            .strong()
+                                                            .color(theme::text()),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
+                                            ui.add_space(4.0);
+                                            if diff.lines.is_empty() {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(
+                                                            "表格与原计划内容一致，没有差异项。",
+                                                        )
+                                                        .size(theme::font_sizes::SMALL)
+                                                        .color(theme::text_soft()),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            } else {
+                                                for line in &diff.lines {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(format!("· {line}"))
+                                                                .size(theme::font_sizes::SMALL)
+                                                                .color(theme::text()),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                    ui.add_space(2.0);
+                                                }
+                                            }
+                                        });
+                                }
+                                Err(error) => {
+                                    diff_failed = true;
+                                    egui::Frame::new()
+                                        .fill(theme::danger_soft())
+                                        .corner_radius(theme::chrome_radius(6))
+                                        .inner_margin(egui::Margin::same(8))
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(format!(
+                                                        "无法预览导入差异：{error}。请改选目标或改用「新建独立计划」。"
+                                                    ))
+                                                    .size(theme::font_sizes::SMALL)
+                                                    .color(theme::text()),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                }
+                            }
+                            ui.add_space(4.0);
+                        } else {
+                            let note = if same_title_count > 0 {
+                                format!(
+                                    "库中已有 {same_title_count} 份同名计划。默认新建独立副本、不覆盖现有计划；如需合并或替换现有计划，请在上方选择「更新到现有计划」。"
+                                )
+                            } else {
+                                format!(
+                                    "将作为一份新的{}写入当前分类并生成第 1 版。",
+                                    kind.label()
+                                )
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(note)
+                                        .size(theme::font_sizes::SMALL)
+                                        .color(theme::text_soft()),
+                                )
+                                .wrap(),
+                            );
+                        }
 
                         ui.add_space(8.0);
                         crate::theme::hairline(ui);
@@ -598,8 +1242,7 @@ impl GongwenApp {
                                         .color(theme::text()),
                                 )
                                 .wrap(),
-                            )
-                            .on_hover_text(note.clone());
+                            );
                             ui.add_space(3.0);
                         }
                         if !notes.is_empty() {
@@ -607,97 +1250,114 @@ impl GongwenApp {
                         }
                         if warnings.is_empty() {
                             ui.label(
-                                egui::RichText::new("解析没有遇到问题。").color(theme::text_soft()),
+                                egui::RichText::new("未发现问题，可直接确认导入。")
+                                    .size(theme::font_sizes::SMALL)
+                                    .color(theme::text_soft()),
                             );
                         } else {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "逐行提示 {} 条（可导入部分仍会保留）：",
-                                        warnings.len()
-                                    ))
-                                    .size(theme::font_sizes::SMALL)
-                                    .color(theme::text()),
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "校验提示 {} 条（请核对；仍可按下方确认策略导入）",
+                                            warnings.len()
+                                        ))
+                                        .size(theme::font_sizes::SMALL)
+                                        .color(theme::text()),
+                                    )
+                                    .wrap(),
                                 );
                                 if ui.small_button("复制全部提示").clicked() {
                                     ui.ctx().copy_text(warnings.join("\n"));
                                 }
                             });
-                            // 固定行距 24px 共 4 行整行高度的列表：每条单行省略（悬停看全文，
-                            // 「复制全部提示」复制全文），底部绝不出现被横向切掉半行的半截文字。
-                            egui::ScrollArea::vertical()
-                                .id_salt("work_plan_import_warning_list")
-                                .max_height(4.0 * 24.0)
-                                .auto_shrink([false, true])
-                                .scroll([false, true])
+                            ui.add_space(2.0);
+                            for (group_idx, (group_label, lines)) in
+                                group_import_warnings(&warnings).into_iter().enumerate()
+                            {
+                                egui::CollapsingHeader::new(
+                                    egui::RichText::new(format!(
+                                        "{group_label}（{} 条）",
+                                        lines.len()
+                                    ))
+                                    .size(theme::font_sizes::SMALL)
+                                    .color(theme::text()),
+                                )
+                                .id_salt(("work_plan_import_warning_group", group_idx))
+                                .default_open(true)
                                 .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                    for line in &warnings {
-                                        let row_w = ui.available_width().max(80.0);
-                                        ui.add_sized(
-                                            egui::vec2(row_w, 24.0),
+                                    for line in lines {
+                                        ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new(format!("· {line}"))
                                                     .size(theme::font_sizes::SMALL)
                                                     .color(theme::text()),
                                             )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(line.clone());
+                                            .wrap(),
+                                        );
+                                        ui.add_space(2.0);
                                     }
                                 });
+                            }
                         }
                     });
 
-                // 固定高度错误槽：报错前后弹窗总高完全不变。
-                let (err_rect, _) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 32.0),
-                    egui::Sense::hover(),
-                );
+                if needs_ack {
+                    ui.add_space(6.0);
+                    ui.add(egui::Checkbox::new(
+                        &mut ack,
+                        egui::RichText::new("我已确认上述将被移除的原计划内容")
+                            .color(theme::text()),
+                    ));
+                }
+
                 if let Some(error) = modal_error
                     .as_deref()
                     .filter(|text| !text.trim().is_empty())
                 {
-                    ui.painter().rect_filled(
-                        err_rect,
-                        theme::chrome_radius(5),
-                        theme::danger_soft(),
-                    );
-                    theme::Icon::TriangleAlert
-                        .image_sized(14.0)
-                        .tint(theme::danger())
-                        .paint_at(
-                            ui,
-                            egui::Rect::from_center_size(
-                                egui::pos2(err_rect.left() + 12.0, err_rect.center().y),
-                                egui::vec2(14.0, 14.0),
-                            ),
-                        );
-                    let mut child = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(egui::Rect::from_min_max(
-                                egui::pos2(err_rect.left() + 23.0, err_rect.top() + 1.0),
-                                egui::pos2(err_rect.right() - 6.0, err_rect.bottom() - 1.0),
-                            ))
-                            .layout(egui::Layout::top_down(egui::Align::Min)),
-                    );
-                    child.set_clip_rect(child.max_rect().intersect(ui.clip_rect()));
-                    child.add(
-                        egui::Label::new(
-                            egui::RichText::new(error)
-                                .size(theme::font_sizes::SMALL)
-                                .color(theme::text()),
-                        )
-                        .wrap(),
-                    );
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(theme::danger_soft())
+                        .corner_radius(theme::chrome_radius(5))
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                theme::Icon::TriangleAlert
+                                    .image_sized(14.0)
+                                    .tint(theme::danger())
+                                    .paint_at(
+                                        ui,
+                                        egui::Rect::from_center_size(
+                                            ui.cursor().left_center() + egui::vec2(7.0, 0.0),
+                                            egui::vec2(14.0, 14.0),
+                                        ),
+                                    );
+                                let _ = ui.allocate_exact_size(
+                                    egui::vec2(14.0, 18.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(error)
+                                            .size(theme::font_sizes::SMALL)
+                                            .color(theme::text()),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        });
                 }
 
-                ui.separator();
+                ui.add_space(6.0);
+                crate::theme::hairline(ui);
+                ui.add_space(4.0);
+                let can_confirm =
+                    !busy && !title_draft.trim().is_empty() && !diff_failed && (!needs_ack || ack);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::primary_icon_button_enabled(
+                        let confirm_resp = theme::primary_icon_button_enabled(
                             ui,
-                            !busy && !title_draft.trim().is_empty(),
+                            can_confirm,
                             theme::Icon::Import,
                             if busy {
                                 "正在导入…"
@@ -705,8 +1365,12 @@ impl GongwenApp {
                                 "确认导入"
                             },
                         )
-                        .clicked()
-                        {
+                        .on_hover_text(if needs_ack && !ack {
+                            "请先勾选确认将被移除的原计划内容"
+                        } else {
+                            "确认导入（Enter）"
+                        });
+                        if confirm_resp.clicked() {
                             confirm = true;
                         }
                         if ui.add_enabled(!busy, egui::Button::new("取消")).clicked() {
@@ -714,24 +1378,53 @@ impl GongwenApp {
                         }
                     });
                 });
+                if can_confirm
+                    && !ctx.any_popup_open()
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                {
+                    confirm = true;
+                }
             },
         );
 
         self.work_plan_ui.import_title = title_draft.clone();
         self.work_plan_ui.import_target = target_draft;
+        ctx.data_mut(|data| data.insert_temp(import_write_mode_key(), mode));
+        if diff_scope_changed {
+            ack = false;
+            clear_import_diff_state(ctx);
+            self.work_plan_ui.import_modal_error = None;
+        }
+        ctx.data_mut(|data| data.insert_temp(import_destructive_ack_key(), ack));
 
         if (cancel || dismissed) && !busy {
             self.work_plan_ui.import_preview = None;
             self.work_plan_ui.import_target = None;
+            self.work_plan_ui.import_title.clear();
             self.work_plan_ui.import_modal_error = None;
             self.work_plan_ui.error = None;
+            clear_import_diff_state(ctx);
             return;
         }
         if confirm && !busy {
-            if title_draft.trim().is_empty() {
+            if needs_ack && !ack {
+                self.work_plan_ui.import_modal_error =
+                    Some("请先勾选确认将被移除的原计划内容。".into());
+                return;
+            }
+            let existing_target_title = target_draft.and_then(|target| {
+                candidates
+                    .iter()
+                    .find(|(id, _, _)| *id == target)
+                    .map(|(_, title, _)| title.clone())
+            });
+            let input_title = title_draft.trim().to_string();
+            if target_draft.is_none() && input_title.is_empty() {
                 self.work_plan_ui.import_modal_error = Some("计划标题不能为空。".into());
                 return;
             }
+            let write_title =
+                resolve_import_write_title(target_draft, mode, &input_title, existing_target_title);
             let Some(preview_snapshot) = self.work_plan_ui.import_preview.clone() else {
                 return;
             };
@@ -744,22 +1437,22 @@ impl GongwenApp {
                     return;
                 }
             };
-            let clean_title = title_draft.trim().to_string();
-            let notice_title = ellipsize_chars(&clean_title, 28);
+            let notice_title = ellipsize_chars(&write_title, 28);
             self.work_plan_ui.import_busy = true;
             self.work_plan_ui.import_modal_error = None;
             self.work_plan_ui.error = None;
+            let done_ctx = ctx.clone();
             self.spawn_guarded_task_with_abort(
-                &ctx,
+                ctx,
                 move || -> Result<i64, String> {
                     let mut store = crate::work_plan::Store::open_background(&path)
                         .map_err(|error| format!("打开工作计划数据库失败：{error:#}"))?;
                     match preview_snapshot.doc {
                         ImportedDoc::Roadmap(mut doc) => {
-                            doc.title = clean_title;
+                            doc.title = write_title;
                             match target_draft {
                                 Some(target_ms_id) => store
-                                    .update_roadmap_from_import(target_ms_id, *doc)
+                                    .apply_roadmap_import(target_ms_id, *doc, mode)
                                     .map(|doc| doc.manuscript_id)
                                     .map_err(|error| format!("导入更新失败：{error:#}")),
                                 None => store
@@ -769,10 +1462,10 @@ impl GongwenApp {
                             }
                         }
                         ImportedDoc::Weekly(mut doc) => {
-                            doc.title = clean_title;
+                            doc.title = write_title;
                             match target_draft {
                                 Some(target_ms_id) => store
-                                    .update_weekly_from_import(target_ms_id, *doc)
+                                    .apply_weekly_import(target_ms_id, *doc, mode)
                                     .map(|doc| doc.manuscript_id)
                                     .map_err(|error| format!("导入更新失败：{error:#}")),
                                 None => store
@@ -789,7 +1482,9 @@ impl GongwenApp {
                         Ok(ms_id) => {
                             app.work_plan_ui.import_preview = None;
                             app.work_plan_ui.import_target = None;
+                            app.work_plan_ui.import_title.clear();
                             app.work_plan_ui.import_modal_error = None;
+                            clear_import_diff_state(&done_ctx);
                             if let Some(store) = app.work_plan_store.as_ref() {
                                 app.work_plan_ui.reload_tabs(store, Some(&[ms_id]));
                             }
@@ -890,7 +1585,38 @@ impl GongwenApp {
         }
     }
 
-    fn apply_work_plan_action(&mut self, action: Action, ctx: &egui::Context) {
+    pub(crate) fn export_plan_excel_for_tab(&mut self, manuscript_id: i64, ctx: &egui::Context) {
+        let result = self
+            .work_plan_store
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("工作计划数据库不可用"))
+            .and_then(|store| store.open_plan(manuscript_id));
+        match result {
+            Ok(PlanDoc::Roadmap(doc)) => {
+                self.apply_work_plan_action(
+                    Action::ExportRoadmap {
+                        doc: Box::new(doc),
+                        filter: crate::work_plan::RoadmapFilter::default(),
+                        date_granularity: crate::work_plan::DateGranularity::default(),
+                    },
+                    ctx,
+                );
+            }
+            Ok(PlanDoc::Weekly(doc)) => {
+                self.apply_work_plan_action(
+                    Action::ExportWeekly {
+                        doc: Box::new(doc),
+                        options: crate::work_plan::WeeklyExportOptions::default(),
+                    },
+                    ctx,
+                );
+            }
+            Err(error) => self.work_plan_ui.fail(format!("读取计划失败：{error:#}")),
+        }
+        self.drain_plan_status();
+    }
+
+    pub(crate) fn apply_work_plan_action(&mut self, action: Action, ctx: &egui::Context) {
         match action {
             Action::ExportRoadmap {
                 doc,
@@ -986,7 +1712,7 @@ impl GongwenApp {
                     destination_offer: DestinationOffer::Local,
                     ..ExportRequest::new(
                         "导出单周工作计划 Excel",
-                        "导出单周工作计划六列表（编号、任务名称、任务要求、负责人、本周情况、下周计划；遵循当前筛选，且可重新导入）",
+                        "导出单周工作计划表（编号、任务名称、任务要求、负责人、本周情况、下周计划、状态；遵循当前筛选，可重新导入，兼容旧六列表）",
                         Sensitivity::AuxiliarySensitive,
                         stem,
                     )
@@ -1003,6 +1729,15 @@ impl GongwenApp {
 
     /// 后台读取并解析 Excel，结果显示成导入预览，等用户确认才写库。
     pub(crate) fn start_work_plan_import(&mut self, ctx: egui::Context, path: std::path::PathBuf) {
+        self.start_work_plan_import_with_target(ctx, path, None);
+    }
+
+    pub(crate) fn start_work_plan_import_with_target(
+        &mut self,
+        ctx: egui::Context,
+        path: std::path::PathBuf,
+        preset_target: Option<i64>,
+    ) {
         if self.work_plan_ui.import_busy {
             self.work_plan_ui.fail("上一次导入还在读取，请稍候。");
             return;
@@ -1010,8 +1745,11 @@ impl GongwenApp {
         self.work_plan_ui.import_busy = true;
         self.work_plan_ui.error = None;
         self.work_plan_ui.import_preview = None;
-        self.work_plan_ui.import_target = None;
+        self.work_plan_ui.import_target = preset_target;
+        self.work_plan_ui.import_title.clear();
         self.work_plan_ui.import_modal_error = None;
+        ctx.data_mut(|data| data.insert_temp(import_write_mode_key(), ImportWriteMode::Merge));
+        clear_import_diff_state(&ctx);
         self.spawn_guarded_task_with_abort(
             &ctx,
             move || -> Result<crate::work_plan::ImportPreview, String> {
@@ -1025,7 +1763,7 @@ impl GongwenApp {
                     std::fs::read(&path).map_err(|error| format!("读取文件失败：{error}"))?;
                 crate::work_plan::xlsx::parse_import(&bytes).map_err(|error| format!("{error:#}"))
             },
-            |app, result| {
+            move |app, result| {
                 app.work_plan_ui.import_busy = false;
                 match result {
                     Ok(preview) => {
@@ -1035,13 +1773,14 @@ impl GongwenApp {
                             ImportedDoc::Weekly(doc) => doc.title.clone(),
                         };
                         app.work_plan_ui.import_title = parsed_title;
-                        app.work_plan_ui.import_target = None;
+                        app.work_plan_ui.import_target = preset_target;
                         app.work_plan_ui.import_modal_error = None;
                         app.work_plan_ui.import_preview = Some(preview);
                         app.work_plan_ui.notice = Some(format!("解析完成：{summary}"));
                         app.work_plan_ui.error = None;
                     }
                     Err(error) => {
+                        app.work_plan_ui.import_target = preset_target;
                         app.work_plan_ui.fail(format!("导入失败：{error}"));
                     }
                 }
@@ -1059,6 +1798,70 @@ impl GongwenApp {
             },
         );
     }
+}
+
+fn compute_import_diff(
+    store: Option<&crate::work_plan::Store>,
+    target_id: i64,
+    incoming: &ImportedDoc,
+    mode: ImportWriteMode,
+) -> Result<ImportDiffSummary, String> {
+    let store = store.ok_or_else(|| "工作计划数据库不可用".to_string())?;
+    let existing = store
+        .open_plan(target_id)
+        .map_err(|error| format!("{error:#}"))?;
+    crate::work_plan::preview_import_diff(&existing, incoming, mode)
+        .map_err(|error| format!("{error:#}"))
+}
+
+fn resolve_import_write_title(
+    target: Option<i64>,
+    mode: ImportWriteMode,
+    clean_title: &str,
+    existing_title: Option<String>,
+) -> String {
+    if target.is_some()
+        && mode == ImportWriteMode::Merge
+        && let Some(existing) = existing_title.filter(|title| !title.trim().is_empty())
+    {
+        return existing;
+    }
+    clean_title.to_string()
+}
+
+fn plan_status_filter_matches(status: ManuscriptStatus, filter: LibraryStatusFilter) -> bool {
+    match filter {
+        LibraryStatusFilter::Active => status != ManuscriptStatus::Archived,
+        LibraryStatusFilter::Archived => status == ManuscriptStatus::Archived,
+        LibraryStatusFilter::All => true,
+    }
+}
+
+fn group_import_warnings(warnings: &[String]) -> Vec<(&'static str, Vec<&str>)> {
+    let mut date = Vec::new();
+    let mut name = Vec::new();
+    let mut unit = Vec::new();
+    let mut other = Vec::new();
+    for line in warnings {
+        if line.contains("时间节点") || line.contains("日期") {
+            date.push(line.as_str());
+        } else if line.contains("名称") || line.contains("任务名") {
+            name.push(line.as_str());
+        } else if line.contains("单位") || line.contains("责任人") {
+            unit.push(line.as_str());
+        } else {
+            other.push(line.as_str());
+        }
+    }
+    [
+        ("日期与时间节点", date),
+        ("名称相关", name),
+        ("单位与责任人", unit),
+        ("其他提示", other),
+    ]
+    .into_iter()
+    .filter(|(_, lines)| !lines.is_empty())
+    .collect()
 }
 
 fn plan_title_matches_query(title: &str, query: &str) -> bool {
@@ -1252,5 +2055,389 @@ mod work_plan_app_tests {
         assert_eq!(state.error.as_deref(), Some("第二次错误"));
         state.ok("保存成功");
         assert!(state.error.is_none(), "成功操作才清除持久错误");
+    }
+
+    #[test]
+    fn status_filter_and_warning_groups_and_merge_title_rules() {
+        assert!(plan_status_filter_matches(
+            ManuscriptStatus::Draft,
+            LibraryStatusFilter::All
+        ));
+        assert!(plan_status_filter_matches(
+            ManuscriptStatus::Archived,
+            LibraryStatusFilter::All
+        ));
+        assert!(plan_status_filter_matches(
+            ManuscriptStatus::Draft,
+            LibraryStatusFilter::Active
+        ));
+        assert!(!plan_status_filter_matches(
+            ManuscriptStatus::Archived,
+            LibraryStatusFilter::Active
+        ));
+        assert!(!plan_status_filter_matches(
+            ManuscriptStatus::Draft,
+            LibraryStatusFilter::Archived
+        ));
+        assert!(plan_status_filter_matches(
+            ManuscriptStatus::Archived,
+            LibraryStatusFilter::Archived
+        ));
+
+        let warnings = vec![
+            "第 3 行时间节点格式不对".to_string(),
+            "任务名称为空".to_string(),
+            "责任人未匹配到单位".to_string(),
+            "其他表格提示".to_string(),
+        ];
+        let groups = group_import_warnings(&warnings);
+        assert_eq!(
+            groups.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            vec!["日期与时间节点", "名称相关", "单位与责任人", "其他提示"]
+        );
+        assert_eq!(groups[0].1.len(), 1);
+        assert_eq!(groups[1].1, vec!["任务名称为空"]);
+
+        assert_eq!(
+            resolve_import_write_title(
+                Some(7),
+                ImportWriteMode::Merge,
+                "用户改的名",
+                Some("原计划名".into()),
+            ),
+            "原计划名",
+            "Merge 保留目标原标题，不静默丢弃或误导"
+        );
+        assert_eq!(
+            resolve_import_write_title(
+                Some(7),
+                ImportWriteMode::ReplaceAll,
+                "用户改的名",
+                Some("原计划名".into()),
+            ),
+            "用户改的名"
+        );
+        assert_eq!(
+            resolve_import_write_title(None, ImportWriteMode::Merge, "新计划名", None),
+            "新计划名"
+        );
+    }
+
+    #[test]
+    fn global_import_pump_consumes_request_and_preset_on_plan_tab() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::management_samples::fixture();
+        app.tabs = vec![TabRef::Plan(4321)];
+        app.active_tab = 0;
+        app.work_plan_ui.request_import_into(4321);
+
+        let mut recorded = Vec::new();
+        app.pump_work_plan_import_dialogs_with(&ctx, |_app, _ctx, preset| {
+            recorded.push(preset);
+        });
+        assert_eq!(recorded, vec![Some(4321)]);
+        assert!(!app.work_plan_ui.request_import);
+        assert!(app.work_plan_ui.request_import_target_ms.is_none());
+
+        app.work_plan_ui.request_import_target_ms = Some(999);
+        let mut opened_count = 0usize;
+        app.pump_work_plan_import_dialogs_with(&ctx, |_app, _ctx, _preset| {
+            opened_count += 1;
+        });
+        assert_eq!(opened_count, 0);
+        assert!(app.work_plan_ui.request_import_target_ms.is_none());
+    }
+
+    fn shared_plan_db_app() -> (tempfile::TempDir, crate::app::GongwenApp) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plans.db");
+        let mut app = crate::app::management_samples::fixture();
+        app.manuscript_store = Some(crate::manuscript::ManuscriptStore::open_ui(&path).unwrap());
+        app.work_plan_store = Some(crate::work_plan::Store::open(&path).unwrap());
+        (dir, app)
+    }
+
+    fn click_in_card(
+        harness: &mut egui_kittest::Harness<'_, crate::app::GongwenApp>,
+        card_title: &str,
+        button_label: &str,
+    ) {
+        use egui_kittest::kittest::Queryable;
+        let card_rect = harness
+            .get_by_label(&format!("计划卡片：{card_title}"))
+            .rect();
+        let node = harness
+            .query_all_by_label(button_label)
+            .find(|n| card_rect.contains(n.rect().center()))
+            .unwrap_or_else(|| panic!("卡片 {card_title} 内找不到按钮 {button_label}"));
+        node.click();
+        harness.run_steps(3);
+    }
+
+    fn wait_import_parse_done(app: &mut crate::app::GongwenApp, ctx: &egui::Context) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while app.work_plan_ui.import_busy && std::time::Instant::now() < deadline {
+            app.poll_background_tasks(ctx);
+            if app.work_plan_ui.import_busy {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        assert!(!app.work_plan_ui.import_busy, "后台 Excel 解析超时未完成");
+    }
+
+    #[test]
+    fn preset_target_survives_parse_for_matching_kind_and_rejected_for_wrong_or_archived() {
+        let ctx = egui::Context::default();
+        let (_dir, mut app) = shared_plan_db_app();
+        let (week_target, road_target) = {
+            let store = app.work_plan_store.as_mut().unwrap();
+            (
+                store.create_weekly("现有周工作计划").unwrap().manuscript_id,
+                store.create_roadmap("现有路线图").unwrap().manuscript_id,
+            )
+        };
+
+        let xlsx_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/work-plan/周报表测试样例.xlsx");
+        app.start_work_plan_import_with_target(ctx.clone(), xlsx_path.clone(), Some(week_target));
+        wait_import_parse_done(&mut app, &ctx);
+        assert!(
+            app.work_plan_ui.import_preview.is_some(),
+            "样表应解析成功：{:?}",
+            app.work_plan_ui.error
+        );
+        assert_eq!(app.work_plan_ui.import_target, Some(week_target));
+
+        let hctx = ctx.clone();
+        crate::test_support::run_ui(&ctx, egui::RawInput::default(), |_| {
+            app.import_preview_window(&hctx);
+        });
+        assert_eq!(app.work_plan_ui.import_target, Some(week_target));
+
+        app.work_plan_ui.import_target = Some(road_target);
+        let hctx = ctx.clone();
+        crate::test_support::run_ui(&ctx, egui::RawInput::default(), |_| {
+            app.import_preview_window(&hctx);
+        });
+        assert_eq!(app.work_plan_ui.import_target, None);
+
+        app.work_plan_store
+            .as_mut()
+            .unwrap()
+            .archive(week_target)
+            .unwrap();
+        app.work_plan_ui.import_target = Some(week_target);
+        let hctx = ctx.clone();
+        crate::test_support::run_ui(&ctx, egui::RawInput::default(), |_| {
+            app.import_preview_window(&hctx);
+        });
+        assert_eq!(app.work_plan_ui.import_target, None);
+    }
+
+    #[test]
+    fn replace_all_requires_ack_checkbox_before_confirm_runs() {
+        use egui_kittest::kittest::Queryable;
+        let ctx = egui::Context::default();
+        let (_dir, mut app) = shared_plan_db_app();
+        let week_target = app
+            .work_plan_store
+            .as_mut()
+            .unwrap()
+            .create_weekly("待更新周计划")
+            .unwrap()
+            .manuscript_id;
+
+        let xlsx_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/work-plan/周报表测试样例.xlsx");
+        app.start_work_plan_import_with_target(ctx.clone(), xlsx_path, Some(week_target));
+        wait_import_parse_done(&mut app, &ctx);
+        assert_eq!(app.work_plan_ui.import_target, Some(week_target));
+
+        let mut harness = crate::test_support::harness_ui_state(
+            |ui, app: &mut crate::app::GongwenApp| app.import_preview_window(ui.ctx()),
+            app,
+        );
+        harness.set_size(egui::vec2(1280.0, 1000.0));
+        harness.run_steps(4);
+
+        assert!(
+            harness
+                .query_by_label("合并更新（保留表中未列出的原有内容）")
+                .is_some(),
+            "默认显示 Merge 写入方式"
+        );
+        assert!(
+            harness
+                .query_by_label("我已确认上述将被移除的原计划内容")
+                .is_none(),
+            "Merge 非破坏模式不要求勾选危险确认"
+        );
+
+        harness
+            .get_by_label("整表替换（用表格内容完全替换原计划）")
+            .click();
+        harness.run_steps(3);
+        let mode_now = harness
+            .ctx
+            .data(|d| d.get_temp::<ImportWriteMode>(import_write_mode_key()));
+        assert_eq!(mode_now, Some(ImportWriteMode::ReplaceAll));
+        assert!(
+            harness
+                .query_by_label("我已确认上述将被移除的原计划内容")
+                .is_some(),
+            "整表替换显示危险确认勾选框"
+        );
+
+        harness.get_by_label("确认导入").click();
+        harness.run_steps(2);
+        assert!(!harness.state().work_plan_ui.import_busy);
+        assert!(harness.state().work_plan_ui.import_preview.is_some());
+
+        harness
+            .get_by_label("我已确认上述将被移除的原计划内容")
+            .click();
+        harness.run_steps(2);
+        let ack_now = harness
+            .ctx
+            .data(|d| d.get_temp::<bool>(import_destructive_ack_key()));
+        assert_eq!(ack_now, Some(true), "勾选状态写入 temp 供确认按钮判定");
+    }
+
+    #[test]
+    fn rename_syncs_wp_and_shell_titles_archive_modal_unarchive_and_status_filter() {
+        use egui_kittest::kittest::Queryable;
+        let (_dir, mut app) = shared_plan_db_app();
+        let (w1, w2) = {
+            let store = app.work_plan_store.as_mut().unwrap();
+            (
+                store.create_weekly("第一周计划").unwrap().manuscript_id,
+                store.create_weekly("第二周计划").unwrap().manuscript_id,
+            )
+        };
+
+        assert!(app.rename_plan(w1, "改名后的周计划").unwrap());
+        {
+            let store = app.work_plan_store.as_ref().unwrap();
+            assert_eq!(store.title_of(w1).as_deref(), Some("改名后的周计划"));
+        }
+        let shell_rows = app
+            .manuscript_store
+            .as_ref()
+            .unwrap()
+            .search_plan_rows()
+            .unwrap();
+        let row = shell_rows.iter().find(|r| r.manuscript_id == w1).unwrap();
+        assert_eq!(
+            row.title, "改名后的周计划",
+            "manuscripts 壳标题与 wp_docs 同步"
+        );
+        assert!(app.rename_plan(w1, "   ").is_err(), "空名称拒绝改名");
+
+        app.tabs = vec![TabRef::Page(super::super::NavPage::Manuscript)];
+        app.active_tab = 0;
+        app.manuscript_section = ManuscriptSection::Weekly;
+
+        let mut harness = crate::test_support::harness_ui_state(
+            |ui, app: &mut crate::app::GongwenApp| {
+                app.work_plan_library_ui(ui, DocKind::Weekly);
+                app.plan_library_confirm_dialogs(ui.ctx());
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(1280.0, 900.0));
+        harness.run_steps(3);
+        assert_eq!(harness.query_all_by_label_contains("计划卡片：").count(), 2);
+
+        harness.get_by_label("计划卡片：改名后的周计划").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().work_plan_ui.library_selected, Some(w1));
+        assert!(!harness.state().tabs.contains(&TabRef::Plan(w1)));
+
+        click_in_card(&mut harness, "改名后的周计划", "打开");
+        assert!(harness.state().tabs.contains(&TabRef::Plan(w1)));
+
+        click_in_card(&mut harness, "改名后的周计划", "归档");
+        assert!(
+            harness
+                .state()
+                .work_plan_ui
+                .library_confirm_archive
+                .is_some()
+        );
+        assert_eq!(harness.query_all_by_label("确认归档").count(), 1);
+        harness.get_by_label("确认归档").click();
+        harness.run_steps(3);
+        assert_eq!(
+            harness
+                .state()
+                .work_plan_store
+                .as_ref()
+                .unwrap()
+                .plan_status(w1)
+                .unwrap(),
+            ManuscriptStatus::Archived
+        );
+        assert_ne!(
+            harness
+                .state()
+                .work_plan_store
+                .as_ref()
+                .unwrap()
+                .plan_status(w2)
+                .unwrap(),
+            ManuscriptStatus::Archived,
+            "归档弹窗只归档点击的那一张卡片"
+        );
+        let archived_id = w1;
+        assert!(
+            harness
+                .state()
+                .work_plan_ui
+                .library_confirm_archive
+                .is_none()
+        );
+        assert!(
+            harness
+                .state_mut()
+                .rename_plan(archived_id, "归档改名")
+                .is_err()
+        );
+
+        harness.state_mut().work_plan_ui.library_status_filter = LibraryStatusFilter::Active;
+        harness.run_steps(3);
+        assert_eq!(harness.query_all_by_label_contains("计划卡片：").count(), 1);
+
+        harness.state_mut().work_plan_ui.library_status_filter = LibraryStatusFilter::Archived;
+        harness.run_steps(3);
+        assert_eq!(harness.query_all_by_label_contains("计划卡片：").count(), 1);
+        harness.get_by_label("取消归档").click();
+        harness.run_steps(3);
+        let st = harness
+            .state()
+            .work_plan_store
+            .as_ref()
+            .unwrap()
+            .plan_status(archived_id)
+            .unwrap();
+        assert_ne!(st, ManuscriptStatus::Archived, "取消归档后恢复可编辑状态");
+        assert!(harness.state().work_plan_ui.error.is_none());
+
+        harness.state_mut().work_plan_ui.library_status_filter = LibraryStatusFilter::All;
+        harness.run_steps(3);
+        click_in_card(&mut harness, "改名后的周计划", "重命名");
+        assert!(harness.state().work_plan_ui.library_rename.is_some());
+        assert!(harness.query_all_by_label("保存").count() >= 1);
+        harness.event(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(2);
+        assert!(
+            harness.state().work_plan_ui.library_rename.is_none(),
+            "Esc 取消行内重命名"
+        );
     }
 }
