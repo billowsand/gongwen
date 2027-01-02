@@ -160,7 +160,7 @@ impl RoadmapFilter {
                 Some(status) => effective == status,
                 None => {
                     contains_ci(effective.label(), status_filter)
-                        || contains_ci(effective.short_label(), status_filter)
+                        || contains_ci(effective.label(), status_filter)
                 }
             };
             if !ok {
@@ -236,23 +236,16 @@ fn contains_ci(haystack: &str, needle: &str) -> bool {
     haystack.to_lowercase().contains(&needle.to_lowercase())
 }
 
-/// 导出 E 列「时间节点」文本：跟随当前显示粒度；非标准原文原样导出。
-/// 按日/按月用换行贴近样表两行风格，导入端去空白后均能准确还原到对应期末。
-fn due_export_text(due_date: &str, granularity: DateGranularity) -> String {
+fn due_export_text(due_date: &str) -> String {
     let trimmed = due_date.trim();
     let Some(date) = week::parse_due_input(trimmed) else {
         return trimmed.to_string();
     };
-    match granularity {
-        DateGranularity::Year => format!("{}年", date.year()),
-        DateGranularity::Quarter => {
-            format!("{}年Q{}", date.year(), week::quarter_of(date.month()))
-        }
-        DateGranularity::Month => format!("{}年\n{}月", date.year(), date.month()),
-        DateGranularity::Day => {
-            format!("{}年\n{}月{}日", date.year(), date.month(), date.day())
-        }
-    }
+    format!("{}年\n{}月{}日", date.year(), date.month(), date.day())
+}
+
+fn compact_whitespace(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_whitespace()).collect()
 }
 
 fn fold_item_line(text: &str) -> String {
@@ -270,11 +263,10 @@ pub fn export_roadmap_xlsx(doc: &RoadmapDoc, filter: &RoadmapFilter) -> Result<V
     export_roadmap_xlsx_with_granularity(doc, filter, DateGranularity::Day)
 }
 
-/// 按指定显示粒度生成路线图 Excel：E 列日期文字粒度跟随界面当前「日期显示」选择。
 pub fn export_roadmap_xlsx_with_granularity(
     doc: &RoadmapDoc,
     filter: &RoadmapFilter,
-    date_granularity: DateGranularity,
+    _date_granularity: DateGranularity,
 ) -> Result<Vec<u8>> {
     if let Some(error) = filter.validation_error() {
         bail!(error);
@@ -302,7 +294,7 @@ pub fn export_roadmap_xlsx_with_granularity(
 
         let title_format = Format::new()
             .set_font_name("方正小标宋简体")
-            .set_font_size(24)
+            .set_font_size(22)
             .set_align(FormatAlign::Center)
             .set_align(FormatAlign::VerticalCenter);
         let header_format = Format::new()
@@ -490,6 +482,8 @@ pub fn export_roadmap_xlsx_with_granularity(
                         node_name: EMPTY_NODE_PLACEHOLDER.to_string(),
                         acceptance: Vec::new(),
                         status: NodeStatus::None.label().to_string(),
+                        due_date: None,
+                        exported_text: None,
                     });
                     sheet.set_row_height(first, 20)?;
                     row += 1;
@@ -499,7 +493,7 @@ pub fn export_roadmap_xlsx_with_granularity(
                 for (ni, node) in task.nodes.iter().enumerate() {
                     let r = first + ni as u32;
                     let node_ctx = format!("{task_ctx}/节点「{}」", node.name.trim());
-                    let due = due_export_text(&node.due_date, date_granularity);
+                    let due = due_export_text(&node.due_date);
                     let (units, owners) = responsible_columns(&node.responsible);
                     let raw_items = node.acceptance_list();
                     let meta_items: Vec<MetaAcceptItem> = raw_items
@@ -549,6 +543,8 @@ pub fn export_roadmap_xlsx_with_granularity(
                         node_name: node.name.trim().to_string(),
                         acceptance: meta_items,
                         status: node.status.label().to_string(),
+                        due_date: Some(week::normalize_due_date(&node.due_date)),
+                        exported_text: Some(due.clone()),
                     });
 
                     let lines = [
@@ -955,8 +951,22 @@ pub fn import_roadmap_sheet(sheet: &Sheet, meta_all: Option<&PlanMeta>) -> Resul
             });
         }
 
+        let meta_exact_due = matched_meta.as_ref().and_then(|meta_row| {
+            let exported = meta_row.exported_text.as_deref()?;
+            let exact = meta_row.due_date.as_deref()?;
+            if !exact.trim().is_empty()
+                && !due_raw.is_empty()
+                && compact_whitespace(exported) == compact_whitespace(&due_raw)
+            {
+                Some(week::normalize_due_date(exact))
+            } else {
+                None
+            }
+        });
         let due_date = if due_raw.is_empty() {
             String::new()
+        } else if let Some(exact) = meta_exact_due {
+            exact
         } else if let Some(date) = week::parse_due_input(&due_raw) {
             let iso = week::format_date(date);
             match week::due_input_precision(&due_raw) {
@@ -1441,7 +1451,7 @@ mod tests {
     }
 
     #[test]
-    fn export_granularity_controls_e_column_text_and_reimport_target() {
+    fn export_always_writes_day_precision_and_roundtrips_exact_dates() {
         let mut doc = RoadmapDoc::blank("粒度导出闭环");
         doc.categories.push(RoadCategory {
             id: "c1".into(),
@@ -1458,28 +1468,22 @@ mod tests {
                 ],
             }],
         });
-        let cases: [(DateGranularity, [&str; 3]); 4] = [
-            (
-                DateGranularity::Day,
-                ["2026-06-15", "2026-09-05", "2027-01-20"],
-            ),
-            (
-                DateGranularity::Month,
-                ["2026-06-30", "2026-09-30", "2027-01-31"],
-            ),
-            (
-                DateGranularity::Quarter,
-                ["2026-06-30", "2026-09-30", "2027-03-31"],
-            ),
-            (
-                DateGranularity::Year,
-                ["2026-12-31", "2026-12-31", "2027-12-31"],
-            ),
-        ];
-        for (granularity, expected) in cases {
+        let expected = ["2026-06-15", "2026-09-05", "2027-01-20"];
+        let expected_cells = ["2026年\n6月15日", "2026年\n9月5日", "2027年\n1月20日"];
+        for granularity in DateGranularity::ALL {
             let bytes =
                 export_roadmap_xlsx_with_granularity(&doc, &RoadmapFilter::default(), granularity)
                     .unwrap();
+            let sheets = read_workbook(&bytes).unwrap();
+            let visible = sheets.iter().find(|s| !s.hidden).unwrap();
+            for (i, cell_text) in expected_cells.iter().enumerate() {
+                assert_eq!(
+                    visible.raw_text(3 + i, 4),
+                    *cell_text,
+                    "{granularity:?} 第 {} 行可见单元格必须按日写出",
+                    i + 1
+                );
+            }
             let preview = parse_import(&bytes).unwrap();
             assert!(
                 preview.warnings.is_empty(),
@@ -1494,11 +1498,86 @@ mod tests {
                 assert_eq!(
                     nodes[i].due_date,
                     *exp,
-                    "{granularity:?} 第 {} 个节点",
+                    "{granularity:?} 第 {} 个节点必须无损保留精确日",
                     i + 1
                 );
             }
         }
+    }
+
+    #[test]
+    fn roadmap_date_meta_fallback_and_user_edit_wins() {
+        let mut doc = RoadmapDoc::blank("日期无损闭环");
+        doc.categories.push(RoadCategory {
+            id: "c1".into(),
+            name: "类别".into(),
+            tasks: vec![RoadTask {
+                id: "t1".into(),
+                code: "1".into(),
+                subcategory: "子类".into(),
+                name: "任务".into(),
+                nodes: vec![
+                    node_with_items("六月十五节点", "2026-06-15", &[], &[]),
+                    node_with_items("待定节点", "待定", &[], &[]),
+                ],
+            }],
+        });
+        let bytes = export_roadmap_xlsx_with_granularity(
+            &doc,
+            &RoadmapFilter::default(),
+            DateGranularity::Month,
+        )
+        .unwrap();
+
+        let preview = parse_import(&bytes).unwrap();
+        assert!(
+            !preview.notes.iter().any(|n| n.contains("时间补全说明")),
+            "按日写出不应触发月末补全说明：{:?}",
+            preview.notes
+        );
+        let ImportedDoc::Roadmap(back) = preview.doc else {
+            panic!("应为路线图");
+        };
+        assert_eq!(back.categories[0].tasks[0].nodes[0].due_date, "2026-06-15");
+        assert_eq!(back.categories[0].tasks[0].nodes[1].due_date, "待定");
+
+        let mut sheets = read_workbook(&bytes).unwrap();
+        set_first_node_due_cell(&mut sheets, " 2026年 6月15日 ");
+        let reimport = super::super::parse_import_sheets(sheets, Vec::new()).unwrap();
+        let ImportedDoc::Roadmap(back2) = reimport.doc else {
+            panic!()
+        };
+        assert_eq!(back2.categories[0].tasks[0].nodes[0].due_date, "2026-06-15");
+
+        let mut sheets = read_workbook(&bytes).unwrap();
+        set_first_node_due_cell(&mut sheets, "2026年7月2日");
+        let reimport = super::super::parse_import_sheets(sheets, Vec::new()).unwrap();
+        let ImportedDoc::Roadmap(back3) = reimport.doc else {
+            panic!()
+        };
+        assert_eq!(
+            back3.categories[0].tasks[0].nodes[0].due_date, "2026-07-02",
+            "用户修改后的可见单元格必须优先于 meta"
+        );
+
+        let mut sheets = read_workbook(&bytes).unwrap();
+        set_first_node_due_cell(&mut sheets, "");
+        let reimport = super::super::parse_import_sheets(sheets, Vec::new()).unwrap();
+        let ImportedDoc::Roadmap(back4) = reimport.doc else {
+            panic!()
+        };
+        assert_eq!(back4.categories[0].tasks[0].nodes[0].due_date, "");
+    }
+
+    fn set_first_node_due_cell(sheets: &mut [Sheet], new_text: &str) {
+        let visible = sheets.iter_mut().find(|s| !s.hidden).unwrap();
+        let pos = visible
+            .cells
+            .keys()
+            .find(|&&(r, c)| c == 4 && visible.raw_text(r, c).contains("6月15日"))
+            .copied()
+            .unwrap();
+        visible.cells.get_mut(&pos).unwrap().text = std::sync::Arc::from(new_text);
     }
 
     #[test]

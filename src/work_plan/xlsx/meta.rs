@@ -102,6 +102,10 @@ pub struct RoadRowMeta {
     /// 原节点状态文本（`NodeStatus::label()`，`from_filter_text` 可完整还原）。
     #[serde(default)]
     pub status: String,
+    #[serde(default)]
+    pub due_date: Option<String>,
+    #[serde(default)]
+    pub exported_text: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

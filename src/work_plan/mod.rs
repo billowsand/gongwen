@@ -5,11 +5,13 @@
 //! 「组别 → 任务 → 每周条目」存；报表由这里的导出函数按样表版式生成。设计见
 //! `docs/work-plan-design.md`。
 
+mod merge;
 mod model;
 mod store;
 pub mod week;
 pub mod xlsx;
 
+pub use merge::*;
 pub use model::*;
 pub use store::{DocKind, DocSummary, PlanDoc, Store};
 pub use week::DateGranularity;

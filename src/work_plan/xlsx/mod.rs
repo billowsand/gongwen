@@ -601,6 +601,90 @@ mod tests {
         assert!(parse_import(b"not an xlsx").is_err());
     }
 
+    fn read_zip_text(bytes: &[u8], path: &str) -> String {
+        use std::io::Read;
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut file = archive.by_name(path).unwrap();
+        let mut out = String::new();
+        file.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    fn title_font_of_cell(bytes: &[u8], cell_ref: &str) -> (String, f64) {
+        let sheet_xml = read_zip_text(bytes, "xl/worksheets/sheet1.xml");
+        let styles_xml = read_zip_text(bytes, "xl/styles.xml");
+        let sheet_doc = roxmltree::Document::parse(&sheet_xml).unwrap();
+        let style_idx: usize = sheet_doc
+            .descendants()
+            .find(|n| n.tag_name().name() == "c" && n.attribute("r") == Some(cell_ref))
+            .and_then(|n| n.attribute("s"))
+            .unwrap_or("0")
+            .parse()
+            .unwrap();
+        let styles_doc = roxmltree::Document::parse(&styles_xml).unwrap();
+        let fonts: Vec<(String, f64)> = styles_doc
+            .descendants()
+            .find(|n| n.tag_name().name() == "fonts")
+            .unwrap()
+            .children()
+            .filter(|n| n.tag_name().name() == "font")
+            .map(|font| {
+                let mut name = String::new();
+                let mut size = 0.0;
+                for child in font.children().filter(|n| n.is_element()) {
+                    match child.tag_name().name() {
+                        "name" => name = child.attribute("val").unwrap_or("").to_string(),
+                        "sz" => {
+                            size = child.attribute("val").unwrap_or("0").parse().unwrap_or(0.0);
+                        }
+                        _ => {}
+                    }
+                }
+                (name, size)
+            })
+            .collect();
+        let cell_xfs = styles_doc
+            .descendants()
+            .find(|n| n.tag_name().name() == "cellXfs")
+            .unwrap();
+        let xf = cell_xfs
+            .children()
+            .filter(|n| n.tag_name().name() == "xf")
+            .nth(style_idx)
+            .unwrap();
+        let font_id: usize = xf.attribute("fontId").unwrap_or("0").parse().unwrap();
+        fonts[font_id].clone()
+    }
+
+    #[test]
+    fn all_three_exports_use_same_official_title_font() {
+        let expected = ("方正小标宋简体".to_string(), 22.0);
+        let road = synthetic_roadmap();
+        let road_bytes = export_roadmap_xlsx_with_granularity(
+            &road,
+            &RoadmapFilter::default(),
+            crate::work_plan::DateGranularity::Month,
+        )
+        .unwrap();
+        assert_eq!(title_font_of_cell(&road_bytes, "A1"), expected);
+
+        let weekly = synthetic_weekly();
+        let matrix_bytes = export_weekly_xlsx(
+            &weekly,
+            &WeeklyExportOptions {
+                weeks: vec!["2026-11-02".into(), "2026-11-09".into()],
+                filter: WeeklyFilter::default(),
+                current_week: "2026-11-02".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(title_font_of_cell(&matrix_bytes, "F1"), expected);
+
+        let single_bytes =
+            export_single_week_xlsx(&weekly, "2026-11-02", &WeeklyFilter::default()).unwrap();
+        assert_eq!(title_font_of_cell(&single_bytes, "A1"), expected);
+    }
+
     /// 生成两份样表格式的导出文件到 tmp/，供人工用 Excel 打开核对版式。
     #[test]
     #[ignore = "写出路线图与周工作报表样张到 tmp/，供人工目视核对"]

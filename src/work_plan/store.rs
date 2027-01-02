@@ -6,6 +6,7 @@
 //! 先写 `wp_*` 再更新壳并提交版本（先检查归档与冲突），壳有外部更新（gwx 导入、
 //! 回退）时再反向还原成 `wp_*`。版本对比不做，只保留版本列表与回退。
 
+use super::merge::{ImportWriteMode, merge_roadmap_incoming, merge_weekly_incoming};
 use super::model::*;
 use crate::manuscript::{ManuscriptStore, VersionRow};
 use crate::models::ManuscriptStatus;
@@ -124,9 +125,7 @@ pub struct DocSummary {
     pub title: String,
     pub status: ManuscriptStatus,
     pub updated_at: String,
-    /// 路线图：重点任务数；周台账：任务数。
     pub tasks: usize,
-    /// 路线图：节点数；周台账：已填周数。
     pub nodes: usize,
 }
 
@@ -397,9 +396,9 @@ impl Store {
         let conn = self.manuscripts.shared_conn();
         let mut stmt = conn.prepare(
             "SELECT d.manuscript_id, d.id, d.title, m.status, d.updated_at,
-                    CASE WHEN d.kind='roadmap'
-                         THEN (SELECT COUNT(*) FROM wp_road_tasks t WHERE t.doc_id=d.id)
-                         ELSE (SELECT COUNT(*) FROM wp_week_tasks t WHERE t.doc_id=d.id) END,
+                     CASE WHEN d.kind='roadmap'
+                          THEN (SELECT COUNT(*) FROM wp_road_tasks t WHERE t.doc_id=d.id)
+                         ELSE (SELECT COUNT(*) FROM wp_week_tasks t WHERE t.doc_id=d.id AND t.archived=0) END,
                     CASE WHEN d.kind='roadmap'
                          THEN (SELECT COUNT(*) FROM wp_road_nodes n JOIN wp_road_tasks t ON n.task_id=t.id WHERE t.doc_id=d.id)
                          ELSE (SELECT COUNT(DISTINCT e.week_start) FROM wp_week_entries e JOIN wp_week_tasks t ON e.task_id=t.id
@@ -912,63 +911,72 @@ impl Store {
         Ok(())
     }
 
-    /// Excel 导入「更新到已有路线图」：保留目标壳与结构化文档身份、创建时间，
-    /// 以当前数据库修订号做 CAS 基准追加一个新版本（可回退），不新建计划壳。
-    pub fn update_roadmap_from_import(
+    pub fn apply_roadmap_import(
         &mut self,
         target_ms_id: i64,
-        mut imported: RoadmapDoc,
+        incoming: RoadmapDoc,
+        mode: ImportWriteMode,
     ) -> Result<RoadmapDoc> {
         self.ensure_editable(target_ms_id)?;
         if self.manuscripts.document_type_of(target_ms_id)? != "roadmap" {
-            bail!("目标工作计划不是路线图，不能用路线图导入覆盖");
+            bail!("目标工作计划不是路线图，不能用路线图导入更新");
         }
-        let (existing_wp_id, existing_revision, existing_created_at): (String, i64, String) = self
-            .manuscripts
-            .shared_conn()
-            .query_row(
-                "SELECT id, revision, created_at FROM wp_docs WHERE manuscript_id=?1 AND kind='roadmap'",
-                [target_ms_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?
-            .context("目标路线图的原有结构化数据不存在，无法导入更新")?;
-        imported.id = existing_wp_id;
-        imported.manuscript_id = target_ms_id;
-        imported.created_at = existing_created_at;
-        imported.revision = existing_revision;
-        self.save_roadmap_with_comment(&mut imported, "从 Excel 导入更新")?;
-        imported.manuscript_id = target_ms_id;
-        Ok(imported)
+        let PlanDoc::Roadmap(existing) = self.open_plan(target_ms_id)? else {
+            bail!("目标工作计划不是路线图，不能用路线图导入更新");
+        };
+        match mode {
+            ImportWriteMode::Merge => {
+                let (mut merged, _) = merge_roadmap_incoming(&existing, &incoming);
+                self.save_roadmap_with_comment(&mut merged, "导入合并更新")?;
+                Ok(merged)
+            }
+            ImportWriteMode::ReplaceAll => {
+                let mut next = incoming;
+                next.id = existing.id.clone();
+                next.manuscript_id = target_ms_id;
+                next.created_at = existing.created_at.clone();
+                next.revision = existing.revision;
+                if next.title.trim().is_empty() {
+                    next.title = existing.title.clone();
+                }
+                self.save_roadmap_with_comment(&mut next, "导入整表替换")?;
+                Ok(next)
+            }
+        }
     }
 
-    /// Excel 导入「更新到已有周工作计划」：语义同 [`Self::update_roadmap_from_import`]。
-    pub fn update_weekly_from_import(
+    pub fn apply_weekly_import(
         &mut self,
         target_ms_id: i64,
-        mut imported: WeeklyDoc,
+        incoming: WeeklyDoc,
+        mode: ImportWriteMode,
     ) -> Result<WeeklyDoc> {
         self.ensure_editable(target_ms_id)?;
         if self.manuscripts.document_type_of(target_ms_id)? != "weekly" {
-            bail!("目标工作计划不是周工作计划，不能用周工作计划导入覆盖");
+            bail!("目标工作计划不是周工作计划，不能用周工作计划导入更新");
         }
-        let (existing_wp_id, existing_revision, existing_created_at): (String, i64, String) = self
-            .manuscripts
-            .shared_conn()
-            .query_row(
-                "SELECT id, revision, created_at FROM wp_docs WHERE manuscript_id=?1 AND kind='weekly'",
-                [target_ms_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?
-            .context("目标周工作计划的原有结构化数据不存在，无法导入更新")?;
-        imported.id = existing_wp_id;
-        imported.manuscript_id = target_ms_id;
-        imported.created_at = existing_created_at;
-        imported.revision = existing_revision;
-        self.save_weekly_with_comment(&mut imported, "从 Excel 导入更新")?;
-        imported.manuscript_id = target_ms_id;
-        Ok(imported)
+        let PlanDoc::Weekly(existing) = self.open_plan(target_ms_id)? else {
+            bail!("目标工作计划不是周工作计划，不能用周工作计划导入更新");
+        };
+        match mode {
+            ImportWriteMode::Merge => {
+                let (mut merged, _) = merge_weekly_incoming(&existing, &incoming);
+                self.save_weekly_with_comment(&mut merged, "导入合并更新")?;
+                Ok(merged)
+            }
+            ImportWriteMode::ReplaceAll => {
+                let mut next = incoming;
+                next.id = existing.id.clone();
+                next.manuscript_id = target_ms_id;
+                next.created_at = existing.created_at.clone();
+                next.revision = existing.revision;
+                if next.title.trim().is_empty() {
+                    next.title = existing.title.clone();
+                }
+                self.save_weekly_with_comment(&mut next, "导入整表替换")?;
+                Ok(next)
+            }
+        }
     }
 
     fn ensure_editable(&self, manuscript_id: i64) -> Result<()> {
@@ -1053,6 +1061,24 @@ impl Store {
     pub fn archive(&mut self, manuscript_id: i64) -> Result<()> {
         self.manuscripts
             .set_status(manuscript_id, ManuscriptStatus::Archived)
+    }
+
+    pub fn unarchive(&mut self, manuscript_id: i64) -> Result<()> {
+        if manuscript_id <= 0 {
+            bail!("工作计划不存在，无法取消归档");
+        }
+        let status = self.manuscripts.plan_status(manuscript_id)?;
+        if status != ManuscriptStatus::Archived {
+            return Ok(());
+        }
+        let now = crate::time_util::Local::now().to_rfc3339();
+        crate::platform::db::with_immediate_transaction(
+            self.manuscripts.shared_conn(),
+            |conn| -> Result<()> {
+                crate::manuscript::unarchive_plan_shell_tx(conn, manuscript_id, &now)?;
+                Ok(())
+            },
+        )
     }
 
     /// 计划壳状态（草稿 / 归档）。
@@ -2295,7 +2321,7 @@ mod tests {
         from_excel.title = "Excel 导入更新标题".into();
         from_excel.categories[0].tasks[0].nodes[0].name = "Excel 更新后的节点".into();
         let updated = store
-            .update_roadmap_from_import(ms_id, from_excel.clone())
+            .apply_roadmap_import(ms_id, from_excel.clone(), ImportWriteMode::ReplaceAll)
             .unwrap();
         assert_eq!(updated.manuscript_id, ms_id);
         assert_eq!(updated.id, wp_id, "必须保留原结构化文档 id");
@@ -2308,11 +2334,11 @@ mod tests {
         );
         let versions = store.versions(ms_id).unwrap();
         assert_eq!(versions.len(), versions_before + 1);
-        assert_eq!(versions.last().unwrap().comment, "从 Excel 导入更新");
+        assert_eq!(versions.last().unwrap().comment, "导入整表替换");
 
         // 同名重复导入更新：内容无变化不新建壳、不产空版本。
         let repeated = store
-            .update_roadmap_from_import(ms_id, from_excel.clone())
+            .apply_roadmap_import(ms_id, from_excel.clone(), ImportWriteMode::ReplaceAll)
             .unwrap();
         assert_eq!(repeated.manuscript_id, ms_id);
         assert_eq!(store.list(DocKind::Roadmap).unwrap().len(), 1);
@@ -2346,12 +2372,16 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .update_roadmap_from_import(week.manuscript_id, sample_roadmap())
+                .apply_roadmap_import(
+                    week.manuscript_id,
+                    sample_roadmap(),
+                    ImportWriteMode::ReplaceAll
+                )
                 .is_err()
         );
         assert!(
             store
-                .update_weekly_from_import(ms_id, week.clone())
+                .apply_weekly_import(ms_id, week.clone(), ImportWriteMode::ReplaceAll)
                 .is_err()
         );
 
@@ -2360,7 +2390,7 @@ mod tests {
         week_import.tasks[0].name = "导入后的任务".into();
         week_import.revision = week.revision;
         let week_updated = store
-            .update_weekly_from_import(week.manuscript_id, week_import)
+            .apply_weekly_import(week.manuscript_id, week_import, ImportWriteMode::ReplaceAll)
             .unwrap();
         assert_eq!(week_updated.id, week.id);
         assert_eq!(week_updated.manuscript_id, week.manuscript_id);
@@ -2645,6 +2675,357 @@ mod tests {
 
         drop(store);
         cleanup_db_files(&path);
+    }
+
+    #[test]
+    fn apply_weekly_import_merge_replace_noop_versions_and_guards() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let mut base = store.create_weekly("目标周计划").unwrap();
+        base.groups = vec![WeekGroup {
+            id: "g1".into(),
+            name: "综合组".into(),
+        }];
+        base.tasks = vec![
+            WeekTask {
+                id: "wt1".into(),
+                group_id: "g1".into(),
+                code: "1-1".into(),
+                name: "任务1-1".into(),
+                source: "来源1".into(),
+                owners: vec!["张三".into()],
+                archived: false,
+            },
+            WeekTask {
+                id: "wt2".into(),
+                group_id: "g1".into(),
+                code: "1-2".into(),
+                name: "任务1-2".into(),
+                source: "来源2".into(),
+                owners: vec!["李四".into()],
+                archived: false,
+            },
+        ];
+        base.entries = vec![
+            WeekEntry {
+                task_id: "wt1".into(),
+                week_start: "2026-11-02".into(),
+                plan: "W1计划".into(),
+                exec: "W1执行".into(),
+                status: WeekStatus::Normal,
+            },
+            WeekEntry {
+                task_id: "wt1".into(),
+                week_start: "2026-11-09".into(),
+                plan: "W2旧计划".into(),
+                exec: "W2旧执行".into(),
+                status: WeekStatus::Normal,
+            },
+            WeekEntry {
+                task_id: "wt2".into(),
+                week_start: "2026-11-02".into(),
+                plan: "另一任务W1".into(),
+                exec: String::new(),
+                status: WeekStatus::Normal,
+            },
+        ];
+        store
+            .save_weekly_with_comment(&mut base, "初始填报")
+            .unwrap();
+        let ms_id = base.manuscript_id;
+        let versions_initial = store.versions(ms_id).unwrap().len();
+
+        let mut incoming = WeeklyDoc::blank("外部单周表");
+        incoming.groups = vec![WeekGroup {
+            id: "ing-g".into(),
+            name: "未分组".into(),
+        }];
+        incoming.tasks = vec![WeekTask {
+            id: "excel-t1".into(),
+            group_id: "ing-g".into(),
+            code: "1-1".into(),
+            name: "任务1-1".into(),
+            source: String::new(),
+            owners: Vec::new(),
+            archived: false,
+        }];
+        incoming.entries = vec![WeekEntry {
+            task_id: "excel-t1".into(),
+            week_start: "2026-11-09".into(),
+            plan: "W2新计划".into(),
+            exec: "W2新执行".into(),
+            status: WeekStatus::Watch,
+        }];
+
+        let merged = store
+            .apply_weekly_import(ms_id, incoming.clone(), ImportWriteMode::Merge)
+            .unwrap();
+        assert_eq!(merged.tasks.len(), 2, "Merge 保留未列出任务");
+        assert_eq!(merged.groups.len(), 1, "Merge 不把未分组兜底建成新组");
+        assert_eq!(merged.title, "目标周计划", "Merge 不改目标标题");
+        let wt1 = merged.tasks.iter().find(|t| t.id == "wt1").unwrap();
+        assert_eq!(wt1.group_id, "g1", "Merge 保持原组");
+        assert_eq!(wt1.source, "来源1", "Merge 不用空来源清空原来源");
+        assert_eq!(
+            merged.entry("wt1", "2026-11-02").unwrap().plan,
+            "W1计划",
+            "Merge 保留其他周"
+        );
+        assert_eq!(merged.entry("wt1", "2026-11-09").unwrap().plan, "W2新计划");
+        assert_eq!(
+            merged.entry("wt1", "2026-11-09").unwrap().status,
+            WeekStatus::Watch
+        );
+        assert_eq!(store.versions(ms_id).unwrap().len(), versions_initial + 1);
+        assert_eq!(
+            store.versions(ms_id).unwrap().last().unwrap().comment,
+            "导入合并更新"
+        );
+
+        let merged_again = store
+            .apply_weekly_import(ms_id, incoming.clone(), ImportWriteMode::Merge)
+            .unwrap();
+        assert_eq!(merged_again.revision, merged.revision);
+        assert_eq!(store.versions(ms_id).unwrap().len(), versions_initial + 1);
+
+        let replaced = store
+            .apply_weekly_import(ms_id, incoming.clone(), ImportWriteMode::ReplaceAll)
+            .unwrap();
+        assert_eq!(replaced.title, "外部单周表", "ReplaceAll 采用非空导入标题");
+        assert_eq!(replaced.id, base.id, "保留原结构化文档 id");
+        assert_eq!(replaced.tasks.len(), 1, "ReplaceAll 删除未列出任务");
+        assert!(replaced.entry("wt1", "2026-11-02").is_none());
+        assert_eq!(store.versions(ms_id).unwrap().len(), versions_initial + 2);
+        assert_eq!(
+            store.versions(ms_id).unwrap().last().unwrap().comment,
+            "导入整表替换"
+        );
+        let persisted = weekly_of(&store, ms_id);
+        assert_eq!(persisted.tasks.len(), 1);
+
+        let road = store.create_roadmap("另一份路线图").unwrap();
+        assert!(
+            store
+                .apply_weekly_import(road.manuscript_id, incoming.clone(), ImportWriteMode::Merge)
+                .is_err()
+        );
+        assert!(
+            store
+                .apply_roadmap_import(ms_id, sample_roadmap(), ImportWriteMode::Merge)
+                .is_err()
+        );
+        store.archive(ms_id).unwrap();
+        assert!(
+            store
+                .apply_weekly_import(ms_id, incoming.clone(), ImportWriteMode::Merge)
+                .is_err()
+        );
+        assert!(
+            store
+                .apply_weekly_import(ms_id, incoming, ImportWriteMode::ReplaceAll)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn apply_roadmap_import_merge_replace_and_guards() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let mut base = store.create_roadmap("原路线").unwrap();
+        base.categories = sample_roadmap().categories;
+        store
+            .save_roadmap_with_comment(&mut base, "初始填报")
+            .unwrap();
+        let ms_id = base.manuscript_id;
+        let versions_initial = store.versions(ms_id).unwrap().len();
+
+        let mut incoming = RoadmapDoc::blank("外部路线");
+        incoming.categories = vec![RoadCategory {
+            id: "excel-cat".into(),
+            name: "能力线".into(),
+            tasks: vec![RoadTask {
+                id: "excel-task".into(),
+                code: "1".into(),
+                subcategory: "需求管理".into(),
+                name: "迭代优化报告".into(),
+                nodes: vec![RoadNode {
+                    id: "excel-node".into(),
+                    name: "形成设计文件".into(),
+                    due_date: "2026-07-15".into(),
+                    deliverable: "修订后的设计文件".into(),
+                    ..RoadNode::default()
+                }],
+            }],
+        }];
+
+        let merged = store
+            .apply_roadmap_import(ms_id, incoming.clone(), ImportWriteMode::Merge)
+            .unwrap();
+        assert_eq!(merged.title, "原路线", "Merge 保留目标标题");
+        assert_eq!(merged.categories.len(), 2, "未列出的空类别保留");
+        assert_eq!(merged.categories[0].tasks.len(), 1, "匹配任务不重复追加");
+        assert_eq!(merged.categories[0].tasks[0].id, "t1", "保留原任务 UUID");
+        let nodes = &merged.categories[0].tasks[0].nodes;
+        assert_eq!(nodes.len(), 2, "未列出的节点 n2 保留");
+        assert_eq!(nodes[0].id, "n1", "匹配节点保留原 UUID");
+        assert_eq!(nodes[0].due_date, "2026-07-15");
+        assert_eq!(nodes[0].deliverable, "修订后的设计文件");
+        assert_eq!(store.versions(ms_id).unwrap().len(), versions_initial + 1);
+        assert_eq!(
+            store.versions(ms_id).unwrap().last().unwrap().comment,
+            "导入合并更新"
+        );
+
+        let merged_again = store
+            .apply_roadmap_import(ms_id, incoming.clone(), ImportWriteMode::Merge)
+            .unwrap();
+        assert_eq!(
+            merged_again.revision, merged.revision,
+            "无变化 Merge 不递增修订号"
+        );
+        assert_eq!(store.versions(ms_id).unwrap().len(), versions_initial + 1);
+
+        let mut replace_doc = sample_roadmap();
+        replace_doc.title = "整表替换后的标题".into();
+        replace_doc.categories.truncate(1);
+        let replaced = store
+            .apply_roadmap_import(ms_id, replace_doc, ImportWriteMode::ReplaceAll)
+            .unwrap();
+        assert_eq!(replaced.title, "整表替换后的标题");
+        assert_eq!(replaced.id, base.id);
+        assert_eq!(replaced.categories.len(), 1);
+        assert_eq!(store.versions(ms_id).unwrap().len(), versions_initial + 2);
+        assert_eq!(
+            store.versions(ms_id).unwrap().last().unwrap().comment,
+            "导入整表替换"
+        );
+
+        let week = store.create_weekly("周目标").unwrap();
+        assert!(
+            store
+                .apply_roadmap_import(week.manuscript_id, incoming, ImportWriteMode::ReplaceAll)
+                .is_err()
+        );
+        store.archive(ms_id).unwrap();
+        assert!(
+            store
+                .apply_roadmap_import(ms_id, sample_roadmap(), ImportWriteMode::Merge)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn unarchive_restores_editability_and_clears_archived_at() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let mut doc = store.create_weekly("归档周计划").unwrap();
+        doc.tasks.push(WeekTask {
+            id: "t-unarchive".into(),
+            code: "1".into(),
+            name: "原任务".into(),
+            ..WeekTask::default()
+        });
+        store.save_weekly_with_comment(&mut doc, "初始").unwrap();
+        let ms_id = doc.manuscript_id;
+
+        store.archive(ms_id).unwrap();
+        assert_eq!(
+            store.plan_status(ms_id).unwrap(),
+            ManuscriptStatus::Archived
+        );
+
+        let mut blocked = weekly_of(&store, ms_id);
+        blocked.tasks[0].name = "归档期间尝试修改".into();
+        assert!(
+            store
+                .save_weekly_with_comment(&mut blocked, "归档后保存")
+                .is_err(),
+            "ensure_editable 必须拦截归档保存"
+        );
+
+        store.unarchive(ms_id).unwrap();
+        assert_eq!(store.plan_status(ms_id).unwrap(), ManuscriptStatus::Draft);
+        let archived_at: Option<String> = store
+            .manuscripts
+            .shared_conn()
+            .query_row(
+                "SELECT archived_at FROM manuscripts WHERE id=?1",
+                [ms_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(archived_at, None, "取消归档应清空 archived_at");
+        let summary = store
+            .list(DocKind::Weekly)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.manuscript_id == ms_id)
+            .unwrap();
+        assert_eq!(summary.status, ManuscriptStatus::Draft);
+
+        let mut editable = weekly_of(&store, ms_id);
+        editable.tasks[0].name = "解档后修改".into();
+        assert!(
+            store
+                .save_weekly_with_comment(&mut editable, "解档后保存")
+                .unwrap(),
+            "解档后应可正常保存并提交版本"
+        );
+        assert_eq!(weekly_of(&store, ms_id).tasks[0].name, "解档后修改");
+
+        store.unarchive(ms_id).unwrap();
+        assert_eq!(store.plan_status(ms_id).unwrap(), ManuscriptStatus::Draft);
+        assert!(store.unarchive(999_999_999).is_err());
+    }
+
+    #[test]
+    fn weekly_doc_summary_tasks_excludes_archived_tasks() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let mut doc = store.create_weekly("含归档任务的周计划").unwrap();
+        for i in 1..=3 {
+            doc.tasks.push(WeekTask {
+                id: format!("task-{i}"),
+                code: format!("{i}"),
+                name: format!("任务{i}"),
+                archived: i == 3,
+                ..WeekTask::default()
+            });
+            doc.entries.push(WeekEntry {
+                task_id: format!("task-{i}"),
+                week_start: "2026-11-02".into(),
+                plan: format!("第{i}项计划"),
+                ..WeekEntry::default()
+            });
+        }
+        store.save_weekly_with_comment(&mut doc, "初始").unwrap();
+
+        let summary = store
+            .list(DocKind::Weekly)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.manuscript_id == doc.manuscript_id)
+            .unwrap();
+        assert_eq!(summary.tasks, 2, "DocSummary.tasks 只计未归档任务");
+        assert_eq!(summary.nodes, 1, "nodes 仍是已填周数（去重周）");
+
+        let road = store.create_roadmap("路线图计数").unwrap();
+        assert!(
+            store
+                .list(DocKind::Roadmap)
+                .unwrap()
+                .iter()
+                .any(|s| s.manuscript_id == road.manuscript_id && s.tasks == 0)
+        );
+
+        let mut reopened = weekly_of(&store, doc.manuscript_id);
+        reopened.tasks[2].archived = false;
+        store
+            .save_weekly_with_comment(&mut reopened, "取消任务归档")
+            .unwrap();
+        let after = store
+            .list(DocKind::Weekly)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.manuscript_id == doc.manuscript_id)
+            .unwrap();
+        assert_eq!(after.tasks, 3, "恢复任务归档标记后计数同步增加");
     }
 }
 

@@ -2092,6 +2092,22 @@ impl ManuscriptStore {
     }
 }
 
+pub(crate) fn unarchive_plan_shell_tx(
+    conn: &rusqlite::Connection,
+    manuscript_id: i64,
+    now: &str,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE manuscripts SET status=?1, archived_at=NULL, updated_at=?2 WHERE id=?3 AND status=?4",
+        rusqlite::params![
+            status_to_str(ManuscriptStatus::Draft),
+            now,
+            manuscript_id,
+            status_to_str(ManuscriptStatus::Archived)
+        ],
+    )
+}
+
 fn status_to_str(status: ManuscriptStatus) -> &'static str {
     match status {
         ManuscriptStatus::New => "New",

@@ -23,14 +23,15 @@ const SHEET_NAME_SINGLE: &str = "周工作计划";
 const FIXED_HEADERS: [&str; 6] = ["组别", "编号", "任务名称", "任务来源", "状态管理", "责任人"];
 const FIXED_WIDTHS: [f64; 6] = [8.67, 11.88, 21.33, 14.22, 10.33, 12.78];
 const DAY_WIDTH: f64 = 9.0;
-const SINGLE_WIDTHS: [f64; 6] = [8.0, 22.0, 40.0, 14.0, 40.0, 40.0];
-const SINGLE_HEADERS: [&str; 6] = [
+const SINGLE_WIDTHS: [f64; 7] = [8.0, 22.0, 40.0, 14.0, 40.0, 40.0, 10.0];
+const SINGLE_HEADERS: [&str; 7] = [
     "编号",
     "任务名称",
     "任务要求",
     "负责人",
     "本周情况",
     "下周计划",
+    "状态",
 ];
 
 /// 周报表导出筛选：空表示不筛。
@@ -330,8 +331,8 @@ pub fn export_weekly_xlsx(doc: &WeeklyDoc, options: &WeeklyExportOptions) -> Res
         write_cell(sheet, 0, 2, "推进有难度/\n需关注", &orange, "图例关注")?;
         merge_cell(sheet, 0, 3, 0, 4, "正常推进/\n阶段完成", &green, "图例正常")?;
         let title_format = Format::new()
-            .set_font_name("黑体")
-            .set_font_size(20)
+            .set_font_name("方正小标宋简体")
+            .set_font_size(22)
             .set_align(FormatAlign::Center)
             .set_align(FormatAlign::VerticalCenter);
         let base_title = if doc.title.trim().is_empty() {
@@ -589,9 +590,6 @@ fn lines_needed(text: &str, width: f64) -> usize {
         .sum()
 }
 
-/// 单周六列表（编号、任务名称、任务要求、负责人、本周情况、下周计划）：由台账按周切出。
-/// 「任务要求」= 该周计划，「本周情况」= 该周执行，「下周计划」= 下一周的计划。
-/// 标题带完整 ISO 周与 `YYYY-MM-DD` 起止日期，组别/来源/状态另存隐藏 meta 供本程序回导。
 pub fn export_single_week_xlsx(
     doc: &WeeklyDoc,
     week_start: &str,
@@ -605,6 +603,14 @@ pub fn export_single_week_xlsx(
         week::parse_date(&week_start).expect("已校验"),
         7,
     ));
+    let filtered_tasks: Vec<&WeekTask> = doc
+        .tasks
+        .iter()
+        .filter(|task| filter.matches_in_week(doc, task, &week_start))
+        .collect();
+    if filtered_tasks.is_empty() {
+        bail!("当前筛选没有匹配的任务，未生成空表；请先清除筛选条件");
+    }
     let mut workbook = Workbook::new();
     let mut meta = PlanMeta::new(KIND_WEEKLY_SINGLE, SHEET_NAME_SINGLE, &doc.note);
     meta.week_start = week_start.clone();
@@ -634,7 +640,7 @@ pub fn export_single_week_xlsx(
             0,
             0,
             0,
-            5,
+            6,
             title.as_str(),
             &title_format,
             "单周表大标题",
@@ -671,11 +677,6 @@ pub fn export_single_week_xlsx(
             })
             .collect();
 
-        let filtered_tasks: Vec<_> = doc
-            .tasks
-            .iter()
-            .filter(|task| filter.matches_in_week(doc, task, &week_start))
-            .collect();
         for (task_index, &task) in filtered_tasks.iter().enumerate() {
             let row: u32 = 2 + task_index as u32;
             let plan = doc
@@ -700,13 +701,15 @@ pub fn export_single_week_xlsx(
                 .position(|s| *s == status)
                 .unwrap_or(0);
             let task_ctx = format!("任务「{}」({})", task.name, task.code);
-            let cells: [(u16, &str, &Format, &str); 6] = [
+            let status_text = status.short_label();
+            let cells: [(u16, &str, &Format, &str); 7] = [
                 (0, task.code.as_str(), &body, "编号"),
                 (1, task.name.as_str(), &body, "任务名称"),
                 (2, plan, &body, "任务要求"),
                 (3, owners.as_str(), &body, "负责人"),
                 (4, exec, &status_formats[status_format_index], "本周情况"),
                 (5, next, &body, "下周计划"),
+                (6, status_text, &status_formats[status_format_index], "状态"),
             ];
             let mut lines = 1usize;
             for (index, (col, text, format, field)) in cells.iter().enumerate() {
@@ -760,7 +763,6 @@ pub struct WeeklyImport {
     pub warnings: Vec<String>,
 }
 
-/// 单个工作表是否是可识别的周报表（矩阵或六列单周，跳过隐藏/meta 表）。
 pub fn is_weekly_sheet(sheet: &Sheet) -> bool {
     !super::meta::is_meta_or_hidden_sheet(sheet) && detect_weekly_header(sheet).is_some()
 }
@@ -790,6 +792,7 @@ struct SingleWeekHeader {
     col_owner: Option<usize>,
     col_exec: usize,
     col_next: usize,
+    col_status_text: Option<usize>,
 }
 
 enum DetectedHeader {
@@ -852,7 +855,6 @@ fn matrix_header_columns(sheet: &Sheet) -> Option<WeeklyHeader> {
     None
 }
 
-/// 六列单周表头：任务名称、任务要求、本周情况、下周计划必需；编号/序号与负责人可选，不要求状态管理。
 fn single_header_columns(sheet: &Sheet) -> Option<SingleWeekHeader> {
     for r in 0..sheet.max_row.min(12) {
         let mut col_code = None;
@@ -861,6 +863,7 @@ fn single_header_columns(sheet: &Sheet) -> Option<SingleWeekHeader> {
         let mut col_owner = None;
         let mut col_exec = None;
         let mut col_next = None;
+        let mut col_status_text = None;
         let mut conflicting = false;
         for c in 0..sheet.max_col.min(MAX_SCAN_COLS) {
             let text: String = sheet
@@ -875,6 +878,7 @@ fn single_header_columns(sheet: &Sheet) -> Option<SingleWeekHeader> {
                 "负责人" | "责任人" => col_owner = Some(c),
                 "本周情况" => col_exec = Some(c),
                 "下周计划" => col_next = Some(c),
+                "状态" => col_status_text = Some(c),
                 "状态管理" | "计划执行" | "时间节点" | "检验标准" => {
                     conflicting = true
                 }
@@ -895,6 +899,7 @@ fn single_header_columns(sheet: &Sheet) -> Option<SingleWeekHeader> {
                 col_owner,
                 col_exec: exec,
                 col_next: next,
+                col_status_text,
             });
         }
     }
@@ -957,6 +962,29 @@ fn fill_to_status(rgb: u32) -> WeekStatus {
         0x92D050 => WeekStatus::Normal,
         _ => WeekStatus::None,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusCellEdit {
+    Fallback,
+    Explicit(WeekStatus),
+}
+
+impl StatusCellEdit {
+    fn resolve(self, fallback: WeekStatus) -> WeekStatus {
+        match self {
+            Self::Fallback => fallback,
+            Self::Explicit(status) => status,
+        }
+    }
+}
+
+fn parse_week_status_cell(text: &str) -> StatusCellEdit {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return StatusCellEdit::Fallback;
+    }
+    StatusCellEdit::Explicit(WeekStatus::from_filter_text(trimmed).unwrap_or(WeekStatus::None))
 }
 
 fn parse_week_owners(raw: &str) -> Vec<String> {
@@ -1546,11 +1574,16 @@ fn import_weekly_single(
             .col_owner
             .map(|c| sheet.text(r, c))
             .unwrap_or_default();
+        let status_text = header
+            .col_status_text
+            .map(|c| sheet.text(r, c))
+            .unwrap_or_default();
         if code.is_empty()
             && name.is_empty()
             && req.is_empty()
             && exec.is_empty()
             && next.is_empty()
+            && status_text.trim().is_empty()
         {
             continue;
         }
@@ -1599,33 +1632,34 @@ fn import_weekly_single(
             }
         }
 
-        let (group_name, source, status) = if let (Some(meta), Some(idx)) = (meta, matched_meta_idx)
-        {
-            used_meta[idx] = true;
-            let wm = &meta.weekly_tasks[idx];
-            let group_name = if wm.group_name.trim().is_empty() {
-                "未分组".to_string()
+        let (group_name, source, fallback_status) =
+            if let (Some(meta), Some(idx)) = (meta, matched_meta_idx) {
+                used_meta[idx] = true;
+                let wm = &meta.weekly_tasks[idx];
+                let group_name = if wm.group_name.trim().is_empty() {
+                    "未分组".to_string()
+                } else {
+                    wm.group_name.trim().to_string()
+                };
+                let status = WeekStatus::from_filter_text(&wm.week_status)
+                    .or_else(|| {
+                        sheet
+                            .fill(r, header.col_exec)
+                            .or_else(|| sheet.fill(r, header.col_req))
+                            .map(fill_to_status)
+                    })
+                    .unwrap_or(WeekStatus::None);
+                (group_name, wm.source.clone(), status)
             } else {
-                wm.group_name.trim().to_string()
+                missing_meta_rows += 1;
+                let status = sheet
+                    .fill(r, header.col_exec)
+                    .or_else(|| sheet.fill(r, header.col_req))
+                    .map(fill_to_status)
+                    .unwrap_or(WeekStatus::None);
+                ("未分组".to_string(), String::new(), status)
             };
-            let status = WeekStatus::from_filter_text(&wm.week_status)
-                .or_else(|| {
-                    sheet
-                        .fill(r, header.col_exec)
-                        .or_else(|| sheet.fill(r, header.col_req))
-                        .map(fill_to_status)
-                })
-                .unwrap_or(WeekStatus::None);
-            (group_name, wm.source.clone(), status)
-        } else {
-            missing_meta_rows += 1;
-            let status = sheet
-                .fill(r, header.col_exec)
-                .or_else(|| sheet.fill(r, header.col_req))
-                .map(fill_to_status)
-                .unwrap_or(WeekStatus::None);
-            ("未分组".to_string(), String::new(), status)
-        };
+        let status = parse_week_status_cell(&status_text).resolve(fallback_status);
 
         let group_id = ensure_group(&mut doc, &group_name);
         let task_id = uuid::Uuid::new_v4().to_string();
@@ -2076,6 +2110,123 @@ mod tests {
         assert_eq!(sheet.text(row, 2), "本周计划");
         assert_eq!(sheet.text(row, 4), "本周执行");
         assert_eq!(sheet.text(row, 5), "下周计划");
+    }
+
+    #[test]
+    fn single_week_seven_col_status_roundtrip_and_text_beats_color_and_meta() {
+        let mut doc = WeeklyDoc::blank("七列状态回导测试");
+        doc.groups.push(WeekGroup {
+            id: "g1".into(),
+            name: "教学".into(),
+        });
+        let cases = [
+            ("t1", "1-1", WeekStatus::Normal),
+            ("t2", "1-2", WeekStatus::Watch),
+            ("t3", "1-3", WeekStatus::Lag),
+            ("t4", "1-4", WeekStatus::None),
+        ];
+        for (id, code, status) in cases {
+            doc.tasks.push(WeekTask {
+                id: id.into(),
+                group_id: "g1".into(),
+                code: code.into(),
+                name: format!("任务{code}"),
+                source: "来源".into(),
+                owners: vec!["张三".into()],
+                archived: false,
+            });
+            doc.entries.push(WeekEntry {
+                task_id: id.into(),
+                week_start: "2026-11-02".into(),
+                plan: format!("计划{code}"),
+                exec: format!("执行{code}"),
+                status,
+            });
+        }
+
+        let bytes = export_single_week_xlsx(&doc, "2026-11-02", &WeeklyFilter::default()).unwrap();
+        let sheets = read_workbook(&bytes).unwrap();
+        assert!(looks_like_weekly(&sheets), "七列单周导出必须可被识别");
+        let visible = sheets.iter().find(|s| s.name == SHEET_NAME_SINGLE).unwrap();
+        assert_eq!(visible.raw_text(1, 6), "状态");
+        assert_eq!(visible.raw_text(2, 6), "正常");
+        assert_eq!(visible.raw_text(3, 6), "关注");
+        assert_eq!(visible.raw_text(4, 6), "滞后");
+        assert_eq!(visible.raw_text(5, 6), "未评");
+
+        let preview = parse_import(&bytes).unwrap();
+        assert!(preview.warnings.is_empty(), "{:?}", preview.warnings);
+        let ImportedDoc::Weekly(back) = preview.doc else {
+            panic!()
+        };
+        for (code, expected_status) in [
+            ("1-1", WeekStatus::Normal),
+            ("1-2", WeekStatus::Watch),
+            ("1-3", WeekStatus::Lag),
+            ("1-4", WeekStatus::None),
+        ] {
+            let t = back.tasks.iter().find(|t| t.code == code).unwrap();
+            assert_eq!(
+                back.entry(&t.id, "2026-11-02").unwrap().status,
+                expected_status,
+                "{code} 状态往返必须一致"
+            );
+        }
+
+        let mut edited_sheets = read_workbook(&bytes).unwrap();
+        {
+            let sheet = edited_sheets
+                .iter_mut()
+                .find(|s| s.name == SHEET_NAME_SINGLE)
+                .unwrap();
+            sheet.cells.get_mut(&(2, 6)).unwrap().text = std::sync::Arc::from("未评");
+            sheet.cells.get_mut(&(5, 6)).unwrap().text = std::sync::Arc::from("滞后");
+            sheet.cells.get_mut(&(3, 6)).unwrap().text = std::sync::Arc::from("");
+        }
+        let edited_preview = super::super::parse_import_sheets(edited_sheets, Vec::new()).unwrap();
+        let ImportedDoc::Weekly(edited_back) = edited_preview.doc else {
+            panic!()
+        };
+        let find_status = |code: &str| {
+            let t = edited_back.tasks.iter().find(|t| t.code == code).unwrap();
+            edited_back.entry(&t.id, "2026-11-02").unwrap().status
+        };
+        assert_eq!(
+            find_status("1-1"),
+            WeekStatus::None,
+            "显式「未评」优先于绿底与 meta"
+        );
+        assert_eq!(find_status("1-4"), WeekStatus::Lag, "显式「滞后」优先生效");
+        assert_eq!(
+            find_status("1-2"),
+            WeekStatus::Watch,
+            "状态格留空回退 meta/底色"
+        );
+    }
+
+    #[test]
+    fn single_week_export_empty_filter_bails_with_clear_message() {
+        let doc = crate::work_plan::xlsx::synthetic_weekly();
+        let impossible = WeeklyFilter {
+            keyword: "绝不存在的关键词XYZ".into(),
+            ..Default::default()
+        };
+        let err = export_single_week_xlsx(&doc, "2026-11-02", &impossible).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("当前筛选没有匹配的任务"),
+            "报错应给出明确中文提示：{err:#}"
+        );
+
+        let empty_doc = WeeklyDoc::blank("空台账");
+        assert!(
+            export_single_week_xlsx(&empty_doc, "2026-11-02", &WeeklyFilter::default()).is_err(),
+            "没有任何可写任务行时同样拒绝导出空表"
+        );
+
+        assert!(
+            export_single_week_xlsx(&doc, "2026-11-02", &WeeklyFilter::default()).is_ok(),
+            "有匹配任务时正常导出"
+        );
     }
 
     fn write_matrix_base(title: &str) -> Workbook {
