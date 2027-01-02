@@ -1,6 +1,7 @@
 //! 路线图标签页：类别横向 tab + 自适应宽度明细网格（原生复选框逐条勾选确认）。
 //!
-//! 明细网格的责任列按归一化责任对逐行显示「责任单位」「责任人」（始终多行、居中）；
+//! 明细网格的责任列按归一化责任对逐行显示「责任单位（责任人）」单行（单位取短单位名，
+//! 括号内只写姓名，两字姓名中间加全角空格），始终居中；
 //! 同一重点任务内连续且责任相同的节点只绘制一个跨行文本块并省略内部横线，
 //! 判定与 Excel 导出共用 `work_plan::model::responsible_runs`，不跨重点任务合并。
 //! 也承载路线图的类别 / 重点任务 / 节点编辑弹窗、删除确认与版本说明持久化；
@@ -17,7 +18,7 @@ use super::{
 use crate::theme;
 use crate::work_plan::{
     AcceptItem, DateGranularity, NodeStatus, Responsible, ResponsibleRun, RoadCategory, RoadNode,
-    RoadTask, RoadmapDoc, RoadmapFilter, Store, normalized_responsible, owner_short_name,
+    RoadTask, RoadmapDoc, RoadmapFilter, Store, normalized_responsible, owner_display_name,
     responsible_runs, week,
 };
 use eframe::egui;
@@ -2867,18 +2868,19 @@ fn category_filter_bar(
 
 // ───────────────────────────── 明细网格 ─────────────────────────────
 
-/// 责任列文本：按归一化责任对顺序，每个非空责任单位一行、随后该对非空责任人一行；
-/// 不再用分号合并，也不把人和单位拼在同一行。空值不占行。
+/// 责任列文本：按归一化责任对顺序，每个责任对合并为一行「责任单位（责任人）」；
+/// 单位取明细网格已有的短单位名，姓名按展示口径写（两字姓名中间加全角空格，不显示职务括注）。
+/// 仅单位或仅姓名时只写对应一侧，空值不占行；多个责任对逐行拼接，不用分号。
 fn responsible_lines(pairs: &[Responsible]) -> String {
     let mut lines = Vec::new();
     for pair in normalized_responsible(pairs) {
         let unit = short_unit_name(&pair.unit);
-        if !unit.is_empty() {
-            lines.push(unit.to_string());
-        }
-        let owner = owner_short_name(&pair.owner);
-        if !owner.is_empty() {
-            lines.push(owner);
+        let owner = owner_display_name(&pair.owner);
+        match (unit.is_empty(), owner.is_empty()) {
+            (false, false) => lines.push(format!("{unit}（{owner}）")),
+            (false, true) => lines.push(unit.to_string()),
+            (true, false) => lines.push(owner),
+            (true, true) => {}
         }
     }
     lines.join("\n")
@@ -2995,8 +2997,9 @@ fn grid_table(
                 if !wrap {
                     h = h.min(COMPACT_ACCEPT_MAX_H);
                 }
-                // 责任列始终多行排版：单节点段把整块文本高度计入本行（不受紧凑模式封顶影响）；
-                // 多节点合并段先只算其它列，稍后按整段补足，避免每行重复计入整块高度。
+                // 责任列始终按完整多行文本排版（每个责任对一行）：单节点段把整块文本高度计入本行
+                // （不受紧凑模式封顶影响）；多节点合并段先只算其它列，稍后按整段补足，
+                // 避免每行重复计入整块高度。
                 if let Some(run) = responsible_run_at(runs, i)
                     && !run.mergeable()
                 {
@@ -3640,8 +3643,8 @@ fn grid_table(
                         });
                     }
                 }
-                // 责任列：每个连续责任段只绘制一个文本块（合并段跨越整段行高），始终多行并居中；
-                // 空责任段不绘制文本。
+                // 责任列：每个连续责任段只绘制一个文本块（合并段跨越整段行高），每个责任对
+                // 排成一行「单位（姓名）」，整块始终居中；空责任段不绘制文本。
                 let mut run_top = rect.top();
                 for (run, text) in runs.iter().zip(resp_texts.iter()) {
                     let run_h: f32 = node_heights[run.start..run.end].iter().sum();
@@ -7093,21 +7096,47 @@ mod tests {
         n.responsible = vec![
             Responsible {
                 unit: "教务处（课程建设与教学评价改革专项工作办公室）".into(),
-                owner: "周明".into(),
+                owner: "周明（课程建设负责人）".into(),
             },
             Responsible {
                 unit: "教研中心".into(),
-                owner: "林悦".into(),
+                owner: "林悦（课程开发专员）".into(),
             },
             Responsible {
                 unit: String::new(),
                 owner: String::new(),
             },
         ];
+        let text = responsible_text(&n);
         assert_eq!(
-            responsible_text(&n),
-            "教务处\n周明\n教研中心\n林悦",
-            "每个非空责任单位一行、随后该对责任人一行；空责任对不占行，无分号与括号拼接"
+            text, "教务处（周　明）\n教研中心（林　悦）",
+            "每个责任对一行「单位（姓名）」：单位取短单位名，括号里只写姓名并按两字加全角空格，不显示职务括注"
+        );
+        assert!(
+            !text.contains([';', '；']),
+            "多个责任对逐行排列，不用分号拼接：{text:?}"
+        );
+        assert!(
+            !text.contains("课程建设负责人") && !text.contains("课程开发专员"),
+            "职务括注只留在存储里，不进入明细网格：{text:?}"
+        );
+        let multi = RoadNode {
+            responsible: vec![
+                Responsible {
+                    unit: "科研处".into(),
+                    owner: "张三、李四".into(),
+                },
+                Responsible {
+                    unit: "办公室".into(),
+                    owner: "王敏华".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            responsible_text(&multi),
+            "科研处（张　三、李　四）\n办公室（王敏华）",
+            "多人姓名在同一行内按分隔符展开，三字及以上姓名不加空格；多个责任对逐行"
         );
         let half_empty = RoadNode {
             responsible: vec![
@@ -7122,7 +7151,11 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert_eq!(responsible_text(&half_empty), "张三\n教务处");
+        assert_eq!(
+            responsible_text(&half_empty),
+            "张　三\n教务处",
+            "仅姓名或仅单位时只写对应一侧"
+        );
         assert!(ROAD_COLS[7].center, "责任列水平居中");
         assert_eq!(short_unit_name("教务处(职责描述)"), "教务处");
 
@@ -8692,18 +8725,23 @@ mod tests {
         let mut harness = plan_harness_from_doc(doc);
         harness.run_steps(2);
         let shapes = &harness.output().shapes;
-        let teach = collect_exact_galleys(shapes, "教务处\n周明");
+        let teach = collect_exact_galleys(shapes, "教务处（周　明）");
         assert_eq!(
             teach.len(),
             1,
             "同一重点任务内相邻同责任节点只画一个跨行责任文本块"
         );
         let teach = teach[0];
-        let research = collect_exact_galleys(shapes, "科研处\n林悦");
+        let research = collect_exact_galleys(shapes, "科研处（林　悦）");
         assert_eq!(
             research.len(),
             2,
             "不同责任不合并；跨重点任务边界即使责任相同也不合并"
+        );
+        assert!(
+            collect_exact_galleys(shapes, "教务处\n周明").is_empty()
+                && collect_exact_galleys(shapes, "科研处\n林悦").is_empty(),
+            "旧的「单位换行姓名」两行格式不再出现"
         );
         let mut research = research;
         research.sort_by(|a, b| a.top().total_cmp(&b.top()));
@@ -8750,8 +8788,8 @@ mod tests {
             teach.center()
         );
         assert!(
-            teach.height() > 38.0,
-            "责任文本含换行，应排成单位、责任人两行：{:?}",
+            teach.height() < 32.0,
+            "每个责任对只占一行「单位（姓名）」，不再排成单位、责任人两行：{:?}",
             teach.height()
         );
 
@@ -8808,13 +8846,15 @@ mod tests {
 
     #[test]
     fn responsible_grid_heights_fit_multiline_text_under_compact_cap() {
-        let text = "教务处\n张三\n科研处\n李四\n人事处\n王五\n办公室\n赵六";
         let pairs = [
             ("教务处", "张三"),
             ("科研处", "李四"),
             ("人事处", "王五"),
             ("办公室", "赵六"),
+            ("财务处", "钱七"),
+            ("审计处", "孙八"),
         ];
+        let text = "教务处（张　三）\n科研处（李　四）\n人事处（王　五）\n办公室（赵　六）\n财务处（钱　七）\n审计处（孙　八）";
         let mut doc = RoadmapDoc::blank("责任行高测试");
         doc.categories = vec![RoadCategory {
             id: "c-h".into(),
@@ -8848,11 +8888,15 @@ mod tests {
             "默认是紧凑（截断）模式，责任列仍必须多行完整显示"
         );
         let shapes = &harness.output().shapes;
-        let inline = collect_text_rects(shapes, "教务处\n张三");
+        let inline = collect_text_rects(shapes, "教务处（张　三）");
         assert_eq!(inline.len(), 2, "单节点段与合并段各一块责任文本");
         assert!(
             inline.iter().all(|(_, elided)| !elided),
             "截断模式下责任列不得折回单行省略：{inline:?}"
+        );
+        assert!(
+            collect_exact_galleys(shapes, "教务处\n张三").is_empty(),
+            "高度测试同样使用「单位（姓名）」单行格式"
         );
         let mut galleys = collect_exact_galleys(shapes, text);
         assert_eq!(galleys.len(), 2);
@@ -8864,8 +8908,8 @@ mod tests {
             .get_by_role_and_label(egui::accesskit::Role::Button, "节点 单节点多行")
             .rect();
         assert!(
-            single_text.height() > 120.0,
-            "8 行责任文本应完整排版：{:?}",
+            single_text.height() > 110.0,
+            "6 行责任文本应完整排版：{:?}",
             single_text.height()
         );
         assert!(
@@ -9006,20 +9050,20 @@ mod tests {
         {
             let shapes = &harness.output().shapes;
             assert_eq!(
-                collect_exact_galleys(shapes, "教务处\n周明").len(),
+                collect_exact_galleys(shapes, "教务处（周　明）").len(),
                 2,
                 "未筛选时相同责任被中间节点隔开，不合并"
             );
-            assert_eq!(collect_exact_galleys(shapes, "科研处\n林悦").len(), 1);
+            assert_eq!(collect_exact_galleys(shapes, "科研处（林　悦）").len(), 1);
         }
         set_tab_filter_or_view(&mut harness, |tab| tab.filter.keyword = "保留".into());
         harness.run_steps(3);
         let shapes = &harness.output().shapes;
         assert!(
-            collect_exact_galleys(shapes, "科研处\n林悦").is_empty(),
+            collect_exact_galleys(shapes, "科研处（林　悦）").is_empty(),
             "被筛掉的节点不再绘制"
         );
-        let blocks = collect_exact_galleys(shapes, "教务处\n周明");
+        let blocks = collect_exact_galleys(shapes, "教务处（周　明）");
         assert_eq!(
             blocks.len(),
             1,

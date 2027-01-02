@@ -1382,7 +1382,8 @@ fn responsibility_visual_doc() -> crate::work_plan::RoadmapDoc {
         ("教务处（课程建设与教学运行科）", "周明（课程建设负责人）"),
         ("教研中心（课程与教材研究室）", "林悦（课程开发专员）"),
     ];
-    let boundary = [("质量办", "高远")];
+    // 两字姓名按全角空格展示；三字姓名保持紧排，便于样张同时核对两类姓名。
+    let boundary = [("质量办", "王敏华")];
     let mut doc = RoadmapDoc::blank("责任列合并与换行验收样张");
     doc.categories = vec![RoadCategory {
         id: "resp-cat".into(),
