@@ -55,7 +55,7 @@ enum RoadEditAction {
 /// 状态图形色（用于色点、图标、描边与进度条填充；正文文字不用它）。
 pub(super) fn status_color(status: NodeStatus) -> egui::Color32 {
     match status {
-        NodeStatus::None => theme::text_muted(),
+        NodeStatus::None => theme::text_soft(),
         NodeStatus::Todo => theme::text(),
         // 用统一语义 info 蓝而非各主题 accent：MDEX 等主题 accent==success 会让「进行中」与「已完成」撞色，
         // Smartisan accent 棕也与弱色 Todo 太近；info 蓝在各主题均与 success 绿、warn/danger 区分。
@@ -82,7 +82,7 @@ pub(super) fn status_soft_bg(status: NodeStatus) -> egui::Color32 {
         NodeStatus::Todo => theme::surface_sunk(),
         NodeStatus::Doing => soft_tint(
             theme::info(),
-            if theme::current().dark { 0.24 } else { 0.14 },
+            if theme::current().dark { 0.12 } else { 0.14 },
         ),
         NodeStatus::Done => theme::success_soft(),
         NodeStatus::Delayed => theme::danger_soft(),
@@ -3429,6 +3429,7 @@ fn category_modal(
                 } else {
                     None
                 },
+                !name.trim().is_empty(),
                 true,
             )
         },
@@ -3645,6 +3646,7 @@ fn task_modal(
                     None
                 },
                 can_save,
+                true,
             )
         },
     );
@@ -4480,6 +4482,7 @@ fn node_modal(
                     None
                 },
                 can_save,
+                true,
             )
         },
     );
@@ -5953,7 +5956,7 @@ mod tests {
             }
         }
         let shapes = &harness.output().shapes;
-        let labels = ["未评", "未开始", "进行中", "已完成", "已延期"];
+        let labels = NodeStatus::ALL.map(|s| s.label());
         let candidates: Vec<Vec<egui::Pos2>> = labels
             .iter()
             .map(|label| {

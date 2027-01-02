@@ -51,19 +51,15 @@ impl NodeStatus {
             Self::Todo => "未开始",
             Self::Doing => "进行中",
             Self::Done => "已完成",
-            Self::Delayed => "已延期",
+            // 公文里「延期」常指经批准顺延；本状态指过了到期日未完成，用「逾期」名实相符。
+            Self::Delayed => "逾期",
         }
     }
 
-    /// 紧凑徽标里的两字标签；完整含义由 `label()`、图例与悬停提示给出。
+    /// 徽标、图例、筛选统一使用同一套状态词，不再维护第二套 `待启/推进` 缩写。
+    /// 旧筛选文本里的 `已延期/延期/待启/推进/完成` 仍由 `from_filter_text` 兼容识别。
     pub fn short_label(self) -> &'static str {
-        match self {
-            Self::None => "未评",
-            Self::Todo => "待启",
-            Self::Doing => "推进",
-            Self::Done => "完成",
-            Self::Delayed => "延期",
-        }
+        self.label()
     }
 
     pub fn from_filter_text(value: &str) -> Option<Self> {
@@ -73,7 +69,13 @@ impl NodeStatus {
                 && (status.label() == value
                     || status.short_label() == value
                     || status.as_str() == value
-                    || (value == "延期" && *status == Self::Delayed))
+                    || matches!(
+                        (status, value),
+                        (Self::Delayed, "延期" | "已延期")
+                            | (Self::Todo, "待启")
+                            | (Self::Doing, "推进")
+                            | (Self::Done, "完成")
+                    ))
         })
     }
 }

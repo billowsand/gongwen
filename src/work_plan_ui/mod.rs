@@ -120,6 +120,29 @@ pub(crate) enum LoadedDoc {
     Weekly(Box<WeeklyDoc>),
 }
 
+/// 支持行内编辑的周计划文本字段（编号、任务名称、负责人只走档案弹窗，不混入行内文本编辑）。
+#[allow(dead_code)] // Wave 1 周表行内编辑接入后移除
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WeeklyTextField {
+    /// 本周计划 `entry.plan`。
+    Plan,
+    /// 本周情况 `entry.exec`。
+    Exec,
+    /// 下周计划：写入 `week_start + 7` 对应 entry 的 `plan`。
+    NextPlan,
+}
+
+/// 正在进行的单元格行内编辑草稿；保存成功或 Esc 取消后清空。
+#[allow(dead_code)] // Wave 1 周表行内编辑接入后移除
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InlineEditState {
+    pub task_id: String,
+    pub field: WeeklyTextField,
+    /// 基准周（周一日期 `YYYY-MM-DD`）；`NextPlan` 保存时写 `week_start + 7`。
+    pub week_start: String,
+    pub draft: String,
+}
+
 /// 等待确认的删除目标。每次确认前都会按稳定 id 重新核对位置，重载后会重绑下标。
 #[derive(Clone, Debug)]
 pub(crate) enum DeleteTarget {
@@ -242,6 +265,13 @@ pub(crate) struct PlanTab {
     // 弹窗
     pub modal: Option<Modal>,
     pub modal_error: Option<String>,
+    /// 表格当前选中任务 id（单击选中、方向键移动、Delete/Ctrl+C 等键盘动作的目标）。
+    #[allow(dead_code)] // Wave 1 表格行选中接入后移除
+    pub selected_task: Option<String>,
+    /// 单元格行内编辑状态（周计划文本格使用；None 表示不在行内编辑）。
+    pub inline_edit: Option<InlineEditState>,
+    /// 轻量操作级撤销快照栈：行内保存、状态切换、勾选标准前压入 `doc.clone()`（最多 20 条）。
+    pub undo_stack: Vec<LoadedDoc>,
 }
 
 impl PlanTab {
@@ -287,7 +317,24 @@ impl PlanTab {
             export_selected: BTreeSet::new(),
             modal: None,
             modal_error: None,
+            selected_task: None,
+            inline_edit: None,
+            undo_stack: Vec::new(),
         }
+    }
+
+    /// 在一次即时落库修改前压入操作前快照，供 Ctrl+Z 撤销。
+    #[allow(dead_code)] // Wave 1 行内编辑与勾选接入撤销栈后移除
+    pub fn push_undo(&mut self) {
+        const MAX_UNDO: usize = 20;
+        if self.undo_stack.len() >= MAX_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(self.doc.clone());
+    }
+
+    pub fn pop_undo(&mut self) -> Option<LoadedDoc> {
+        self.undo_stack.pop()
     }
 }
 
@@ -310,6 +357,19 @@ pub struct State {
     pub import_modal_error: Option<String>,
     pub import_busy: bool,
     pub request_import: bool,
+    /// 计划页内点「从 Excel 导入更新」时预选的更新目标壳 id（库页导入或新建副本为 None）。
+    #[allow(dead_code)] // Wave 1 导入接线接入后移除
+    pub request_import_target_ms: Option<i64>,
+    /// 用户按 Ctrl+F 后下一帧请求聚焦当前计划筛选关键词框。
+    pub filter_focus_requested: bool,
+    /// 稿件库计划分类卡片当前选中壳 id 与行内重命名草稿。
+    #[allow(dead_code)] // Wave 1 计划库桌面交互接入后移除
+    pub library_selected: Option<i64>,
+    #[allow(dead_code)] // Wave 1 计划库桌面交互接入后移除
+    pub library_rename: Option<(i64, String)>,
+    /// 计划库状态过滤：0 = 全部，1 = 进行中（非归档），2 = 已归档。
+    #[allow(dead_code)] // Wave 1 计划库桌面交互接入后移除
+    pub library_status_filter: u8,
     #[cfg(test)]
     pub debug_open: Option<&'static str>,
     #[cfg(test)]
@@ -334,6 +394,13 @@ impl State {
     /// 关闭标签时丢掉页面状态。
     pub fn forget_tab(&mut self, manuscript_id: i64) {
         self.tabs.remove(&manuscript_id);
+    }
+
+    /// 在已打开的计划标签页内请求「从 Excel 导入更新到当前计划」。
+    #[allow(dead_code)] // Wave 1 计划内导入入口接入后移除
+    pub fn request_import_into(&mut self, manuscript_id: i64) {
+        self.request_import = true;
+        self.request_import_target_ms = Some(manuscript_id);
     }
 
     /// 重新读取打开着的计划标签页；`changed` 为 None 时全部重载。
@@ -1173,12 +1240,67 @@ pub(crate) fn show_plan_tab(
             }
         });
     }
-    match tab.doc {
-        LoadedDoc::Roadmap(_) => roadmap::show(ui, store, &mut tab, state),
-        LoadedDoc::Weekly(_) => weekly::show(ui, store, &mut tab, state),
+    // 计划标签页级快捷键（弹窗打开时不拦截弹窗内文本编辑与弹窗快捷键）。
+    if tab.modal.is_none() {
+        let typing = ui.ctx().egui_wants_keyboard_input();
+        let (undo, find) = ui.ctx().input_mut(|input| {
+            (
+                if typing {
+                    false
+                } else {
+                    input.consume_key(egui::Modifiers::CTRL, egui::Key::Z)
+                },
+                input.consume_key(egui::Modifiers::CTRL, egui::Key::F),
+            )
+        });
+        if find {
+            state.filter_focus_requested = true;
+        }
+        if undo
+            && tab.inline_edit.is_none()
+            && let Some(prev) = tab.pop_undo()
+        {
+            let backup = prev.clone();
+            let result = match prev {
+                LoadedDoc::Roadmap(mut doc) => store
+                    .save_roadmap_with_comment(&mut doc, "撤销上一操作")
+                    .map(|_| ()),
+                LoadedDoc::Weekly(mut doc) => store
+                    .save_weekly_with_comment(&mut doc, "撤销上一操作")
+                    .map(|_| ()),
+            };
+            match result {
+                Ok(()) => {
+                    if let Err(error) = tab.reload(store) {
+                        tab.error = Some(format!("撤销后刷新失败：{error}"));
+                    } else {
+                        state.ok("已撤销上一操作");
+                    }
+                }
+                Err(error) => {
+                    tab.undo_stack.push(backup);
+                    tab.error = Some(format!("撤销失败：{error:#}"));
+                }
+            }
+        }
     }
+    ui.scope(|ui| {
+        apply_plan_input_visuals(ui);
+        match tab.doc {
+            LoadedDoc::Roadmap(_) => roadmap::show(ui, store, &mut tab, state),
+            LoadedDoc::Weekly(_) => weekly::show(ui, store, &mut tab, state),
+        }
+    });
     grid::flush_cell_hover(ui.ctx());
     state.tabs.insert(manuscript_id, tab);
+}
+
+/// 计划页与计划弹窗内的文本输入框统一用凹底 + 清晰描边，避免 `surface` 底色与弹窗同色导致输入框隐形。
+/// 只在局部作用域生效，不改变起草页或全局 TextEdit 外观。
+pub(crate) fn apply_plan_input_visuals(ui: &mut egui::Ui) {
+    ui.visuals_mut().text_edit_bg_color = Some(theme::surface_sunk());
+    ui.visuals_mut().extreme_bg_color = theme::surface_sunk();
+    ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0, theme::border_strong());
 }
 
 /// 模态浮窗外框：半透明表面 + 阴影 + 遮罩，背景不可操作。
@@ -1227,8 +1349,9 @@ fn modal_paint_divider(ui: &mut egui::Ui) {
 }
 
 fn modal_error_slot(ui: &mut egui::Ui, error: Option<&str>) {
+    let expand_id = egui::Id::unique("work_plan_modal_error_expanded");
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 40.0), egui::Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 40.0), egui::Sense::click());
     if let Some(error) = error.filter(|text| !text.trim().is_empty()) {
         ui.painter()
             .rect_filled(rect, theme::chrome_radius(5), theme::danger_soft());
@@ -1259,7 +1382,52 @@ fn modal_error_slot(ui: &mut egui::Ui, error: Option<&str>) {
             )
             .wrap_mode(egui::TextWrapMode::Wrap),
         );
-        response.on_hover_text(error);
+        let mut expanded = ui
+            .ctx()
+            .data(|data| data.get_temp::<bool>(expand_id).unwrap_or(false));
+        if response.clicked() {
+            expanded = !expanded;
+        }
+        response
+            .clone()
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("点击展开完整错误详情并复制");
+        if expanded {
+            egui::Area::new(egui::Id::unique("work_plan_modal_error_detail_area"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::LEFT_BOTTOM, [rect.left(), rect.top() - 6.0])
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        let max_w = (width - 24.0).max(260.0);
+                        ui.set_max_width(max_w);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("错误详情（可选中复制）")
+                                    .size(theme::font_sizes::SMALL)
+                                    .color(theme::text()),
+                            );
+                            if ui.small_button("复制").clicked() {
+                                ui.ctx().copy_text(error.to_owned());
+                            }
+                            if ui.small_button("关闭").clicked() {
+                                expanded = false;
+                            }
+                        });
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(error)
+                                    .size(theme::font_sizes::SMALL)
+                                    .color(theme::text()),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                    });
+                });
+        }
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(expand_id, expanded));
+    } else {
+        ui.ctx().data_mut(|data| data.insert_temp(expand_id, false));
     }
 }
 
@@ -1336,8 +1504,12 @@ pub(crate) fn floating_modal_with_rect<R>(
                     ui,
                     |ui| {
                         ui.add(
-                            egui::Label::new(egui::RichText::new(title).heading())
-                                .wrap_mode(egui::TextWrapMode::Truncate),
+                            egui::Label::new(
+                                egui::RichText::new(title)
+                                    .font(grid::font_title(19.0))
+                                    .color(theme::text()),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Truncate),
                         );
                     },
                     |ui| {
@@ -1355,13 +1527,16 @@ pub(crate) fn floating_modal_with_rect<R>(
                 ui.ctx()
                     .data_mut(|data| data.insert_temp(modal_ctrl_save_id(), true));
             }
-            add_contents(ui)
+            ui.scope(|ui| {
+                apply_plan_input_visuals(ui);
+                add_contents(ui)
+            })
         });
     let dismissed = response.response.should_close()
         || (response.is_top_modal
             && !response.any_popup_open
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)));
-    (response.inner, dismissed, response.response.rect)
+    (response.inner.inner, dismissed, response.response.rect)
 }
 
 /// 弹窗右上角的轻量关闭按钮：固定贴在标题栏右端，不随表单宽度或滚动条漂移。
@@ -1417,6 +1592,7 @@ pub(crate) fn modal_edit_buttons(
     ui: &mut egui::Ui,
     error: Option<&str>,
     delete_label: Option<&str>,
+    save_enabled: bool,
     delete_enabled: bool,
 ) -> ModalChoice {
     let mut choice = ModalChoice::None;
@@ -1438,10 +1614,15 @@ pub(crate) fn modal_edit_buttons(
             choice = ModalChoice::Delete;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if theme::primary_icon_button_enabled(ui, ready, theme::Icon::Save, "保存")
-                .on_hover_text("保存（Ctrl+Enter）")
-                .clicked()
-                || ctrl_save
+            if theme::primary_icon_button_enabled(
+                ui,
+                save_enabled && ready,
+                theme::Icon::Save,
+                "保存",
+            )
+            .on_hover_text("保存（Ctrl+Enter）")
+            .clicked()
+                || (save_enabled && ctrl_save)
             {
                 choice = ModalChoice::Save;
             }
@@ -1464,6 +1645,9 @@ pub(crate) fn modal_delete_buttons(
     modal_error_slot(ui, error);
     modal_footer_separator(ui);
     let ready = !modal_click_guarded(ui);
+    let ctrl_save = ui
+        .ctx()
+        .data(|data| data.get_temp::<bool>(modal_ctrl_save_id()).unwrap_or(false));
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
@@ -1472,6 +1656,7 @@ pub(crate) fn modal_delete_buttons(
                     theme::warning_icon_button(theme::Icon::Trash, "确认删除"),
                 )
                 .clicked()
+                || (enabled && ctrl_save)
             {
                 choice = ModalChoice::Save;
             }
