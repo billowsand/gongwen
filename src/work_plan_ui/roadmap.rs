@@ -1,5 +1,8 @@
 //! 路线图标签页：类别横向 tab + 自适应宽度明细网格（原生复选框逐条勾选确认）。
 //!
+//! 明细网格的责任列按归一化责任对逐行显示「责任单位」「责任人」（始终多行、居中）；
+//! 同一重点任务内连续且责任相同的节点只绘制一个跨行文本块并省略内部横线，
+//! 判定与 Excel 导出共用 `work_plan::model::responsible_runs`，不跨重点任务合并。
 //! 也承载路线图的类别 / 重点任务 / 节点编辑弹窗、删除确认与版本说明持久化；
 //! 战略全景、责任矩阵与推进看板在 `overview`，时间桶与碰撞纯逻辑在 `timeline`。
 
@@ -13,8 +16,9 @@ use super::{
 };
 use crate::theme;
 use crate::work_plan::{
-    AcceptItem, DateGranularity, NodeStatus, Responsible, RoadCategory, RoadNode, RoadTask,
-    RoadmapDoc, RoadmapFilter, Store, owner_short_name, week,
+    AcceptItem, DateGranularity, NodeStatus, Responsible, ResponsibleRun, RoadCategory, RoadNode,
+    RoadTask, RoadmapDoc, RoadmapFilter, Store, normalized_responsible, owner_short_name,
+    responsible_runs, week,
 };
 use eframe::egui;
 
@@ -31,7 +35,7 @@ const ROAD_COLS: [Col; 8] = [
     Col::new("时间节点", 112.0, true),
     Col::new("成果形式", 140.0, false),
     Col::new("检验标准（勾选表示已达成）", 330.0, false),
-    Col::new("责任单位 · 责任人", 190.0, false),
+    Col::new("责任单位 · 责任人", 190.0, true),
 ];
 
 /// 840 宽紧凑窗口仍能完整放下八列的可读下限；再窄时改由横向滚动承载。
@@ -2863,22 +2867,30 @@ fn category_filter_bar(
 
 // ───────────────────────────── 明细网格 ─────────────────────────────
 
+/// 责任列文本：按归一化责任对顺序，每个非空责任单位一行、随后该对非空责任人一行；
+/// 不再用分号合并，也不把人和单位拼在同一行。空值不占行。
+fn responsible_lines(pairs: &[Responsible]) -> String {
+    let mut lines = Vec::new();
+    for pair in normalized_responsible(pairs) {
+        let unit = short_unit_name(&pair.unit);
+        if !unit.is_empty() {
+            lines.push(unit.to_string());
+        }
+        let owner = owner_short_name(&pair.owner);
+        if !owner.is_empty() {
+            lines.push(owner);
+        }
+    }
+    lines.join("\n")
+}
+
 fn responsible_text(node: &RoadNode) -> String {
-    node.responsible
-        .iter()
-        .map(|pair| {
-            let unit = short_unit_name(&pair.unit);
-            let owner = owner_short_name(&pair.owner);
-            match (unit.is_empty(), owner.is_empty()) {
-                (true, true) => String::new(),
-                (false, true) => unit.to_string(),
-                (true, false) => owner,
-                (false, false) => format!("{owner}（{unit}）"),
-            }
-        })
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("；")
+    responsible_lines(&node.responsible)
+}
+
+fn responsible_run_at(runs: &[ResponsibleRun], offset: usize) -> Option<&ResponsibleRun> {
+    runs.iter()
+        .find(|run| run.start <= offset && offset < run.end)
 }
 
 fn open_node_modal(
@@ -2927,10 +2939,12 @@ fn grid_table(
     let widths: Vec<f32> = scaled.iter().map(|c| c.width).collect();
     let total_w: f32 = widths.iter().sum();
     let show_cat_band = groups.len() > 1;
+    #[allow(clippy::too_many_arguments)]
     fn calc_task_rows(
         ui: &egui::Ui,
         task: &RoadTask,
         nodes_for_task: &[(usize, &RoadNode)],
+        runs: &[ResponsibleRun],
         widths: &[f32],
         wrap: bool,
         date_granularity: DateGranularity,
@@ -2940,9 +2954,9 @@ fn grid_table(
         let sub_font = grid::font_h2(13.5);
         let task_font = grid::font_h1(13.0);
         let body_font = grid::font_body(grid::body_cell_size());
-        let resp_texts: Vec<String> = nodes_for_task
+        let resp_texts: Vec<String> = runs
             .iter()
-            .map(|(_, n)| responsible_text(n))
+            .map(|run| responsible_lines(&run.pairs))
             .collect();
         let mut node_heights: Vec<f32> = nodes_for_task
             .iter()
@@ -2972,14 +2986,6 @@ fn grid_table(
                     .max(acceptance_cell_height(ui, &items, widths[6], wrap))
                     .max(grid::measure_cell_height(
                         ui,
-                        &resp_texts[i],
-                        widths[7],
-                        &body_font,
-                        wrap,
-                        ROAD_ROW_H,
-                    ))
-                    .max(grid::measure_cell_height(
-                        ui,
                         &grid_due_text(&node.due_date, date_granularity),
                         widths[4],
                         &code_font,
@@ -2989,9 +2995,41 @@ fn grid_table(
                 if !wrap {
                     h = h.min(COMPACT_ACCEPT_MAX_H);
                 }
+                // 责任列始终多行排版：单节点段把整块文本高度计入本行（不受紧凑模式封顶影响）；
+                // 多节点合并段先只算其它列，稍后按整段补足，避免每行重复计入整块高度。
+                if let Some(run) = responsible_run_at(runs, i)
+                    && !run.mergeable()
+                {
+                    h = h.max(grid::measure_cell_height(
+                        ui,
+                        &responsible_text(node),
+                        widths[7],
+                        &body_font,
+                        true,
+                        ROAD_ROW_H,
+                    ));
+                }
                 h
             })
             .collect();
+        for (run, text) in runs.iter().zip(resp_texts.iter()) {
+            if !run.mergeable() {
+                continue;
+            }
+            let needed =
+                grid::measure_cell_height(ui, text, widths[7], &body_font, true, ROAD_ROW_H);
+            let current: f32 = node_heights[run.start..run.end].iter().sum();
+            if needed > current {
+                let share = (needed - current) / (run.end - run.start) as f32;
+                for height in &mut node_heights[run.start..run.end] {
+                    *height += share;
+                }
+                let adjusted: f32 = node_heights[run.start..run.end].iter().sum();
+                if let Some(last) = node_heights.get_mut(run.end - 1) {
+                    *last += (needed - adjusted).max(0.0);
+                }
+            }
+        }
         let mut group_h: f32 = node_heights.iter().sum::<f32>().max(ROAD_ROW_H);
         let task_text_h = if wrap {
             [
@@ -3118,14 +3156,17 @@ fn grid_table(
                 let sub_font = grid::font_h2(13.5);
                 let task_font = grid::font_h1(13.0);
                 let body_font = grid::font_body(grid::body_cell_size());
-                let resp_texts: Vec<String> = nodes_for_task
+                // 按当前可见节点顺序切段；调用方只传本任务的节点，因此段不跨重点任务。
+                let runs = responsible_runs(nodes_for_task.iter().map(|(_, node)| *node));
+                let resp_texts: Vec<String> = runs
                     .iter()
-                    .map(|(_, n)| responsible_text(n))
+                    .map(|run| responsible_lines(&run.pairs))
                     .collect();
                 let (node_heights, group_h) = calc_task_rows(
                     ui,
                     task,
                     &nodes_for_task,
+                    &runs,
                     &widths,
                     wrap,
                     date_granularity,
@@ -3470,26 +3511,15 @@ fn grid_table(
                         cb_rects.iter().any(|r| r.contains(p)) || pointer_over_checkbox_slot
                     });
 
-                    grid::text_cell_font(
-                        ui,
-                        egui::Rect::from_min_max(
-                            egui::pos2(xs[7], row_rect.top()),
-                            egui::pos2(rect.right(), row_rect.bottom()),
-                        ),
-                        &resp_texts[offset],
-                        body_font.clone(),
-                        false,
-                        theme::text(),
-                        wrap,
-                        None,
-                    );
-
                     // 网格细线画在行内容下层不遮文字，画在线条用极细边框色。
+                    // 同一责任合并段内部行只在责任列左侧画横线，段末才画到整行右端。
+                    let merged_internal = responsible_run_at(&runs, offset)
+                        .is_some_and(|run| run.mergeable() && offset + 1 < run.end);
                     grid::line(
                         ui,
                         xs[3],
                         row_rect.bottom(),
-                        rect.right(),
+                        if merged_internal { xs[7] } else { rect.right() },
                         row_rect.bottom(),
                         theme::border(),
                     );
@@ -3609,6 +3639,27 @@ fn grid_table(
                             }
                         });
                     }
+                }
+                // 责任列：每个连续责任段只绘制一个文本块（合并段跨越整段行高），始终多行并居中；
+                // 空责任段不绘制文本。
+                let mut run_top = rect.top();
+                for (run, text) in runs.iter().zip(resp_texts.iter()) {
+                    let run_h: f32 = node_heights[run.start..run.end].iter().sum();
+                    if !text.is_empty() {
+                        let block_rect = egui::Rect::from_min_max(
+                            egui::pos2(xs[7], run_top),
+                            egui::pos2(rect.right(), run_top + run_h),
+                        );
+                        grid::centered_wrapped_text(
+                            ui,
+                            block_rect,
+                            text,
+                            body_font.clone(),
+                            theme::text(),
+                            None,
+                        );
+                    }
+                    run_top += run_h;
                 }
                 grid::line(
                     ui,
@@ -7029,7 +7080,7 @@ mod tests {
     }
 
     #[test]
-    fn strip_index_prefix_and_responsible_person_first_and_due_text_pure() {
+    fn strip_index_prefix_and_responsible_multiline_and_due_text_pure() {
         assert_eq!(strip_display_index_prefix("1. 完成材料"), "完成材料");
         assert_eq!(strip_display_index_prefix("  2、提交报告"), "提交报告");
         assert_eq!(strip_display_index_prefix("3、 验收"), "验收");
@@ -7053,7 +7104,26 @@ mod tests {
                 owner: String::new(),
             },
         ];
-        assert_eq!(responsible_text(&n), "周明（教务处）；林悦（教研中心）");
+        assert_eq!(
+            responsible_text(&n),
+            "教务处\n周明\n教研中心\n林悦",
+            "每个非空责任单位一行、随后该对责任人一行；空责任对不占行，无分号与括号拼接"
+        );
+        let half_empty = RoadNode {
+            responsible: vec![
+                Responsible {
+                    unit: String::new(),
+                    owner: "张三".into(),
+                },
+                Responsible {
+                    unit: "教务处".into(),
+                    owner: String::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(responsible_text(&half_empty), "张三\n教务处");
+        assert!(ROAD_COLS[7].center, "责任列水平居中");
         assert_eq!(short_unit_name("教务处(职责描述)"), "教务处");
 
         assert_eq!(
@@ -8506,6 +8576,468 @@ mod tests {
                 Some(Modal::Node { ref node, .. }) if node.id == "km-der"
             ),
             "打开并确认检验标准应打开该节点编辑弹窗"
+        );
+    }
+
+    fn responsible_node(id: &str, name: &str, pairs: &[(&str, &str)]) -> RoadNode {
+        let mut node = node(id, name);
+        node.responsible = pairs
+            .iter()
+            .map(|(unit, owner)| Responsible {
+                unit: (*unit).to_string(),
+                owner: (*owner).to_string(),
+            })
+            .collect();
+        node
+    }
+
+    fn collect_line_segments(shapes: &[egui::epaint::ClippedShape]) -> Vec<[egui::Pos2; 2]> {
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<[egui::Pos2; 2]>) {
+            match shape {
+                egui::epaint::Shape::LineSegment { points, .. } => out.push(*points),
+                egui::epaint::Shape::Vec(items) => {
+                    for item in items {
+                        walk(item, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// 从绘制出的任务竖向分隔线取责任列（最右一列）的实际矩形，避免测试硬编码列宽。
+    fn responsibility_column_rect(
+        shapes: &[egui::epaint::ClippedShape],
+        row: egui::Rect,
+    ) -> egui::Rect {
+        let lines = collect_line_segments(shapes);
+        let mut xs: Vec<f32> = lines
+            .iter()
+            .filter(|points| (points[0].x - points[1].x).abs() < 0.5)
+            .filter(|points| {
+                points[0].y.min(points[1].y) <= row.top() + 1.0
+                    && points[0].y.max(points[1].y) >= row.bottom() - 1.0
+            })
+            .filter(|points| points[0].x >= row.left() - 1.0 && points[0].x <= row.right() + 1.0)
+            .map(|points| points[0].x)
+            .collect();
+        xs.sort_by(|a, b| a.total_cmp(b));
+        xs.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        assert!(
+            xs.len() >= 2,
+            "找不到任务竖向分隔线，无法定位责任列：{xs:?}"
+        );
+        egui::Rect::from_min_max(
+            egui::pos2(xs[xs.len() - 2], row.top()),
+            egui::pos2(xs[xs.len() - 1], row.bottom()),
+        )
+    }
+
+    fn horizontal_segments_at(
+        shapes: &[egui::epaint::ClippedShape],
+        y: f32,
+        x_min: f32,
+        x_max: f32,
+    ) -> Vec<(f32, f32)> {
+        collect_line_segments(shapes)
+            .into_iter()
+            .filter(|points| {
+                (points[0].y - points[1].y).abs() < 0.5
+                    && (points[0].y - y).abs() < 0.6
+                    && points[0].x.min(points[1].x) >= x_min - 0.6
+                    && points[0].x.max(points[1].x) <= x_max + 0.6
+            })
+            .map(|points| (points[0].x.min(points[1].x), points[0].x.max(points[1].x)))
+            .collect()
+    }
+
+    #[test]
+    fn responsible_grid_merges_same_task_nodes_only_centers_text_and_keeps_row_lines() {
+        let mut doc = RoadmapDoc::blank("责任合并网格测试");
+        doc.categories = vec![RoadCategory {
+            id: "c-resp".into(),
+            name: "职责类别".into(),
+            tasks: vec![
+                RoadTask {
+                    id: "t-a".into(),
+                    code: "1".into(),
+                    subcategory: "子".into(),
+                    name: "任务甲".into(),
+                    nodes: vec![
+                        responsible_node("ra1", "甲一", &[("教务处", "周明")]),
+                        responsible_node("ra2", "甲二", &[("教务处", "周明")]),
+                        responsible_node("ra3", "甲三", &[("科研处", "林悦")]),
+                    ],
+                },
+                RoadTask {
+                    id: "t-b".into(),
+                    code: "2".into(),
+                    subcategory: "子".into(),
+                    name: "任务乙".into(),
+                    nodes: vec![
+                        // 与上一重点任务末节点甲三同责任，但不得跨任务合并。
+                        responsible_node("rb1", "乙一", &[("科研处", "林悦")]),
+                        responsible_node("rb2", "乙二", &[("科研处", "林悦")]),
+                        node("rc1", "丙一"),
+                        node("rc2", "丙二"),
+                    ],
+                },
+            ],
+        }];
+        let mut harness = plan_harness_from_doc(doc);
+        harness.run_steps(2);
+        let shapes = &harness.output().shapes;
+        let teach = collect_exact_galleys(shapes, "教务处\n周明");
+        assert_eq!(
+            teach.len(),
+            1,
+            "同一重点任务内相邻同责任节点只画一个跨行责任文本块"
+        );
+        let teach = teach[0];
+        let research = collect_exact_galleys(shapes, "科研处\n林悦");
+        assert_eq!(
+            research.len(),
+            2,
+            "不同责任不合并；跨重点任务边界即使责任相同也不合并"
+        );
+        let mut research = research;
+        research.sort_by(|a, b| a.top().total_cmp(&b.top()));
+
+        let row_a1 = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "节点 甲一")
+            .rect();
+        let row_a2 = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "节点 甲二")
+            .rect();
+        let row_a3 = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "节点 甲三")
+            .rect();
+        let row_b1 = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "节点 乙一")
+            .rect();
+        let row_b2 = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "节点 乙二")
+            .rect();
+        let row_c1 = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "节点 丙一")
+            .rect();
+        let row_c2 = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "节点 丙二")
+            .rect();
+        assert!((row_a2.top() - row_a1.bottom()).abs() <= 0.6);
+        assert!((row_b2.top() - row_b1.bottom()).abs() <= 0.6);
+
+        let resp_col = responsibility_column_rect(shapes, row_a1);
+        let expected_center_x = resp_col.center().x;
+        let expected_center_y = (row_a1.top() + row_a2.bottom()) / 2.0;
+        assert!(
+            teach.top() >= row_a1.top() - 0.6 && teach.bottom() <= row_a2.bottom() + 0.6,
+            "责任文本块应跨甲一、甲二两行：{teach:?} vs {row_a1:?}/{row_a2:?}"
+        );
+        assert!(
+            (teach.center().y - expected_center_y).abs() <= 1.0,
+            "跨行责任文本块应垂直居中：{:?} vs {expected_center_y}",
+            teach.center()
+        );
+        assert!(
+            (teach.center().x - expected_center_x).abs() <= 1.0,
+            "责任文本块应水平居中：{:?} vs {expected_center_x}",
+            teach.center()
+        );
+        assert!(
+            teach.height() > 38.0,
+            "责任文本含换行，应排成单位、责任人两行：{:?}",
+            teach.height()
+        );
+
+        // 不同责任与跨任务边界都按各自行绘制；单节点段在自己的行内居中。
+        assert!(
+            research[0].top() >= row_a3.top() - 0.6
+                && research[0].bottom() <= row_a3.bottom() + 0.6,
+            "甲三单独绘制在自身行内：{:?} vs {row_a3:?}",
+            research[0]
+        );
+        assert!((research[0].center().y - row_a3.center().y).abs() <= 1.0);
+        assert!(
+            (research[0].center().x - expected_center_x).abs() <= 1.0,
+            "单节点责任文本同样水平居中"
+        );
+        assert!(
+            research[1].top() >= row_b1.top() - 0.6
+                && research[1].bottom() <= row_b2.bottom() + 0.6,
+            "乙一/乙二只在任务乙内合并，不向上吞并甲三：{:?}",
+            research[1]
+        );
+        assert!(
+            (research[1].center().y - (row_b1.top() + row_b2.bottom()) / 2.0).abs() <= 1.0,
+            "任务乙合并块垂直居中"
+        );
+
+        // 合并段内部行在责任列不画横线，段末画满整行。
+        let internal =
+            horizontal_segments_at(shapes, row_a1.bottom(), row_a1.left(), row_a1.right());
+        assert!(
+            internal.iter().any(|&(left, right)| {
+                (left - row_a1.left()).abs() <= 0.6 && (right - resp_col.left()).abs() <= 0.6
+            }),
+            "合并段内部行横线应止于责任列左界：{internal:?}，责任列左界 {}",
+            resp_col.left()
+        );
+        assert!(
+            internal
+                .iter()
+                .all(|&(_, right)| right <= resp_col.left() + 0.6),
+            "合并段内部行不得在责任列画横向分隔线：{internal:?}"
+        );
+        let run_end =
+            horizontal_segments_at(shapes, row_a2.bottom(), row_a2.left(), row_a2.right());
+        assert!(
+            run_end.iter().any(|&(left, right)| {
+                (left - row_a2.left()).abs() <= 0.6 && (right - row_a2.right()).abs() <= 0.6
+            }),
+            "合并段末行应画满整行横线：{run_end:?}"
+        );
+        // 空责任节点仍是正常行，不崩、不占责任文本。
+        assert!(row_c1.height() >= ROAD_ROW_H - 0.5 && row_c2.height() >= ROAD_ROW_H - 0.5);
+    }
+
+    #[test]
+    fn responsible_grid_heights_fit_multiline_text_under_compact_cap() {
+        let text = "教务处\n张三\n科研处\n李四\n人事处\n王五\n办公室\n赵六";
+        let pairs = [
+            ("教务处", "张三"),
+            ("科研处", "李四"),
+            ("人事处", "王五"),
+            ("办公室", "赵六"),
+        ];
+        let mut doc = RoadmapDoc::blank("责任行高测试");
+        doc.categories = vec![RoadCategory {
+            id: "c-h".into(),
+            name: "职责类别".into(),
+            tasks: vec![
+                RoadTask {
+                    id: "t-single".into(),
+                    code: "1".into(),
+                    subcategory: "子".into(),
+                    name: "单节点任务".into(),
+                    nodes: vec![responsible_node("hs", "单节点多行", &pairs)],
+                },
+                RoadTask {
+                    id: "t-merged".into(),
+                    code: "2".into(),
+                    subcategory: "子".into(),
+                    name: "合并任务".into(),
+                    nodes: vec![
+                        responsible_node("hm1", "合并一", &pairs),
+                        responsible_node("hm2", "合并二", &pairs),
+                    ],
+                },
+            ],
+        }];
+        let mut harness = plan_harness_from_doc(doc);
+        let ms_id = harness.state().manuscript_id;
+        harness.set_size(egui::vec2(1280.0, 1400.0));
+        harness.run_steps(3);
+        assert!(
+            !current_tab(&harness, ms_id).unwrap().wrap_text,
+            "默认是紧凑（截断）模式，责任列仍必须多行完整显示"
+        );
+        let shapes = &harness.output().shapes;
+        let inline = collect_text_rects(shapes, "教务处\n张三");
+        assert_eq!(inline.len(), 2, "单节点段与合并段各一块责任文本");
+        assert!(
+            inline.iter().all(|(_, elided)| !elided),
+            "截断模式下责任列不得折回单行省略：{inline:?}"
+        );
+        let mut galleys = collect_exact_galleys(shapes, text);
+        assert_eq!(galleys.len(), 2);
+        galleys.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        let single_text = galleys[0];
+        let merged_text = galleys[1];
+
+        let single_row = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "节点 单节点多行")
+            .rect();
+        assert!(
+            single_text.height() > 120.0,
+            "8 行责任文本应完整排版：{:?}",
+            single_text.height()
+        );
+        assert!(
+            single_row.height() > COMPACT_ACCEPT_MAX_H + 0.5,
+            "紧凑模式 96px 封顶不得裁切责任文本，实测行高 {}",
+            single_row.height()
+        );
+        assert!(
+            (single_row.height() - (single_text.height() + 14.0)).abs() <= 1.5,
+            "单节点行高应贴合整块责任文本高度：行高 {}，文本高 {}",
+            single_row.height(),
+            single_text.height()
+        );
+        assert!(
+            single_text.top() >= single_row.top() + 4.0
+                && single_text.bottom() <= single_row.bottom() - 4.0,
+            "责任文本不得被行边界裁切：{single_text:?} vs {single_row:?}"
+        );
+        assert!(
+            (single_text.center().y - single_row.center().y).abs() <= 1.0,
+            "单节点责任文本垂直居中"
+        );
+
+        let row_m1 = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "节点 合并一")
+            .rect();
+        let row_m2 = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "节点 合并二")
+            .rect();
+        assert!((row_m2.top() - row_m1.bottom()).abs() <= 0.6);
+        let segment_h = row_m2.bottom() - row_m1.top();
+        assert!(
+            merged_text.top() >= row_m1.top() + 4.0
+                && merged_text.bottom() <= row_m2.bottom() - 4.0,
+            "合并段整块责任文本不得被裁切：{merged_text:?} vs {row_m1:?}/{row_m2:?}"
+        );
+        assert!(
+            (merged_text.center().y - (row_m1.top() + row_m2.bottom()) / 2.0).abs() <= 1.0,
+            "合并段责任文本垂直居中"
+        );
+        assert!(
+            (segment_h - (merged_text.height() + 14.0)).abs() <= 1.5,
+            "合并段总高应等于整块文本所需高度，不能每行重复测量：段高 {segment_h}，文本高 {}",
+            merged_text.height()
+        );
+        assert!(
+            row_m1.height() < single_row.height() - 10.0,
+            "合并段把高度分摊到两行，不应每行都按整块文本增高：单行 {} / 单节点行 {}",
+            row_m1.height(),
+            single_row.height()
+        );
+        assert!(
+            (segment_h - single_row.height()).abs() <= 1.5,
+            "相同责任文本的单节点与合并段总高度应一致：{segment_h} vs {}",
+            single_row.height()
+        );
+    }
+
+    #[test]
+    fn responsible_grid_wraps_long_unit_name_inside_column_and_centers() {
+        let long_unit = "教务处课程建设与教学评价改革专项工作办公室";
+        let mut doc = RoadmapDoc::blank("责任长单位折行测试");
+        doc.categories = vec![RoadCategory {
+            id: "c-wrap".into(),
+            name: "职责类别".into(),
+            tasks: vec![RoadTask {
+                id: "t-wrap".into(),
+                code: "1".into(),
+                subcategory: "子".into(),
+                name: "长单位任务".into(),
+                nodes: vec![responsible_node(
+                    "lw1",
+                    "长单位节点",
+                    &[(long_unit, "张三")],
+                )],
+            }],
+        }];
+        let mut harness = plan_harness_from_doc(doc);
+        harness.run_steps(2);
+        let shapes = &harness.output().shapes;
+        let row = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "节点 长单位节点")
+            .rect();
+        let col = responsibility_column_rect(shapes, row);
+        let rects = collect_text_rects(shapes, long_unit);
+        assert_eq!(rects.len(), 1, "长单位名应作为一整块责任文本绘制");
+        let (text_rect, elided) = rects[0];
+        assert!(!elided, "长单位名在列宽内折行而不是省略");
+        assert!(
+            text_rect.width() <= col.width() - 2.0,
+            "折行后文本宽度不得越过责任列：{text_rect:?} vs {col:?}"
+        );
+        assert!(
+            text_rect.height() > 40.0,
+            "长单位名折行后高度应超过单行：{:?}",
+            text_rect.height()
+        );
+        assert!(
+            row.height() > ROAD_ROW_H + 0.5,
+            "折行后的责任文本应撑高所在行，实测 {}",
+            row.height()
+        );
+        assert!(
+            text_rect.top() >= row.top() + 4.0 && text_rect.bottom() <= row.bottom() - 4.0,
+            "折行责任文本不得被裁切：{text_rect:?} vs {row:?}"
+        );
+        assert!(
+            (text_rect.center().x - col.center().x).abs() <= 1.0,
+            "折行文本水平居中：{:?} vs {col:?}",
+            text_rect.center()
+        );
+        assert!(
+            (text_rect.center().y - row.center().y).abs() <= 1.0,
+            "折行文本垂直居中：{:?} vs {row:?}",
+            text_rect.center()
+        );
+    }
+
+    #[test]
+    fn responsible_grid_groups_by_visible_node_order_after_filter() {
+        let mut doc = RoadmapDoc::blank("责任筛选切段测试");
+        doc.categories = vec![RoadCategory {
+            id: "c-filter".into(),
+            name: "职责类别".into(),
+            tasks: vec![RoadTask {
+                id: "t-filter".into(),
+                code: "1".into(),
+                subcategory: "子".into(),
+                name: "筛选任务".into(),
+                nodes: vec![
+                    responsible_node("fa1", "保留甲", &[("教务处", "周明")]),
+                    responsible_node("fa2", "过滤掉", &[("科研处", "林悦")]),
+                    responsible_node("fa3", "保留乙", &[("教务处", "周明")]),
+                ],
+            }],
+        }];
+        let mut harness = plan_harness_from_doc(doc);
+        {
+            let shapes = &harness.output().shapes;
+            assert_eq!(
+                collect_exact_galleys(shapes, "教务处\n周明").len(),
+                2,
+                "未筛选时相同责任被中间节点隔开，不合并"
+            );
+            assert_eq!(collect_exact_galleys(shapes, "科研处\n林悦").len(), 1);
+        }
+        set_tab_filter_or_view(&mut harness, |tab| tab.filter.keyword = "保留".into());
+        harness.run_steps(3);
+        let shapes = &harness.output().shapes;
+        assert!(
+            collect_exact_galleys(shapes, "科研处\n林悦").is_empty(),
+            "被筛掉的节点不再绘制"
+        );
+        let blocks = collect_exact_galleys(shapes, "教务处\n周明");
+        assert_eq!(
+            blocks.len(),
+            1,
+            "筛选后按当前可见节点顺序切段，原本隔开的相同责任相邻合并"
+        );
+        let row_a = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "节点 保留甲")
+            .rect();
+        let row_b = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "节点 保留乙")
+            .rect();
+        assert!(
+            blocks[0].top() >= row_a.top() - 0.6 && blocks[0].bottom() <= row_b.bottom() + 0.6,
+            "筛选后的合并块跨越两个可见节点行"
+        );
+        assert!(
+            (blocks[0].center().y - (row_a.top() + row_b.bottom()) / 2.0).abs() <= 1.0,
+            "筛选后合并块垂直居中"
         );
     }
 }

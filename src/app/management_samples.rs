@@ -1347,6 +1347,195 @@ fn work_plan_samples() {
     theme::reconfigure_style(&ctx);
 }
 
+/// 责任列视觉验收样张数据：同任务合并、跨任务不合并、长单位折行与空责任。
+#[cfg(all(test, feature = "task-assistant"))]
+fn responsibility_visual_doc() -> crate::work_plan::RoadmapDoc {
+    use crate::work_plan::{
+        AcceptItem, NodeStatus, Responsible, RoadCategory, RoadNode, RoadTask, RoadmapDoc,
+    };
+
+    let node = |id: &str, name: &str, due: &str, pairs: &[(&str, &str)]| -> RoadNode {
+        let mut node = RoadNode {
+            id: id.into(),
+            name: name.into(),
+            due_date: due.into(),
+            deliverable: "阶段成果材料".into(),
+            responsible: pairs
+                .iter()
+                .map(|(unit, owner)| Responsible {
+                    unit: (*unit).into(),
+                    owner: (*owner).into(),
+                })
+                .collect(),
+            acceptance_items: vec![AcceptItem {
+                text: "形成阶段成果并完成归档".into(),
+                done: false,
+            }],
+            status: NodeStatus::None,
+            ..Default::default()
+        };
+        node.sync_acceptance_text();
+        node.status = node.effective_status();
+        node
+    };
+    let shared = [
+        ("教务处（课程建设与教学运行科）", "周明（课程建设负责人）"),
+        ("教研中心（课程与教材研究室）", "林悦（课程开发专员）"),
+    ];
+    let boundary = [("质量办", "高远")];
+    let mut doc = RoadmapDoc::blank("责任列合并与换行验收样张");
+    doc.categories = vec![RoadCategory {
+        id: "resp-cat".into(),
+        name: "责任合并验收线".into(),
+        tasks: vec![
+            RoadTask {
+                id: "resp-task-a".into(),
+                code: "1".into(),
+                subcategory: "课程建设".into(),
+                name: "重点任务甲（同任务责任合并）".into(),
+                nodes: vec![
+                    node(
+                        "resp-a1",
+                        "节点甲一：完成课程群需求调研",
+                        "2027-03-31",
+                        &shared,
+                    ),
+                    node("resp-a2", "节点甲二：形成示范课程包", "2027-06-30", &shared),
+                    node(
+                        "resp-a3",
+                        "节点甲三：质量办独立负责",
+                        "2027-09-30",
+                        &boundary,
+                    ),
+                ],
+            },
+            RoadTask {
+                id: "resp-task-b".into(),
+                code: "2".into(),
+                subcategory: "教学评价".into(),
+                name: "重点任务乙（跨任务独立成格）".into(),
+                nodes: vec![
+                    node(
+                        "resp-b1",
+                        "节点乙一：与甲三同责任但跨任务",
+                        "2027-04-30",
+                        &boundary,
+                    ),
+                    node(
+                        "resp-b2",
+                        "节点乙二：长单位名与责任人折行",
+                        "2027-07-31",
+                        &[
+                            ("教务处课程建设与教学评价改革专项工作办公室", "张三"),
+                            ("发展规划处综合改革与规划编制科", "李四"),
+                        ],
+                    ),
+                    node("resp-b3", "节点乙三：尚未填写责任信息", "2027-10-31", &[]),
+                ],
+            },
+        ],
+    }];
+    doc
+}
+
+/// 责任列专用视觉验收界面样张。
+/// 运行示例：`cargo test --locked work_plan_responsibility_samples -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore = "生成路线图责任列视觉验收样张"]
+#[cfg(feature = "task-assistant")]
+fn work_plan_responsibility_samples() {
+    let ctx = egui::Context::default();
+    theme::set_current(crate::models::ThemeName::Smartisan);
+    theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+    theme::configure_icons(&ctx);
+    theme::configure_style(&ctx);
+    let doc = responsibility_visual_doc();
+
+    let mut app = fixture();
+    let ms = app
+        .work_plan_store
+        .as_mut()
+        .unwrap()
+        .import_roadmap(doc)
+        .unwrap()
+        .manuscript_id;
+    app.tabs = vec![TabRef::Plan(ms)];
+    app.active_tab = 0;
+    app.status = "就绪 · 本地数据已保存".into();
+
+    let out_dir = std::env::var("WORK_PLAN_RESP_DIR")
+        .unwrap_or_else(|_| "tmp/visual-verify/roadmap-responsibility/ui".to_string());
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let mut canvas = crate::ui_snapshot::Canvas::default();
+    for (scene_index, (scene, width, height, debug)) in [
+        ("responsibility-merge-1280", 1280.0, 900.0, None),
+        ("responsibility-merge-1024", 1024.0, 900.0, None),
+        (
+            "responsibility-merge-wrap-1024",
+            1024.0,
+            900.0,
+            Some("road_wrap"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        app.work_plan_ui = crate::work_plan_ui::State::default();
+        app.work_plan_ui.debug_open = debug;
+        let size = egui::vec2(width, height);
+        for frame in 0..3 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    time: Some((scene_index * 4 + frame) as f64),
+                    ..Default::default()
+                },
+                |ui| {
+                    theme::smartisan::management_page_dense(ui, |ui| {
+                        app.plan_tab_ui(ui, ms);
+                    });
+                },
+            );
+            if frame < 2 {
+                canvas.absorb(&mut output.textures_delta);
+            } else {
+                canvas.render(
+                    &ctx,
+                    output,
+                    size,
+                    theme::canvas(),
+                    &std::path::Path::new(&out_dir).join(format!("{scene}.png")),
+                );
+            }
+        }
+    }
+    theme::set_current(crate::models::ThemeName::default());
+    theme::reconfigure_style(&ctx);
+}
+
+/// 生成责任列合并导出样张，供实际打开 Excel 后目视与视觉模型验收。
+/// 运行示例：`cargo test --locked work_plan_responsibility_export_sample -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore = "生成路线图责任列合并导出样张"]
+#[cfg(feature = "task-assistant")]
+fn work_plan_responsibility_export_sample() {
+    use crate::work_plan::{DateGranularity, RoadmapFilter};
+
+    let doc = responsibility_visual_doc();
+    let bytes = crate::work_plan::xlsx::export_roadmap_xlsx_with_granularity(
+        &doc,
+        &RoadmapFilter::default(),
+        DateGranularity::Day,
+    )
+    .unwrap();
+    let out_dir = std::env::var("WORK_PLAN_RESP_EXPORT_DIR")
+        .unwrap_or_else(|_| "tmp/visual-verify/roadmap-responsibility/export".to_string());
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let path = std::path::Path::new(&out_dir).join("roadmap-responsibility-export.xlsx");
+    std::fs::write(&path, bytes).unwrap();
+    println!("wrote {}", path.display());
+}
+
 #[cfg(feature = "task-assistant")]
 #[derive(Clone, Copy)]
 enum VisualTheme {

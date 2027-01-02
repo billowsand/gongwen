@@ -135,6 +135,49 @@ pub(crate) fn text_cell_font(
     response
 }
 
+/// 多行文本在整块区域内水平、垂直居中绘制：始终按换行排版、不省略，供路线图责任列
+/// （含跨节点合并的文本块）使用。文本含换行或被省略时沿用格内悬停全文提示。
+pub(crate) fn centered_wrapped_text(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    text: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+    tip: Option<&str>,
+) -> egui::Response {
+    let response = ui.interact(
+        rect,
+        egui::Id::unique((
+            "grid_centered_wrapped_tip",
+            text,
+            rect.min.x.to_bits(),
+            rect.min.y.to_bits(),
+        )),
+        egui::Sense::hover(),
+    );
+    if !rect.intersects(ui.clip_rect()) {
+        return response;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return response;
+    }
+    let max_w = (rect.width() - CELL_PAD_X * 2.0).max(8.0);
+    let galley = layout_cell(ui, trimmed, &font, color, max_w, true);
+    ui.painter().galley(
+        egui::pos2(
+            rect.center().x - galley.size().x / 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley.clone(),
+        color,
+    );
+    if galley.elided || tip.is_some() || trimmed.contains(['\n', '\r']) {
+        defer_tooltip(ui, rect, tip.unwrap_or(trimmed));
+    }
+    response
+}
+
 pub(crate) fn measure_cell_height(
     ui: &egui::Ui,
     text: &str,
