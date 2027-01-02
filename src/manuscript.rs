@@ -282,6 +282,8 @@ pub enum OpenTab {
     Manuscript(i64),
     /// 一个常驻页面，名称由调用方自己解释。
     Page(String),
+    /// 工作计划标签页：值为稿件壳 id（路线图 / 周工作计划）。
+    Plan(i64),
 }
 
 /// 列表行：只取列表/过滤需要的轻量字段。
@@ -407,13 +409,15 @@ pub(crate) struct CitationSourceRow {
     pub version_content_markdown: Option<String>,
 }
 
-/// 不可变版本与版本列表的查询缓存（配合 `total_changes` 失效）。
+type VersionListCache = std::cell::RefCell<((u64, u64), HashMap<i64, Vec<VersionRow>>)>;
+
+/// 不可变版本与版本列表的查询缓存（配合 `total_changes` 与 `PRAGMA data_version` 失效）。
 #[derive(Default)]
 struct VersionCaches {
     records: std::cell::RefCell<HashMap<(i64, i64), std::sync::Arc<VersionRecord>>>,
     config_records: std::cell::RefCell<HashMap<i64, std::sync::Arc<AppConfig>>>,
-    /// 首元素记录构建时的 `total_changes()`，连接有任何写入即失效重查。
-    lists: std::cell::RefCell<(u64, HashMap<i64, Vec<VersionRow>>)>,
+    /// 键为构建时的 `(total_changes, PRAGMA data_version)`，本连接或其它连接有写入即失效重查。
+    lists: VersionListCache,
     config_lists: std::cell::RefCell<Option<(u64, Vec<ConfigVersionRow>)>>,
 }
 
@@ -642,6 +646,11 @@ impl ManuscriptStore {
                      VALUES (?1, 'page', NULL, ?2, ?3)",
                     params![ord as i64, name, is_active],
                 )?,
+                OpenTab::Plan(id) => tx.execute(
+                    "INSERT INTO open_tabs (ord, kind, manuscript_id, page, is_active)
+                     VALUES (?1, 'plan', ?2, NULL, ?3)",
+                    params![ord as i64, id, is_active],
+                )?,
             };
         }
         tx.commit()?;
@@ -668,6 +677,7 @@ impl ManuscriptStore {
             let tab = match (kind.as_str(), manuscript_id, page) {
                 ("doc", Some(id), _) => OpenTab::Manuscript(id),
                 ("page", _, Some(name)) => OpenTab::Page(name),
+                ("plan", Some(id), _) => OpenTab::Plan(id),
                 _ => continue,
             };
             if is_active != 0 {
@@ -981,12 +991,60 @@ impl ManuscriptStore {
             deleted.push(content);
         }
         let tx = self.conn.transaction()?;
-        send_package::detach_before_delete(&tx, id)?;
-        tx.execute("DELETE FROM manuscripts WHERE id=?1", [id])?;
-        search::remove_row(&tx, id)?;
-        ledger::remove_auto(&tx, id)?;
+        Self::delete_row_on(&tx, id)?;
         tx.commit()?;
         self.purge_orphan_images(&deleted, live_contents);
+        Ok(())
+    }
+
+    /// 在给定事务内执行单篇稿件的壳删除：送批材料解绑、`manuscripts` 行删除、
+    /// FTS 与发文台账清理。不接收 `self`，避免与 `self.conn.transaction()` 的可变借用冲突；
+    /// 调用方负责事务提交/回滚以及提交后的孤儿图片清理。
+    pub(crate) fn delete_row_on(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<()> {
+        send_package::detach_before_delete(tx, id)?;
+        tx.execute("DELETE FROM manuscripts WHERE id=?1", [id])?;
+        search::remove_row(tx, id)?;
+        ledger::remove_auto(tx, id)?;
+        Ok(())
+    }
+
+    /// 在同一事务里先执行 `delete_plan`（删除 `wp_*` 等外部结构化表），再删除计划壳、
+    /// 历史版本（外键级联）与同步记录；任一步失败整体回滚，不会出现列表消失但壳仍在、
+    /// 下次同步又从壳复活的情况。提交后再尽力回收孤儿图片，清理失败不影响已提交结果。
+    /// `id <= 0` 兼容尚未建壳的旧遗留计划，只执行 `delete_plan`。
+    pub(crate) fn delete_plan_with<F>(&mut self, id: i64, delete_plan: F) -> Result<()>
+    where
+        F: FnOnce(&Connection) -> Result<()>,
+    {
+        if id <= 0 {
+            let tx = self.conn.transaction()?;
+            delete_plan(&tx)?;
+            tx.commit()?;
+            return Ok(());
+        }
+        let current = self.status_of(id)?.context("工作计划不存在")?;
+        if current == ManuscriptStatus::Archived {
+            bail!("已归档的工作计划不可删除");
+        }
+        // 事务前收集正文供提交后孤儿图片清理使用（计划 JSON 一般不会引用图片，无匹配直接跳过）。
+        let mut deleted = self.version_contents_of(id)?;
+        if let Some(content) = self.content_of(id)? {
+            deleted.push(content);
+        }
+        let tx = self.conn.transaction()?;
+        let result = (|| -> Result<()> {
+            delete_plan(&tx)?;
+            Self::delete_row_on(&tx, id)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => tx.commit()?,
+            Err(error) => {
+                drop(tx);
+                return Err(error);
+            }
+        }
+        self.purge_orphan_images(&deleted, &[]);
         Ok(())
     }
 
@@ -1606,7 +1664,14 @@ impl ManuscriptStore {
 
     /// 列出一篇稿件的版本历史（升序，最新在最后）。
     pub fn list_manuscript_versions(&mut self, manuscript_id: i64) -> Result<Vec<VersionRow>> {
-        let changes = self.conn.total_changes();
+        // total_changes 只统计本连接写入；其他连接/进程提交版本时本连接的 total_changes 不变，
+        // 必须结合 SQLite PRAGMA data_version 才能让跨连接缓存失效。
+        let changes = (
+            self.conn.total_changes(),
+            self.conn
+                .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                .unwrap_or(0) as u64,
+        );
         {
             let mut cache = self.version_caches.lists.borrow_mut();
             if cache.0 != changes {
@@ -2831,6 +2896,50 @@ mod tests {
         let (tabs, active) = store.load_open_tabs().unwrap();
         assert_eq!(tabs, vec![OpenTab::Page("vocabulary".into())]);
         assert_eq!(active, 0);
+    }
+
+    #[test]
+    fn open_tabs_plan_variant_roundtrips_and_legacy_rows_load() {
+        let mut store = mem_store();
+        let plan_id = store
+            .create_plan_shell("roadmap", "会话路线图", "", "{\"id\":\"p\"}")
+            .unwrap();
+        store
+            .save_open_tabs(
+                &[
+                    OpenTab::Plan(plan_id),
+                    OpenTab::Page("settings".into()),
+                    OpenTab::Plan(plan_id + 1),
+                ],
+                2,
+            )
+            .unwrap();
+        let (tabs, active) = store.load_open_tabs().unwrap();
+        assert_eq!(
+            tabs,
+            vec![
+                OpenTab::Plan(plan_id),
+                OpenTab::Page("settings".into()),
+                OpenTab::Plan(plan_id + 1),
+            ]
+        );
+        assert_eq!(active, 2);
+
+        // 模拟旧库只含 doc/page 行（以及未知 kind 行被忽略）也能照常读取。
+        store
+            .conn
+            .execute_batch(
+                "DELETE FROM open_tabs;\
+                 INSERT INTO open_tabs(ord, kind, manuscript_id, page, is_active) \
+                 VALUES(0, 'doc', 42, NULL, 0), (1, 'page', NULL, 'manuscript', 1), (2, 'unknown', 9, NULL, 0);",
+            )
+            .unwrap();
+        let (tabs, active) = store.load_open_tabs().unwrap();
+        assert_eq!(
+            tabs,
+            vec![OpenTab::Manuscript(42), OpenTab::Page("manuscript".into())]
+        );
+        assert_eq!(active, 1);
     }
 
     #[test]

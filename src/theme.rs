@@ -48,6 +48,8 @@ pub(crate) use icons::{
 };
 #[cfg(test)]
 pub(crate) use palette::current_paper;
+#[cfg(test)]
+pub(crate) use palette::set_theme_palette_for_test;
 pub(crate) use palette::{
     MdPalette, PaperFamily, Theme, accent, accent_active, accent_hover, accent_soft, border,
     border_strong, by_name, canvas, current, danger, danger_soft, info, revision, set_current,

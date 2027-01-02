@@ -2,14 +2,22 @@
 //!
 //! 版式照着 `examples/工作计划_路线图_测试样例.xlsx` 的「路线图 (汇总)」页：大标题、两行合并表头
 //! （「重点任务」跨 C:D 两列）、类别通栏「一、能力线(15项任务，42个节点)」、同一重点
-//! 任务的编号 / 子类别 / 重点任务纵向合并、时间节点写成「2026年\\n6月」、责任单位与
-//! 责任人按行一一对应。导入时反过来按这些特征还原层级。
+//! 任务的编号 / 子类别 / 重点任务纵向合并、时间节点写成「2026年\n6月」、责任单位与
+//! 责任人按行一一对应。导入时反过来按这些特征还原层级；勾选状态、备注、空任务边界等
+//! 可见表格表达不了的信息放在隐藏 `_gongwen_plan_meta` 表，可见文本仍是用户修改的权威。
 
+use super::meta::{
+    EMPTY_NODE_PLACEHOLDER, KIND_ROADMAP, MetaAcceptItem, PlanMeta, RoadRowMeta, load_from_sheets,
+    merge_cell, write_cell,
+};
 use super::read::Sheet;
+use crate::time_util::{Datelike, NaiveDate};
 use crate::work_plan::model::*;
 use crate::work_plan::week;
-use anyhow::{Context, Result};
+use crate::work_plan::week::DateGranularity;
+use anyhow::{Context, Result, bail};
 use rust_xlsxwriter::{Format, FormatAlign, FormatBorder, Workbook};
+use std::collections::HashMap;
 
 const SHEET_NAME: &str = "路线图 (汇总)";
 const COL_WIDTHS: [f64; 9] = [6.58, 13.75, 20.58, 20.08, 13.75, 28.33, 59.58, 29.75, 11.33];
@@ -25,12 +33,12 @@ const HEADERS: [&str; 9] = [
     "责任人",
 ];
 
-/// 导出前筛选：时间按节点时间节点落在起止年月内过滤（含两端）；其余按字段包含匹配。空表示不筛。
+/// 导出前筛选：时间按节点到期日落在起止日期内过滤（含两端）；其余按字段包含匹配。空表示不筛。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RoadmapFilter {
-    /// 开始年月（`YYYY-MM`，也接受 `2026`、`2026年7月`；只填年份按 1 月处理）。
+    /// 开始日期（`YYYY-MM-DD`；兼容只填 `2026-06` 按当月 1 日、只填 `2026` 按 1 月 1 日）。
     pub due_from: String,
-    /// 结束年月（`YYYY-MM`；只填年份按 12 月处理）。
+    /// 结束日期（`YYYY-MM-DD`；兼容只填 `2026-06` 按当月最后一天、只填 `2026` 按 12 月 31 日）。
     pub due_to: String,
     pub category: String,
     pub subcategory: String,
@@ -38,6 +46,8 @@ pub struct RoadmapFilter {
     pub unit: String,
     pub status: String,
     pub keyword: String,
+    /// 精确类别 id 筛选：非空时优先于 `category` 模糊文本。
+    pub category_id: String,
 }
 
 impl RoadmapFilter {
@@ -50,62 +60,112 @@ impl RoadmapFilter {
             && self.unit.trim().is_empty()
             && self.status.trim().is_empty()
             && self.keyword.trim().is_empty()
+            && self.category_id.trim().is_empty()
     }
 
-    /// 解析开始年月；空串或非法输入返回 `None`。
-    pub fn start_ym(&self) -> Option<(i32, u32)> {
-        week::parse_month_bound(&self.due_from, false)
+    /// 解析开始日期（闭区间下界）；空串或非法输入返回 `None`。
+    pub fn start_date(&self) -> Option<NaiveDate> {
+        week::parse_date_bound(&self.due_from, false)
     }
 
-    /// 解析结束年月；空串或非法输入返回 `None`。
-    pub fn end_ym(&self) -> Option<(i32, u32)> {
-        week::parse_month_bound(&self.due_to, true)
+    /// 解析结束日期（闭区间上界）；空串或非法输入返回 `None`。
+    pub fn end_date(&self) -> Option<NaiveDate> {
+        week::parse_date_bound(&self.due_to, true)
     }
 
-    /// 节点是否落在起止年月范围内（含两端）。
-    /// 起止年月都未填时恒为真；限定了范围时，缺失或非法时间节点的节点不保留。
-    pub fn due_in_range(&self, due_ym: &str) -> bool {
-        let from = self.start_ym();
-        let to = self.end_ym();
+    /// 起止日期校验：非空却解析不出、或开始晚于结束时返回明确中文错误。
+    pub fn validation_error(&self) -> Option<String> {
+        if !self.due_from.trim().is_empty() && self.start_date().is_none() {
+            return Some(format!(
+                "开始日期「{}」格式不正确，请填写如 2026-06-15、2026-06 或 2026",
+                self.due_from.trim()
+            ));
+        }
+        if !self.due_to.trim().is_empty() && self.end_date().is_none() {
+            return Some(format!(
+                "结束日期「{}」格式不正确，请填写如 2026-06-15、2026-06 或 2026",
+                self.due_to.trim()
+            ));
+        }
+        if let (Some(from), Some(to)) = (self.start_date(), self.end_date())
+            && from > to
+        {
+            return Some(format!(
+                "开始日期（{}）不能晚于结束日期（{}）",
+                week::format_date(from),
+                week::format_date(to)
+            ));
+        }
+        None
+    }
+
+    /// 节点是否落在起止日期范围内（含两端）。
+    /// 非空非法边界 fail-closed（恒为 false）；都未填时恒为真；限定范围时缺失/非法时间节点不保留。
+    pub fn due_in_range(&self, due_date: &str) -> bool {
+        if self.validation_error().is_some() {
+            return false;
+        }
+        let from = self.start_date();
+        let to = self.end_date();
         if from.is_none() && to.is_none() {
             return true;
         }
-        let Some(due) = week::parse_ym(due_ym).or_else(|| week::parse_due_ym(due_ym)) else {
+        let Some(due) = week::parse_due_input(due_date) else {
             return false;
         };
         from.is_none_or(|bound| due >= bound) && to.is_none_or(|bound| due <= bound)
     }
 
-    fn node_matches(&self, category: &RoadCategory, task: &RoadTask, node: &RoadNode) -> bool {
-        if !self.due_in_range(&node.due_ym) {
+    /// 唯一筛选谓词：界面各视图与导出 `apply` 共用。
+    pub fn matches_node(&self, category: &RoadCategory, task: &RoadTask, node: &RoadNode) -> bool {
+        if !self.due_in_range(&node.due_date) {
             return false;
         }
-        if !contains(&category.name, &self.category) {
+        let category_id = self.category_id.trim();
+        if !category_id.is_empty() {
+            if category.id != category_id {
+                return false;
+            }
+        } else if !contains_ci(&category.name, &self.category) {
             return false;
         }
-        if !contains(&task.subcategory, &self.subcategory) {
+        if !contains_ci(&task.subcategory, &self.subcategory) {
             return false;
         }
-        if !self.owner.trim().is_empty()
+        let owner_filter = self.owner.trim();
+        if !owner_filter.is_empty()
             && !node
                 .responsible
                 .iter()
-                .any(|pair| contains(&pair.owner, &self.owner))
+                .any(|pair| contains_ci(&pair.owner, owner_filter))
+            && !road_node_owner_names(node)
+                .iter()
+                .any(|name| contains_ci(name, owner_filter))
         {
             return false;
         }
-        if !self.unit.trim().is_empty()
+        let unit_filter = self.unit.trim();
+        if !unit_filter.is_empty()
             && !node
                 .responsible
                 .iter()
-                .any(|pair| contains(&pair.unit, &self.unit))
+                .any(|pair| contains_ci(&pair.unit, unit_filter))
         {
             return false;
         }
-        if !self.status.trim().is_empty()
-            && !node.effective_status().label().contains(self.status.trim())
-        {
-            return false;
+        let status_filter = self.status.trim();
+        if !status_filter.is_empty() {
+            let effective = node.effective_status();
+            let ok = match NodeStatus::from_filter_text(status_filter) {
+                Some(status) => effective == status,
+                None => {
+                    contains_ci(effective.label(), status_filter)
+                        || contains_ci(effective.short_label(), status_filter)
+                }
+            };
+            if !ok {
+                return false;
+            }
         }
         let keyword = self.keyword.trim();
         if !keyword.is_empty() {
@@ -118,12 +178,14 @@ impl RoadmapFilter {
                 &node.deliverable,
                 &node.acceptance,
             ]
-            .iter()
-            .any(|text| text.contains(keyword))
-                || node
-                    .responsible
+            .into_iter()
+            .any(|text| contains_ci(text, keyword))
+                || node.responsible.iter().any(|pair| {
+                    contains_ci(&pair.unit, keyword) || contains_ci(&pair.owner, keyword)
+                })
+                || road_node_owner_names(node)
                     .iter()
-                    .any(|pair| pair.unit.contains(keyword) || pair.owner.contains(keyword));
+                    .any(|name| contains_ci(name, keyword));
             if !hay {
                 return false;
             }
@@ -148,7 +210,7 @@ impl RoadmapFilter {
                 let nodes: Vec<RoadNode> = task
                     .nodes
                     .iter()
-                    .filter(|node| self.node_matches(category, task, node))
+                    .filter(|node| self.matches_node(category, task, node))
                     .cloned()
                     .collect();
                 if nodes.is_empty() {
@@ -166,191 +228,374 @@ impl RoadmapFilter {
     }
 }
 
-fn contains(haystack: &str, needle: &str) -> bool {
+fn contains_ci(haystack: &str, needle: &str) -> bool {
     let needle = needle.trim();
-    needle.is_empty() || haystack.contains(needle)
+    if needle.is_empty() {
+        return true;
+    }
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+/// 导出 E 列「时间节点」文本：跟随当前显示粒度；非标准原文原样导出。
+/// 按日/按月用换行贴近样表两行风格，导入端去空白后均能准确还原到对应期末。
+fn due_export_text(due_date: &str, granularity: DateGranularity) -> String {
+    let trimmed = due_date.trim();
+    let Some(date) = week::parse_due_input(trimmed) else {
+        return trimmed.to_string();
+    };
+    match granularity {
+        DateGranularity::Year => format!("{}年", date.year()),
+        DateGranularity::Quarter => {
+            format!("{}年Q{}", date.year(), week::quarter_of(date.month()))
+        }
+        DateGranularity::Month => format!("{}年\n{}月", date.year(), date.month()),
+        DateGranularity::Day => {
+            format!("{}年\n{}月{}日", date.year(), date.month(), date.day())
+        }
+    }
+}
+
+fn fold_item_line(text: &str) -> String {
+    if text.contains(['\n', '\r']) {
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        text.trim().to_string()
+    }
 }
 
 /// 生成路线图 Excel 字节（未加密；加密封装交给统一导出会话）。
+/// 默认按「按日」粒度写出完整日期（无损导出，供测试与无损导出校验使用）。
+#[cfg(test)]
 pub fn export_roadmap_xlsx(doc: &RoadmapDoc, filter: &RoadmapFilter) -> Result<Vec<u8>> {
+    export_roadmap_xlsx_with_granularity(doc, filter, DateGranularity::Day)
+}
+
+/// 按指定显示粒度生成路线图 Excel：E 列日期文字粒度跟随界面当前「日期显示」选择。
+pub fn export_roadmap_xlsx_with_granularity(
+    doc: &RoadmapDoc,
+    filter: &RoadmapFilter,
+    date_granularity: DateGranularity,
+) -> Result<Vec<u8>> {
+    if let Some(error) = filter.validation_error() {
+        bail!(error);
+    }
     let filtered = filter.apply(doc);
+    let filtered_nodes: usize = filtered
+        .categories
+        .iter()
+        .flat_map(|category| &category.tasks)
+        .map(|task| task.nodes.len())
+        .sum();
+    if !filter.is_empty() && filtered_nodes == 0 {
+        bail!("当前筛选条件下没有可导出的节点，未生成空报表");
+    }
+
     let mut workbook = Workbook::new();
-    let sheet = workbook.add_worksheet();
-    sheet.set_name(SHEET_NAME)?;
-    for (index, width) in COL_WIDTHS.iter().enumerate() {
-        sheet.set_column_width(index as u16, *width)?;
-    }
-
-    let title_format = Format::new()
-        .set_font_name("方正小标宋简体")
-        .set_font_size(24)
-        .set_align(FormatAlign::Center)
-        .set_align(FormatAlign::VerticalCenter);
-    let header_format = Format::new()
-        .set_font_name("宋体")
-        .set_font_size(11)
-        .set_bold()
-        .set_align(FormatAlign::Center)
-        .set_align(FormatAlign::VerticalCenter)
-        .set_text_wrap()
-        .set_border(FormatBorder::Thin);
-    let band_format = Format::new()
-        .set_font_name("宋体")
-        .set_font_size(13)
-        .set_bold()
-        .set_align(FormatAlign::Left)
-        .set_align(FormatAlign::VerticalCenter)
-        .set_border(FormatBorder::Thin);
-    let body_format = Format::new()
-        .set_font_name("宋体")
-        .set_font_size(11)
-        .set_align(FormatAlign::VerticalCenter)
-        .set_text_wrap()
-        .set_border(FormatBorder::Thin);
-    let center_format = body_format.clone().set_align(FormatAlign::Center);
-
-    // 大标题：A1:I1。
-    let title = if doc.title.trim().is_empty() {
-        "路线图".to_string()
-    } else {
-        doc.title.trim().to_string()
-    };
-    sheet.merge_range(0, 0, 0, 8, &title, &title_format)?;
-    sheet.set_row_height(0, 40)?;
-    // 表头：重点任务跨 C:D。
-    for (col, header) in [
-        (0u16, HEADERS[0]),
-        (1, HEADERS[1]),
-        (4, HEADERS[4]),
-        (5, HEADERS[5]),
-        (6, HEADERS[6]),
-        (7, HEADERS[7]),
-        (8, HEADERS[8]),
-    ] {
-        sheet.write_string_with_format(1, col, header, &header_format)?;
-    }
-    sheet.merge_range(1, 2, 1, 3, HEADERS[2], &header_format)?;
-    sheet.set_row_height(1, 22)?;
-
-    let mut row: u32 = 2;
-    for (ci, category) in filtered.categories.iter().enumerate() {
-        let tasks = category.tasks.len();
-        let nodes: usize = category.tasks.iter().map(|task| task.nodes.len()).sum();
-        let band = format!(
-            "{}、{}({}项任务，{}个节点)",
-            crate::cn_num::to_cn((ci + 1) as u64),
-            category.name.trim(),
-            tasks,
-            nodes
-        );
-        sheet.merge_range(row, 0, row, 8, &band, &band_format)?;
-        sheet.set_row_height(row, 24)?;
-        row += 1;
-
-        for task in &category.tasks {
-            let node_count = task.nodes.len().max(1) as u32;
-            let first = row;
-            let last = row + node_count - 1;
-            // 编号 / 子类别（样表表头写「类别」）/ 重点任务：同一任务纵向合并。
-            if node_count > 1 {
-                sheet.merge_range(first, 0, last, 0, task.code.trim(), &center_format)?;
-                sheet.merge_range(first, 1, last, 1, task.subcategory.trim(), &center_format)?;
-                sheet.merge_range(first, 2, last, 2, task.name.trim(), &body_format)?;
-            } else {
-                sheet.write_string_with_format(first, 0, task.code.trim(), &center_format)?;
-                sheet.write_string_with_format(
-                    first,
-                    1,
-                    task.subcategory.trim(),
-                    &center_format,
-                )?;
-                sheet.write_string_with_format(first, 2, task.name.trim(), &body_format)?;
-            }
-            if task.nodes.is_empty() {
-                for col in 3..9 {
-                    sheet.write_string_with_format(first, col, "", &body_format)?;
-                }
-                sheet.set_row_height(first, 20)?;
-                row += 1;
-                continue;
-            }
-            let mut max_lines = 1usize;
-            for (ni, node) in task.nodes.iter().enumerate() {
-                let r = first + ni as u32;
-                let due = week::format_due_cell(&node.due_ym);
-                let (units, owners) = responsible_columns(&node.responsible);
-                let cells: [(&str, &Format); 6] = [
-                    (node.name.trim(), &body_format),
-                    (&due, &center_format),
-                    (node.deliverable.trim(), &body_format),
-                    (node.acceptance.trim(), &body_format),
-                    (&units, &body_format),
-                    (&owners, &body_format),
-                ];
-                for (offset, (text, format)) in cells.iter().enumerate() {
-                    let col = 3 + offset as u16;
-                    sheet.write_string_with_format(r, col, *text, format)?;
-                }
-                let lines = [
-                    lines_needed(node.name.trim(), COL_WIDTHS[3]),
-                    lines_needed(&due, COL_WIDTHS[4]),
-                    lines_needed(node.deliverable.trim(), COL_WIDTHS[5]),
-                    lines_needed(node.acceptance.trim(), COL_WIDTHS[6]),
-                    lines_needed(&units, COL_WIDTHS[7]),
-                    lines_needed(&owners, COL_WIDTHS[8]),
-                    lines_needed(task.name.trim(), COL_WIDTHS[2]),
-                ]
-                .into_iter()
-                .max()
-                .unwrap_or(1);
-                max_lines = max_lines.max(lines);
-            }
-            // 每一行按该行自己的内容给高度（合并的三列借任务名估算）。
-            for (ni, node) in task.nodes.iter().enumerate() {
-                let (units, owners) = responsible_columns(&node.responsible);
-                let lines = [
-                    lines_needed(node.name.trim(), COL_WIDTHS[3]),
-                    lines_needed(&week::format_due_cell(&node.due_ym), COL_WIDTHS[4]),
-                    lines_needed(node.deliverable.trim(), COL_WIDTHS[5]),
-                    lines_needed(node.acceptance.trim(), COL_WIDTHS[6]),
-                    lines_needed(&units, COL_WIDTHS[7]),
-                    lines_needed(&owners, COL_WIDTHS[8]),
-                ]
-                .into_iter()
-                .max()
-                .unwrap_or(1);
-                let height = (lines as f64 * 15.5 + 6.0).clamp(20.0, 409.0);
-                sheet.set_row_height(first + ni as u32, height)?;
-            }
-            if node_count > 1 {
-                let merged_lines = lines_needed(task.name.trim(), COL_WIDTHS[2]);
-                let _ = merged_lines;
-                let _ = max_lines;
-            }
-            row += node_count;
+    let mut meta = PlanMeta::new(KIND_ROADMAP, SHEET_NAME, &doc.note);
+    {
+        let sheet = workbook.add_worksheet();
+        sheet.set_name(SHEET_NAME)?;
+        sheet.set_active(true);
+        for (index, width) in COL_WIDTHS.iter().enumerate() {
+            sheet.set_column_width(index as u16, *width)?;
         }
+
+        let title_format = Format::new()
+            .set_font_name("方正小标宋简体")
+            .set_font_size(24)
+            .set_align(FormatAlign::Center)
+            .set_align(FormatAlign::VerticalCenter);
+        let header_format = Format::new()
+            .set_font_name("宋体")
+            .set_font_size(11)
+            .set_bold()
+            .set_align(FormatAlign::Center)
+            .set_align(FormatAlign::VerticalCenter)
+            .set_text_wrap()
+            .set_border(FormatBorder::Thin);
+        let band_format = Format::new()
+            .set_font_name("宋体")
+            .set_font_size(13)
+            .set_bold()
+            .set_align(FormatAlign::Left)
+            .set_align(FormatAlign::VerticalCenter)
+            .set_border(FormatBorder::Thin);
+        let body_format = Format::new()
+            .set_font_name("宋体")
+            .set_font_size(11)
+            .set_align(FormatAlign::VerticalCenter)
+            .set_text_wrap()
+            .set_border(FormatBorder::Thin);
+        let center_format = body_format.clone().set_align(FormatAlign::Center);
+
+        // 大标题：A1:I1。
+        let title = if doc.title.trim().is_empty() {
+            "路线图".to_string()
+        } else {
+            doc.title.trim().to_string()
+        };
+        merge_cell(sheet, 0, 0, 0, 8, &title, &title_format, "路线图大标题")?;
+        sheet.set_row_height(0, 40)?;
+        // 表头：重点任务跨 C:D。
+        for (col, header) in [
+            (0u16, HEADERS[0]),
+            (1, HEADERS[1]),
+            (4, HEADERS[4]),
+            (5, HEADERS[5]),
+            (6, HEADERS[6]),
+            (7, HEADERS[7]),
+            (8, HEADERS[8]),
+        ] {
+            write_cell(
+                sheet,
+                1,
+                col,
+                header,
+                &header_format,
+                &format!("表头「{header}」"),
+            )?;
+        }
+        merge_cell(
+            sheet,
+            1,
+            2,
+            1,
+            3,
+            HEADERS[2],
+            &header_format,
+            "表头「重点任务」",
+        )?;
+        sheet.set_row_height(1, 22)?;
+
+        let mut row: u32 = 2;
+        for (ci, category) in filtered.categories.iter().enumerate() {
+            let tasks = category.tasks.len();
+            let nodes: usize = category.tasks.iter().map(|task| task.nodes.len()).sum();
+            let category_label = if category.name.trim().is_empty() {
+                "未命名类别"
+            } else {
+                category.name.trim()
+            };
+            let band = format!(
+                "{}、{}({}项任务，{}个节点)",
+                crate::cn_num::to_cn((ci + 1) as u64),
+                category_label,
+                tasks,
+                nodes
+            );
+            merge_cell(
+                sheet,
+                row,
+                0,
+                row,
+                8,
+                &band,
+                &band_format,
+                &format!("类别「{category_label}」分组通栏"),
+            )?;
+            sheet.set_row_height(row, 24)?;
+            row += 1;
+
+            for (ti, task) in category.tasks.iter().enumerate() {
+                let node_count = task.nodes.len().max(1) as u32;
+                let first = row;
+                let last = row + node_count - 1;
+                let task_ctx = format!("类别「{category_label}」/重点任务「{}」", task.name.trim());
+                // 编号 / 子类别（样表表头写「类别」）/ 重点任务：同一任务纵向合并。
+                if node_count > 1 {
+                    merge_cell(
+                        sheet,
+                        first,
+                        0,
+                        last,
+                        0,
+                        task.code.trim(),
+                        &center_format,
+                        &format!("{task_ctx}的编号"),
+                    )?;
+                    merge_cell(
+                        sheet,
+                        first,
+                        1,
+                        last,
+                        1,
+                        task.subcategory.trim(),
+                        &center_format,
+                        &format!("{task_ctx}的类别"),
+                    )?;
+                    merge_cell(
+                        sheet,
+                        first,
+                        2,
+                        last,
+                        2,
+                        task.name.trim(),
+                        &body_format,
+                        &format!("{task_ctx}的任务名称"),
+                    )?;
+                } else {
+                    write_cell(
+                        sheet,
+                        first,
+                        0,
+                        task.code.trim(),
+                        &center_format,
+                        &format!("{task_ctx}的编号"),
+                    )?;
+                    write_cell(
+                        sheet,
+                        first,
+                        1,
+                        task.subcategory.trim(),
+                        &center_format,
+                        &format!("{task_ctx}的类别"),
+                    )?;
+                    write_cell(
+                        sheet,
+                        first,
+                        2,
+                        task.name.trim(),
+                        &body_format,
+                        &format!("{task_ctx}的任务名称"),
+                    )?;
+                }
+                if task.nodes.is_empty() {
+                    write_cell(
+                        sheet,
+                        first,
+                        3,
+                        EMPTY_NODE_PLACEHOLDER,
+                        &body_format,
+                        &format!("{task_ctx}的空任务占位"),
+                    )?;
+                    for col in 4..9 {
+                        write_cell(
+                            sheet,
+                            first,
+                            col,
+                            "",
+                            &body_format,
+                            &format!("{task_ctx}的占位行空列"),
+                        )?;
+                    }
+                    meta.roadmap_rows.push(RoadRowMeta {
+                        row: first,
+                        is_task_start: true,
+                        is_empty_task: true,
+                        ci,
+                        ti,
+                        ni: 0,
+                        task_code: task.code.trim().to_string(),
+                        task_name: task.name.trim().to_string(),
+                        node_name: EMPTY_NODE_PLACEHOLDER.to_string(),
+                        acceptance: Vec::new(),
+                        status: NodeStatus::None.label().to_string(),
+                    });
+                    sheet.set_row_height(first, 20)?;
+                    row += 1;
+                    continue;
+                }
+
+                for (ni, node) in task.nodes.iter().enumerate() {
+                    let r = first + ni as u32;
+                    let node_ctx = format!("{task_ctx}/节点「{}」", node.name.trim());
+                    let due = due_export_text(&node.due_date, date_granularity);
+                    let (units, owners) = responsible_columns(&node.responsible);
+                    let raw_items = node.acceptance_list();
+                    let meta_items: Vec<MetaAcceptItem> = raw_items
+                        .iter()
+                        .map(|item| MetaAcceptItem {
+                            text: fold_item_line(&item.text),
+                            done: item.done,
+                        })
+                        .filter(|item| !item.text.is_empty())
+                        .collect();
+                    let visible_acceptance = if !node.acceptance_items.is_empty() {
+                        meta_items
+                            .iter()
+                            .map(|item| item.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else {
+                        node.acceptance.trim().to_string()
+                    };
+                    let fields: [(usize, &str, &Format, &str); 6] = [
+                        (3, node.name.trim(), &body_format, "节点任务名称"),
+                        (4, due.as_str(), &center_format, "时间节点"),
+                        (5, node.deliverable.trim(), &body_format, "成果形式"),
+                        (6, visible_acceptance.as_str(), &body_format, "检验标准"),
+                        (7, units.as_str(), &body_format, "责任单位"),
+                        (8, owners.as_str(), &body_format, "责任人"),
+                    ];
+                    for (col, text, format, field_name) in fields {
+                        write_cell(
+                            sheet,
+                            r,
+                            col as u16,
+                            text,
+                            format,
+                            &format!("{node_ctx}的{field_name}"),
+                        )?;
+                    }
+                    meta.roadmap_rows.push(RoadRowMeta {
+                        row: r,
+                        is_task_start: ni == 0,
+                        is_empty_task: false,
+                        ci,
+                        ti,
+                        ni,
+                        task_code: task.code.trim().to_string(),
+                        task_name: task.name.trim().to_string(),
+                        node_name: node.name.trim().to_string(),
+                        acceptance: meta_items,
+                        status: node.status.label().to_string(),
+                    });
+
+                    let lines = [
+                        lines_needed(node.name.trim(), COL_WIDTHS[3]),
+                        lines_needed(&due, COL_WIDTHS[4]),
+                        lines_needed(node.deliverable.trim(), COL_WIDTHS[5]),
+                        lines_needed(visible_acceptance.as_str(), COL_WIDTHS[6]),
+                        lines_needed(&units, COL_WIDTHS[7]),
+                        lines_needed(&owners, COL_WIDTHS[8]),
+                        lines_needed(task.name.trim(), COL_WIDTHS[2]),
+                    ]
+                    .into_iter()
+                    .max()
+                    .unwrap_or(1);
+                    let height = (lines as f64 * 15.5 + 6.0).clamp(20.0, 409.0);
+                    sheet.set_row_height(r, height)?;
+                }
+                row += node_count;
+            }
+        }
+        // 打印设置：横向 A4，按宽度缩到一页；冻结表头。
+        sheet.set_landscape();
+        sheet.set_paper_size(9);
+        sheet.set_print_fit_to_pages(1, 0);
+        sheet.set_freeze_panes(2, 0)?;
     }
-    // 打印设置：横向 A4，按宽度缩到一页。
-    sheet.set_landscape();
-    sheet.set_paper_size(9);
-    sheet.set_print_fit_to_pages(1, 0);
-    // 冻结表头。
-    sheet.set_freeze_panes(2, 0)?;
+    super::meta::write_meta_sheet(&mut workbook, &meta)?;
     Ok(workbook.save_to_buffer()?)
 }
 
+/// 单位与责任人按非「全空 pair」同步过滤，保证两列行数与顺序一一对应。
 fn responsible_columns(pairs: &[Responsible]) -> (String, String) {
-    let units: Vec<&str> = pairs
+    let kept: Vec<&Responsible> = pairs
         .iter()
         .filter(|pair| !(pair.unit.trim().is_empty() && pair.owner.trim().is_empty()))
+        .collect();
+    let units = kept
+        .iter()
         .map(|pair| pair.unit.trim())
-        .collect();
-    let owners: Vec<&str> = pairs
+        .collect::<Vec<_>>()
+        .join("\n");
+    let owners = kept
         .iter()
-        .filter(|pair| !(pair.unit.trim().is_empty() && pair.owner.trim().is_empty()))
         .map(|pair| pair.owner.trim())
-        .collect();
-    (units.join("\n"), owners.join("\n"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    (units, owners)
 }
 
 /// 估算单元格按列宽折行后的行数：一个汉字按 2 个字符宽算。
@@ -375,33 +620,158 @@ const MAX_SCAN_COLS: usize = 512;
 /// 数据区最多扫描的行数（防止恶意工作表把行号顶到 104 万行时整表空扫）。
 const MAX_SCAN_ROWS: usize = 20_000;
 
-/// 导入结果：解析出的路线图与逐行提示。
+/// 导入结果：解析出的路线图、逐行提示与日期补全说明。
 pub struct RoadmapImport {
     pub doc: RoadmapDoc,
     pub warnings: Vec<String>,
+    /// 非问题的信息性说明（如月末/季末/年末自动补全汇总），不占用 warnings。
+    pub supplement_notes: Vec<String>,
+}
+
+/// 单个工作表是否有路线图表头（跳过隐藏表与 meta 表，且不与周报表状态列表头混淆）。
+pub fn is_roadmap_sheet(sheet: &Sheet) -> bool {
+    !super::meta::is_meta_or_hidden_sheet(sheet) && header_columns(sheet).is_some()
 }
 
 /// 判断这份工作簿像不像路线图（找得到「重点任务」表头）。
+#[allow(dead_code)] // 兼容旧内部/单测入口；主路径用 parse_import
 pub fn looks_like_roadmap(sheets: &[Sheet]) -> bool {
-    sheets.iter().any(|sheet| header_columns(sheet).is_some())
+    sheets.iter().any(is_roadmap_sheet)
 }
 
-/// 从工作簿解析路线图。`sheets` 来自 [`read_workbook`]。
+/// 从工作簿解析第一张可识别的路线图工作表（兼容旧调用）。
+#[allow(dead_code)] // 兼容旧内部/单测入口；主路径用 parse_import
 pub fn import_roadmap(sheets: &[Sheet]) -> Result<RoadmapImport> {
     let sheet = sheets
         .iter()
-        .find(|sheet| header_columns(sheet).is_some())
+        .find(|sheet| is_roadmap_sheet(sheet))
         .context("找不到路线图表格（需要含「重点任务」等表头的工作表）")?;
+    let meta = load_from_sheets(sheets);
+    import_roadmap_sheet(sheet, meta.as_ref())
+}
+
+fn row_warning(
+    sheet_name: &str,
+    row_0based: usize,
+    field: &str,
+    reason: impl std::fmt::Display,
+) -> String {
+    format!(
+        "工作表「{sheet_name}」第 {} 行「{field}」：{reason}",
+        row_0based + 1
+    )
+}
+
+struct RoadMetaIndex<'a> {
+    items: &'a [RoadRowMeta],
+    by_row: HashMap<usize, usize>,
+    by_key: HashMap<(String, String), Vec<usize>>,
+    used: Vec<bool>,
+}
+
+impl<'a> RoadMetaIndex<'a> {
+    fn new(items: &'a [RoadRowMeta]) -> Self {
+        let mut by_row = HashMap::new();
+        let mut by_key: HashMap<(String, String), Vec<usize>> = HashMap::new();
+        for (index, item) in items.iter().enumerate() {
+            by_row.entry(item.row as usize).or_insert(index);
+            if !item.is_empty_task && !item.node_name.trim().is_empty() {
+                by_key
+                    .entry((
+                        item.task_code.trim().to_string(),
+                        item.node_name.trim().to_string(),
+                    ))
+                    .or_default()
+                    .push(index);
+            }
+        }
+        Self {
+            items,
+            by_row,
+            by_key,
+            used: vec![false; items.len()],
+        }
+    }
+
+    fn exact_row(&self, r: usize) -> Option<&'a RoadRowMeta> {
+        self.by_row.get(&r).map(|&i| &self.items[i])
+    }
+
+    /// 先按 0-based 行号精确匹配（要求节点名一致），行被插入/移动时按 (任务编号, 节点名) 未消费序列兜底。
+    fn take(
+        &mut self,
+        r: usize,
+        is_empty_task: bool,
+        code: &str,
+        node_name: &str,
+    ) -> Option<RoadRowMeta> {
+        if let Some(&idx) = self.by_row.get(&r)
+            && !self.used[idx]
+        {
+            let item = &self.items[idx];
+            let row_ok = if is_empty_task {
+                item.is_empty_task
+            } else {
+                !item.is_empty_task && item.node_name.trim() == node_name
+            };
+            if row_ok {
+                self.used[idx] = true;
+                return Some(item.clone());
+            }
+        }
+        if is_empty_task || node_name.is_empty() {
+            return None;
+        }
+        let key = (code.trim().to_string(), node_name.to_string());
+        if let Some(indices) = self.by_key.get(&key) {
+            for &idx in indices {
+                if !self.used[idx] {
+                    self.used[idx] = true;
+                    return Some(self.items[idx].clone());
+                }
+            }
+        }
+        None
+    }
+}
+
+fn flush_task_buffer(category: &mut Option<RoadCategory>, task: &mut Option<RoadTask>) {
+    if let (Some(category), Some(task)) = (category.as_mut(), task.take()) {
+        category.tasks.push(task);
+    }
+}
+
+fn flush_category_buffer(
+    doc: &mut RoadmapDoc,
+    category: &mut Option<RoadCategory>,
+    task: &mut Option<RoadTask>,
+) {
+    flush_task_buffer(category, task);
+    if let Some(category) = category.take() {
+        doc.categories.push(category);
+    }
+}
+
+/// 从工作簿解析一张指定的路线图工作表；`meta_all` 只在 source_sheet 与 kind 匹配时生效。
+pub fn import_roadmap_sheet(sheet: &Sheet, meta_all: Option<&PlanMeta>) -> Result<RoadmapImport> {
+    let meta = meta_all.filter(|meta| meta.matches(&sheet.name, KIND_ROADMAP));
     let header = header_columns(sheet).context("找不到路线图表头")?;
     let title = top_title(sheet, header.row).unwrap_or_else(|| "导入的路线图".to_string());
     let mut warnings = Vec::new();
     let mut doc = RoadmapDoc::blank(title);
+    if let Some(meta) = meta {
+        doc.note = meta.note.clone();
+    }
+    let mut meta_index = meta.map(|meta| RoadMetaIndex::new(&meta.roadmap_rows));
     let mut category: Option<RoadCategory> = None;
     let mut task: Option<RoadTask> = None;
     let mut carry_code = String::new();
     let mut carry_sub = String::new();
     let mut carry_task = String::new();
-    let mut last_row = header.row;
+    let mut supplement_month = 0usize;
+    let mut supplement_quarter = 0usize;
+    let mut supplement_year = 0usize;
+    let mut supplement_example: Option<(String, String)> = None;
     let row_end = sheet
         .max_row
         .min(header.row.saturating_add(1).saturating_add(MAX_SCAN_ROWS));
@@ -412,33 +782,35 @@ pub fn import_roadmap(sheets: &[Sheet]) -> Result<RoadmapImport> {
         ));
     }
     for r in header.row + 1..row_end {
-        let band_text = sheet.raw_text(r, 0).trim().to_string();
-        let others_empty = !sheet.row_has_text_outside(r, 0);
+        let band_text = sheet.raw_text(r, header.col_code).trim().to_string();
+        let others_empty = !sheet.row_has_text_outside(r, header.col_code);
         if band_text.is_empty() && others_empty {
             continue;
         }
-        // 通栏分类行：整行合并，或除 A 列外没有内容且带中文序号「一、」。
-        let merged_band = sheet.is_merge_origin(r, 0).is_some_and(|rect| rect.c2 >= 6);
-        let is_band =
-            !band_text.is_empty() && (merged_band || (others_empty && band_text.contains('、')));
+        let get = |col: Option<usize>| -> String {
+            col.map(|c| sheet.raw_text(r, c).trim().to_string())
+                .unwrap_or_default()
+        };
+        let merged_band = sheet
+            .is_merge_origin(r, header.col_code)
+            .is_some_and(|rect| rect.c2 >= header.col_node.max(5));
+        let cn_ordinal = has_cn_ordinal_prefix(&band_text);
+        let is_band = !band_text.is_empty()
+            && (merged_band
+                || (others_empty
+                    && (cn_ordinal
+                        || (band_text.contains('、') && band_text.chars().count() <= 200))));
         if is_band {
-            if let Some(mut previous) = category.take() {
-                if let Some(t) = task.take() {
-                    push_task(&mut previous, t);
-                }
-                doc.categories.push(previous);
-            }
-            task = None;
-            carry_code.clear();
-            carry_sub.clear();
-            carry_task.clear();
+            flush_category_buffer(&mut doc, &mut category, &mut task);
             let name = parse_band_name(&band_text);
             category = Some(RoadCategory {
                 id: uuid::Uuid::new_v4().to_string(),
                 name,
                 tasks: Vec::new(),
             });
-            last_row = r;
+            carry_code.clear();
+            carry_sub.clear();
+            carry_task.clear();
             continue;
         }
         if category.is_none() {
@@ -448,10 +820,7 @@ pub fn import_roadmap(sheets: &[Sheet]) -> Result<RoadmapImport> {
                 tasks: Vec::new(),
             });
         }
-        let get = |col: Option<usize>| -> String {
-            col.map(|c| sheet.raw_text(r, c).trim().to_string())
-                .unwrap_or_default()
-        };
+
         let code_raw = get(Some(header.col_code));
         let sub_raw = get(Some(header.col_sub));
         let task_raw = get(Some(header.col_task));
@@ -459,20 +828,37 @@ pub fn import_roadmap(sheets: &[Sheet]) -> Result<RoadmapImport> {
         let due_raw = get(header.col_time);
         let deliverable = get(header.col_deliverable);
         let acceptance = get(header.col_acceptance);
-        let units_raw = get(header.col_unit);
-        let owners_raw = get(header.col_owner);
+        // 责任列绝不能整体 trim：首尾换行代表首/尾行的空单位或空责任人位置。
+        let units_raw = header
+            .col_unit
+            .map(|c| sheet.raw_text(r, c).to_string())
+            .unwrap_or_default();
+        let owners_raw = header
+            .col_owner
+            .map(|c| sheet.raw_text(r, c).to_string())
+            .unwrap_or_default();
 
-        // 去重空行：只有编号/子类别/重点任务重复但无节点内容时跳过。
         let has_node_content = !node_name.is_empty()
             || !due_raw.is_empty()
             || !deliverable.is_empty()
             || !acceptance.is_empty()
-            || !units_raw.is_empty()
-            || !owners_raw.is_empty();
+            || !units_raw.trim().is_empty()
+            || !owners_raw.trim().is_empty();
         if !has_node_content {
-            // 可能是带合并单元格导致重复读到的上一行；跳过。
+            if others_empty && !band_text.is_empty() {
+                warnings.push(row_warning(
+                    &sheet.name,
+                    r,
+                    "分组通栏",
+                    format!(
+                        "仅有首列文字「{}」且未识别为类别通栏，已跳过该行（未并入上一类别）",
+                        truncate_for_warning(&band_text)
+                    ),
+                ));
+            }
             continue;
         }
+
         let code = if code_raw.is_empty() {
             carry_code.clone()
         } else {
@@ -488,61 +874,150 @@ pub fn import_roadmap(sheets: &[Sheet]) -> Result<RoadmapImport> {
         } else {
             task_raw.clone()
         };
-        carry_code = code.clone();
-        carry_sub = sub.clone();
-        carry_task = task_name.clone();
+
+        // F15 空任务占位：D 列是占位且 E–I 全空时建立 0 节点任务；用户改成真实节点名则走普通节点。
+        let is_placeholder = node_name == EMPTY_NODE_PLACEHOLDER
+            && due_raw.is_empty()
+            && deliverable.is_empty()
+            && acceptance.is_empty()
+            && units_raw.trim().is_empty()
+            && owners_raw.trim().is_empty();
+        if is_placeholder {
+            if task_name.is_empty() {
+                task_name = "未命名任务".to_string();
+            }
+            flush_task_buffer(&mut category, &mut task);
+            if let Some(category_ref) = category.as_mut() {
+                category_ref.tasks.push(RoadTask {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    code: code.clone(),
+                    subcategory: sub.clone(),
+                    name: task_name.clone(),
+                    nodes: Vec::new(),
+                });
+            }
+            if let Some(index) = meta_index.as_mut() {
+                let _ = index.take(r, true, &code, &node_name);
+            }
+            carry_code = code;
+            carry_sub = sub;
+            carry_task = task_name;
+            continue;
+        }
+
+        // 先检查坏行再更新 carry_*，避免跳过行污染后续行的继承。
         if node_name.is_empty() {
-            warnings.push(format!(
-                "第 {} 行缺少节点任务名称，已跳过该行，其余内容照常导入。",
-                r + 1
+            warnings.push(row_warning(
+                &sheet.name,
+                r,
+                "节点任务",
+                "缺少节点任务名称，已跳过该行，其余内容照常导入",
             ));
             continue;
         }
         if task_name.is_empty() {
             task_name = "未命名任务".to_string();
-            carry_task = task_name.clone();
-            warnings.push(format!(
-                "第 {} 行缺少重点任务名称，已记为「未命名任务」。",
-                r + 1
+            warnings.push(row_warning(
+                &sheet.name,
+                r,
+                "重点任务",
+                "缺少重点任务名称，已记为「未命名任务」",
             ));
         }
 
-        let new_task = task.as_ref().is_none_or(|current| {
-            current.code != code || current.subcategory != sub || current.name != task_name
-        });
+        let matched_meta = meta_index
+            .as_mut()
+            .and_then(|index| index.take(r, false, &code, &node_name));
+        let meta_boundary = meta_index
+            .as_ref()
+            .and_then(|index| index.exact_row(r))
+            .map(|item| item.is_task_start)
+            .or_else(|| matched_meta.as_ref().map(|item| item.is_task_start));
+
+        let new_task = if let Some(boundary_start) = meta_boundary {
+            boundary_start || task.is_none()
+        } else {
+            task.as_ref().is_none_or(|current| {
+                current.code != code || current.subcategory != sub || current.name != task_name
+            }) || (!task_raw.is_empty()
+                && sheet
+                    .is_merge_origin(r, header.col_task)
+                    .is_some_and(|rect| rect.r2 > r))
+        };
         if new_task {
-            if let Some(previous) = task.take() {
-                push_task(category.as_mut().expect("分类已建立"), previous);
-            }
+            flush_task_buffer(&mut category, &mut task);
             task = Some(RoadTask {
                 id: uuid::Uuid::new_v4().to_string(),
-                code,
-                subcategory: sub,
-                name: task_name,
+                code: code.clone(),
+                subcategory: sub.clone(),
+                name: task_name.clone(),
                 nodes: Vec::new(),
             });
         }
-        let due_ym = if due_raw.is_empty() {
+
+        let due_date = if due_raw.is_empty() {
             String::new()
-        } else if let Some((year, month)) = week::parse_due_ym(&due_raw) {
-            format!("{year:04}-{month:02}")
+        } else if let Some(date) = week::parse_due_input(&due_raw) {
+            let iso = week::format_date(date);
+            match week::due_input_precision(&due_raw) {
+                Some(DateGranularity::Month) => {
+                    supplement_month += 1;
+                    if supplement_example.is_none() {
+                        supplement_example = Some((
+                            due_raw.replace(['\n', '\r'], " ").trim().to_string(),
+                            iso.clone(),
+                        ));
+                    }
+                }
+                Some(DateGranularity::Quarter) => {
+                    supplement_quarter += 1;
+                    if supplement_example.is_none() {
+                        supplement_example = Some((
+                            due_raw.replace(['\n', '\r'], " ").trim().to_string(),
+                            iso.clone(),
+                        ));
+                    }
+                }
+                Some(DateGranularity::Year) => {
+                    supplement_year += 1;
+                    if supplement_example.is_none() {
+                        supplement_example = Some((
+                            due_raw.replace(['\n', '\r'], " ").trim().to_string(),
+                            iso.clone(),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            iso
         } else {
-            warnings.push(format!(
-                "第 {} 行时间节点「{}」无法识别为年月，已原样保留。",
-                r + 1,
-                due_raw.replace('\n', " ")
+            warnings.push(row_warning(
+                &sheet.name,
+                r,
+                "时间节点",
+                format!(
+                    "「{}」无法识别为日期（支持 2026-06-15、2026-06 等），已原样保留",
+                    due_raw.replace('\n', " ")
+                ),
             ));
-            due_raw.replace('\n', "")
+            due_raw.replace(['\n', '\r'], " ").trim().to_string()
         };
         let units = split_lines(&units_raw);
         let owners = split_lines(&owners_raw);
         let count = units.len().max(owners.len());
-        if units.len() != owners.len() && !units_raw.is_empty() && !owners_raw.is_empty() {
-            warnings.push(format!(
-                "第 {} 行责任单位 {} 个、责任人 {} 个，已按行号对齐，缺少的一侧留空。",
-                r + 1,
-                units.len(),
-                owners.len()
+        let unit_positions = line_positions(&units_raw);
+        let owner_positions = line_positions(&owners_raw);
+        if !units_raw.trim().is_empty()
+            && !owners_raw.trim().is_empty()
+            && unit_positions != owner_positions
+        {
+            warnings.push(row_warning(
+                &sheet.name,
+                r,
+                "责任单位/责任人",
+                format!(
+                    "责任单位 {unit_positions} 行、责任人 {owner_positions} 行，已按行号对齐，缺少的一侧留空"
+                ),
             ));
         }
         let responsible = (0..count)
@@ -551,60 +1026,152 @@ pub fn import_roadmap(sheets: &[Sheet]) -> Result<RoadmapImport> {
                 owner: owners.get(index).cloned().unwrap_or_default(),
             })
             .collect();
-        task.as_mut().expect("任务已建立").nodes.push(RoadNode {
+        let mut node = RoadNode {
             id: uuid::Uuid::new_v4().to_string(),
             name: node_name,
-            due_ym,
+            due_date,
             deliverable,
             acceptance,
             acceptance_items: Vec::new(),
             responsible,
             status: NodeStatus::None,
-        });
-        last_row = r;
-    }
-    if let Some(mut previous) = category.take() {
-        if let Some(t) = task.take() {
-            push_task(&mut previous, t);
-        }
-        doc.categories.push(previous);
-    }
-    // 导入的检验标准按换行拆成逐条可确认项（初始未确认）。
-    for category in &mut doc.categories {
-        for task in &mut category.tasks {
-            for node in &mut task.nodes {
-                node.acceptance_items = node.acceptance_list();
+        };
+        node.acceptance_items = node.acceptance_list();
+        if let Some(meta_row) = &matched_meta {
+            let mut consumed = vec![false; meta_row.acceptance.len()];
+            for item in &mut node.acceptance_items {
+                if let Some(idx) = meta_row
+                    .acceptance
+                    .iter()
+                    .enumerate()
+                    .position(|(i, entry)| !consumed[i] && entry.text == item.text)
+                {
+                    consumed[idx] = true;
+                    item.done = meta_row.acceptance[idx].done;
+                }
             }
+            node.status = if node.acceptance_items.is_empty() {
+                NodeStatus::from_filter_text(&meta_row.status).unwrap_or_default()
+            } else {
+                node.effective_status()
+            };
+        } else {
+            node.status = node.effective_status();
         }
+        if let Some(current) = task.as_mut() {
+            current.nodes.push(node);
+        }
+        carry_code = code;
+        carry_sub = sub;
+        carry_task = task_name;
     }
-    let _ = last_row;
-    Ok(RoadmapImport { doc, warnings })
+    flush_category_buffer(&mut doc, &mut category, &mut task);
+    // 清理理论上不会出现的空类别（没有任何任务的通栏保留与否：保留空类别便于结构对照，但完全 0 任务时统一给提示）。
+    if doc.counts().0 == 0 {
+        warnings.push(format!(
+            "工作表「{}」：没有读到任务行，将导入为空白骨架供继续填写",
+            sheet.name
+        ));
+    }
+    let mut supplement_notes = Vec::new();
+    let total_supplemented = supplement_month + supplement_quarter + supplement_year;
+    if total_supplemented > 0 {
+        let mut parts = Vec::new();
+        if supplement_month > 0 {
+            parts.push(format!("到月 {supplement_month} 个"));
+        }
+        if supplement_quarter > 0 {
+            parts.push(format!("到季度 {supplement_quarter} 个"));
+        }
+        if supplement_year > 0 {
+            parts.push(format!("到年 {supplement_year} 个"));
+        }
+        let example = supplement_example
+            .map(|(raw, iso)| format!("（如 {raw} → {iso}）"))
+            .unwrap_or_default();
+        supplement_notes.push(format!(
+            "工作表「{}」时间补全说明：共 {total_supplemented} 个节点未写到具体日（{}），已按对应期末最后一天补全{example}。",
+            sheet.name,
+            parts.join("、")
+        ));
+    }
+    Ok(RoadmapImport {
+        doc,
+        warnings,
+        supplement_notes,
+    })
 }
 
-fn push_task(category: &mut RoadCategory, task: RoadTask) {
-    category.tasks.push(task);
+fn truncate_for_warning(text: &str) -> String {
+    let count = text.chars().count();
+    if count > 60 {
+        format!("{}…", text.chars().take(60).collect::<String>())
+    } else {
+        text.to_string()
+    }
 }
 
+/// 保留所有内部空行位置，只去掉各自末尾空字符串（CRLF 安全，`\r` 在行尾剥离）。
 fn split_lines(text: &str) -> Vec<String> {
-    text.split(['\n', '\r'])
-        .map(|line| line.trim())
-        .filter(|line| !line.is_empty())
-        .map(|line| line.to_string())
-        .collect()
+    let mut lines: Vec<String> = text
+        .split('\n')
+        .map(|line| line.trim_end_matches('\r').trim().to_string())
+        .collect();
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    lines
 }
 
-/// 去掉通栏分组里的中文序号和末尾的计数括号：「一、能力线(15项任务，42个节点)」→「能力线」。
+/// 原始两列的原始行位数（含尾部空行），用于判断两列原始行数是否真不一致。
+fn line_positions(text: &str) -> usize {
+    if text.trim().is_empty() {
+        0
+    } else {
+        text.split('\n').count()
+    }
+}
+
+fn is_cn_digit_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '一' | '二'
+            | '三'
+            | '四'
+            | '五'
+            | '六'
+            | '七'
+            | '八'
+            | '九'
+            | '十'
+            | '百'
+            | '千'
+            | '万'
+            | '零'
+            | '〇'
+    )
+}
+
+fn has_cn_ordinal_prefix(text: &str) -> bool {
+    text.find('、').is_some_and(|index| {
+        let prefix = &text[..index];
+        !prefix.is_empty() && prefix.chars().all(is_cn_digit_char)
+    })
+}
+
+/// 去掉通栏分组里的中文序号和末尾的计数括号：「三十三、能力线(15项任务，42个节点)」→「能力线」。
 fn parse_band_name(raw: &str) -> String {
     let mut text = raw.trim().to_string();
-    if let Some((byte_index, _)) = text.char_indices().find(|(_, ch)| *ch == '、')
-        && byte_index <= 6
-    {
-        text = text[byte_index + '、'.len_utf8()..].to_string();
+    if let Some(index) = text.find('、') {
+        let prefix = &text[..index];
+        if !prefix.is_empty() && prefix.chars().all(is_cn_digit_char) {
+            text = text[index + '、'.len_utf8()..].to_string();
+        }
     }
     for open in ['(', '（'] {
         if let Some(index) = text.rfind(open) {
             let tail = &text[index..];
-            if tail.contains("项任务") || tail.contains("节点") {
+            if tail.contains("项任务") || tail.contains("节点") || tail.contains("个任务") {
                 text.truncate(index);
             }
         }
@@ -642,6 +1209,7 @@ fn header_columns(sheet: &Sheet) -> Option<HeaderCols> {
         let mut col_acceptance = None;
         let mut col_unit = None;
         let mut col_owner = None;
+        let mut has_week_role_header = false;
         for c in 0..sheet.max_col.min(MAX_SCAN_COLS) {
             let text = sheet.raw_text(r, c).trim().to_string();
             let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
@@ -655,8 +1223,12 @@ fn header_columns(sheet: &Sheet) -> Option<HeaderCols> {
                 "检验标准" | "验收标准" => col_acceptance = Some(c),
                 "责任单位" => col_unit = Some(c),
                 "责任人" => col_owner = Some(c),
+                "状态管理" | "计划执行" => has_week_role_header = true,
                 _ => {}
             }
+        }
+        if has_week_role_header {
+            continue;
         }
         let (Some(col_task), Some(col_code)) = (col_task, col_code) else {
             continue;
@@ -699,7 +1271,10 @@ fn top_title(sheet: &Sheet, header_row: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::work_plan::xlsx::read::read_workbook;
+    use crate::work_plan::xlsx::ImportedDoc;
+    use crate::work_plan::xlsx::parse_import;
+    use crate::work_plan::xlsx::read::{read_workbook, read_workbook_with_warnings};
+    use std::sync::Arc;
 
     fn sample() -> Vec<u8> {
         std::fs::read(concat!(
@@ -729,10 +1304,20 @@ mod tests {
         assert_eq!(t2.name, "推进过程性评价改革");
         assert_eq!(t2.nodes.len(), 2, "编号 2 应有两个节点");
         assert_eq!(t2.nodes[0].name, "发布评价改革实施细则");
-        assert_eq!(t2.nodes[0].due_ym, "2026-06");
+        assert_eq!(t2.nodes[0].due_date, "2026-06-30", "样表只写到月补月末");
         assert_eq!(t2.nodes[1].name, "完成一学期试点总结");
-        assert_eq!(t2.nodes[1].due_ym, "2026-12");
-        // 责任单位与责任人一一对应；一个节点可以有三对。
+        assert_eq!(t2.nodes[1].due_date, "2026-12-31");
+        assert!(
+            parsed.supplement_notes.len() == 1
+                && parsed.supplement_notes[0].contains("时间补全说明"),
+            "导入预览说明应汇总月末补全：{:?}",
+            parsed.supplement_notes
+        );
+        assert!(
+            parsed.warnings.is_empty(),
+            "月末补全不应作为问题警告：{:?}",
+            parsed.warnings
+        );
         let first = &t2.nodes[0];
         assert_eq!(first.responsible.len(), 2);
         assert_eq!(first.responsible[1].unit, "质量办");
@@ -751,9 +1336,11 @@ mod tests {
         let sheets = read_workbook(&sample()).unwrap();
         let doc = import_roadmap(&sheets).unwrap().doc;
         let bytes = export_roadmap_xlsx(&doc, &RoadmapFilter::default()).unwrap();
-        let sheets = read_workbook(&bytes).unwrap();
-        assert!(sheets.iter().any(|s| s.name == SHEET_NAME));
-        let back = import_roadmap(&sheets).unwrap().doc;
+        let preview = parse_import(&bytes).unwrap();
+        assert!(preview.warnings.is_empty(), "{:?}", preview.warnings);
+        let ImportedDoc::Roadmap(back) = preview.doc else {
+            panic!("应识别为路线图");
+        };
         assert_eq!(back.title, doc.title);
         assert_eq!(back.categories.len(), doc.categories.len());
         for (a, b) in doc.categories.iter().zip(back.categories.iter()) {
@@ -767,7 +1354,7 @@ mod tests {
                 assert_eq!(ta.nodes.len(), tb.nodes.len());
                 for (na, nb) in ta.nodes.iter().zip(tb.nodes.iter()) {
                     assert_eq!(na.name, nb.name);
-                    assert_eq!(na.due_ym, nb.due_ym);
+                    assert_eq!(na.due_date, nb.due_date, "按日导出再导入日期分毫不差");
                     assert_eq!(na.deliverable, nb.deliverable);
                     assert_eq!(na.acceptance, nb.acceptance);
                     assert_eq!(na.responsible, nb.responsible);
@@ -789,7 +1376,7 @@ mod tests {
         for category in &filtered.categories {
             for task in &category.tasks {
                 for node in &task.nodes {
-                    assert!(node.due_ym.starts_with("2026-"), "{}", node.due_ym);
+                    assert!(node.due_date.starts_with("2026-"), "{}", node.due_date);
                 }
             }
         }
@@ -797,24 +1384,35 @@ mod tests {
     }
 
     #[test]
-    fn month_bounds_accept_year_and_chinese_months() {
+    fn date_bounds_accept_year_month_and_full_day() {
         let filter = RoadmapFilter {
             due_from: "2026年7月".into(),
             due_to: "2026".into(),
             ..Default::default()
         };
-        assert_eq!(filter.start_ym(), Some((2026, 7)));
-        assert_eq!(filter.end_ym(), Some((2026, 12)));
-        assert!(filter.due_in_range("2026-07"));
-        assert!(filter.due_in_range("2026-12"));
-        assert!(!filter.due_in_range("2026-06"));
+        assert_eq!(
+            filter.start_date(),
+            NaiveDate::from_ymd_opt(2026, 7, 1),
+            "开始只填到月按当月 1 日"
+        );
+        assert_eq!(
+            filter.end_date(),
+            NaiveDate::from_ymd_opt(2026, 12, 31),
+            "结束只填年份按 12 月 31 日"
+        );
+        assert!(filter.due_in_range("2026-07-01"));
+        assert!(filter.due_in_range("2026-07-31"));
+        assert!(filter.due_in_range("2026-12-31"));
+        assert!(!filter.due_in_range("2026-06-30"));
         assert!(!filter.due_in_range(""));
+        assert!(!filter.due_in_range("待定"));
         let invalid = RoadmapFilter {
             due_from: "2026-13".into(),
             ..Default::default()
         };
-        assert_eq!(invalid.start_ym(), None);
-        assert!(invalid.due_in_range(""));
+        assert_eq!(invalid.start_date(), None);
+        assert!(!invalid.due_in_range(""));
+        assert!(invalid.validation_error().is_some());
     }
 
     #[test]
@@ -828,19 +1426,146 @@ mod tests {
         };
         let filtered = filter.apply(&doc);
         let mut nodes = 0;
+        let lo = NaiveDate::from_ymd_opt(2026, 7, 1).unwrap();
+        let hi = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
         for category in &filtered.categories {
             for task in &category.tasks {
                 for node in &task.nodes {
-                    assert!(
-                        node.due_ym.as_str() >= "2026-07" && node.due_ym.as_str() <= "2026-12",
-                        "{}",
-                        node.due_ym
-                    );
+                    let d = week::parse_due_date(&node.due_date).unwrap();
+                    assert!(d >= lo && d <= hi, "{}", node.due_date);
                     nodes += 1;
                 }
             }
         }
         assert_eq!(nodes, 4, "2026 下半年应有四个节点在范围内");
+    }
+
+    #[test]
+    fn export_granularity_controls_e_column_text_and_reimport_target() {
+        let mut doc = RoadmapDoc::blank("粒度导出闭环");
+        doc.categories.push(RoadCategory {
+            id: "c1".into(),
+            name: "类别".into(),
+            tasks: vec![RoadTask {
+                id: "t1".into(),
+                code: "1".into(),
+                subcategory: "子类".into(),
+                name: "任务".into(),
+                nodes: vec![
+                    node_with_items("六月节点", "2026-06-15", &[], &[]),
+                    node_with_items("九月节点", "2026-09-05", &[], &[]),
+                    node_with_items("跨年节点", "2027-01-20", &[], &[]),
+                ],
+            }],
+        });
+        let cases: [(DateGranularity, [&str; 3]); 4] = [
+            (
+                DateGranularity::Day,
+                ["2026-06-15", "2026-09-05", "2027-01-20"],
+            ),
+            (
+                DateGranularity::Month,
+                ["2026-06-30", "2026-09-30", "2027-01-31"],
+            ),
+            (
+                DateGranularity::Quarter,
+                ["2026-06-30", "2026-09-30", "2027-03-31"],
+            ),
+            (
+                DateGranularity::Year,
+                ["2026-12-31", "2026-12-31", "2027-12-31"],
+            ),
+        ];
+        for (granularity, expected) in cases {
+            let bytes =
+                export_roadmap_xlsx_with_granularity(&doc, &RoadmapFilter::default(), granularity)
+                    .unwrap();
+            let preview = parse_import(&bytes).unwrap();
+            assert!(
+                preview.warnings.is_empty(),
+                "{granularity:?} 导出再导入不应有警告：{:?}",
+                preview.warnings
+            );
+            let ImportedDoc::Roadmap(back) = preview.doc else {
+                panic!("应为路线图");
+            };
+            let nodes = &back.categories[0].tasks[0].nodes;
+            for (i, exp) in expected.iter().enumerate() {
+                assert_eq!(
+                    nodes[i].due_date,
+                    *exp,
+                    "{granularity:?} 第 {} 个节点",
+                    i + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn excel_native_date_formats_distinguish_month_precision_from_day() {
+        use rust_xlsxwriter::ExcelDateTime;
+        let mut workbook = Workbook::new();
+        let sheet = workbook.add_worksheet();
+        for (col, text) in [
+            (0u16, "编号"),
+            (1, "类别"),
+            (2, "重点任务"),
+            (4, "时间节点"),
+            (5, "成果形式"),
+        ] {
+            sheet.write_string(1, col, text).unwrap();
+        }
+        sheet.write_string(2, 0, "一、能力线").unwrap();
+        let ym_fmt = Format::new().set_num_format("yyyy-mm");
+        let ymd_fmt = Format::new().set_num_format("yyyy-mm-dd");
+        let cn_ym_fmt = Format::new().set_num_format("yyyy\"年\"m\"月\"");
+        let rows = [
+            (
+                "节点A",
+                ExcelDateTime::from_ymd(2026, 6, 5).unwrap(),
+                &ym_fmt,
+            ),
+            (
+                "节点B",
+                ExcelDateTime::from_ymd(2026, 6, 5).unwrap(),
+                &ymd_fmt,
+            ),
+            (
+                "节点C",
+                ExcelDateTime::from_ymd(2024, 2, 1).unwrap(),
+                &cn_ym_fmt,
+            ),
+        ];
+        for (i, (name, dt, fmt)) in rows.iter().enumerate() {
+            let r = 3 + i as u32;
+            sheet.write_string(r, 0, "1").unwrap();
+            sheet.write_string(r, 1, "子类").unwrap();
+            sheet.write_string(r, 2, "重点任务甲").unwrap();
+            sheet.write_string(r, 3, *name).unwrap();
+            sheet
+                .write_datetime_with_format(r, 4, dt.clone(), fmt)
+                .unwrap();
+        }
+        let bytes = workbook.save_to_buffer().unwrap();
+        let preview = parse_import(&bytes).unwrap();
+        assert!(
+            preview.warnings.is_empty(),
+            "原生日期单元格不应有行级警告：{:?}",
+            preview.warnings
+        );
+        assert_eq!(preview.notes.len(), 1, "两个月精度节点合并成一条说明");
+        assert!(
+            preview.notes[0].contains("到月 2 个"),
+            "{}",
+            preview.notes[0]
+        );
+        let ImportedDoc::Roadmap(doc) = preview.doc else {
+            panic!("应为路线图");
+        };
+        let nodes = &doc.categories[0].tasks[0].nodes;
+        assert_eq!(nodes[0].due_date, "2026-06-30", "yyyy-mm 格式只到月补月末");
+        assert_eq!(nodes[1].due_date, "2026-06-05", "yyyy-mm-dd 格式保留具体日");
+        assert_eq!(nodes[2].due_date, "2024-02-29", "闰年二月格式补 2 月 29 日");
     }
 
     #[test]
@@ -863,12 +1588,14 @@ mod tests {
         sheet.write_string(3, 2, "重点任务甲").unwrap();
         sheet.write_string(3, 3, "节点一").unwrap();
         sheet.write_string(3, 4, "2026年6月").unwrap();
-        // 缺节点名称的行应跳过并提示，但不能拖垮整份导入。
-        sheet.write_string(4, 0, "1").unwrap();
+        // 缺节点名称的行应跳过并提示，但不能拖垮整份导入，也不能污染 carry。
+        sheet.write_string(4, 0, "999").unwrap();
+        sheet.write_string(4, 1, "坏子类").unwrap();
+        sheet.write_string(4, 2, "坏任务名").unwrap();
         sheet.write_string(4, 4, "2026年7月").unwrap();
-        sheet.write_string(5, 0, "1").unwrap();
-        sheet.write_string(5, 1, "子类").unwrap();
-        sheet.write_string(5, 2, "重点任务甲").unwrap();
+        sheet.write_string(5, 0, "").unwrap();
+        sheet.write_string(5, 1, "").unwrap();
+        sheet.write_string(5, 2, "").unwrap();
         sheet.write_string(5, 3, "节点二").unwrap();
         sheet.write_string(5, 4, "2026年8月").unwrap();
         let bytes = workbook.save_to_buffer().unwrap();
@@ -876,15 +1603,18 @@ mod tests {
         let parsed = import_roadmap(&sheets).unwrap();
         assert_eq!(parsed.doc.categories.len(), 1);
         assert_eq!(parsed.doc.categories[0].tasks.len(), 1);
-        let nodes = &parsed.doc.categories[0].tasks[0].nodes;
-        assert_eq!(nodes.len(), 2, "坏行跳过，好行照常导入");
-        assert_eq!(nodes[0].name, "节点一");
-        assert_eq!(nodes[1].name, "节点二");
+        let task = &parsed.doc.categories[0].tasks[0];
+        assert_eq!(task.code, "1", "跳过的坏行不能污染 carry_code");
+        assert_eq!(task.name, "重点任务甲", "跳过的坏行不能污染 carry_task");
+        assert_eq!(task.subcategory, "子类", "跳过的坏行不能污染 carry_sub");
+        assert_eq!(task.nodes.len(), 2, "坏行跳过，好行照常导入");
+        assert_eq!(task.nodes[0].name, "节点一");
+        assert_eq!(task.nodes[1].name, "节点二");
         assert!(
             parsed
                 .warnings
                 .iter()
-                .any(|line| line.contains("缺少节点任务名称"))
+                .any(|line| line.contains("缺少节点任务名称") && line.contains("工作表"))
         );
     }
 
@@ -892,5 +1622,583 @@ mod tests {
     fn band_name_strips_ordinal_and_counts() {
         assert_eq!(parse_band_name("一、能力线(15项任务，42个节点)"), "能力线");
         assert_eq!(parse_band_name("二、保障线（3项任务，5个节点）"), "保障线");
+        assert_eq!(
+            parse_band_name("三十三、能力线(1项任务，1个节点)"),
+            "能力线"
+        );
+        assert_eq!(parse_band_name("一百、能力线"), "能力线");
+        assert_eq!(parse_band_name("第一百零一、课程"), "第一百零一、课程");
+    }
+
+    fn node_with_items(
+        name: &str,
+        due: &str,
+        items: &[(&str, bool)],
+        pairs: &[(&str, &str)],
+    ) -> RoadNode {
+        let acceptance_items: Vec<AcceptItem> = items
+            .iter()
+            .map(|(text, done)| AcceptItem {
+                text: (*text).to_string(),
+                done: *done,
+            })
+            .collect();
+        let mut node = RoadNode {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.to_string(),
+            due_date: week::normalize_due_date(due),
+            deliverable: format!("{name}成果"),
+            acceptance: String::new(),
+            acceptance_items,
+            responsible: pairs
+                .iter()
+                .map(|(unit, owner)| Responsible {
+                    unit: (*unit).to_string(),
+                    owner: (*owner).to_string(),
+                })
+                .collect(),
+            status: NodeStatus::None,
+        };
+        node.sync_acceptance_text();
+        node.status = node.effective_status();
+        node
+    }
+
+    #[test]
+    fn half_empty_responsible_pairs_roundtrip_exactly() {
+        let cases: Vec<Vec<Responsible>> = vec![
+            // 首空单位
+            vec![
+                Responsible {
+                    unit: "".into(),
+                    owner: "张三".into(),
+                },
+                Responsible {
+                    unit: "工程办".into(),
+                    owner: "李四".into(),
+                },
+            ],
+            // 中空责任人
+            vec![
+                Responsible {
+                    unit: "工程办".into(),
+                    owner: "张三".into(),
+                },
+                Responsible {
+                    unit: "办公室".into(),
+                    owner: "".into(),
+                },
+                Responsible {
+                    unit: "后勤处".into(),
+                    owner: "王五".into(),
+                },
+            ],
+            // 尾空责任人
+            vec![
+                Responsible {
+                    unit: "工程办".into(),
+                    owner: "张三".into(),
+                },
+                Responsible {
+                    unit: "办公室".into(),
+                    owner: "".into(),
+                },
+            ],
+            // 多种半空混合（首空单位 + 中空责任人 + 多分隔符个人保持原行）
+            vec![
+                Responsible {
+                    unit: "".into(),
+                    owner: "赵六".into(),
+                },
+                Responsible {
+                    unit: "科研处".into(),
+                    owner: "张三、李四".into(),
+                },
+                Responsible {
+                    unit: "教务处".into(),
+                    owner: "".into(),
+                },
+            ],
+        ];
+        for pairs in cases {
+            let mut doc = RoadmapDoc::blank("责任对对齐测试");
+            doc.categories.push(RoadCategory {
+                id: "c1".into(),
+                name: "责任线".into(),
+                tasks: vec![RoadTask {
+                    id: "t1".into(),
+                    code: "1".into(),
+                    subcategory: "子类".into(),
+                    name: "对齐任务".into(),
+                    nodes: vec![{
+                        let mut n = node_with_items("节点A", "2027-06", &[], &[]);
+                        n.responsible = pairs.clone();
+                        n
+                    }],
+                }],
+            });
+            let bytes = export_roadmap_xlsx(&doc, &RoadmapFilter::default()).unwrap();
+            let preview = parse_import(&bytes).unwrap();
+            let ImportedDoc::Roadmap(back) = preview.doc else {
+                panic!("应为路线图");
+            };
+            assert_eq!(back.categories[0].tasks[0].nodes[0].responsible, pairs);
+        }
+    }
+
+    #[test]
+    fn roadmap_meta_roundtrip_preserves_done_status_note_and_empty_tasks() {
+        let mut doc = RoadmapDoc::blank("闭环状态测试路线图");
+        doc.note = "这是文档备注：保留整行说明。\n第二行备注".to_string();
+        let mut task_a = RoadTask {
+            id: "t-same".into(),
+            code: "7".into(),
+            subcategory: "同名子类".into(),
+            name: "同名重点任务".into(),
+            nodes: vec![
+                node_with_items(
+                    "全未勾节点",
+                    "2098-06",
+                    &[("标准甲", false), ("标准乙", false)],
+                    &[("单位A", "张三")],
+                ),
+                node_with_items(
+                    "部分勾节点",
+                    "2098-06",
+                    &[("标准一", true), ("标准二", false)],
+                    &[("单位B", "李四")],
+                ),
+                node_with_items(
+                    "全勾节点",
+                    "2026-01",
+                    &[("标准A", true), ("标准B", true)],
+                    &[("单位C", "王五")],
+                ),
+                node_with_items(
+                    "已过期未勾节点",
+                    "2026-01",
+                    &[("标准X", false), ("标准Y", false)],
+                    &[("单位D", "赵六")],
+                ),
+                node_with_items("无标准手动状态节点", "2098-12", &[], &[("单位E", "钱七")]),
+            ],
+        };
+        let mut node5 = doc_node_with_status("无标准进行中节点", NodeStatus::Doing);
+        node5.due_date = "2098-12-31".to_string();
+        task_a.nodes.push(node5);
+        let task_same_2 = RoadTask {
+            id: "t-same-2".into(),
+            code: "7".into(),
+            subcategory: "同名子类".into(),
+            name: "同名重点任务".into(),
+            nodes: vec![node_with_items(
+                "第二个任务的独立节点",
+                "2098-09",
+                &[("唯一标准", true)],
+                &[("单位F", "孙八")],
+            )],
+        };
+        let task_same_3 = RoadTask {
+            id: "t-same-3".into(),
+            code: "7".into(),
+            subcategory: "同名子类".into(),
+            name: "同名重点任务".into(),
+            nodes: vec![node_with_items(
+                "第三个同名任务的节点",
+                "2098-10",
+                &[],
+                &[("单位G", "周九")],
+            )],
+        };
+        let task_empty = RoadTask {
+            id: "t-empty".into(),
+            code: "8".into(),
+            subcategory: "空类".into(),
+            name: "零节点重点任务".into(),
+            nodes: Vec::new(),
+        };
+        doc.categories.push(RoadCategory {
+            id: "c1".into(),
+            name: "综合类别".into(),
+            tasks: vec![task_a, task_same_2, task_same_3, task_empty],
+        });
+
+        let bytes = export_roadmap_xlsx(&doc, &RoadmapFilter::default()).unwrap();
+        let sheets = read_workbook(&bytes).unwrap();
+        assert!(
+            sheets
+                .iter()
+                .any(|s| s.name == super::super::meta::META_SHEET_NAME && s.hidden)
+        );
+        let preview = parse_import(&bytes).unwrap();
+        assert!(preview.warnings.is_empty(), "{:?}", preview.warnings);
+        let ImportedDoc::Roadmap(back) = preview.doc else {
+            panic!("应为路线图");
+        };
+        assert_eq!(back.note, doc.note);
+        assert_eq!(back.categories.len(), 1);
+        assert_eq!(
+            back.categories[0].tasks.len(),
+            4,
+            "相邻同码同名任务不被合并"
+        );
+        for (ti, orig_task) in doc.categories[0].tasks.iter().enumerate() {
+            let got_task = &back.categories[0].tasks[ti];
+            assert_eq!(got_task.name, orig_task.name);
+            assert_eq!(got_task.nodes.len(), orig_task.nodes.len());
+            for (oi, orig_node) in orig_task.nodes.iter().enumerate() {
+                let got_node = &got_task.nodes[oi];
+                assert_eq!(got_node.name, orig_node.name);
+                assert_eq!(got_node.done_flags(), orig_node.done_flags());
+                assert_eq!(got_node.effective_status(), orig_node.effective_status());
+                assert_eq!(got_node.status, orig_node.status);
+            }
+        }
+        assert_eq!(back.categories[0].tasks[3].nodes.len(), 0);
+    }
+
+    #[test]
+    fn roadmap_edited_acceptance_text_does_not_inherit_old_done() {
+        let mut doc = RoadmapDoc::blank("改字不继承勾选");
+        let orig = node_with_items(
+            "验收节点",
+            "2098-06",
+            &[("标准甲", true), ("标准乙", true)],
+            &[("单位", "张三")],
+        );
+        doc.categories.push(RoadCategory {
+            id: "c1".into(),
+            name: "类别".into(),
+            tasks: vec![RoadTask {
+                id: "t1".into(),
+                code: "1".into(),
+                subcategory: "子".into(),
+                name: "任务".into(),
+                nodes: vec![orig],
+            }],
+        });
+        let bytes = export_roadmap_xlsx(&doc, &RoadmapFilter::default()).unwrap();
+        let mut sheets = read_workbook(&bytes).unwrap();
+        let data_sheet = sheets
+            .iter_mut()
+            .find(|s| s.name == SHEET_NAME)
+            .expect("主表");
+        let mut target_row = None;
+        for r in 0..data_sheet.max_row {
+            if data_sheet.raw_text(r, 3) == "验收节点" {
+                target_row = Some(r);
+                break;
+            }
+        }
+        let r = target_row.expect("找到节点行");
+        // 用户在 Excel 把第 1 条标准文字改掉了；第 2 条未改。
+        let cell = data_sheet
+            .cells
+            .get_mut(&(r, 6))
+            .expect("检验标准单元格存在");
+        cell.text = Arc::from("用户新改的标准文字\n标准乙");
+        let parsed = import_roadmap(&sheets).unwrap();
+        let node = &parsed.doc.categories[0].tasks[0].nodes[0];
+        assert_eq!(node.acceptance_items.len(), 2);
+        assert_eq!(node.acceptance_items[0].text, "用户新改的标准文字");
+        assert!(!node.acceptance_items[0].done, "改过的标准不得继承旧 done");
+        assert!(node.acceptance_items[1].done, "未改文字的标准仍继承 done");
+        assert_eq!(node.effective_status(), NodeStatus::Doing);
+    }
+
+    #[test]
+    fn categories_33_and_100_roundtrip_twice_without_ordinal_growth() {
+        for count in [33usize, 100usize] {
+            let mut doc = RoadmapDoc::blank("多类别序号测试");
+            for ci in 0..count {
+                doc.categories.push(RoadCategory {
+                    id: format!("cat-{ci}"),
+                    name: format!("类别名称{ci}"),
+                    tasks: vec![RoadTask {
+                        id: format!("task-{ci}"),
+                        code: format!("{ci}"),
+                        subcategory: "子".into(),
+                        name: format!("任务{ci}"),
+                        nodes: vec![node_with_items(
+                            &format!("节点{ci}"),
+                            "2027-06",
+                            &[("标准", false)],
+                            &[("单位", "负责人")],
+                        )],
+                    }],
+                });
+            }
+            let mut current_bytes = export_roadmap_xlsx(&doc, &RoadmapFilter::default()).unwrap();
+            for _ in 0..2 {
+                let ImportedDoc::Roadmap(back) = parse_import(&current_bytes).unwrap().doc else {
+                    panic!("应为路线图");
+                };
+                let names: Vec<&str> = back.categories.iter().map(|c| c.name.as_str()).collect();
+                let expected: Vec<&str> = doc.categories.iter().map(|c| c.name.as_str()).collect();
+                assert_eq!(names, expected, "{count} 个类别 round-trip 名字不累加序号");
+                current_bytes = export_roadmap_xlsx(&back, &RoadmapFilter::default()).unwrap();
+            }
+        }
+    }
+
+    fn doc_node_with_status(name: &str, status: NodeStatus) -> RoadNode {
+        RoadNode {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.to_string(),
+            status,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn roadmap_filter_category_id_validation_keyword_and_export_rules() {
+        let mut doc = RoadmapDoc::blank("筛选测试");
+        doc.categories.push(RoadCategory {
+            id: "c-course".into(),
+            name: "课程".into(),
+            tasks: vec![RoadTask {
+                id: "t1".into(),
+                code: "1".into(),
+                subcategory: "理论".into(),
+                name: "任务一".into(),
+                nodes: vec![node_with_items(
+                    "节点一",
+                    "2026-06",
+                    &[("标准", false)],
+                    &[("教务处", "王敏、王敏华")],
+                )],
+            }],
+        });
+        doc.categories.push(RoadCategory {
+            id: "c-build".into(),
+            name: "课程建设".into(),
+            tasks: vec![RoadTask {
+                id: "t2".into(),
+                code: "2".into(),
+                subcategory: "实践".into(),
+                name: "任务二".into(),
+                nodes: vec![node_with_items(
+                    "节点二",
+                    "2026-09",
+                    &[],
+                    &[("教务处", "王敏华")],
+                )],
+            }],
+        });
+
+        // category_id 精确匹配，不串「课程」与「课程建设」。
+        let by_id = RoadmapFilter {
+            category_id: "c-course".into(),
+            ..Default::default()
+        };
+        assert!(!by_id.is_empty());
+        let filtered = by_id.apply(&doc);
+        assert_eq!(filtered.categories.len(), 1);
+        assert_eq!(filtered.categories[0].id, "c-course");
+
+        // 类别文本模糊匹配「课程」两个都中（旧语义保留给文本筛选）。
+        let by_text = RoadmapFilter {
+            category: "课程".into(),
+            ..Default::default()
+        };
+        assert_eq!(by_text.apply(&doc).categories.len(), 2);
+
+        // keyword 大小写无关且包含类别名，UI 谓词与 apply 一致。
+        let kw_cn = RoadmapFilter {
+            keyword: "课程建设".into(),
+            ..Default::default()
+        };
+        let kw_ui_count = doc
+            .categories
+            .iter()
+            .map(|c| {
+                c.tasks
+                    .iter()
+                    .map(|t| {
+                        t.nodes
+                            .iter()
+                            .filter(|n| kw_cn.matches_node(c, t, n))
+                            .count()
+                    })
+                    .sum::<usize>()
+            })
+            .sum::<usize>();
+        let kw_apply_count = kw_cn.apply(&doc).counts().1;
+        assert_eq!(kw_ui_count, kw_apply_count);
+        assert_eq!(kw_apply_count, 1);
+        // 用英文编号验证 ASCII 大小写无关。
+        let en_kw = RoadmapFilter {
+            keyword: "abc-1".into(),
+            ..Default::default()
+        };
+        let mut en_doc = doc.clone();
+        en_doc.categories[0].tasks[0].code = "ABC-1".to_string();
+        assert_eq!(en_kw.apply(&en_doc).counts().1, 1);
+
+        // 非法年月 / 起止倒置：validation_error Some、due_in_range false、导出 Err。
+        for bad in [
+            RoadmapFilter {
+                due_from: "2026-13".into(),
+                ..Default::default()
+            },
+            RoadmapFilter {
+                due_to: "abc".into(),
+                ..Default::default()
+            },
+            RoadmapFilter {
+                due_from: "2026-10".into(),
+                due_to: "2026-03".into(),
+                ..Default::default()
+            },
+            RoadmapFilter {
+                due_from: "2026--1".into(),
+                ..Default::default()
+            },
+        ] {
+            assert!(bad.validation_error().is_some(), "{bad:?}");
+            assert!(!bad.due_in_range("2026-06"));
+            assert!(!bad.due_in_range(""));
+            assert!(export_roadmap_xlsx(&doc, &bad).is_err());
+        }
+
+        // 非空筛选匹配不到任何节点时导出报错；空筛选骨架允许导出。
+        let zero_match = RoadmapFilter {
+            keyword: "完全不存在的词XYZ".into(),
+            ..Default::default()
+        };
+        assert!(export_roadmap_xlsx(&doc, &zero_match).is_err());
+        let blank = RoadmapDoc::blank("空白模板");
+        assert!(export_roadmap_xlsx(&blank, &RoadmapFilter::default()).is_ok());
+
+        // owner_exact 拆出的个人与单位、状态精确筛选。
+        let owner_filter = RoadmapFilter {
+            owner: "王敏".into(),
+            ..Default::default()
+        };
+        assert_eq!(owner_filter.apply(&doc).counts().1, 2);
+        let unit_filter = RoadmapFilter {
+            unit: "教务".into(),
+            ..Default::default()
+        };
+        assert_eq!(unit_filter.apply(&doc).counts().1, 2);
+    }
+
+    #[test]
+    fn roadmap_import_due_lenient_normalization_and_pair_owner_not_expanded() {
+        let mut workbook = Workbook::new();
+        let sheet = workbook.add_worksheet();
+        for (col, text) in [
+            (0u16, "编号"),
+            (1, "类别"),
+            (2, "重点任务"),
+            (4, "时间节点"),
+            (7, "责任单位"),
+            (8, "责任人"),
+        ] {
+            sheet.write_string(1, col, text).unwrap();
+        }
+        sheet.write_string(2, 0, "一、能力线").unwrap();
+        sheet.write_string(3, 0, "1").unwrap();
+        sheet.write_string(3, 1, "子").unwrap();
+        sheet.write_string(3, 2, "任务").unwrap();
+        sheet.write_string(3, 3, "节点一").unwrap();
+        sheet.write_string(3, 4, "2026-6").unwrap();
+        sheet.write_string(3, 7, "教务处\n科研处").unwrap();
+        sheet.write_string(3, 8, "张三、李四\n王五").unwrap();
+        sheet.write_string(4, 0, "2").unwrap();
+        sheet.write_string(4, 1, "子").unwrap();
+        sheet.write_string(4, 2, "任务").unwrap();
+        sheet.write_string(4, 3, "节点二").unwrap();
+        sheet.write_string(4, 4, "待定").unwrap();
+        let bytes = workbook.save_to_buffer().unwrap();
+        let sheets = read_workbook(&bytes).unwrap();
+        let parsed = import_roadmap(&sheets).unwrap();
+        assert_eq!(
+            parsed.doc.categories[0].tasks.len(),
+            2,
+            "编号 1 与编号 2 是两个重点任务"
+        );
+        let nodes0 = &parsed.doc.categories[0].tasks[0].nodes;
+        assert_eq!(nodes0.len(), 1);
+        assert_eq!(nodes0[0].due_date, "2026-06-30");
+        assert_eq!(nodes0[0].responsible.len(), 2, "原 pair 行不扩行");
+        assert_eq!(nodes0[0].responsible[0].owner, "张三、李四");
+        let nodes1 = &parsed.doc.categories[0].tasks[1].nodes;
+        assert_eq!(nodes1.len(), 1);
+        assert_eq!(nodes1[0].due_date, "待定", "无法识别的时间原文原样保留");
+        assert!(parsed.warnings.iter().any(|w| w.contains("原样保留")));
+    }
+
+    #[test]
+    fn roadmap_utf16_over_32767_has_located_error_and_no_formula_injection() {
+        let mut doc = RoadmapDoc::blank("长度测试");
+        let mut long_node = node_with_items("长文本节点", "2027-06", &[], &[]);
+        // 17000 个 emoji 是 34000 个 UTF-16 码元（字符数不到 32767，码元超）。
+        long_node.deliverable = "😀".repeat(17_000);
+        doc.categories.push(RoadCategory {
+            id: "c1".into(),
+            name: "长度类别".into(),
+            tasks: vec![RoadTask {
+                id: "t1".into(),
+                code: "1".into(),
+                subcategory: "子".into(),
+                name: "长度任务".into(),
+                nodes: vec![long_node],
+            }],
+        });
+        let err = export_roadmap_xlsx(&doc, &RoadmapFilter::default()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("长度类别") && msg.contains("长度任务") && msg.contains("成果形式"),
+            "{msg}"
+        );
+        assert!(msg.contains("32767"), "{msg}");
+
+        // 公式注入文本
+        let mut safe_node = node_with_items(
+            "=1+1",
+            "2027-06",
+            &[("=SUM(A1:A9)", false)],
+            &[("=cmd", "=HYPERLINK(1)")],
+        );
+        safe_node.name = "=HYPERLINK(\"http://evil\")".to_string();
+        doc.categories[0].tasks[0].nodes = vec![safe_node.clone()];
+        doc.title = "=title".to_string();
+        let bytes = export_roadmap_xlsx(&doc, &RoadmapFilter::default()).unwrap();
+        // 直接检查 zip 内 worksheet XML 没有 <f>。
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes[..])).unwrap();
+        let mut xml = String::new();
+        {
+            use std::io::Read;
+            archive
+                .by_name("xl/worksheets/sheet1.xml")
+                .unwrap()
+                .read_to_string(&mut xml)
+                .unwrap();
+        }
+        assert!(
+            !xml.contains("<f>") && !xml.contains("<f "),
+            "公式注入不得生成公式节点"
+        );
+        let (sheets, _) = read_workbook_with_warnings(&bytes).unwrap();
+        let parsed = import_roadmap(&sheets).unwrap();
+        assert_eq!(parsed.doc.title, "=title");
+        assert_eq!(
+            parsed.doc.categories[0].tasks[0].nodes[0].name,
+            safe_node.name
+        );
+        assert_eq!(
+            parsed.doc.categories[0].tasks[0].nodes[0].acceptance,
+            "=SUM(A1:A9)"
+        );
+    }
+
+    trait DoneFlags {
+        fn done_flags(&self) -> Vec<bool>;
+    }
+    impl DoneFlags for RoadNode {
+        fn done_flags(&self) -> Vec<bool> {
+            self.acceptance_items.iter().map(|i| i.done).collect()
+        }
     }
 }

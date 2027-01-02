@@ -315,6 +315,15 @@ pub(crate) fn set_current(name: ThemeName) {
     REVISION.fetch_add(1, Ordering::Relaxed);
 }
 
+/// 测试专用：注入一套派生色板（例如 Omarchy fixture），生产构建不编译。
+#[cfg(test)]
+pub(crate) fn set_theme_palette_for_test(palette: Theme) {
+    *CURRENT
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = palette;
+    REVISION.fetch_add(1, Ordering::Relaxed);
+}
+
 /// 当前主题（字段均为 `Copy`，整体拷出开销可忽略）。
 pub(crate) fn current() -> Theme {
     *CURRENT
@@ -573,6 +582,36 @@ mod tests {
             let theme = crate::theme::by_name(name);
             let problems = markdown_palette_problems(&theme, true);
             assert!(problems.is_empty(), "{name:?}: {}", problems.join("；"));
+        }
+    }
+
+    #[test]
+    fn body_text_on_status_soft_backgrounds_meets_45_in_fixed_themes() {
+        use crate::theme::omarchy::derive::contrast;
+        for name in ThemeName::ALL {
+            let theme = crate::theme::by_name(name);
+            for (label, bg) in [
+                ("accent_soft", theme.accent_soft),
+                ("success_soft", theme.success_soft),
+                ("warn_soft", theme.warn_soft),
+                ("danger_soft", theme.danger_soft),
+                ("surface", theme.surface),
+                ("surface_sunk", theme.surface_sunk),
+            ] {
+                let ratio = contrast(theme.text, bg);
+                assert!(ratio >= 4.5, "{name:?} theme.text on {label} = {ratio:.2}");
+            }
+            for (label, bg) in [
+                ("surface", theme.surface),
+                ("canvas", theme.canvas),
+                ("surface_sunk", theme.surface_sunk),
+            ] {
+                let soft_ratio = contrast(theme.text_soft, bg);
+                assert!(
+                    soft_ratio >= 4.5,
+                    "{name:?} theme.text_soft on {label} = {soft_ratio:.2}"
+                );
+            }
         }
     }
 }

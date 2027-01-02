@@ -362,6 +362,109 @@ pub fn merge_pending(
     if current.status == crate::models::ManuscriptStatus::Archived {
         bail!("归档稿件不可合并");
     }
+    let local_doc_type = store.document_type_of(id)?;
+    enum PlanPendingAction {
+        Whole {
+            markdown: String,
+            snapshot: crate::models::DraftInput,
+            notes: String,
+        },
+        CopyIncoming {
+            markdown: String,
+            snapshot: crate::models::DraftInput,
+            notes: String,
+        },
+    }
+    let plan_action = if is_plan_document_type(&local_doc_type) {
+        if let Some(edited) = markdown_override {
+            // 用户明确给出整份 JSON 时才采用，且先严格校验（在开启写事务前失败则零写入）。
+            let (canonical, plan_title) = canonical_plan_payload(&local_doc_type, edited)
+                .context("合并指定的工作计划整份内容无效，未写入任何修改")?;
+            let (mut snapshot, _, notes) = preview.proposal.resolve(choices)?;
+            snapshot.title_hint = plan_title;
+            Some(PlanPendingAction::Whole {
+                markdown: canonical,
+                snapshot,
+                notes,
+            })
+        } else {
+            let (canonical, plan_title) =
+                canonical_plan_payload(&local_doc_type, &preview.incoming.content_markdown)
+                    .context("待处理分支的工作计划载荷无效，未写入任何修改")?;
+            let mut snapshot = preview.incoming.snapshot.clone();
+            snapshot.title_hint = plan_title;
+            Some(PlanPendingAction::CopyIncoming {
+                markdown: canonical,
+                snapshot,
+                notes: preview.incoming.notes.clone(),
+            })
+        }
+    } else {
+        None
+    };
+    if let Some(plan_action) = plan_action {
+        store.begin_sync_import()?;
+        let result = (|| -> Result<()> {
+            match plan_action {
+                PlanPendingAction::Whole {
+                    markdown,
+                    snapshot,
+                    notes,
+                } => {
+                    let local_head = store.sync_checkpoint(id)?.revision_uuid;
+                    store.update(
+                        id,
+                        &ManuscriptUpdate {
+                            snapshot: snapshot.clone(),
+                            content_markdown: markdown.clone(),
+                            notes: notes.clone(),
+                        },
+                    )?;
+                    store.commit_merged_sync_revision(
+                        id,
+                        [local_head, head.to_string()],
+                        &snapshot,
+                        &markdown,
+                        &notes,
+                    )?;
+                    if take_status && let Some(status) = preview.imported_status {
+                        apply_status(store, id, status)?;
+                    }
+                }
+                PlanPendingAction::CopyIncoming {
+                    markdown,
+                    snapshot,
+                    notes,
+                } => {
+                    // 工作计划不做行级文本合并：本地原样保留，导入分支另存为计划副本（保留双方）。
+                    let copy_id = store.create(
+                        &crate::manuscript::NewManuscript {
+                            snapshot: snapshot.clone(),
+                            content_markdown: markdown.clone(),
+                            notes: notes.clone(),
+                            status: crate::models::ManuscriptStatus::Draft,
+                            created_at: Some(preview.incoming.created_at.clone()),
+                            updated_at: None,
+                            published_at: None,
+                            archived_at: None,
+                        },
+                        None,
+                    )?;
+                    store.set_document_type(copy_id, &local_doc_type)?;
+                    commit_copy_initial_version(store, copy_id, &notes)?;
+                }
+            }
+            store.remove_pending_sync_head(id, head)?;
+            Ok(())
+        })();
+        return match result {
+            Ok(()) => store.commit_sync_import(),
+            Err(error) => {
+                let _ = store.rollback_sync_import();
+                Err(error)
+            }
+        };
+    }
     let (snapshot, mut markdown, notes) = preview.proposal.resolve(choices)?;
     if let Some(edited) = markdown_override {
         markdown = edited.to_string();
@@ -494,6 +597,8 @@ pub struct SyncImportSummary {
     pub skipped: usize,
     pub pdfs_added: usize,
     pub changed_ids: Vec<i64>,
+    /// 导入过程中的非致命处理说明（例如计划合并自动转为「保留双方」另存副本）。
+    pub warnings: Vec<String>,
 }
 
 pub fn legacy_fingerprint(record: &ManifestRecord) -> Result<String> {
@@ -672,17 +777,7 @@ where
                     summary.created += 1;
                     id
                 }
-                ImportAction::Copy => {
-                    let id =
-                        create_record(store, record, Some(crate::models::ManuscriptStatus::Draft))?;
-                    store.sync_checkpoint(id)?;
-                    // 副本是草稿，清单照带、钉版不带。
-                    if let Some(package) = &record.send_package {
-                        packages.push((id, package.without_pins()));
-                    }
-                    summary.created += 1;
-                    id
-                }
+                ImportAction::Copy => import_copy(store, record, &mut summary, &mut packages)?,
                 ImportAction::UseIncoming {
                     take_status,
                     take_package,
@@ -694,6 +789,15 @@ where
                         bail!("导入版已不是可直接更新的版本，请重新预览");
                     }
                     let id = preview.local_id.expect("已有稿件");
+                    let local_doc_type = store.document_type_of(id)?;
+                    let target_doc_type =
+                        resolved_document_type(record.document_type.as_deref(), &local_doc_type);
+                    // 计划载荷写库前强校验；保持 record 原始字节不变以匹配 incoming head 哈希。
+                    if let Some(plan_kind) =
+                        plan_type_for_target(record.document_type.as_deref(), &local_doc_type)
+                    {
+                        canonical_plan_payload(&plan_kind, &record.content_markdown)?;
+                    }
                     let local_head = store.sync_checkpoint(id)?.revision_uuid;
                     link_aliases(store, id, record)?;
                     store.insert_sync_revisions(id, &record.revisions)?;
@@ -718,10 +822,7 @@ where
                             &record.notes,
                         )?;
                     }
-                    store.set_document_type(
-                        id,
-                        record.document_type.as_deref().unwrap_or("manuscript"),
-                    )?;
+                    store.set_document_type(id, &target_doc_type)?;
                     if *take_status {
                         apply_status(store, id, record.status)?;
                     }
@@ -743,44 +844,112 @@ where
                         bail!("共同基线已变化，请重新预览");
                     }
                     let id = preview.local_id.expect("已有稿件");
-                    let proposal = preview.proposal.as_ref().expect("唯一共同基线");
-                    let (snapshot, mut markdown, notes) = proposal.resolve(choices)?;
-                    if let Some(edited) = markdown_override {
-                        markdown.clone_from(edited);
+                    let local_doc_type = store.document_type_of(id)?;
+                    if let Some(plan_kind) =
+                        plan_type_for_target(record.document_type.as_deref(), &local_doc_type)
+                    {
+                        if let Some(edited) = markdown_override.as_deref() {
+                            // 只有用户显式提供的整份内容通过严格校验才采用；否则报错整批回滚。
+                            let (canonical, plan_title) =
+                                canonical_plan_payload(&plan_kind, edited).with_context(|| {
+                                    format!(
+                                        "合并指定的工作计划整份内容无效（目标类型 {plan_kind}），未写入任何修改"
+                                    )
+                                })?;
+                            let proposal = preview.proposal.as_ref().expect("唯一共同基线");
+                            let (mut snapshot, _, notes) = proposal.resolve(choices)?;
+                            snapshot.title_hint = plan_title;
+                            let target_doc_type = resolved_document_type(
+                                record.document_type.as_deref(),
+                                &local_doc_type,
+                            );
+                            let local_head = store.sync_checkpoint(id)?.revision_uuid;
+                            link_aliases(store, id, record)?;
+                            store.insert_sync_revisions(id, &record.revisions)?;
+                            let incoming_head =
+                                record.head_revision_uuid.clone().expect("v2 已校验");
+                            store.update(
+                                id,
+                                &ManuscriptUpdate {
+                                    snapshot: snapshot.clone(),
+                                    content_markdown: canonical.clone(),
+                                    notes: notes.clone(),
+                                },
+                            )?;
+                            store.commit_merged_sync_revision(
+                                id,
+                                [local_head, incoming_head],
+                                &snapshot,
+                                &canonical,
+                                &notes,
+                            )?;
+                            store.set_document_type(id, &target_doc_type)?;
+                            if *take_status {
+                                apply_status(store, id, record.status)?;
+                            }
+                            if *take_package && let Some(package) = &record.send_package {
+                                packages
+                                    .push((id, incoming_package(package, *take_status, record)));
+                            }
+                            store.materialize_imported_versions(id, &record.revisions)?;
+                            summary.merged += 1;
+                            summary.changed_ids.push(id);
+                            id
+                        } else {
+                            // 计划禁走行级文本三方合并：本地原样不动，导入另存为计划副本（保留双方）。
+                            let mut copy_record = record.clone();
+                            copy_record.document_type = Some(plan_kind.clone());
+                            canonical_plan_payload(&plan_kind, &copy_record.content_markdown)
+                                .context("导入的工作计划载荷无效，未写入任何修改")?;
+                            let copy_id =
+                                import_copy(store, &copy_record, &mut summary, &mut packages)?;
+                            summary.warnings.push(
+                                "工作计划不按正文行合并，已保留本机版本并将导入版本另存为副本"
+                                    .to_string(),
+                            );
+                            copy_id
+                        }
+                    } else {
+                        let proposal = preview.proposal.as_ref().expect("唯一共同基线");
+                        let (snapshot, mut markdown, notes) = proposal.resolve(choices)?;
+                        if let Some(edited) = markdown_override {
+                            markdown.clone_from(edited);
+                        }
+                        let local_head = store.sync_checkpoint(id)?.revision_uuid;
+                        link_aliases(store, id, record)?;
+                        store.insert_sync_revisions(id, &record.revisions)?;
+                        let incoming_head = record.head_revision_uuid.clone().expect("v2 已校验");
+                        store.update(
+                            id,
+                            &ManuscriptUpdate {
+                                snapshot: snapshot.clone(),
+                                content_markdown: markdown.clone(),
+                                notes: notes.clone(),
+                            },
+                        )?;
+                        store.commit_merged_sync_revision(
+                            id,
+                            [local_head, incoming_head],
+                            &snapshot,
+                            &markdown,
+                            &notes,
+                        )?;
+                        let target_doc_type = resolved_document_type(
+                            record.document_type.as_deref(),
+                            &local_doc_type,
+                        );
+                        store.set_document_type(id, &target_doc_type)?;
+                        if *take_status {
+                            apply_status(store, id, record.status)?;
+                        }
+                        if *take_package && let Some(package) = &record.send_package {
+                            packages.push((id, incoming_package(package, *take_status, record)));
+                        }
+                        store.materialize_imported_versions(id, &record.revisions)?;
+                        summary.merged += 1;
+                        summary.changed_ids.push(id);
+                        id
                     }
-                    let local_head = store.sync_checkpoint(id)?.revision_uuid;
-                    link_aliases(store, id, record)?;
-                    store.insert_sync_revisions(id, &record.revisions)?;
-                    let incoming_head = record.head_revision_uuid.clone().expect("v2 已校验");
-                    store.update(
-                        id,
-                        &ManuscriptUpdate {
-                            snapshot: snapshot.clone(),
-                            content_markdown: markdown.clone(),
-                            notes: notes.clone(),
-                        },
-                    )?;
-                    store.commit_merged_sync_revision(
-                        id,
-                        [local_head, incoming_head],
-                        &snapshot,
-                        &markdown,
-                        &notes,
-                    )?;
-                    store.set_document_type(
-                        id,
-                        record.document_type.as_deref().unwrap_or("manuscript"),
-                    )?;
-                    if *take_status {
-                        apply_status(store, id, record.status)?;
-                    }
-                    if *take_package && let Some(package) = &record.send_package {
-                        packages.push((id, incoming_package(package, *take_status, record)));
-                    }
-                    store.materialize_imported_versions(id, &record.revisions)?;
-                    summary.merged += 1;
-                    summary.changed_ids.push(id);
-                    id
                 }
                 ImportAction::Pending => {
                     let id = preview.local_id.context("没有可暂存分支的本机稿件")?;
@@ -944,6 +1113,13 @@ fn create_record(
     status_override: Option<crate::models::ManuscriptStatus>,
 ) -> Result<i64> {
     use crate::manuscript::NewManuscript;
+    if let Some(plan_kind) = record
+        .document_type
+        .as_deref()
+        .filter(|value| is_plan_document_type(value))
+    {
+        canonical_plan_payload(plan_kind, &record.content_markdown)?;
+    }
     let id = store.create(
         &NewManuscript {
             snapshot: record.snapshot.clone(),
@@ -968,6 +1144,96 @@ fn create_record(
     if let Some(document_type) = record.document_type.as_deref() {
         store.set_document_type(id, document_type)?;
     }
+    Ok(id)
+}
+
+fn is_plan_document_type(value: &str) -> bool {
+    matches!(value, "roadmap" | "weekly")
+}
+
+/// 计划载荷写库前按目标 `document_type` 严格解码并规范化编码，返回 `(规范 JSON, 计划标题)`。
+/// 非 `task-assistant` 构建没有工作计划模型，遇到计划载荷一律拒绝而不是降级当正文写入。
+fn canonical_plan_payload(document_type: &str, payload: &str) -> Result<(String, String)> {
+    #[cfg(feature = "task-assistant")]
+    {
+        match document_type {
+            "roadmap" => {
+                let doc = crate::work_plan::decode_roadmap(payload)
+                    .context("载荷不是有效的路线图计划 JSON")?;
+                let canonical = crate::work_plan::encode_roadmap(&doc)?;
+                let title = if doc.title.trim().is_empty() {
+                    "未命名路线图".to_string()
+                } else {
+                    doc.title.trim().to_string()
+                };
+                Ok((canonical, title))
+            }
+            "weekly" => {
+                let doc = crate::work_plan::decode_weekly(payload)
+                    .context("载荷不是有效的周工作计划 JSON")?;
+                let canonical = crate::work_plan::encode_weekly(&doc)?;
+                let title = if doc.title.trim().is_empty() {
+                    "未命名周工作计划".to_string()
+                } else {
+                    doc.title.trim().to_string()
+                };
+                Ok((canonical, title))
+            }
+            _ => bail!("未知的计划类型：{document_type}"),
+        }
+    }
+    #[cfg(not(feature = "task-assistant"))]
+    {
+        let _ = payload;
+        bail!("当前构建不支持工作计划类型：{document_type}");
+    }
+}
+
+/// 本机目标或导入记录任一为计划类型时，返回本次应使用的计划类型。
+fn plan_type_for_target(record_type: Option<&str>, local_type: &str) -> Option<String> {
+    if let Some(value) = record_type.filter(|t| is_plan_document_type(t)) {
+        return Some(value.to_string());
+    }
+    if is_plan_document_type(local_type) {
+        return Some(local_type.to_string());
+    }
+    None
+}
+
+/// `record.document_type` 为 None 时不得把本机已有计划壳降级成普通公文。
+fn resolved_document_type(record_type: Option<&str>, local_type: &str) -> String {
+    match record_type {
+        Some(value) if !value.trim().is_empty() => value.to_string(),
+        _ if is_plan_document_type(local_type) => local_type.to_string(),
+        _ => "manuscript".to_string(),
+    }
+}
+
+/// 为副本在同事务流程里提交恰好 1 个可见「创建」版本（内部已写可见同步节点并钉住同步头）。
+/// 不再额外调用 `sync_checkpoint` 重复建节点；极端空白记录退化为同步检查点。
+fn commit_copy_initial_version(store: &mut ManuscriptStore, id: i64, notes: &str) -> Result<()> {
+    let (snapshot, content_markdown) = store.snapshot_of(id)?.context("副本稿件不存在")?;
+    if store.manuscript_version_changed(id, &snapshot, &content_markdown, notes)? {
+        store.commit_manuscript_version(id, "创建", "", &snapshot, &content_markdown, notes)?;
+    } else {
+        store.sync_checkpoint(id)?;
+    }
+    Ok(())
+}
+
+fn import_copy(
+    store: &mut ManuscriptStore,
+    record: &ManifestRecord,
+    summary: &mut SyncImportSummary,
+    packages: &mut Vec<(i64, SendPackageSnapshot)>,
+) -> Result<i64> {
+    let id = create_record(store, record, Some(crate::models::ManuscriptStatus::Draft))?;
+    commit_copy_initial_version(store, id, &record.notes)?;
+    // 副本是草稿，清单照带、钉版不带。
+    if let Some(package) = &record.send_package {
+        packages.push((id, package.without_pins()));
+    }
+    summary.created += 1;
     Ok(id)
 }
 
@@ -2323,5 +2589,471 @@ mod send_package_sync_tests {
         // 旧包导入按整条记录的序列化做指纹去重，新字段为空时不能出现在序列化结果里。
         let value = serde_json::to_value(&record).unwrap();
         assert!(value.get("send_package").is_none());
+    }
+}
+
+#[cfg(all(test, feature = "task-assistant"))]
+mod plan_sync_tests {
+    use super::*;
+    use crate::models::{DraftInput, ManuscriptStatus};
+    use std::path::{Path, PathBuf};
+
+    const PASSWORD: &str = "Jade!River7Cloud";
+
+    fn export_ms(store: &mut ManuscriptStore, id: i64, path: &Path) {
+        super::super::export_zip_selected(store, &[id], &[], path, PASSWORD, false).unwrap();
+    }
+
+    fn import_ms(
+        store: &mut ManuscriptStore,
+        path: &Path,
+        actions: Vec<ImportAction>,
+    ) -> Result<SyncImportSummary> {
+        let manifest = super::super::read_manifest(path, PASSWORD)?;
+        let hash = crate::manuscript::sync::bytes_hash(&serde_json::to_vec(&manifest).unwrap());
+        let previews = inspect(store, &manifest)?;
+        import_with_actions(store, path, PASSWORD, &hash, &actions, &previews)
+    }
+
+    fn seed_plan_roadmap(store: &mut crate::work_plan::Store, title: &str) -> i64 {
+        let mut doc = store.create_roadmap(title).unwrap();
+        doc.categories.push(crate::work_plan::RoadCategory {
+            id: "cat-plan".into(),
+            name: "路线类别".into(),
+            tasks: vec![crate::work_plan::RoadTask {
+                id: "task-plan".into(),
+                code: "1".into(),
+                subcategory: String::new(),
+                name: "重点任务".into(),
+                nodes: vec![crate::work_plan::RoadNode {
+                    id: "node-plan".into(),
+                    name: "基线节点".into(),
+                    due_date: "2027-06-30".into(),
+                    ..Default::default()
+                }],
+            }],
+        });
+        store
+            .save_roadmap_with_comment(&mut doc, "基线填报")
+            .unwrap();
+        doc.manuscript_id
+    }
+
+    fn edit_roadmap_node_name(db: &Path, ms_id: i64, new_name: &str) {
+        let mut store = crate::work_plan::Store::open(db).unwrap();
+        let crate::work_plan::PlanDoc::Roadmap(mut doc) = store.open_plan(ms_id).unwrap() else {
+            panic!("应为路线图");
+        };
+        doc.categories[0].tasks[0].nodes[0].name = new_name.into();
+        store
+            .save_roadmap_with_comment(&mut doc, "本端修改")
+            .unwrap();
+    }
+
+    fn rewrite_manifest(src: &Path, dst: &Path, mutate: impl FnOnce(&mut Manifest)) -> Result<()> {
+        let mut manifest = super::super::read_manifest(src, PASSWORD)?;
+        mutate(&mut manifest);
+        let other_entries: Vec<(String, Vec<u8>)> = {
+            let mut reader = super::super::PackageReader::open(src, PASSWORD)?;
+            let names = reader.file_names();
+            let mut out = Vec::new();
+            for name in names {
+                if name == "manifests.json" {
+                    continue;
+                }
+                let bytes = reader.read(&name, PASSWORD, 128 * 1024 * 1024)?;
+                out.push((name, bytes));
+            }
+            out
+        };
+        let mut writer = super::super::PackageWriter::new(std::fs::File::create(dst)?, PASSWORD)?;
+        writer.write(
+            "manifests.json",
+            &serde_json::to_vec_pretty(&manifest)?,
+            true,
+        )?;
+        for (name, bytes) in &other_entries {
+            writer.write(name, bytes, false)?;
+        }
+        drop(writer.finish()?);
+        Ok(())
+    }
+
+    /// 构造一台本机计划与导入包分叉（同一共同基线、两侧各自新增一个可见版本）的场景。
+    /// 返回 `(b_db, local_ms_id, a_pkg, local_md_before, incoming_md)`。
+    fn diverged_plan_fixture(dir: &Path) -> (PathBuf, i64, PathBuf, String, String) {
+        let a_db = dir.join("a.db");
+        let b_db = dir.join("b.db");
+        let ms_id_a = {
+            let mut store_a = crate::work_plan::Store::open(&a_db).unwrap();
+            seed_plan_roadmap(&mut store_a, "分叉测试路线图")
+        };
+        let base_pkg = dir.join("base.gwx");
+        {
+            let mut ms_a = ManuscriptStore::open(&a_db).unwrap();
+            export_ms(&mut ms_a, ms_id_a, &base_pkg);
+        }
+        let local_id_b = {
+            let mut ms_b = ManuscriptStore::open(&b_db).unwrap();
+            import_ms(&mut ms_b, &base_pkg, vec![ImportAction::New]).unwrap();
+            ms_b.conn_plan_id_for_test()
+        };
+        // A 端在基线之上新增一个版本并导出。
+        edit_roadmap_node_name(&a_db, ms_id_a, "A 端节点改动");
+        let a_pkg = dir.join("a2.gwx");
+        let incoming_md = {
+            let mut ms_a = ManuscriptStore::open(&a_db).unwrap();
+            export_ms(&mut ms_a, ms_id_a, &a_pkg);
+            ms_a.get_for_editor(ms_id_a)
+                .unwrap()
+                .unwrap()
+                .content_markdown
+        };
+        // B 端也在同一基线之上新增另一个版本（不同内容 -> 不同 revision uuid）。
+        edit_roadmap_node_name(&b_db, local_id_b, "B 端节点改动");
+        let local_md_before = {
+            let ms_b = ManuscriptStore::open(&b_db).unwrap();
+            ms_b.get_for_editor(local_id_b)
+                .unwrap()
+                .unwrap()
+                .content_markdown
+        };
+        assert_ne!(local_md_before, incoming_md);
+        (b_db, local_id_b, a_pkg, local_md_before, incoming_md)
+    }
+
+    impl ManuscriptStore {
+        fn conn_plan_id_for_test(&self) -> i64 {
+            self.shared_conn()
+                .query_row(
+                    "SELECT id FROM manuscripts WHERE document_type IN ('roadmap','weekly')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        }
+
+        fn fts_row_count(&self, id: i64) -> i64 {
+            self.shared_conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM manuscript_fts WHERE rowid=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn plan_merge_rejects_invalid_override_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let (b_db, local_id_b, a_pkg, local_md_before, _) = diverged_plan_fixture(dir.path());
+        let mut ms_b = ManuscriptStore::open(&b_db).unwrap();
+        let manifest = super::super::read_manifest(&a_pkg, PASSWORD).unwrap();
+        let hash = crate::manuscript::sync::bytes_hash(&serde_json::to_vec(&manifest).unwrap());
+        let previews = inspect(&mut ms_b, &manifest).unwrap();
+        assert_eq!(previews[0].relationship, Relationship::Diverged);
+        assert!(previews[0].proposal.is_some());
+
+        let snapshot_tables = |store: &ManuscriptStore| {
+            let conn = store.shared_conn();
+            let ms_rows: Vec<(i64, String, String, String)> = conn
+                .prepare(
+                    "SELECT id, content_markdown, title, updated_at FROM manuscripts ORDER BY id",
+                )
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            let ver_rows: Vec<(i64, i64, String)> = conn
+                .prepare("SELECT manuscript_id, version_number, content_markdown FROM manuscript_versions ORDER BY manuscript_id, version_number")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            let wp_rows: Vec<(String, String, i64)> = conn
+                .prepare("SELECT id, updated_at, revision FROM wp_docs ORDER BY id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            let node_rows: Vec<(String, String)> = conn
+                .prepare("SELECT id, name FROM wp_road_nodes ORDER BY id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            (ms_rows, ver_rows, wp_rows, node_rows)
+        };
+        let before = snapshot_tables(&ms_b);
+
+        for invalid in ["broken{", "{\"foo\":1}", "[]"] {
+            let actions = vec![ImportAction::Merge {
+                choices: Vec::new(),
+                markdown_override: Some(invalid.to_string()),
+                take_status: false,
+                take_package: false,
+            }];
+            let result =
+                import_with_actions(&mut ms_b, &a_pkg, PASSWORD, &hash, &actions, &previews);
+            assert!(result.is_err(), "非法 override 必须报错：{invalid}");
+            assert_eq!(
+                snapshot_tables(&ms_b),
+                before,
+                "非法 override 后 manuscripts/版本/wp_* 必须字节级不变"
+            );
+        }
+        assert_eq!(
+            ms_b.get_for_editor(local_id_b)
+                .unwrap()
+                .unwrap()
+                .content_markdown,
+            local_md_before
+        );
+    }
+
+    #[test]
+    fn plan_merge_without_valid_override_preserves_both_sides() {
+        let dir = tempfile::tempdir().unwrap();
+        let (b_db, local_id_b, a_pkg, local_md_before, _) = diverged_plan_fixture(dir.path());
+        let mut ms_b = ManuscriptStore::open(&b_db).unwrap();
+        let summary = import_ms(
+            &mut ms_b,
+            &a_pkg,
+            vec![ImportAction::Merge {
+                choices: Vec::new(),
+                markdown_override: None,
+                take_status: false,
+                take_package: false,
+            }],
+        )
+        .unwrap();
+        assert_eq!(summary.created, 1, "导入侧应另存为副本");
+        assert_eq!(summary.merged, 0, "计划不应做行级文本合并");
+        assert!(
+            summary.warnings.iter().any(|w| w.contains("保留本机版本")),
+            "应有保留双方的提示：{:?}",
+            summary.warnings
+        );
+        assert_eq!(
+            ms_b.get_for_editor(local_id_b)
+                .unwrap()
+                .unwrap()
+                .content_markdown,
+            local_md_before,
+            "本地计划原文必须原样保留"
+        );
+        assert_eq!(ms_b.document_type_of(local_id_b).unwrap(), "roadmap");
+        let copy_id: i64 = ms_b
+            .shared_conn()
+            .query_row(
+                "SELECT id FROM manuscripts WHERE document_type='roadmap' AND id<>?1",
+                [local_id_b],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(ms_b);
+
+        let mut wp_b = crate::work_plan::Store::open(&b_db).unwrap();
+        let summaries = wp_b.list(crate::work_plan::DocKind::Roadmap).unwrap();
+        assert_eq!(summaries.len(), 2, "本地与导入副本两个计划都应存在");
+        let crate::work_plan::PlanDoc::Roadmap(local_doc) = wp_b.open_plan(local_id_b).unwrap()
+        else {
+            panic!();
+        };
+        let crate::work_plan::PlanDoc::Roadmap(copy_doc) = wp_b.open_plan(copy_id).unwrap() else {
+            panic!();
+        };
+        assert_eq!(
+            local_doc.categories[0].tasks[0].nodes[0].name,
+            "B 端节点改动"
+        );
+        assert_eq!(
+            copy_doc.categories[0].tasks[0].nodes[0].name,
+            "A 端节点改动"
+        );
+        assert!(!wp_b.versions(copy_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn plan_type_not_downgraded_when_record_type_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let a_db = dir.path().join("a.db");
+        let b_db = dir.path().join("b.db");
+        let ms_id_a = {
+            let mut store_a = crate::work_plan::Store::open(&a_db).unwrap();
+            seed_plan_roadmap(&mut store_a, "类型保护路线图")
+        };
+        let pkg_v1 = dir.path().join("v1.gwx");
+        {
+            let mut ms_a = ManuscriptStore::open(&a_db).unwrap();
+            export_ms(&mut ms_a, ms_id_a, &pkg_v1);
+        }
+        let id_b = {
+            let mut ms_b = ManuscriptStore::open(&b_db).unwrap();
+            import_ms(&mut ms_b, &pkg_v1, vec![ImportAction::New]).unwrap();
+            ms_b.conn_plan_id_for_test()
+        };
+        edit_roadmap_node_name(&a_db, ms_id_a, "A 推进后的节点");
+        let pkg_v2 = dir.path().join("v2.gwx");
+        {
+            let mut ms_a = ManuscriptStore::open(&a_db).unwrap();
+            export_ms(&mut ms_a, ms_id_a, &pkg_v2);
+        }
+        let pkg_none = dir.path().join("v2-no-type.gwx");
+        rewrite_manifest(&pkg_v2, &pkg_none, |manifest| {
+            assert_eq!(
+                manifest.records[0].document_type.as_deref(),
+                Some("roadmap")
+            );
+            manifest.records[0].document_type = None;
+        })
+        .unwrap();
+
+        let mut ms_b = ManuscriptStore::open(&b_db).unwrap();
+        let summary = import_ms(
+            &mut ms_b,
+            &pkg_none,
+            vec![ImportAction::UseIncoming {
+                take_status: false,
+                take_package: false,
+            }],
+        )
+        .unwrap();
+        assert_eq!(summary.updated, 1);
+        assert_eq!(
+            ms_b.document_type_of(id_b).unwrap(),
+            "roadmap",
+            "record.document_type=None 绝不能把计划降级为 manuscript"
+        );
+        assert!(
+            ms_b.get_for_editor(id_b)
+                .unwrap()
+                .unwrap()
+                .content_markdown
+                .contains("A 推进后的节点")
+        );
+        assert_eq!(ms_b.fts_row_count(id_b), 0, "计划壳不得残留 FTS 行");
+    }
+
+    #[test]
+    fn copy_initial_visible_version_and_plan_fts_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let a_db = dir.path().join("a.db");
+        let b_db = dir.path().join("b.db");
+        let ms_id_a = {
+            let mut store_a = crate::work_plan::Store::open(&a_db).unwrap();
+            seed_plan_roadmap(&mut store_a, "副本测试路线图")
+        };
+        let pkg_plan = dir.path().join("plan.gwx");
+        {
+            let mut ms_a = ManuscriptStore::open(&a_db).unwrap();
+            export_ms(&mut ms_a, ms_id_a, &pkg_plan);
+        }
+
+        let pkg_doc = dir.path().join("doc.gwx");
+        {
+            let mut ms_doc = ManuscriptStore::open(&a_db).unwrap();
+            let doc_id = ms_doc
+                .create(
+                    &crate::manuscript::NewManuscript {
+                        snapshot: DraftInput {
+                            title_hint: "普通公文对照".into(),
+                            ..Default::default()
+                        },
+                        content_markdown: "普通公文正文内容".into(),
+                        status: ManuscriptStatus::Draft,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            assert_eq!(ms_doc.fts_row_count(doc_id), 1, "普通公文 create 应写 FTS");
+            export_ms(&mut ms_doc, doc_id, &pkg_doc);
+        }
+
+        let plan_copy_id;
+        let doc_copy_id;
+        {
+            let mut ms_b = ManuscriptStore::open(&b_db).unwrap();
+            import_ms(&mut ms_b, &pkg_plan, vec![ImportAction::Copy]).unwrap();
+            import_ms(&mut ms_b, &pkg_doc, vec![ImportAction::Copy]).unwrap();
+            plan_copy_id = ms_b.conn_plan_id_for_test();
+            doc_copy_id = ms_b
+                .shared_conn()
+                .query_row(
+                    "SELECT id FROM manuscripts WHERE document_type='manuscript'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+
+            let plan_versions = ms_b.list_manuscript_versions(plan_copy_id).unwrap();
+            assert_eq!(plan_versions.len(), 1, "计划 Copy 后必须恰好 1 个可见版本");
+            assert_eq!(plan_versions[0].version_number, 1);
+            assert_eq!(plan_versions[0].name, "创建");
+            assert_eq!(
+                ms_b.fts_row_count(plan_copy_id),
+                0,
+                "计划 Copy 不得留 FTS 孤儿"
+            );
+            let v1 = ms_b
+                .get_manuscript_version(plan_copy_id, 1)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                v1.content_markdown,
+                ms_b.get_for_editor(plan_copy_id)
+                    .unwrap()
+                    .unwrap()
+                    .content_markdown
+            );
+
+            let doc_versions = ms_b.list_manuscript_versions(doc_copy_id).unwrap();
+            assert_eq!(doc_versions.len(), 1, "普通公文 Copy 也有 1 个初始可见版本");
+            assert_eq!(doc_versions[0].name, "创建");
+            assert_eq!(
+                ms_b.fts_row_count(doc_copy_id),
+                1,
+                "普通公文 FTS 索引保持正常"
+            );
+
+            // New 一份计划到全新库验证 FTS 行数为 0。
+            let mut ms_c = ManuscriptStore::open(&dir.path().join("c.db")).unwrap();
+            import_ms(&mut ms_c, &pkg_plan, vec![ImportAction::New]).unwrap();
+            let plan_new_id = ms_c.conn_plan_id_for_test();
+            assert_eq!(
+                ms_c.fts_row_count(plan_new_id),
+                0,
+                "计划 New 后 FTS 行必须为 0"
+            );
+            assert!(
+                !ms_c
+                    .list_manuscript_versions(plan_new_id)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        // 副本可回退到初始可见第 1 版。
+        let mut wp = crate::work_plan::Store::open(&b_db).unwrap();
+        let crate::work_plan::PlanDoc::Roadmap(mut copy_doc) = wp.open_plan(plan_copy_id).unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(copy_doc.categories[0].tasks[0].nodes[0].name, "基线节点");
+        copy_doc.categories[0].tasks[0].nodes[0].name = "首改后的节点".into();
+        wp.save_roadmap_with_comment(&mut copy_doc, "首改").unwrap();
+        assert_eq!(wp.versions(plan_copy_id).unwrap().len(), 2);
+        wp.rollback_roadmap(plan_copy_id, 1).unwrap();
+        let crate::work_plan::PlanDoc::Roadmap(restored) = wp.open_plan(plan_copy_id).unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(restored.categories[0].tasks[0].nodes[0].name, "基线节点");
     }
 }

@@ -1,5 +1,5 @@
 //! 最小 xlsx 读取器：只取工作计划导入需要的几样东西——单元格文本、合并区域、
-//! 单元格底色。calamine 不公开单元格样式，状态色又必须从样表里读回来，所以
+//! 单元格底色与日期格式信息。calamine 不公开单元格样式，状态色又必须从样表里读回来，所以
 //! 直接读 OOXML（zip + roxmltree），不引入新依赖。
 //!
 //! 解析采取宽容策略：单个坏坐标、坏合并区、超限工作表只跳过并给出提示，
@@ -24,6 +24,8 @@ const MAX_SHEET_MERGES: usize = 20_000;
 const MAX_MERGE_AREA: usize = 500_000;
 /// 共享字符串表最多读取的条目数。
 const MAX_SHARED_STRINGS: usize = 500_000;
+/// 每类逐格提示最多列出的明细条数（超出部分合并为一条计数提示）。
+const MAX_DETAIL_WARNINGS: usize = 20;
 
 /// 合并区域，行列从 0 开始，含两端。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,12 +44,13 @@ pub struct Cell {
 }
 
 pub struct Sheet {
-    #[allow(dead_code)]
     pub name: String,
     pub cells: BTreeMap<(usize, usize), Cell>,
     pub merged: Vec<Rect>,
     pub max_row: usize,
     pub max_col: usize,
+    /// 工作簿里被标记为隐藏（或 veryHidden）的工作表。
+    pub hidden: bool,
     /// 合并区域内任意格 → 合并区左上角坐标（展开受 `MAX_MERGE_AREA` 限制）。
     merge_lookup: HashMap<(usize, usize), (usize, usize)>,
     /// 合并区左上角 → 合并区（只记不止一格的区域）。
@@ -129,11 +132,12 @@ pub fn read_workbook_with_warnings(bytes: &[u8]) -> Result<(Vec<Sheet>, Vec<Stri
         .unwrap_or_default();
     let workbook =
         read_entry(&mut archive, "xl/workbook.xml").context("工作簿缺少 workbook.xml")?;
+    let date1904 = parse_date1904(&workbook);
     let rels = read_entry(&mut archive, "xl/_rels/workbook.xml.rels").unwrap_or_default();
     let rel_map = parse_relationships(&rels);
     let sheet_list = parse_sheet_list(&workbook);
     let mut sheets = Vec::new();
-    for (name, rid) in sheet_list {
+    for (name, rid, hidden) in sheet_list {
         let Some(target) = rel_map.get(&rid) else {
             warnings.push(format!("工作表「{name}」缺少关系定义，已跳过。"));
             continue;
@@ -146,8 +150,9 @@ pub fn read_workbook_with_warnings(bytes: &[u8]) -> Result<(Vec<Sheet>, Vec<Stri
             warnings.push(format!("工作表「{name}」读取失败，已跳过。"));
             continue;
         };
-        match parse_worksheet(&name, &xml, &shared, &styles) {
-            Ok((sheet, sheet_warnings)) => {
+        match parse_worksheet(&name, &xml, &shared, &styles, date1904) {
+            Ok((mut sheet, sheet_warnings)) => {
+                sheet.hidden = hidden;
                 sheets.push(sheet);
                 warnings.extend(sheet_warnings);
             }
@@ -225,11 +230,117 @@ fn parse_shared_strings(xml: &str) -> (Vec<Arc<str>>, bool) {
     (out, truncated)
 }
 
-/// 返回 `cellXfs` 下标 → 底色。
-fn parse_styles(xml: &str) -> Vec<Option<u32>> {
+#[derive(Default, Clone, Debug)]
+struct Styles {
+    fills: Vec<Option<u32>>,
+    is_date: Vec<bool>,
+    /// 与 `is_date` 平行：该日期格式是否精确到「日」（含 `d`）。`yyyy-mm` 之类为 false。
+    date_has_day: Vec<bool>,
+}
+
+/// 内置日期/时间 numFmtId（含东亚区域常见日期 id）。
+fn is_builtin_date_num_fmt(id: u32) -> bool {
+    matches!(id, 14..=22 | 27..=36 | 45..=47 | 50..=58)
+}
+
+/// 去掉 formatCode 中引号字面量、转义符与颜色/条件段（保留 [h] 等时间标记）。
+fn clean_date_format_code(code: &str) -> String {
+    let mut cleaned = String::new();
+    let mut chars = code.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                while let Some(inner) = chars.next() {
+                    if inner == '"' {
+                        if chars.peek() == Some(&'"') {
+                            chars.next();
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+            '\\' => {
+                chars.next();
+            }
+            '_' | '*' => {
+                // 下划线/星号后的对齐或填充字符忽略。
+                chars.next();
+            }
+            '[' => {
+                let mut inner = String::new();
+                for c in chars.by_ref() {
+                    if c == ']' {
+                        break;
+                    }
+                    inner.push(c);
+                }
+                let low = inner.trim().to_ascii_lowercase();
+                // 保留 [h]/[hh]/[mm]/[ss] 这类累计时间标记。
+                if !low.is_empty()
+                    && low
+                        .chars()
+                        .all(|c| matches!(c, 'h' | 'm' | 's' | '0'..='9' | '.' | ' '))
+                    && low.chars().any(|c| matches!(c, 'h' | 'm' | 's'))
+                {
+                    cleaned.push_str(&low);
+                }
+            }
+            _ => cleaned.push(ch),
+        }
+    }
+    cleaned
+}
+
+/// 自定义 formatCode 是否为日期/时间格式：清理后看是否含 y/m/d/h/s 等日期时间代码。
+fn is_date_format_code(code: &str) -> bool {
+    let cleaned = clean_date_format_code(code);
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    // 纯数字/百分比/千分位/科学计数段（非日期）。
+    if lower.chars().all(|c| {
+        matches!(
+            c,
+            '0'..='9' | '#' | '?' | '.' | ',' | '%' | 'e' | '+' | '-' | '/' | ' '
+        )
+    }) {
+        return false;
+    }
+    lower
+        .chars()
+        .any(|c| matches!(c, 'y' | 'm' | 'd' | 'h' | 's'))
+}
+
+/// 日期格式是否显示到「日」：自定义格式看清理后的代码是否含 `d`；内置格式 17（`mmm-yy`）只到月。
+fn date_format_has_day(builtin_id: u32, custom_code: Option<&str>) -> bool {
+    if let Some(code) = custom_code {
+        return clean_date_format_code(code)
+            .to_ascii_lowercase()
+            .contains('d');
+    }
+    builtin_id != 17
+}
+
+fn parse_styles(xml: &str) -> Styles {
     let Ok(doc) = roxmltree::Document::parse(xml) else {
-        return Vec::new();
+        return Styles::default();
     };
+    let mut custom_fmts: HashMap<u32, String> = HashMap::new();
+    for num_fmt in doc
+        .descendants()
+        .filter(|node| node.is_element() && node.tag_name().name() == "numFmt")
+        .take(65_536)
+    {
+        if let (Some(id), Some(code)) = (
+            num_fmt.attribute("numFmtId"),
+            num_fmt.attribute("formatCode"),
+        ) && let Ok(id) = id.trim().parse::<u32>()
+        {
+            custom_fmts.insert(id, code.to_string());
+        }
+    }
     let mut fills: Vec<Option<u32>> = Vec::new();
     if let Some(fills_node) = doc
         .descendants()
@@ -252,7 +363,9 @@ fn parse_styles(xml: &str) -> Vec<Option<u32>> {
             fills.push(color);
         }
     }
-    let mut xfs = Vec::new();
+    let mut xfs_fills = Vec::new();
+    let mut xfs_dates = Vec::new();
+    let mut xfs_date_has_day = Vec::new();
     if let Some(xfs_node) = doc
         .descendants()
         .find(|node| node.is_element() && node.tag_name().name() == "cellXfs")
@@ -265,10 +378,50 @@ fn parse_styles(xml: &str) -> Vec<Option<u32>> {
             let fill_id = xf
                 .attribute("fillId")
                 .and_then(|value| value.parse::<usize>().ok());
-            xfs.push(fill_id.and_then(|id| fills.get(id).copied().flatten()));
+            xfs_fills.push(fill_id.and_then(|id| fills.get(id).copied().flatten()));
+            let num_fmt_id = xf
+                .attribute("numFmtId")
+                .and_then(|value| value.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            let custom_code = custom_fmts.get(&num_fmt_id).map(String::as_str);
+            let is_date =
+                is_builtin_date_num_fmt(num_fmt_id) || custom_code.is_some_and(is_date_format_code);
+            xfs_dates.push(is_date);
+            xfs_date_has_day.push(date_format_has_day(num_fmt_id, custom_code));
         }
     }
-    xfs
+    Styles {
+        fills: xfs_fills,
+        is_date: xfs_dates,
+        date_has_day: xfs_date_has_day,
+    }
+}
+
+fn parse_date1904(xml: &str) -> bool {
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return false;
+    };
+    doc.descendants()
+        .find(|node| node.is_element() && node.tag_name().name() == "workbookPr")
+        .and_then(|node| node.attribute("date1904"))
+        .is_some_and(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "True"))
+}
+
+/// Excel 序列值转公历日期：1900 体系含 1900-02-29 历史兼容偏移，1904 体系从 1904-01-01 起算。
+fn excel_serial_to_ymd(serial: f64, date1904: bool) -> Option<String> {
+    if !serial.is_finite() || !(0.0..=2_950_000.0).contains(&serial) {
+        return None;
+    }
+    let days = serial.floor() as i64;
+    let base = if date1904 {
+        crate::time_util::NaiveDate::from_ymd_opt(1904, 1, 1)?
+    } else if days >= 60 {
+        crate::time_util::NaiveDate::from_ymd_opt(1899, 12, 30)?
+    } else {
+        crate::time_util::NaiveDate::from_ymd_opt(1899, 12, 31)?
+    };
+    let date = crate::work_plan::week::add_days(base, days);
+    Some(date.format("%Y-%m-%d"))
 }
 
 fn parse_rgb(value: &str) -> Option<u32> {
@@ -302,7 +455,8 @@ fn parse_relationships(xml: &str) -> BTreeMap<String, String> {
     map
 }
 
-fn parse_sheet_list(xml: &str) -> Vec<(String, String)> {
+/// 返回 (工作表名, 关系 r:id, 是否隐藏)。
+fn parse_sheet_list(xml: &str) -> Vec<(String, String, bool)> {
     let Ok(doc) = roxmltree::Document::parse(xml) else {
         return Vec::new();
     };
@@ -314,16 +468,63 @@ fn parse_sheet_list(xml: &str) -> Vec<(String, String)> {
                 .attributes()
                 .find(|attr| attr.name() == "id")
                 .map(|attr| attr.value().to_string())?;
-            Some((name, rid))
+            let hidden = node
+                .attribute("state")
+                .is_some_and(|state| matches!(state, "hidden" | "veryHidden"));
+            Some((name, rid, hidden))
         })
         .collect()
+}
+
+struct DetailCounter {
+    total: usize,
+    lines: Vec<String>,
+}
+
+impl DetailCounter {
+    fn new() -> Self {
+        Self {
+            total: 0,
+            lines: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, line: String) {
+        self.total += 1;
+        if self.lines.len() < MAX_DETAIL_WARNINGS {
+            self.lines.push(line);
+        }
+    }
+
+    fn extend_into(self, out: &mut Vec<String>, category_label: &str) {
+        out.extend(self.lines);
+        if self.total > MAX_DETAIL_WARNINGS {
+            out.push(format!(
+                "另有 {} 处{}提示已省略（共 {} 处）。",
+                self.total - MAX_DETAIL_WARNINGS,
+                category_label,
+                self.total
+            ));
+        }
+    }
+}
+
+fn col_name_of(mut col_1based: usize) -> String {
+    let mut buf = Vec::new();
+    while col_1based > 0 {
+        col_1based -= 1;
+        buf.push((b'A' + (col_1based % 26) as u8) as char);
+        col_1based /= 26;
+    }
+    buf.iter().rev().collect()
 }
 
 fn parse_worksheet(
     name: &str,
     xml: &str,
     shared: &[Arc<str>],
-    styles: &[Option<u32>],
+    styles: &Styles,
+    date1904: bool,
 ) -> Result<(Sheet, Vec<String>)> {
     let doc = roxmltree::Document::parse(xml).map_err(|error| anyhow!("XML 格式错误：{error}"))?;
     let mut sheet = Sheet {
@@ -332,36 +533,112 @@ fn parse_worksheet(
         merged: Vec::new(),
         max_row: 0,
         max_col: 0,
+        hidden: false,
         merge_lookup: HashMap::new(),
         merge_origin: HashMap::new(),
     };
     let mut invalid_coords = 0usize;
     let mut cells_limited = false;
+    let mut missing_r = DetailCounter::new();
+    let mut formula_no_cache = DetailCounter::new();
+    let mut error_values = DetailCounter::new();
+    let mut bad_shared = DetailCounter::new();
+    let mut fallback_row = 0usize;
     for row_node in doc
         .descendants()
         .filter(|node| node.is_element() && node.tag_name().name() == "row")
     {
+        let row_from_attr = row_node
+            .attribute("r")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|value| *value >= 1 && *value <= MAX_ROWS)
+            .map(|value| value - 1);
+        let mut cursor_row = row_from_attr.unwrap_or(fallback_row);
+        fallback_row = cursor_row.saturating_add(1);
+        let mut next_col = 0usize;
         for cell_node in row_node
             .children()
             .filter(|node| node.is_element() && node.tag_name().name() == "c")
         {
-            let Some(coord) = cell_node.attribute("r") else {
-                continue;
+            let (row, col) = match cell_node.attribute("r") {
+                Some(coord) => {
+                    let Some((row, col)) = parse_coord(coord) else {
+                        invalid_coords += 1;
+                        continue;
+                    };
+                    cursor_row = row;
+                    next_col = col.saturating_add(1);
+                    (row, col)
+                }
+                None => {
+                    if next_col >= MAX_COLS {
+                        next_col = next_col.saturating_add(1);
+                        continue;
+                    }
+                    let pos = (cursor_row, next_col);
+                    missing_r.push(format!(
+                        "工作表「{name}」第 {} 行第 {} 列单元格缺少 r 坐标属性，已按行内顺序顺延读取。",
+                        pos.0 + 1,
+                        col_name_of(pos.1 + 1)
+                    ));
+                    next_col = next_col.saturating_add(1);
+                    pos
+                }
             };
-            let Some((row, col)) = parse_coord(coord) else {
-                invalid_coords += 1;
+            if col >= MAX_COLS {
                 continue;
-            };
+            }
+            let coord_label = format!("{}{}", col_name_of(col + 1), row + 1);
             let kind = cell_node.attribute("t").unwrap_or("");
-            let text: Arc<str> = if kind == "s" {
-                let value = cell_node
-                    .children()
-                    .find(|node| node.is_element() && node.tag_name().name() == "v")
-                    .and_then(|node| node.text())
-                    .and_then(|value| value.trim().parse::<usize>().ok());
-                value
-                    .and_then(|index| shared.get(index).cloned())
-                    .unwrap_or_default()
+            let has_formula = cell_node
+                .children()
+                .any(|node| node.is_element() && node.tag_name().name() == "f");
+            let v_text = cell_node
+                .children()
+                .find(|node| node.is_element() && node.tag_name().name() == "v")
+                .and_then(|node| node.text())
+                .unwrap_or("");
+            let style_index = cell_node
+                .attribute("s")
+                .and_then(|value| value.trim().parse::<usize>().ok());
+            let is_date_style = style_index
+                .and_then(|index| styles.is_date.get(index).copied())
+                .unwrap_or(false);
+            let date_has_day = style_index
+                .and_then(|index| styles.date_has_day.get(index).copied())
+                .unwrap_or(true);
+            let fill = style_index.and_then(|index| styles.fills.get(index).copied().flatten());
+
+            let text: Arc<str> = if kind == "e" {
+                let err_text = if v_text.trim().is_empty() {
+                    "未知错误".to_string()
+                } else {
+                    v_text.trim().to_string()
+                };
+                error_values.push(format!(
+                    "工作表「{name}」第 {} 行「{coord_label}」为公式/单元格错误值（{err_text}），已按空白处理。",
+                    row + 1
+                ));
+                Arc::from("")
+            } else if has_formula && v_text.trim().is_empty() && kind != "inlineStr" {
+                formula_no_cache.push(format!(
+                    "工作表「{name}」第 {} 行「{coord_label}」含公式但文件无缓存结果，已按空值处理。",
+                    row + 1
+                ));
+                Arc::from("")
+            } else if kind == "s" {
+                let parsed_index = v_text.trim().parse::<usize>().ok();
+                match parsed_index.and_then(|index| shared.get(index)) {
+                    Some(value) => value.clone(),
+                    None => {
+                        bad_shared.push(format!(
+                            "工作表「{name}」第 {} 行「{coord_label}」的共享字符串下标「{}」越界或无效，已按空白处理。",
+                            row + 1,
+                            v_text.trim()
+                        ));
+                        Arc::from("")
+                    }
+                }
             } else if kind == "inlineStr" {
                 Arc::from(
                     cell_node
@@ -370,19 +647,24 @@ fn parse_worksheet(
                         .filter_map(|node| node.text())
                         .collect::<String>(),
                 )
+            } else if is_date_style && !v_text.trim().is_empty() {
+                match v_text
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(|serial| excel_serial_to_ymd(serial, date1904))
+                {
+                    Some(iso_date) if date_has_day => Arc::from(iso_date),
+                    Some(iso_date) => {
+                        // 格式只显示年月（如 yyyy-mm）：按年月精度给出 YYYY-MM，由导入端补月末。
+                        let ym = iso_date.get(..7).unwrap_or(&iso_date).to_string();
+                        Arc::from(ym)
+                    }
+                    None => Arc::from(v_text),
+                }
             } else {
-                Arc::from(
-                    cell_node
-                        .children()
-                        .find(|node| node.is_element() && node.tag_name().name() == "v")
-                        .and_then(|node| node.text())
-                        .unwrap_or(""),
-                )
+                Arc::from(v_text)
             };
-            let fill = cell_node
-                .attribute("s")
-                .and_then(|value| value.trim().parse::<usize>().ok())
-                .and_then(|index| styles.get(index).copied().flatten());
             sheet.max_row = sheet.max_row.max(row + 1);
             sheet.max_col = sheet.max_col.max(col + 1);
             if !text.is_empty() || fill.is_some() {
@@ -461,6 +743,10 @@ fn parse_worksheet(
             "工作表「{name}」有 {merges_too_large} 个合并区域过大，已忽略其合并单元格取值。"
         ));
     }
+    missing_r.extend_into(&mut warnings, "缺少坐标属性");
+    formula_no_cache.extend_into(&mut warnings, "公式无缓存结果");
+    error_values.extend_into(&mut warnings, "错误值");
+    bad_shared.extend_into(&mut warnings, "共享字符串下标无效");
     Ok((sheet, warnings))
 }
 
@@ -552,12 +838,143 @@ mod tests {
                 <mergeCell ref="A1:XFD1048576"/>
             </mergeCells>
         </worksheet>"#;
-        let (sheet, warnings) = parse_worksheet("测试", xml, &[], &[]).unwrap();
+        let (sheet, warnings) =
+            parse_worksheet("测试", xml, &[], &Styles::default(), false).unwrap();
         assert_eq!(sheet.text(0, 0), "保留");
         assert_eq!(sheet.text(1, 1), "保留", "合并区内取左上角");
         assert_eq!(sheet.merged.len(), 1, "过大的合并区被忽略");
         assert!(warnings.iter().any(|w| w.contains("坐标无效")));
         assert!(warnings.iter().any(|w| w.contains("格式无效")));
         assert!(warnings.iter().any(|w| w.contains("过大")));
+    }
+
+    #[test]
+    fn date_formats_and_1904_serials_are_converted() {
+        assert!(is_date_format_code("yyyy-mm-dd"));
+        assert!(is_date_format_code("yyyy\"年\"m\"月\""));
+        assert!(is_date_format_code("[h]:mm:ss"));
+        assert!(!is_date_format_code("#,##0.00"));
+        assert!(!is_date_format_code("[Red]0.00"));
+        assert!(!is_date_format_code("0.00E+00"));
+        // Excel 1900 体系：2026-01-05 距 1899-12-30 的天数即序列值（>=60 无闰年错位）。
+        let base = crate::time_util::NaiveDate::from_ymd_opt(1899, 12, 30).unwrap();
+        let target = crate::time_util::NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let serial = (target - base).num_days() as f64;
+        let serial_2026_01_05 = excel_serial_to_ymd(serial, false);
+        assert_eq!(serial_2026_01_05.as_deref(), Some("2026-01-05"));
+        // 1904 体系序列 0 是 1904-01-01。
+        assert_eq!(
+            excel_serial_to_ymd(0.0, true).as_deref(),
+            Some("1904-01-01")
+        );
+        // 1900 体系序列 1 是 1900-01-01，61 是 1900-03-01。
+        assert_eq!(
+            excel_serial_to_ymd(1.0, false).as_deref(),
+            Some("1900-01-01")
+        );
+        assert_eq!(
+            excel_serial_to_ymd(61.0, false).as_deref(),
+            Some("1900-03-01")
+        );
+    }
+
+    #[test]
+    fn worksheet_handles_missing_r_error_and_uncached_formula() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+            <sheetData>
+                <row r="4">
+                    <c t="inlineStr"><is><t>无坐标甲</t></is></c>
+                    <c t="inlineStr"><is><t>无坐标乙</t></is></c>
+                    <c r="D4" t="e"><v>#REF!</v></c>
+                    <c r="E4"><f>SUM(A1:A2)</f><v></v></c>
+                    <c r="F4" t="s"><v>999</v></c>
+                    <c r="G4"><f>1+1</f><v>2</v></c>
+                </row>
+            </sheetData>
+        </worksheet>"#;
+        let shared: Vec<Arc<str>> = vec![Arc::from("共享")];
+        let (sheet, warnings) =
+            parse_worksheet("异常表", xml, &shared, &Styles::default(), false).unwrap();
+        assert_eq!(sheet.raw_text(3, 0), "无坐标甲");
+        assert_eq!(sheet.raw_text(3, 1), "无坐标乙", "无 r 单元格按游标顺延");
+        assert_eq!(sheet.raw_text(3, 3), "", "错误值不当正文");
+        assert_eq!(sheet.raw_text(3, 4), "", "无缓存公式按空值");
+        assert_eq!(sheet.raw_text(3, 5), "", "越界共享字符串下标留空");
+        assert_eq!(sheet.raw_text(3, 6), "2", "有缓存公式读缓存值");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("缺少 r 坐标") && w.contains("第 4 行"))
+        );
+        assert!(warnings.iter().any(|w| w.contains("#REF!")));
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("含公式但文件无缓存结果") && w.contains("第 4 行"))
+        );
+        assert!(warnings.iter().any(|w| w.contains("共享字符串下标")));
+    }
+
+    #[test]
+    fn full_xlsx_with_styles_and_date1904_reads_dates_and_hidden_state() {
+        use std::io::Write;
+        let styles_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet_styles xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <numFmts count="2"><numFmt numFmtId="164" formatCode="yyyy-mm"/><numFmt numFmtId="165" formatCode="yyyy-mm-dd"/></numFmts>
+  <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF92D050"/></patternFill></fill></fills>
+  <cellXfs count="3"><xf numFmtId="0" fillId="0"/><xf numFmtId="164" fillId="1"/><xf numFmtId="165" fillId="1"/></cellXfs>
+</worksheet_styles>"#;
+        let styles_fixed = styles_xml
+            .replace("<worksheet_styles ", "<styleSheet ")
+            .replace("</worksheet_styles>", "</styleSheet>");
+        let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData><row r="1"><c r="A1" s="1"><v>0</v></c><c r="B1" s="2"><v>0</v></c></row></sheetData>
+</worksheet>"#;
+        for date1904 in [false, true] {
+            let mut cursor = Cursor::new(Vec::new());
+            {
+                let mut zip = zip::ZipWriter::new(&mut cursor);
+                let opts = zip::write::SimpleFileOptions::default();
+                let workbook_xml = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <workbookPr{} />
+  <sheets><sheet name="数据页" sheetId="1" r:id="rId1"/><sheet name="_gongwen_plan_meta" sheetId="2" state="hidden" r:id="rId1"/></sheets>
+</workbook>"#,
+                    if date1904 { r#" date1904="1""# } else { "" }
+                );
+                for (name, body) in [
+                    ("xl/workbook.xml", workbook_xml.as_str()),
+                    ("xl/styles.xml", styles_fixed.as_str()),
+                    ("xl/worksheets/sheet1.xml", sheet_xml),
+                ] {
+                    zip.start_file(name, opts).unwrap();
+                    zip.write_all(body.as_bytes()).unwrap();
+                }
+                zip.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+                zip.write_all(
+                    br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+                )
+                .unwrap();
+                zip.finish().unwrap();
+            }
+            let bytes = cursor.into_inner();
+            let (sheets, _warnings) = read_workbook_with_warnings(&bytes).unwrap();
+            assert_eq!(sheets.len(), 2);
+            assert!(sheets[1].hidden, "workbook.xml 的 hidden state 被读出");
+            assert_eq!(sheets[1].fill(0, 0), Some(0x92D050), "底色样式仍然保留");
+            let (expected_ym, expected_ymd) = if date1904 {
+                ("1904-01", "1904-01-01")
+            } else {
+                ("1899-12", "1899-12-31")
+            };
+            assert_eq!(sheets[0].raw_text(0, 0), expected_ym, "yyyy-mm 格式只到月");
+            assert_eq!(
+                sheets[0].raw_text(0, 1),
+                expected_ymd,
+                "yyyy-mm-dd 格式保留日"
+            );
+        }
     }
 }

@@ -1433,13 +1433,23 @@ impl GongwenApp {
             Some(TabRef::DraftPdf(key)) => {
                 ("", format!("PDF 预览 · {}", self.doc_title_of_key(*key)))
             }
-            Some(TabRef::Plan(id)) => (
-                "",
-                self.work_plan_store
-                    .as_ref()
-                    .and_then(|store| store.title_of(*id))
-                    .unwrap_or_else(|| "工作计划".to_string()),
-            ),
+            Some(TabRef::Plan(id)) => {
+                #[cfg(feature = "task-assistant")]
+                {
+                    (
+                        "",
+                        self.work_plan_store
+                            .as_ref()
+                            .and_then(|store| store.title_of(*id))
+                            .unwrap_or_else(|| "工作计划".to_string()),
+                    )
+                }
+                #[cfg(not(feature = "task-assistant"))]
+                {
+                    let _ = id;
+                    ("", "工作计划".to_string())
+                }
+            }
             None => ("", String::new()),
         }
     }

@@ -713,15 +713,78 @@ pub(crate) fn notice(
 
 /// 分段选择器：把一组互斥的选项收进同一枚浅底胶囊，和旁边零散的按钮区分开。
 pub(crate) fn segmented<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    egui::Frame::new()
+    let frame = egui::Frame::new()
         .fill(surface_sunk())
         .stroke(Stroke::new(1.0, border()))
         .corner_radius(chrome_radius(8))
-        .inner_margin(Margin::same(3))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            ui.spacing_mut().button_padding = egui::vec2(9.0, 4.0);
-            ui.horizontal(|ui| add_contents(ui)).inner
-        })
-        .inner
+        .inner_margin(Margin::same(3));
+    // 在子控件绘制之前预占同层 Shape::Noop 索引，画完子控件后再回填外框背景，确保外框在子按钮下层不遮色。
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let margin_size = frame
+        .widget_rect(egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::ZERO))
+        .size();
+    let mut avail = ui.available_rect_before_wrap();
+    // 若被外层 horizontal_wrapped/scope 放进剩余宽度不足 200px 的行尾槽，先占满当前行强制换到下一行左端。
+    if avail.width() < 200.0 && ui.layout().main_wrap {
+        ui.end_row();
+        avail = ui.available_rect_before_wrap();
+    }
+    let outer_h = (ui.spacing().interact_size.y - margin_size.y).max(16.0);
+    let inner_min = egui::pos2(
+        avail.left() + margin_size.x * 0.5,
+        avail.top() + margin_size.y * 0.5,
+    );
+    // 子 Ui 宽度给足至少 480px 排版上限、裁剪沿用父视口，min_rect 仍会按选项实际宽度收紧，不会被窄槽切掉右段。
+    let inner_max = egui::vec2((avail.width() - margin_size.x).max(480.0), outer_h);
+    let mut child_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(egui::Rect::from_min_size(inner_min, inner_max))
+            .layout(egui::Layout::left_to_right(egui::Align::Min)),
+    );
+    child_ui.set_clip_rect(ui.clip_rect());
+    child_ui.spacing_mut().item_spacing.x = 2.0;
+    child_ui.spacing_mut().button_padding = egui::vec2(9.0, 4.0);
+    let ret = add_contents(&mut child_ui);
+    let content_rect = child_ui.min_rect();
+    let widget_rect = frame.widget_rect(content_rect);
+    ui.advance_cursor_after_rect(widget_rect);
+    ui.painter().set(bg_idx, frame.paint(content_rect));
+    ret
+}
+
+#[cfg(test)]
+mod segmented_tests {
+    use super::*;
+
+    #[test]
+    fn segmented_keeps_logical_left_to_right_order_inside_rtl_layout() {
+        let ctx = egui::Context::default();
+        crate::theme::set_current(crate::models::ThemeName::MoonWhite);
+        crate::theme::reconfigure_style(&ctx);
+        let xs = std::cell::RefCell::new(Vec::new());
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                segmented(ui, |ui| {
+                    for label in ["截断", "换行", "第三项"] {
+                        let response = ui.label(label);
+                        xs.borrow_mut().push(response.rect.center().x);
+                    }
+                });
+            });
+        });
+        output.textures_delta.clear();
+        let positions = xs.into_inner();
+        assert_eq!(
+            positions.len() % 3,
+            0,
+            "每个 pass 恰好记录 3 项：{positions:?}"
+        );
+        let positions = &positions[positions.len() - 3..];
+        assert!(
+            positions[0] < positions[1] && positions[1] < positions[2],
+            "{positions:?}"
+        );
+        crate::theme::set_current(crate::models::ThemeName::default());
+        crate::theme::reconfigure_style(&ctx);
+    }
 }

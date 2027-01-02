@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
 const MODULE: &str = "work_plan";
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const DDL: &str = "\
 CREATE TABLE IF NOT EXISTS wp_docs(
@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS wp_road_nodes(
   id TEXT PRIMARY KEY,
   task_id TEXT NOT NULL,
   name TEXT NOT NULL DEFAULT '',
-  due_ym TEXT NOT NULL DEFAULT '',
+  due_date TEXT NOT NULL DEFAULT '',
   deliverable TEXT NOT NULL DEFAULT '',
   acceptance TEXT NOT NULL DEFAULT '',
   acceptance_items TEXT NOT NULL DEFAULT '[]',
@@ -166,6 +166,28 @@ impl Store {
                         "ALTER TABLE wp_road_nodes ADD COLUMN acceptance_items TEXT NOT NULL DEFAULT '[]'",
                     )?;
                 }
+                // v4：节点日期统一存 YYYY-MM-DD；旧列 due_ym 改名，存量 YYYY-M / YYYY-MM 补月末。
+                if crate::platform::db::column_exists(conn, "wp_road_nodes", "due_ym")?
+                    && !crate::platform::db::column_exists(conn, "wp_road_nodes", "due_date")?
+                {
+                    conn.execute_batch(
+                        "ALTER TABLE wp_road_nodes RENAME COLUMN due_ym TO due_date",
+                    )?;
+                }
+                if crate::platform::db::column_exists(conn, "wp_road_nodes", "due_date")? {
+                    conn.execute_batch(
+                        "UPDATE wp_road_nodes \
+                         SET due_date = date(printf('%04d-%02d-01', \
+                             CAST(substr(due_date, 1, 4) AS INTEGER), \
+                             CAST(substr(due_date, 6) AS INTEGER)), '+1 month', '-1 day') \
+                         WHERE length(due_date) IN (6, 7) \
+                           AND substr(due_date, 5, 1) = '-' \
+                           AND substr(due_date, 1, 4) GLOB '[0-9][0-9][0-9][0-9]' \
+                           AND length(substr(due_date, 6)) BETWEEN 1 AND 2 \
+                           AND substr(due_date, 6) NOT GLOB '*[^0-9]*' \
+                           AND CAST(substr(due_date, 6) AS INTEGER) BETWEEN 1 AND 12",
+                    )?;
+                }
                 Ok(())
             },
         )?;
@@ -276,10 +298,8 @@ impl Store {
                         doc.id = doc_id.clone();
                         doc.manuscript_id = ms_id;
                         prepare_roadmap_for_write(self.manuscripts.shared_conn(), &mut doc)?;
-                        let stored = self
-                            .load_roadmap_raw(&doc_id)
-                            .ok()
-                            .and_then(|d| encode_roadmap(&d).ok());
+                        // 结构化表 JSON 列损坏时直接报错跳过该壳，绝不拿壳覆盖抹掉现场。
+                        let stored = Some(encode_roadmap(&self.load_roadmap_raw(&doc_id)?)?);
                         (PlanPayloadDoc::Roadmap(doc), stored)
                     }
                     DocKind::Weekly => {
@@ -287,10 +307,7 @@ impl Store {
                         doc.id = doc_id.clone();
                         doc.manuscript_id = ms_id;
                         prepare_weekly_for_write(self.manuscripts.shared_conn(), &mut doc)?;
-                        let stored = self
-                            .load_weekly_raw(&doc_id)
-                            .ok()
-                            .and_then(|d| encode_weekly(&d).ok());
+                        let stored = Some(encode_weekly(&self.load_weekly_raw(&doc_id)?)?);
                         (PlanPayloadDoc::Weekly(doc), stored)
                     }
                 };
@@ -310,8 +327,8 @@ impl Store {
                 // 壳更新（gwx 导入 / 回退 / 载荷规范化）：按壳的 JSON 重写 wp 表，保留原 doc_id。
                 let tx = self.manuscripts.shared_conn_mut().transaction()?;
                 match &mut doc {
-                    PlanPayloadDoc::Roadmap(doc) => write_roadmap_on(&tx, doc, true, &now)?,
-                    PlanPayloadDoc::Weekly(doc) => write_weekly_on(&tx, doc, true, &now)?,
+                    PlanPayloadDoc::Roadmap(doc) => write_roadmap_on(&tx, doc, true, &now, None)?,
+                    PlanPayloadDoc::Weekly(doc) => write_weekly_on(&tx, doc, true, &now, None)?,
                 }
                 tx.commit()?;
                 if canonical_payload != payload {
@@ -357,8 +374,8 @@ impl Store {
                 let canonical_payload = doc.encode()?;
                 let tx = self.manuscripts.shared_conn_mut().transaction()?;
                 match &mut doc {
-                    PlanPayloadDoc::Roadmap(doc) => write_roadmap_on(&tx, doc, false, &now)?,
-                    PlanPayloadDoc::Weekly(doc) => write_weekly_on(&tx, doc, false, &now)?,
+                    PlanPayloadDoc::Roadmap(doc) => write_roadmap_on(&tx, doc, false, &now, None)?,
+                    PlanPayloadDoc::Weekly(doc) => write_weekly_on(&tx, doc, false, &now, None)?,
                 }
                 tx.commit()?;
                 if canonical_payload != payload {
@@ -433,7 +450,7 @@ impl Store {
             &payload,
             |conn, ms_id| {
                 doc.manuscript_id = ms_id;
-                write_roadmap_on(conn, &mut doc, false, &now)
+                write_roadmap_on(conn, &mut doc, false, &now, None)
             },
         )?;
         doc.manuscript_id = ms_id;
@@ -453,7 +470,7 @@ impl Store {
             &payload,
             |conn, ms_id| {
                 doc.manuscript_id = ms_id;
-                write_weekly_on(conn, &mut doc, false, &now)
+                write_weekly_on(conn, &mut doc, false, &now, None)
             },
         )?;
         doc.manuscript_id = ms_id;
@@ -479,7 +496,7 @@ impl Store {
             &payload,
             |conn, ms_id| {
                 doc.manuscript_id = ms_id;
-                write_roadmap_on(conn, &mut doc, false, &now)
+                write_roadmap_on(conn, &mut doc, false, &now, None)
             },
         )?;
         doc.manuscript_id = ms_id;
@@ -504,7 +521,7 @@ impl Store {
             &payload,
             |conn, ms_id| {
                 doc.manuscript_id = ms_id;
-                write_weekly_on(conn, &mut doc, false, &now)
+                write_weekly_on(conn, &mut doc, false, &now, None)
             },
         )?;
         doc.manuscript_id = ms_id;
@@ -635,33 +652,90 @@ impl Store {
             by_category.entry(category_id).or_default().push(task);
         }
         let mut node_stmt = self.manuscripts.shared_conn().prepare(
-            "SELECT id, name, due_ym, deliverable, acceptance, responsible, status, acceptance_items FROM wp_road_nodes WHERE task_id=?1 ORDER BY sort, rowid",
+            "SELECT id, name, due_date, deliverable, acceptance, responsible, status, acceptance_items FROM wp_road_nodes WHERE task_id=?1 ORDER BY sort, rowid",
         )?;
-        for (cid, name) in &categories {
-            let mut tasks = by_category.remove(cid).unwrap_or_default();
-            for task in &mut tasks {
+        let mut load_tasks_nodes = |tasks: &mut [RoadTask]| -> Result<()> {
+            for task in tasks.iter_mut() {
                 let nodes = node_stmt
                     .query_map([&task.id], |row| {
-                        let responsible: String = row.get(5)?;
+                        let node_id: String = row.get(0)?;
+                        let responsible_raw: String = row.get(5)?;
                         let items_raw: String = row.get(7)?;
+                        // 损坏 JSON 不能静默读成空 Vec：否则下次整份 DELETE+INSERT 会永久抹掉数据。
+                        let acceptance_items = serde_json::from_str(&items_raw).map_err(|err| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                7,
+                                rusqlite::types::Type::Text,
+                                format!(
+                                    "wp_road_nodes.acceptance_items JSON 损坏（节点 {node_id}）：{err}"
+                                )
+                                .into(),
+                            )
+                        })?;
+                        let responsible = serde_json::from_str(&responsible_raw).map_err(|err| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                5,
+                                rusqlite::types::Type::Text,
+                                format!(
+                                    "wp_road_nodes.responsible JSON 损坏（节点 {node_id}）：{err}"
+                                )
+                                .into(),
+                            )
+                        })?;
+                        let due_raw: String = row.get(2)?;
                         Ok(RoadNode {
-                            id: row.get(0)?,
+                            id: node_id,
                             name: row.get(1)?,
-                            due_ym: row.get(2)?,
+                            due_date: super::week::normalize_due_date(&due_raw),
                             deliverable: row.get(3)?,
                             acceptance: row.get(4)?,
-                            acceptance_items: serde_json::from_str(&items_raw).unwrap_or_default(),
-                            responsible: serde_json::from_str(&responsible).unwrap_or_default(),
+                            acceptance_items,
+                            responsible,
                             status: NodeStatus::parse(&row.get::<_, String>(6)?),
                         })
                     })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .with_context(|| format!("加载路线图节点失败（任务 {}）", task.id))?;
                 task.nodes = nodes;
             }
+            Ok(())
+        };
+        for (cid, name) in &categories {
+            let mut tasks = by_category.remove(cid).unwrap_or_default();
+            load_tasks_nodes(&mut tasks)?;
             doc.categories.push(RoadCategory {
                 id: cid.clone(),
                 name: name.clone(),
                 tasks,
+            });
+        }
+        // 类别已被删除/改名的孤儿任务不能随加载丢弃：归入末尾「未分组」类别，下次保存写回合法类别。
+        let mut orphan_tasks = Vec::new();
+        for (_cid, mut tasks) in by_category {
+            if !tasks.is_empty() {
+                orphan_tasks.append(&mut tasks);
+            }
+        }
+        if !orphan_tasks.is_empty() {
+            load_tasks_nodes(&mut orphan_tasks)?;
+            let orphan_id = {
+                let defined_ids: std::collections::HashSet<&str> = doc
+                    .categories
+                    .iter()
+                    .map(|category| category.id.as_str())
+                    .collect();
+                let mut candidate = format!("{}-orphan", doc.id);
+                let mut suffix = 1usize;
+                while defined_ids.contains(candidate.as_str()) {
+                    candidate = format!("{}-orphan-{suffix}", doc.id);
+                    suffix += 1;
+                }
+                candidate
+            };
+            doc.categories.push(RoadCategory {
+                id: orphan_id,
+                name: "未分组".into(),
+                tasks: orphan_tasks,
             });
         }
         Ok(doc)
@@ -714,14 +788,22 @@ impl Store {
         )?;
         doc.tasks = stmt
             .query_map([id], |row| {
-                let owners: String = row.get(5)?;
+                let task_id: String = row.get(0)?;
+                let owners_raw: String = row.get(5)?;
+                let owners = serde_json::from_str(&owners_raw).map_err(|err| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        5,
+                        rusqlite::types::Type::Text,
+                        format!("wp_week_tasks.owners JSON 损坏（任务 {task_id}）：{err}").into(),
+                    )
+                })?;
                 Ok(WeekTask {
-                    id: row.get(0)?,
+                    id: task_id,
                     group_id: row.get(1)?,
                     code: row.get(2)?,
                     name: row.get(3)?,
                     source: row.get(4)?,
-                    owners: serde_json::from_str(&owners).unwrap_or_default(),
+                    owners,
                     archived: row.get::<_, i64>(6)? != 0,
                 })
             })?
@@ -756,6 +838,7 @@ impl Store {
         let title = normalize_title(&doc.title, "未命名路线图");
         doc.title = title.clone();
         let note = doc.note.clone();
+        let expected_revision = doc.revision;
         prepare_roadmap_for_write(self.manuscripts.shared_conn(), doc)?;
         let payload = encode_roadmap(doc)?;
         let now = crate::time_util::Local::now().to_rfc3339();
@@ -767,8 +850,13 @@ impl Store {
             &payload,
             "编辑保存",
             comment,
-            |conn| write_roadmap_on(conn, doc, true, &now),
+            |conn| write_roadmap_on(conn, doc, true, &now, Some(expected_revision)),
         )?;
+        if changed {
+            let (revision, updated_at) = self.doc_revision_and_time(&doc.id)?;
+            doc.revision = revision;
+            doc.updated_at = updated_at;
+        }
         Ok(changed)
     }
 
@@ -786,6 +874,7 @@ impl Store {
         let title = normalize_title(&doc.title, "未命名周工作台账");
         doc.title = title.clone();
         let note = doc.note.clone();
+        let expected_revision = doc.revision;
         prepare_weekly_for_write(self.manuscripts.shared_conn(), doc)?;
         let payload = encode_weekly(doc)?;
         let now = crate::time_util::Local::now().to_rfc3339();
@@ -797,15 +886,89 @@ impl Store {
             &payload,
             "编辑保存",
             comment,
-            |conn| write_weekly_on(conn, doc, true, &now),
+            |conn| write_weekly_on(conn, doc, true, &now, Some(expected_revision)),
         )?;
+        if changed {
+            let (revision, updated_at) = self.doc_revision_and_time(&doc.id)?;
+            doc.revision = revision;
+            doc.updated_at = updated_at;
+        }
         Ok(changed)
+    }
+
+    fn doc_revision_and_time(&self, id: &str) -> Result<(i64, String)> {
+        let (db_revision, db_updated_at): (i64, String) =
+            self.manuscripts.shared_conn().query_row(
+                "SELECT revision, updated_at FROM wp_docs WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+        Ok((db_revision, db_updated_at))
     }
 
     #[allow(dead_code)]
     pub fn save_weekly(&mut self, doc: &mut WeeklyDoc) -> Result<()> {
         self.save_weekly_with_comment(doc, "")?;
         Ok(())
+    }
+
+    /// Excel 导入「更新到已有路线图」：保留目标壳与结构化文档身份、创建时间，
+    /// 以当前数据库修订号做 CAS 基准追加一个新版本（可回退），不新建计划壳。
+    pub fn update_roadmap_from_import(
+        &mut self,
+        target_ms_id: i64,
+        mut imported: RoadmapDoc,
+    ) -> Result<RoadmapDoc> {
+        self.ensure_editable(target_ms_id)?;
+        if self.manuscripts.document_type_of(target_ms_id)? != "roadmap" {
+            bail!("目标工作计划不是路线图，不能用路线图导入覆盖");
+        }
+        let (existing_wp_id, existing_revision, existing_created_at): (String, i64, String) = self
+            .manuscripts
+            .shared_conn()
+            .query_row(
+                "SELECT id, revision, created_at FROM wp_docs WHERE manuscript_id=?1 AND kind='roadmap'",
+                [target_ms_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+            .context("目标路线图的原有结构化数据不存在，无法导入更新")?;
+        imported.id = existing_wp_id;
+        imported.manuscript_id = target_ms_id;
+        imported.created_at = existing_created_at;
+        imported.revision = existing_revision;
+        self.save_roadmap_with_comment(&mut imported, "从 Excel 导入更新")?;
+        imported.manuscript_id = target_ms_id;
+        Ok(imported)
+    }
+
+    /// Excel 导入「更新到已有周工作计划」：语义同 [`Self::update_roadmap_from_import`]。
+    pub fn update_weekly_from_import(
+        &mut self,
+        target_ms_id: i64,
+        mut imported: WeeklyDoc,
+    ) -> Result<WeeklyDoc> {
+        self.ensure_editable(target_ms_id)?;
+        if self.manuscripts.document_type_of(target_ms_id)? != "weekly" {
+            bail!("目标工作计划不是周工作计划，不能用周工作计划导入覆盖");
+        }
+        let (existing_wp_id, existing_revision, existing_created_at): (String, i64, String) = self
+            .manuscripts
+            .shared_conn()
+            .query_row(
+                "SELECT id, revision, created_at FROM wp_docs WHERE manuscript_id=?1 AND kind='weekly'",
+                [target_ms_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+            .context("目标周工作计划的原有结构化数据不存在，无法导入更新")?;
+        imported.id = existing_wp_id;
+        imported.manuscript_id = target_ms_id;
+        imported.created_at = existing_created_at;
+        imported.revision = existing_revision;
+        self.save_weekly_with_comment(&mut imported, "从 Excel 导入更新")?;
+        imported.manuscript_id = target_ms_id;
+        Ok(imported)
     }
 
     fn ensure_editable(&self, manuscript_id: i64) -> Result<()> {
@@ -839,7 +1002,7 @@ impl Store {
             .optional()?)
     }
 
-    /// 删除计划：先删结构化数据，再删稿件壳（版本与同步修订随外键级联）。
+    /// 删除计划：在同一事务里删结构化数据与稿件壳（版本与同步修订随外键级联），任一步失败整体回滚。
     pub fn delete(&mut self, kind: DocKind, id: &str) -> Result<()> {
         let row: Option<(String, i64)> = self
             .manuscripts
@@ -859,34 +1022,31 @@ impl Store {
         if ms_id > 0 && self.manuscripts.plan_status(ms_id)? == ManuscriptStatus::Archived {
             bail!("已归档的工作计划不可删除");
         }
-        let tx = self.manuscripts.shared_conn_mut().transaction()?;
-        match kind {
-            DocKind::Roadmap => {
-                tx.execute(
-                    "DELETE FROM wp_road_nodes WHERE task_id IN (SELECT id FROM wp_road_tasks WHERE doc_id=?1)",
-                    [id],
-                )?;
-                tx.execute("DELETE FROM wp_road_tasks WHERE doc_id=?1", [id])?;
-                tx.execute("DELETE FROM wp_road_categories WHERE doc_id=?1", [id])?;
+        self.manuscripts.delete_plan_with(ms_id, |conn| {
+            match kind {
+                DocKind::Roadmap => {
+                    conn.execute(
+                        "DELETE FROM wp_road_nodes WHERE task_id IN (SELECT id FROM wp_road_tasks WHERE doc_id=?1)",
+                        [id],
+                    )?;
+                    conn.execute("DELETE FROM wp_road_tasks WHERE doc_id=?1", [id])?;
+                    conn.execute("DELETE FROM wp_road_categories WHERE doc_id=?1", [id])?;
+                }
+                DocKind::Weekly => {
+                    conn.execute(
+                        "DELETE FROM wp_week_entries WHERE task_id IN (SELECT id FROM wp_week_tasks WHERE doc_id=?1)",
+                        [id],
+                    )?;
+                    conn.execute("DELETE FROM wp_week_tasks WHERE doc_id=?1", [id])?;
+                    conn.execute("DELETE FROM wp_week_groups WHERE doc_id=?1", [id])?;
+                }
             }
-            DocKind::Weekly => {
-                tx.execute(
-                    "DELETE FROM wp_week_entries WHERE task_id IN (SELECT id FROM wp_week_tasks WHERE doc_id=?1)",
-                    [id],
-                )?;
-                tx.execute("DELETE FROM wp_week_tasks WHERE doc_id=?1", [id])?;
-                tx.execute("DELETE FROM wp_week_groups WHERE doc_id=?1", [id])?;
-            }
-        }
-        tx.execute(
-            "DELETE FROM wp_docs WHERE id=?1 AND kind=?2",
-            params![id, kind.as_str()],
-        )?;
-        tx.commit()?;
-        if ms_id > 0 {
-            self.manuscripts.delete_preserving_live(ms_id, &[])?;
-        }
-        Ok(())
+            conn.execute(
+                "DELETE FROM wp_docs WHERE id=?1 AND kind=?2",
+                params![id, kind.as_str()],
+            )?;
+            Ok(())
+        })
     }
 
     /// 归档计划（稿件壳状态改为已归档，归档后不可编辑 / 提交版本 / 删除）。
@@ -916,19 +1076,20 @@ impl Store {
             .manuscripts
             .plan_version_payload(manuscript_id, version_number)?;
         let mut doc = decode_roadmap(&payload)?;
-        let existing_id: String = self
+        let (existing_id, current_db_revision, existing_created_at): (String, i64, String) = self
             .manuscripts
             .shared_conn()
             .query_row(
-                "SELECT id FROM wp_docs WHERE manuscript_id=?1 AND kind='roadmap'",
+                "SELECT id, revision, created_at FROM wp_docs WHERE manuscript_id=?1 AND kind='roadmap'",
                 [manuscript_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?
             .context("路线图的结构化数据不存在")?;
         doc.id = existing_id;
         doc.manuscript_id = manuscript_id;
-        doc.revision = 1;
+        doc.revision = current_db_revision;
+        doc.created_at = existing_created_at;
         let title = normalize_title(&doc.title, "未命名路线图");
         doc.title = title.clone();
         let note = doc.note.clone();
@@ -942,8 +1103,11 @@ impl Store {
             &payload,
             &format!("回退到第 {version_number} 版"),
             "",
-            |conn| write_roadmap_on(conn, &mut doc, true, &now),
+            |conn| write_roadmap_on(conn, &mut doc, true, &now, Some(current_db_revision)),
         )?;
+        let (revision, updated_at) = self.doc_revision_and_time(&doc.id)?;
+        doc.revision = revision;
+        doc.updated_at = updated_at;
         Ok(doc)
     }
 
@@ -957,19 +1121,20 @@ impl Store {
             .manuscripts
             .plan_version_payload(manuscript_id, version_number)?;
         let mut doc = decode_weekly(&payload)?;
-        let existing_id: String = self
+        let (existing_id, current_db_revision, existing_created_at): (String, i64, String) = self
             .manuscripts
             .shared_conn()
             .query_row(
-                "SELECT id FROM wp_docs WHERE manuscript_id=?1 AND kind='weekly'",
+                "SELECT id, revision, created_at FROM wp_docs WHERE manuscript_id=?1 AND kind='weekly'",
                 [manuscript_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?
             .context("周工作台账的结构化数据不存在")?;
         doc.id = existing_id;
         doc.manuscript_id = manuscript_id;
-        doc.revision = 1;
+        doc.revision = current_db_revision;
+        doc.created_at = existing_created_at;
         let title = normalize_title(&doc.title, "未命名周工作台账");
         doc.title = title.clone();
         let note = doc.note.clone();
@@ -983,8 +1148,11 @@ impl Store {
             &payload,
             &format!("回退到第 {version_number} 版"),
             "",
-            |conn| write_weekly_on(conn, &mut doc, true, &now),
+            |conn| write_weekly_on(conn, &mut doc, true, &now, Some(current_db_revision)),
         )?;
+        let (revision, updated_at) = self.doc_revision_and_time(&doc.id)?;
+        doc.revision = revision;
+        doc.updated_at = updated_at;
         Ok(doc)
     }
 }
@@ -1043,6 +1211,7 @@ fn query_used(conn: &Connection, sql: &str, id: &str, doc_id: &str) -> Result<bo
 /// 一律换成新 uuid，并把任务的类别引用一起改到新 id。新文档（如 gwx 复制）因此不会
 /// 抢占原计划的 `wp_*` 行。
 fn prepare_roadmap_for_write(conn: &Connection, doc: &mut RoadmapDoc) -> Result<()> {
+    doc.normalize_due_dates();
     const CAT_SQL: &str =
         "SELECT EXISTS(SELECT 1 FROM wp_road_categories WHERE id=?1 AND doc_id<>?2)";
     const TASK_SQL: &str = "SELECT EXISTS(SELECT 1 FROM wp_road_tasks WHERE id=?1 AND doc_id<>?2)";
@@ -1152,15 +1321,33 @@ fn write_roadmap_on(
     doc: &mut RoadmapDoc,
     existing: bool,
     now: &str,
+    expected_revision: Option<i64>,
 ) -> Result<()> {
     let title = normalize_title(&doc.title, "未命名路线图");
     doc.title = title.clone();
     if existing {
-        let changed = conn.execute(
-            "UPDATE wp_docs SET title=?2, note=?3, updated_at=?4, revision=revision+1 WHERE id=?1",
-            params![doc.id, title, doc.note, now],
-        )?;
+        let changed = if let Some(expected) = expected_revision {
+            conn.execute(
+                "UPDATE wp_docs SET title=?2, note=?3, updated_at=?4, revision=revision+1 WHERE id=?1 AND revision=?5",
+                params![doc.id, title, doc.note, now, expected],
+            )?
+        } else {
+            conn.execute(
+                "UPDATE wp_docs SET title=?2, note=?3, updated_at=?4, revision=revision+1 WHERE id=?1",
+                params![doc.id, title, doc.note, now],
+            )?
+        };
         if changed == 0 {
+            let exists: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM wp_docs WHERE id=?1",
+                [&doc.id],
+                |row| row.get(0),
+            )?;
+            if exists > 0 {
+                bail!(
+                    "这份工作计划已在其他窗口或同步中更新（当前结构修订号已变化），请核对最新内容后重试"
+                );
+            }
             bail!("路线图 {} 不存在", doc.id);
         }
     } else {
@@ -1203,18 +1390,18 @@ fn write_roadmap_on(
                 let responsible = serde_json::to_string(&node.responsible)?;
                 let items = serde_json::to_string(&node.acceptance_items)?;
                 conn.execute(
-                    "INSERT INTO wp_road_nodes(id, task_id, name, due_ym, deliverable, acceptance, responsible, status, sort, acceptance_items) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                    params![node.id, task.id, node.name, node.due_ym, node.deliverable, node.acceptance, responsible, node.status.as_str(), ni as i64, items],
+                    "INSERT INTO wp_road_nodes(id, task_id, name, due_date, deliverable, acceptance, responsible, status, sort, acceptance_items) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                    params![node.id, task.id, node.name, node.due_date, node.deliverable, node.acceptance, responsible, node.status.as_str(), ni as i64, items],
                 )?;
             }
         }
     }
     doc.updated_at = now.to_string();
-    doc.revision = if existing {
-        doc.revision + 1
-    } else {
-        doc.revision.max(1)
-    };
+    doc.revision = conn.query_row(
+        "SELECT revision FROM wp_docs WHERE id=?1",
+        [&doc.id],
+        |row| row.get(0),
+    )?;
     Ok(())
 }
 
@@ -1223,16 +1410,34 @@ fn write_weekly_on(
     doc: &mut WeeklyDoc,
     existing: bool,
     now: &str,
+    expected_revision: Option<i64>,
 ) -> Result<()> {
     let title = normalize_title(&doc.title, "未命名周工作台账");
     doc.title = title.clone();
     doc.normalize_entries();
     if existing {
-        let changed = conn.execute(
-            "UPDATE wp_docs SET title=?2, note=?3, updated_at=?4, revision=revision+1 WHERE id=?1",
-            params![doc.id, title, doc.note, now],
-        )?;
+        let changed = if let Some(expected) = expected_revision {
+            conn.execute(
+                "UPDATE wp_docs SET title=?2, note=?3, updated_at=?4, revision=revision+1 WHERE id=?1 AND revision=?5",
+                params![doc.id, title, doc.note, now, expected],
+            )?
+        } else {
+            conn.execute(
+                "UPDATE wp_docs SET title=?2, note=?3, updated_at=?4, revision=revision+1 WHERE id=?1",
+                params![doc.id, title, doc.note, now],
+            )?
+        };
         if changed == 0 {
+            let exists: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM wp_docs WHERE id=?1",
+                [&doc.id],
+                |row| row.get(0),
+            )?;
+            if exists > 0 {
+                bail!(
+                    "这份工作计划已在其他窗口或同步中更新（当前结构修订号已变化），请核对最新内容后重试"
+                );
+            }
             bail!("周工作台账 {} 不存在", doc.id);
         }
     } else {
@@ -1281,11 +1486,11 @@ fn write_weekly_on(
         )?;
     }
     doc.updated_at = now.to_string();
-    doc.revision = if existing {
-        doc.revision + 1
-    } else {
-        doc.revision.max(1)
-    };
+    doc.revision = conn.query_row(
+        "SELECT revision FROM wp_docs WHERE id=?1",
+        [&doc.id],
+        |row| row.get(0),
+    )?;
     Ok(())
 }
 
@@ -1309,12 +1514,50 @@ fn parse_status(value: &str) -> ManuscriptStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn store() -> (Store, PathBuf) {
         let path =
             std::env::temp_dir().join(format!("gongwen-wp-test-{}.db", uuid::Uuid::new_v4()));
         (Store::open(&path).unwrap(), path)
+    }
+
+    fn cleanup_db_files(path: &Path) {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut candidate = path.as_os_str().to_os_string();
+            candidate.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(candidate));
+        }
+    }
+
+    fn roadmap_of(store: &Store, ms_id: i64) -> RoadmapDoc {
+        let PlanDoc::Roadmap(doc) = store.open_plan(ms_id).unwrap() else {
+            panic!("应为路线图");
+        };
+        doc
+    }
+
+    fn weekly_of(store: &Store, ms_id: i64) -> WeeklyDoc {
+        let PlanDoc::Weekly(doc) = store.open_plan(ms_id).unwrap() else {
+            panic!("应为周工作台账");
+        };
+        doc
+    }
+
+    fn plan_table_counts(store: &Store) -> Vec<i64> {
+        let conn = store.manuscripts.shared_conn();
+        [
+            "SELECT COUNT(*) FROM wp_docs",
+            "SELECT COUNT(*) FROM wp_road_categories",
+            "SELECT COUNT(*) FROM wp_road_tasks",
+            "SELECT COUNT(*) FROM wp_road_nodes",
+            "SELECT COUNT(*) FROM manuscripts",
+            "SELECT COUNT(*) FROM manuscript_versions",
+            "SELECT COUNT(*) FROM sync_revisions",
+        ]
+        .into_iter()
+        .map(|sql| conn.query_row(sql, [], |row| row.get(0)).unwrap())
+        .collect()
     }
 
     fn sample_roadmap() -> RoadmapDoc {
@@ -1331,7 +1574,7 @@ mod tests {
                     RoadNode {
                         id: "n1".into(),
                         name: "形成设计文件".into(),
-                        due_ym: "2026-06".into(),
+                        due_date: "2026-06-30".into(),
                         deliverable: "文件名".into(),
                         acceptance: "通过评审".into(),
                         acceptance_items: vec![AcceptItem {
@@ -1347,7 +1590,7 @@ mod tests {
                     RoadNode {
                         id: "n2".into(),
                         name: "完成试点".into(),
-                        due_ym: "2026-12".into(),
+                        due_date: "2026-12-31".into(),
                         ..RoadNode::default()
                     },
                 ],
@@ -1791,6 +2034,617 @@ mod tests {
             loaded.categories.is_empty(),
             "事务回滚后不能留下半份结构化数据"
         );
+    }
+
+    #[test]
+    fn delete_plan_is_atomic_when_shell_delete_fails() {
+        let (mut store, path) = store();
+        let base = store.create_roadmap("原子删除路线图").unwrap();
+        let ms_id = base.manuscript_id;
+        let doc_id = base.id.clone();
+        let mut doc = sample_roadmap();
+        doc.id = doc_id.clone();
+        doc.manuscript_id = ms_id;
+        doc.title = "原子删除路线图".into();
+        doc.revision = base.revision;
+        store.save_roadmap_with_comment(&mut doc, "第二版").unwrap();
+        assert!(store.versions(ms_id).unwrap().len() >= 2);
+
+        let before = plan_table_counts(&store);
+        store
+            .manuscripts
+            .shared_conn()
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_plan_shell_delete BEFORE DELETE ON manuscripts \
+                 WHEN old.id={ms_id} BEGIN SELECT RAISE(FAIL, 'injected shell delete failure'); END"
+            ))
+            .unwrap();
+
+        assert!(store.delete(DocKind::Roadmap, &doc_id).is_err());
+        assert_eq!(
+            plan_table_counts(&store),
+            before,
+            "壳删除触发器失败时 wp_*、壳、版本与同步记录都必须完整保留"
+        );
+        assert_eq!(store.list(DocKind::Roadmap).unwrap().len(), 1);
+        assert!(store.open_plan(ms_id).is_ok());
+
+        store
+            .manuscripts
+            .shared_conn()
+            .execute_batch("DROP TRIGGER fail_plan_shell_delete")
+            .unwrap();
+        assert_eq!(plan_table_counts(&store), before);
+
+        store.delete(DocKind::Roadmap, &doc_id).unwrap();
+        assert!(plan_table_counts(&store).iter().all(|&count| count == 0));
+        assert!(store.list(DocKind::Roadmap).unwrap().is_empty());
+        assert!(store.open_plan(ms_id).is_err());
+
+        // 兼容 ms_id<=0 的旧遗留结构化数据：同一事务只清 wp_*。
+        store
+            .manuscripts
+            .shared_conn()
+            .execute_batch(
+                "INSERT INTO wp_docs(id, manuscript_id, kind, title, note, created_at, updated_at, revision) \
+                 VALUES('legacy-wp-1', 0, 'weekly', '遗留周计划', '', '2026-01-01', '2026-01-01', 1);\
+                 INSERT INTO wp_week_groups(id, doc_id, name, sort) VALUES('legacy-g1', 'legacy-wp-1', '组', 0);",
+            )
+            .unwrap();
+        store.delete(DocKind::Weekly, "legacy-wp-1").unwrap();
+        assert!(plan_table_counts(&store).iter().all(|&count| count == 0));
+
+        drop(store);
+        cleanup_db_files(&path);
+    }
+
+    #[test]
+    fn no_change_save_keeps_revision_and_updated_at() {
+        let (mut store, path) = store();
+        let mut doc = store.create_roadmap("无变化路线图").unwrap();
+        doc.categories = sample_roadmap().categories;
+        store
+            .save_roadmap_with_comment(&mut doc, "首次填报")
+            .unwrap();
+        let mut loaded = roadmap_of(&store, doc.manuscript_id);
+        let ms_id = doc.manuscript_id;
+        let doc_id = doc.id.clone();
+
+        let sentinel = "2001-02-03T04:05:06+08:00";
+        store
+            .manuscripts
+            .shared_conn()
+            .execute(
+                "UPDATE wp_docs SET updated_at=?2 WHERE id=?1",
+                params![doc_id, sentinel],
+            )
+            .unwrap();
+        store
+            .manuscripts
+            .shared_conn()
+            .execute(
+                "UPDATE manuscripts SET updated_at=?2 WHERE id=?1",
+                params![ms_id, sentinel],
+            )
+            .unwrap();
+        let revision_before: i64 = store
+            .manuscripts
+            .shared_conn()
+            .query_row("SELECT revision FROM wp_docs WHERE id=?1", [&doc_id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let versions_before = store.versions(ms_id).unwrap().len();
+
+        assert!(
+            !store
+                .save_roadmap_with_comment(&mut loaded, "无变化再保存")
+                .unwrap()
+        );
+        let (revision_after, wp_updated, ms_updated): (i64, String, String) = store
+            .manuscripts
+            .shared_conn()
+            .query_row(
+                "SELECT (SELECT revision FROM wp_docs WHERE id=?1), \
+                        (SELECT updated_at FROM wp_docs WHERE id=?1), \
+                        (SELECT updated_at FROM manuscripts WHERE id=?2)",
+                params![doc_id, ms_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(revision_after, revision_before);
+        assert_eq!(wp_updated, sentinel);
+        assert_eq!(ms_updated, sentinel);
+        assert_eq!(store.versions(ms_id).unwrap().len(), versions_before);
+
+        // 周台账同样不刷时间戳与修订号。
+        let mut week = store.create_weekly("无变化周台账").unwrap();
+        store.save_weekly_with_comment(&mut week, "首次").unwrap();
+        let mut week_loaded = weekly_of(&store, week.manuscript_id);
+        store
+            .manuscripts
+            .shared_conn()
+            .execute(
+                "UPDATE wp_docs SET updated_at=?2 WHERE id=?1",
+                params![week_loaded.id, sentinel],
+            )
+            .unwrap();
+        let week_rev_before: i64 = store
+            .manuscripts
+            .shared_conn()
+            .query_row(
+                "SELECT revision FROM wp_docs WHERE id=?1",
+                [&week_loaded.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !store
+                .save_weekly_with_comment(&mut week_loaded, "重复保存")
+                .unwrap()
+        );
+        let (week_rev_after, week_updated): (i64, String) = store
+            .manuscripts
+            .shared_conn()
+            .query_row(
+                "SELECT revision, updated_at FROM wp_docs WHERE id=?1",
+                [&week_loaded.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(week_rev_after, week_rev_before);
+        assert_eq!(week_updated, sentinel);
+
+        drop(store);
+        cleanup_db_files(&path);
+    }
+
+    #[test]
+    fn concurrent_save_cas_conflict() {
+        let path = std::env::temp_dir().join(format!("gongwen-wp-cas-{}.db", uuid::Uuid::new_v4()));
+        let mut store_a = Store::open(&path).unwrap();
+        let mut initial = sample_roadmap();
+        let created = store_a.create_roadmap("并发路线图").unwrap();
+        initial.id = created.id.clone();
+        initial.manuscript_id = created.manuscript_id;
+        initial.revision = created.revision;
+        store_a
+            .save_roadmap_with_comment(&mut initial, "初始填报")
+            .unwrap();
+        let ms_id = initial.manuscript_id;
+
+        let mut store_b = Store::open(&path).unwrap();
+        let mut doc_a = roadmap_of(&store_a, ms_id);
+        let mut doc_b = roadmap_of(&store_b, ms_id);
+        let versions_before = store_a.versions(ms_id).unwrap().len();
+
+        doc_a.categories[0].tasks[0].nodes[0].name = "A 修改的节点".into();
+        assert!(
+            store_a
+                .save_roadmap_with_comment(&mut doc_a, "A 保存")
+                .unwrap()
+        );
+
+        doc_b.categories[0].tasks[0].nodes[1].deliverable = "B 的成果物".into();
+        let conflict = store_b.save_roadmap_with_comment(&mut doc_b, "B 基于旧版保存");
+        assert!(conflict.is_err(), "基于旧 revision 的保存必须失败");
+        assert!(format!("{:#}", conflict.unwrap_err()).contains("已在其他窗口或同步中更新"));
+
+        let after_a = roadmap_of(&store_a, ms_id);
+        assert_eq!(after_a.categories[0].tasks[0].nodes[0].name, "A 修改的节点");
+        assert!(
+            after_a.categories[0].tasks[0].nodes[1]
+                .deliverable
+                .is_empty(),
+            "B 的冲突修改不能落进 wp_*"
+        );
+        assert_eq!(
+            store_a.versions(ms_id).unwrap().len(),
+            versions_before + 1,
+            "B 失败不能多出版本"
+        );
+        // 壳正文与 wp_* 一致，仍为 A 的内容。
+        let shell_payload: String = store_a
+            .manuscripts
+            .shared_conn()
+            .query_row(
+                "SELECT content_markdown FROM manuscripts WHERE id=?1",
+                [ms_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(shell_payload.contains("A 修改的节点"));
+
+        // B 重载最新内容（保留 A 的修改）后再保存自己的修改即可成功。
+        let mut doc_b_fresh = roadmap_of(&store_b, ms_id);
+        doc_b_fresh.categories[0].tasks[0].nodes[1].deliverable = "B 的成果物".into();
+        assert!(
+            store_b
+                .save_roadmap_with_comment(&mut doc_b_fresh, "B 重载后保存")
+                .unwrap()
+        );
+        let merged = roadmap_of(&store_a, ms_id);
+        assert_eq!(merged.categories[0].tasks[0].nodes[0].name, "A 修改的节点");
+        assert_eq!(
+            merged.categories[0].tasks[0].nodes[1].deliverable,
+            "B 的成果物"
+        );
+        assert_eq!(store_a.versions(ms_id).unwrap().len(), versions_before + 2);
+
+        drop(store_b);
+        drop(store_a);
+        cleanup_db_files(&path);
+    }
+
+    #[test]
+    fn update_from_import_preserves_id_and_adds_version() {
+        let (mut store, path) = store();
+        let mut original = sample_roadmap();
+        original.title = "导入目标路线图".into();
+        let imported_new = store.import_roadmap(original).unwrap();
+        let ms_id = imported_new.manuscript_id;
+        let wp_id = imported_new.id.clone();
+        let before = roadmap_of(&store, ms_id);
+        let versions_before = store.versions(ms_id).unwrap().len();
+        assert_eq!(versions_before, 1);
+
+        let mut from_excel = sample_roadmap();
+        from_excel.id = "excel-side-id".into();
+        from_excel.manuscript_id = 123456;
+        from_excel.revision = 999;
+        from_excel.title = "Excel 导入更新标题".into();
+        from_excel.categories[0].tasks[0].nodes[0].name = "Excel 更新后的节点".into();
+        let updated = store
+            .update_roadmap_from_import(ms_id, from_excel.clone())
+            .unwrap();
+        assert_eq!(updated.manuscript_id, ms_id);
+        assert_eq!(updated.id, wp_id, "必须保留原结构化文档 id");
+        assert_eq!(updated.created_at, before.created_at, "必须保留原创建时间");
+        assert_eq!(updated.revision, before.revision + 1);
+        assert_eq!(
+            store.list(DocKind::Roadmap).unwrap().len(),
+            1,
+            "导入更新不得新建壳"
+        );
+        let versions = store.versions(ms_id).unwrap();
+        assert_eq!(versions.len(), versions_before + 1);
+        assert_eq!(versions.last().unwrap().comment, "从 Excel 导入更新");
+
+        // 同名重复导入更新：内容无变化不新建壳、不产空版本。
+        let repeated = store
+            .update_roadmap_from_import(ms_id, from_excel.clone())
+            .unwrap();
+        assert_eq!(repeated.manuscript_id, ms_id);
+        assert_eq!(store.list(DocKind::Roadmap).unwrap().len(), 1);
+        assert_eq!(store.versions(ms_id).unwrap().len(), versions_before + 1);
+
+        // 回退到导入前的第 1 版，恢复原内容且追加新版本。
+        let rolled = store.rollback_roadmap(ms_id, 1).unwrap();
+        assert_eq!(rolled.manuscript_id, ms_id);
+        assert_eq!(rolled.id, wp_id);
+        assert_eq!(rolled.title, "导入目标路线图");
+        assert_eq!(rolled.categories[0].tasks[0].nodes[0].name, "形成设计文件");
+        assert_eq!(
+            roadmap_of(&store, ms_id).categories[0].tasks[0].nodes[0].name,
+            "形成设计文件"
+        );
+
+        // 类型不匹配拒绝导入更新；周台账导入更新同样工作。
+        let mut week = store.create_weekly("目标周计划").unwrap();
+        week.groups.push(WeekGroup {
+            id: "wg1".into(),
+            name: "一组".into(),
+        });
+        week.tasks.push(WeekTask {
+            id: "wt1".into(),
+            group_id: "wg1".into(),
+            name: "原任务".into(),
+            ..WeekTask::default()
+        });
+        store
+            .save_weekly_with_comment(&mut week, "周计划初始")
+            .unwrap();
+        assert!(
+            store
+                .update_roadmap_from_import(week.manuscript_id, sample_roadmap())
+                .is_err()
+        );
+        assert!(
+            store
+                .update_weekly_from_import(ms_id, week.clone())
+                .is_err()
+        );
+
+        let mut week_import = week.clone();
+        week_import.title = "导入更新后的周计划".into();
+        week_import.tasks[0].name = "导入后的任务".into();
+        week_import.revision = week.revision;
+        let week_updated = store
+            .update_weekly_from_import(week.manuscript_id, week_import)
+            .unwrap();
+        assert_eq!(week_updated.id, week.id);
+        assert_eq!(week_updated.manuscript_id, week.manuscript_id);
+        assert_eq!(
+            weekly_of(&store, week.manuscript_id).tasks[0].name,
+            "导入后的任务"
+        );
+
+        drop(store);
+        cleanup_db_files(&path);
+    }
+
+    #[test]
+    fn corrupt_json_column_is_not_silently_wiped() {
+        let (mut store, path) = store();
+        let mut doc = sample_roadmap();
+        let created = store.create_roadmap("JSON 校验路线图").unwrap();
+        doc.id = created.id.clone();
+        doc.manuscript_id = created.manuscript_id;
+        store.save_roadmap_with_comment(&mut doc, "填报").unwrap();
+        let ms_id = created.manuscript_id;
+
+        store
+            .manuscripts
+            .shared_conn()
+            .execute(
+                "UPDATE wp_road_nodes SET acceptance_items='{broken' WHERE id='n1'",
+                [],
+            )
+            .unwrap();
+        assert!(
+            store.open_plan(ms_id).is_err(),
+            "损坏 acceptance_items 必须报错"
+        );
+        drop(store);
+
+        // 重新打开触发 sync_shells：应记 warning 跳过该壳，不能用壳 JSON 覆盖损坏现场。
+        let mut reopened = Store::open(&path).unwrap();
+        assert!(!reopened.take_sync_warnings().is_empty());
+        assert!(reopened.open_plan(ms_id).is_err());
+        let raw_items: String = reopened
+            .manuscripts
+            .shared_conn()
+            .query_row(
+                "SELECT acceptance_items FROM wp_road_nodes WHERE id='n1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw_items, "{broken");
+
+        reopened
+            .manuscripts
+            .shared_conn()
+            .execute("UPDATE wp_road_nodes SET acceptance_items='[]', responsible='not-json' WHERE id='n1'", [])
+            .unwrap();
+        assert!(
+            reopened.open_plan(ms_id).is_err(),
+            "损坏 responsible 必须报错"
+        );
+
+        // 周台账 owners 损坏同理。
+        let mut week = reopened.create_weekly("JSON 校验周台账").unwrap();
+        week.groups.push(WeekGroup {
+            id: "g-json".into(),
+            name: "组".into(),
+        });
+        week.tasks.push(WeekTask {
+            id: "t-json".into(),
+            group_id: "g-json".into(),
+            name: "任务".into(),
+            owners: vec!["张三".into()],
+            ..WeekTask::default()
+        });
+        reopened
+            .save_weekly_with_comment(&mut week, "填报")
+            .unwrap();
+        reopened
+            .manuscripts
+            .shared_conn()
+            .execute(
+                "UPDATE wp_week_tasks SET owners='{bad' WHERE id='t-json'",
+                [],
+            )
+            .unwrap();
+        assert!(reopened.open_plan(week.manuscript_id).is_err());
+        drop(reopened);
+
+        let mut again = Store::open(&path).unwrap();
+        assert!(again.take_sync_warnings().len() >= 2);
+        let raw_owners: String = again
+            .manuscripts
+            .shared_conn()
+            .query_row(
+                "SELECT owners FROM wp_week_tasks WHERE id='t-json'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw_owners, "{bad");
+        drop(again);
+        cleanup_db_files(&path);
+    }
+
+    #[test]
+    fn orphan_category_tasks_survive_reload_and_save() {
+        let (mut store, path) = store();
+        let mut doc = sample_roadmap();
+        let created = store.create_roadmap("孤儿任务路线图").unwrap();
+        doc.id = created.id.clone();
+        doc.manuscript_id = created.manuscript_id;
+        store.save_roadmap_with_comment(&mut doc, "填报").unwrap();
+        let ms_id = created.manuscript_id;
+
+        store
+            .manuscripts
+            .shared_conn()
+            .execute(
+                "INSERT INTO wp_road_tasks(id, doc_id, category_id, code, subcategory, name, sort) \
+                 VALUES('orphan-task-1', ?1, 'deleted-category-id', '9', '', '孤儿任务', 99)",
+                [&created.id],
+            )
+            .unwrap();
+        store
+            .manuscripts
+            .shared_conn()
+            .execute(
+                "INSERT INTO wp_road_nodes(id, task_id, name, due_date, deliverable, acceptance, responsible, status, sort, acceptance_items) \
+                 VALUES('orphan-node-1', 'orphan-task-1', '孤儿节点', '2027-03-31', '', '', '[]', '', 0, '[]')",
+                [],
+            )
+            .unwrap();
+
+        let mut loaded = roadmap_of(&store, ms_id);
+        let orphan_cat = loaded
+            .categories
+            .iter()
+            .find(|cat| cat.tasks.iter().any(|task| task.id == "orphan-task-1"))
+            .expect("孤儿 category_id 的任务必须读入而不是丢弃");
+        assert_eq!(orphan_cat.name, "未分组");
+        assert_ne!(orphan_cat.id, "c1");
+        assert_ne!(orphan_cat.id, "c2");
+        let task = orphan_cat
+            .tasks
+            .iter()
+            .find(|t| t.id == "orphan-task-1")
+            .unwrap();
+        assert_eq!(task.nodes.len(), 1);
+        assert_eq!(task.nodes[0].name, "孤儿节点");
+
+        store.save_roadmap(&mut loaded).unwrap();
+        let category_id_in_db: String = store
+            .manuscripts
+            .shared_conn()
+            .query_row(
+                "SELECT category_id FROM wp_road_tasks WHERE id='orphan-task-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_ne!(category_id_in_db, "deleted-category-id");
+        let reload = roadmap_of(&store, ms_id);
+        let cat_after = reload
+            .categories
+            .iter()
+            .find(|cat| cat.id == category_id_in_db)
+            .expect("保存后孤儿任务所在的未分组类别必须真实存在");
+        assert_eq!(cat_after.name, "未分组");
+        assert_eq!(cat_after.tasks.len(), 1);
+        assert_eq!(cat_after.tasks[0].nodes[0].id, "orphan-node-1");
+
+        drop(store);
+        cleanup_db_files(&path);
+    }
+
+    #[test]
+    fn schema_v4_migrates_due_ym_to_month_end_and_normalizes_legacy_shell_json() {
+        let (mut store, path) = store();
+        let created = store.create_roadmap("旧版迁移路线图").unwrap();
+        let mut doc = sample_roadmap();
+        doc.id = created.id.clone();
+        doc.manuscript_id = created.manuscript_id;
+        store
+            .save_roadmap_with_comment(&mut doc, "初始版本")
+            .unwrap();
+        let ms_id = created.manuscript_id;
+        let node_ids: Vec<String> = doc.categories[0].tasks[0]
+            .nodes
+            .iter()
+            .map(|n| n.id.clone())
+            .collect();
+        drop(store);
+
+        // 模拟 v3 库：列名还是 due_ym，值为 YYYY-MM，模块版本号为 3，壳里存旧 due_ym JSON。
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE wp_road_nodes RENAME COLUMN due_date TO due_ym;
+                 UPDATE schema_meta SET version = 3 WHERE module = 'work_plan';",
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE wp_road_nodes SET due_ym = '2026-06' WHERE id = ?1",
+                [&node_ids[0]],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE wp_road_nodes SET due_ym = '2024-02' WHERE id = ?1",
+                [&node_ids[1]],
+            )
+            .unwrap();
+            let legacy_payload = serde_json::json!({
+                "id": doc.id,
+                "title": doc.title,
+                "note": doc.note,
+                "categories": [{
+                    "id": "c1", "name": "能力线",
+                    "tasks": [{
+                        "id": "t1", "code": "1", "subcategory": "需求管理", "name": "迭代优化报告",
+                        "nodes": [
+                            {"id": node_ids[0], "name": "形成设计文件", "due_ym": "2026-06",
+                             "deliverable": "文件名", "acceptance": "通过评审",
+                             "responsible": [{"unit": "工程办", "owner": "张三"}], "status": "doing"},
+                            {"id": node_ids[1], "name": "完成试点", "due_ym": "2024-02",
+                             "deliverable": "", "acceptance": "",
+                             "responsible": [], "status": "none"}
+                        ]
+                    }]
+                }]
+            })
+            .to_string();
+            conn.execute(
+                "UPDATE manuscripts SET content_markdown = ?1 WHERE id = ?2",
+                params![legacy_payload, ms_id],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+        let version: i64 = store
+            .manuscripts
+            .shared_conn()
+            .query_row(
+                "SELECT version FROM schema_meta WHERE module = 'work_plan'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 4);
+        assert!(
+            !crate::platform::db::column_exists(
+                store.manuscripts.shared_conn(),
+                "wp_road_nodes",
+                "due_ym"
+            )
+            .unwrap()
+        );
+        assert!(
+            crate::platform::db::column_exists(
+                store.manuscripts.shared_conn(),
+                "wp_road_nodes",
+                "due_date"
+            )
+            .unwrap()
+        );
+        let loaded = roadmap_of(&store, ms_id);
+        let nodes = &loaded.categories[0].tasks[0].nodes;
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].due_date, "2026-06-30");
+        assert_eq!(nodes[1].due_date, "2024-02-29");
+        let shell_payload: String = store
+            .manuscripts
+            .shared_conn()
+            .query_row(
+                "SELECT content_markdown FROM manuscripts WHERE id = ?1",
+                [ms_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(shell_payload.contains("\"due_date\":\"2026-06-30\""));
+        assert!(!shell_payload.contains("due_ym"));
+
+        drop(store);
+        cleanup_db_files(&path);
     }
 }
 

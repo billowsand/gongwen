@@ -3,25 +3,33 @@
 //! 导出按两份样表（`examples/工作计划_路线图_测试样例.xlsx`、`examples/工作计划_周报表_测试样例.xlsx`）的版式；
 //! 导入按同一版式还原成填报模型，认不出就报错而不是猜着读。
 
+pub mod meta;
 pub mod read;
 pub mod roadmap;
 pub mod weekly;
 
-pub use roadmap::{RoadmapFilter, export_roadmap_xlsx};
+#[cfg(test)]
+pub(crate) use roadmap::export_roadmap_xlsx;
+pub use roadmap::{RoadmapFilter, export_roadmap_xlsx_with_granularity};
 pub use weekly::{WeeklyExportOptions, WeeklyFilter, export_single_week_xlsx, export_weekly_xlsx};
 
 use anyhow::{Result, bail};
+use std::collections::{HashMap, HashSet};
 
 /// 一次导入解析出来的文档，确认后才落库。
+#[derive(Clone, Debug)]
 pub enum ImportedDoc {
     Roadmap(Box<crate::work_plan::model::RoadmapDoc>),
     Weekly(Box<crate::work_plan::model::WeeklyDoc>),
 }
 
-/// 导入预览：解析结果与逐行提示。
+/// 导入预览：解析结果、逐行提示与信息性说明（如月末补全汇总）。
+#[derive(Clone, Debug)]
 pub struct ImportPreview {
     pub doc: ImportedDoc,
     pub warnings: Vec<String>,
+    /// 非问题的说明（月末/季末/年末自动补全汇总等），与 warnings 分开呈现。
+    pub notes: Vec<String>,
 }
 
 impl ImportPreview {
@@ -58,48 +66,519 @@ impl ImportPreview {
     }
 }
 
-/// 导入预览最多展示的提示条数，避免异常大表刷出成千上万条。
+/// 导入预览最多展示的提示条数（不含末尾省略汇总行），避免异常大表刷出成千上万条。
 const MAX_PREVIEW_WARNINGS: usize = 200;
 
-/// 截断过长的提示列表，并在末尾说明省略了多少条。
+/// 是否为「某行某字段」级提示；工作簿/工作表结构级提示在截断时优先保留。
+fn is_row_level_warning(text: &str) -> bool {
+    text.contains("第 ") && text.contains(" 行")
+}
+
+/// 截断过长的提示列表：保留结构级提示配额与前 200 条，末尾精确写明总数与省略条数。
 fn cap_warnings(warnings: &mut Vec<String>) {
-    if warnings.len() > MAX_PREVIEW_WARNINGS {
-        let extra = warnings.len() - MAX_PREVIEW_WARNINGS;
-        warnings.truncate(MAX_PREVIEW_WARNINGS);
-        warnings.push(format!("另有 {extra} 条提示已省略。"));
+    if warnings.len() <= MAX_PREVIEW_WARNINGS {
+        return;
+    }
+    let total = warnings.len();
+    let (structural, row_level): (Vec<String>, Vec<String>) = std::mem::take(warnings)
+        .into_iter()
+        .partition(|w| !is_row_level_warning(w));
+    let mut kept = structural;
+    kept.truncate(MAX_PREVIEW_WARNINGS);
+    let mut budget = MAX_PREVIEW_WARNINGS.saturating_sub(kept.len());
+    for line in row_level {
+        if budget == 0 {
+            break;
+        }
+        kept.push(line);
+        budget -= 1;
+    }
+    let shown = kept.len();
+    let omitted = total.saturating_sub(shown);
+    kept.push(format!(
+        "导入提示共 {total} 条，已显示前 {shown} 条，另有 {omitted} 条提示已省略。"
+    ));
+    *warnings = kept;
+}
+
+fn ensure_sheet_prefix(warning: String, sheet_name: &str) -> String {
+    if warning.starts_with("工作表「") {
+        warning
+    } else {
+        format!("工作表「{sheet_name}」：{warning}")
     }
 }
 
-/// 自动识别路线图或周工作报表并解析。读取与解析阶段的无效条目只记入提示，
-/// 能读的条目照常导入（宽容策略）；只有整份工作簿完全无法识别时才报错。
+fn sheet_names_join(sheets: &[&read::Sheet]) -> String {
+    sheets
+        .iter()
+        .map(|s| format!("「{}」", s.name))
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
+fn sheet_has_body_text(sheet: &read::Sheet) -> bool {
+    sheet
+        .cells
+        .values()
+        .any(|cell| !cell.text.trim().is_empty())
+}
+
+/// 自动识别路线图或周工作报表并解析。
+/// - 同类型多个工作表全部解析合并为一个文档；
+/// - 同时存在路线图和周报表时报错列出两类表名，请用户拆分；
+/// - 未识别的非空工作表与空白工作表都明确写进提示，不静默忽略。
 pub fn parse_import(bytes: &[u8]) -> Result<ImportPreview> {
-    let (sheets, mut warnings) = read::read_workbook_with_warnings(bytes)?;
-    if roadmap::looks_like_roadmap(&sheets) {
-        let mut parsed = roadmap::import_roadmap(&sheets)?;
-        warnings.append(&mut parsed.warnings);
-        cap_warnings(&mut warnings);
-        return Ok(ImportPreview {
-            doc: ImportedDoc::Roadmap(Box::new(parsed.doc)),
-            warnings,
-        });
+    let (sheets, warnings) = read::read_workbook_with_warnings(bytes)?;
+    parse_import_sheets(sheets, warnings)
+}
+
+fn parse_import_sheets(
+    sheets: Vec<read::Sheet>,
+    mut warnings: Vec<String>,
+) -> Result<ImportPreview> {
+    let weekly_sheets: Vec<&read::Sheet> = sheets
+        .iter()
+        .filter(|sheet| weekly::is_weekly_sheet(sheet))
+        .collect();
+    let roadmap_sheets: Vec<&read::Sheet> = sheets
+        .iter()
+        .filter(|sheet| {
+            roadmap::is_roadmap_sheet(sheet)
+                && !weekly_sheets.iter().any(|w| std::ptr::eq(*w, *sheet))
+        })
+        .collect();
+
+    if !roadmap_sheets.is_empty() && !weekly_sheets.is_empty() {
+        bail!(
+            "工作簿同时包含路线图工作表（{}）和周工作报表工作表（{}），请拆成单类型工作簿后分别导入",
+            sheet_names_join(&roadmap_sheets),
+            sheet_names_join(&weekly_sheets)
+        );
     }
-    if weekly::looks_like_weekly(&sheets) {
-        let mut parsed = weekly::import_weekly(&sheets)?;
-        warnings.append(&mut parsed.warnings);
-        cap_warnings(&mut warnings);
-        return Ok(ImportPreview {
-            doc: ImportedDoc::Weekly(Box::new(parsed.doc)),
-            warnings,
-        });
+    if roadmap_sheets.is_empty() && weekly_sheets.is_empty() {
+        bail!(
+            "无法识别这份工作簿：既不像路线图（缺「重点任务」表头），也不像周工作报表（缺「任务名称 / 状态管理」或单周「任务要求 / 本周情况 / 下周计划」表头）"
+        );
     }
-    bail!(
-        "无法识别这份工作簿：既不像路线图（缺「重点任务」表头），也不像周工作报表（缺「任务名称 / 状态管理」表头）"
-    );
+
+    let meta = meta::load_from_sheets(&sheets);
+    let matched_names: HashSet<&str> = if !roadmap_sheets.is_empty() {
+        roadmap_sheets.iter().map(|s| s.name.as_str()).collect()
+    } else {
+        weekly_sheets.iter().map(|s| s.name.as_str()).collect()
+    };
+    let mut notes: Vec<String> = Vec::new();
+
+    let doc = if !roadmap_sheets.is_empty() {
+        let mut merged: Option<crate::work_plan::model::RoadmapDoc> = None;
+        let mut prior_category_names: HashSet<String> = HashSet::new();
+        let mut cross_merged_names: Vec<String> = Vec::new();
+        for sheet in &roadmap_sheets {
+            let parsed = roadmap::import_roadmap_sheet(sheet, meta.as_ref())?;
+            for n in parsed.supplement_notes {
+                notes.push(ensure_sheet_prefix(n, &sheet.name));
+            }
+            for w in parsed.warnings {
+                warnings.push(ensure_sheet_prefix(w, &sheet.name));
+            }
+            let doc_in = parsed.doc;
+            match merged.as_mut() {
+                None => {
+                    for category in &doc_in.categories {
+                        prior_category_names.insert(category.name.clone());
+                    }
+                    merged = Some(doc_in);
+                }
+                Some(acc) => {
+                    if acc.title.trim().is_empty() && !doc_in.title.trim().is_empty() {
+                        acc.title = doc_in.title.clone();
+                    }
+                    if acc.note.trim().is_empty() && !doc_in.note.trim().is_empty() {
+                        acc.note = doc_in.note.clone();
+                    }
+                    for category in doc_in.categories {
+                        if prior_category_names.contains(&category.name)
+                            && !cross_merged_names.contains(&category.name)
+                        {
+                            cross_merged_names.push(category.name.clone());
+                        }
+                        if let Some(existing) =
+                            acc.categories.iter_mut().find(|c| c.name == category.name)
+                        {
+                            existing.tasks.extend(category.tasks);
+                        } else {
+                            acc.categories.push(category);
+                        }
+                    }
+                    for name in acc.categories.iter().map(|c| c.name.clone()) {
+                        prior_category_names.insert(name);
+                    }
+                }
+            }
+        }
+        if !cross_merged_names.is_empty() {
+            warnings.push(format!(
+                "多工作表合并：同名类别已合并并追加各自任务（{}）；如属不同计划请拆分后分别导入",
+                cross_merged_names.join("、")
+            ));
+        }
+        ImportedDoc::Roadmap(Box::new(merged.expect("至少一个路线图工作表")))
+    } else {
+        let mut merged: Option<crate::work_plan::model::WeeklyDoc> = None;
+        let mut prior_group_names: HashSet<String> = HashSet::new();
+        let mut cross_merged_groups: Vec<String> = Vec::new();
+        for sheet in &weekly_sheets {
+            let parsed = weekly::import_weekly_sheet(sheet, meta.as_ref())?;
+            for w in parsed.warnings {
+                warnings.push(ensure_sheet_prefix(w, &sheet.name));
+            }
+            let mut doc_in = parsed.doc;
+            match merged.as_mut() {
+                None => {
+                    prior_group_names = doc_in.groups.iter().map(|g| g.name.clone()).collect();
+                    merged = Some(doc_in);
+                }
+                Some(acc) => {
+                    if (acc.title.trim().is_empty() || acc.title == "周工作台账")
+                        && !doc_in.title.trim().is_empty()
+                    {
+                        acc.title = doc_in.title.clone();
+                    }
+                    if acc.note.trim().is_empty() && !doc_in.note.trim().is_empty() {
+                        acc.note = doc_in.note.clone();
+                    }
+                    // 先确保所有已识别组别（含空组别）在合并文档中存在，同名组别的 id 映射到已有 id。
+                    let mut group_id_map: HashMap<String, String> = HashMap::new();
+                    for group in &doc_in.groups {
+                        if prior_group_names.contains(&group.name)
+                            && !cross_merged_groups.contains(&group.name)
+                        {
+                            cross_merged_groups.push(group.name.clone());
+                        }
+                        let target_id = match acc.groups.iter().find(|g| g.name == group.name) {
+                            Some(existing) => existing.id.clone(),
+                            None => {
+                                let id = uuid::Uuid::new_v4().to_string();
+                                acc.groups.push(crate::work_plan::model::WeekGroup {
+                                    id: id.clone(),
+                                    name: group.name.clone(),
+                                });
+                                id
+                            }
+                        };
+                        group_id_map.insert(group.id.clone(), target_id);
+                    }
+                    let acc_names: Vec<String> =
+                        acc.groups.iter().map(|g| g.name.clone()).collect();
+                    for name in acc_names {
+                        prior_group_names.insert(name);
+                    }
+                    let mut by_old_task: HashMap<String, Vec<crate::work_plan::model::WeekEntry>> =
+                        HashMap::new();
+                    for entry in std::mem::take(&mut doc_in.entries) {
+                        by_old_task
+                            .entry(entry.task_id.clone())
+                            .or_default()
+                            .push(entry);
+                    }
+                    for mut task in doc_in.tasks {
+                        // 未分组（空 group_id）或引用了已不存在组别的任务归入未分组保留，绝不静默丢弃。
+                        let new_group_id = group_id_map
+                            .get(&task.group_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        // 跨 sheet 追加任务一律重新生成全新 UUID，并同步重映射它的全部 entries.task_id。
+                        let new_task_id = uuid::Uuid::new_v4().to_string();
+                        if let Some(entries) = by_old_task.remove(&task.id) {
+                            for entry in entries {
+                                acc.entries.push(crate::work_plan::model::WeekEntry {
+                                    task_id: new_task_id.clone(),
+                                    week_start: entry.week_start.clone(),
+                                    plan: entry.plan.clone(),
+                                    exec: entry.exec.clone(),
+                                    status: entry.status,
+                                });
+                            }
+                        }
+                        task.id = new_task_id;
+                        task.group_id = new_group_id;
+                        acc.tasks.push(task);
+                    }
+                }
+            }
+        }
+        if !cross_merged_groups.is_empty() {
+            warnings.push(format!(
+                "多工作表合并：同名组别已合并（{}），后续工作表任务已生成全新 id 并同步关联填报；如属不同台账请拆分导入",
+                cross_merged_groups.join("、")
+            ));
+        }
+        ImportedDoc::Weekly(Box::new(merged.expect("至少一个周报工作表")))
+    };
+
+    // 未匹配的非 meta 工作表：有正文或隐藏表明确说明未导入，空白表给汇总提示。
+    let kind_label = match &doc {
+        ImportedDoc::Roadmap(_) => "路线图",
+        ImportedDoc::Weekly(_) => "周工作报表",
+    };
+    let mut empty_sheet_names: Vec<String> = Vec::new();
+    for sheet in &sheets {
+        if sheet.name == meta::META_SHEET_NAME || matched_names.contains(sheet.name.as_str()) {
+            continue;
+        }
+        let has_text = sheet_has_body_text(sheet);
+        if sheet.hidden {
+            if has_text {
+                warnings.push(format!(
+                    "未导入工作表「{}」：隐藏工作表未参与导入",
+                    sheet.name
+                ));
+            } else {
+                empty_sheet_names.push(sheet.name.clone());
+            }
+        } else if has_text {
+            warnings.push(format!(
+                "未导入工作表「{}」：不是可识别的{kind_label}格式",
+                sheet.name
+            ));
+        } else {
+            empty_sheet_names.push(sheet.name.clone());
+        }
+    }
+    if !empty_sheet_names.is_empty() {
+        warnings.push(format!(
+            "以下 {} 个空白工作表没有内容，已跳过：{}",
+            empty_sheet_names.len(),
+            empty_sheet_names.join("、")
+        ));
+    }
+
+    cap_warnings(&mut warnings);
+    Ok(ImportPreview {
+        doc,
+        warnings,
+        notes,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::work_plan::model::{WeekEntry, WeekGroup, WeekStatus, WeekTask, WeeklyDoc};
+
+    fn first_visible_sheet(bytes: &[u8], new_name: &str) -> read::Sheet {
+        let sheets = read::read_workbook(bytes).unwrap();
+        let mut sheet = sheets
+            .into_iter()
+            .find(|s| !s.hidden && !meta::is_meta_or_hidden_sheet(s))
+            .expect("存在可见数据工作表");
+        sheet.name = new_name.to_string();
+        sheet
+    }
+
+    #[test]
+    fn multi_sheet_weekly_merge_remaps_entries_and_keeps_ungrouped() {
+        let mut doc_a = WeeklyDoc::blank("甲表");
+        doc_a.groups = vec![WeekGroup {
+            id: "ga".into(),
+            name: "教学".into(),
+        }];
+        doc_a.tasks = vec![WeekTask {
+            id: "orig-task-a".into(),
+            group_id: "ga".into(),
+            code: "1-1".into(),
+            name: "甲组A任务".into(),
+            source: "来源A".into(),
+            owners: vec!["张三".into()],
+            archived: false,
+        }];
+        doc_a.entries = vec![WeekEntry {
+            task_id: "orig-task-a".into(),
+            week_start: "2026-11-02".into(),
+            plan: "PLAN_ALPHA_ONLY".into(),
+            exec: String::new(),
+            status: WeekStatus::Normal,
+        }];
+
+        let mut doc_b = WeeklyDoc::blank("乙表");
+        // 乙表故意也用同名组别「教学」和相同编号 1-1，验证合并时新建任务 UUID 与 entries.task_id 重映射。
+        doc_b.groups = vec![WeekGroup {
+            id: "gb".into(),
+            name: "教学".into(),
+        }];
+        doc_b.tasks = vec![
+            WeekTask {
+                id: "orig-task-b".into(),
+                group_id: "gb".into(),
+                code: "1-1".into(),
+                name: "甲组B任务".into(),
+                source: "来源B".into(),
+                owners: vec!["李四".into()],
+                archived: false,
+            },
+            WeekTask {
+                id: "orig-task-ungrouped".into(),
+                group_id: String::new(), // 未分组任务不得在多 sheet 合并时被丢弃
+                code: "9-1".into(),
+                name: "未分组追加任务".into(),
+                source: "来源U".into(),
+                owners: vec!["王五".into()],
+                archived: false,
+            },
+        ];
+        doc_b.entries = vec![
+            WeekEntry {
+                task_id: "orig-task-b".into(),
+                week_start: "2026-11-02".into(),
+                plan: "PLAN_BETA_ONLY".into(),
+                exec: String::new(),
+                status: WeekStatus::Watch,
+            },
+            WeekEntry {
+                task_id: "orig-task-ungrouped".into(),
+                week_start: "2026-11-02".into(),
+                plan: "PLAN_UNGROUPED_ONLY".into(),
+                exec: String::new(),
+                status: WeekStatus::Normal,
+            },
+        ];
+
+        let opts = WeeklyExportOptions {
+            weeks: vec!["2026-11-02".into()],
+            ..Default::default()
+        };
+        let bytes_a = weekly::export_weekly_xlsx(&doc_a, &opts).unwrap();
+        let bytes_b = weekly::export_weekly_xlsx(&doc_b, &opts).unwrap();
+        let sheet_a = first_visible_sheet(&bytes_a, "表甲");
+        let sheet_b = first_visible_sheet(&bytes_b, "表乙");
+        let preview = parse_import_sheets(vec![sheet_a, sheet_b], Vec::new()).unwrap();
+        let ImportedDoc::Weekly(doc) = preview.doc else {
+            panic!("应为周报文档");
+        };
+        let doc = *doc;
+
+        assert_eq!(
+            doc.groups.iter().filter(|g| g.name == "教学").count(),
+            1,
+            "同名组别在合并后只应有一组"
+        );
+        assert_eq!(
+            doc.tasks.len(),
+            3,
+            "合并应包含 2 个组内任务和 1 个未分组任务"
+        );
+        let task_ids: HashSet<&str> = doc.tasks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(task_ids.len(), 3, "合并后所有任务 UUID 互不冲突");
+
+        let markers = ["PLAN_ALPHA_ONLY", "PLAN_BETA_ONLY", "PLAN_UNGROUPED_ONLY"];
+        let expected = [
+            ("甲组A任务", "PLAN_ALPHA_ONLY", false),
+            ("甲组B任务", "PLAN_BETA_ONLY", false),
+            ("未分组追加任务", "PLAN_UNGROUPED_ONLY", true),
+        ];
+        let all_task_ids: HashSet<&str> = doc.tasks.iter().map(|t| t.id.as_str()).collect();
+        for entry in &doc.entries {
+            assert!(
+                all_task_ids.contains(entry.task_id.as_str()),
+                "每条 entry.task_id 都必须指向合并后真实存在的任务"
+            );
+        }
+        for (name, marker, expect_ungrouped) in expected {
+            let task = doc.tasks.iter().find(|t| t.name == name).expect(name);
+            let group_name = doc.group_name(&task.group_id);
+            if expect_ungrouped {
+                assert_eq!(group_name, "未分组", "{name} 应归入未分组且行不丢失");
+            } else {
+                assert_eq!(group_name, "教学", "{name} 应映射到合并后的教学组");
+            }
+            let entries: Vec<_> = doc
+                .entries
+                .iter()
+                .filter(|e| e.task_id == task.id)
+                .collect();
+            assert!(!entries.is_empty(), "{name} 的填报不应丢失");
+            for e in entries {
+                assert!(
+                    e.plan.contains(marker),
+                    "{name} 不应串入其他任务的填报：{}",
+                    e.plan
+                );
+                for other in markers {
+                    if other != marker {
+                        assert!(
+                            !e.plan.contains(other),
+                            "{name} 的填报串到了 {other}：{}",
+                            e.plan
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_roadmap_and_weekly_sheets_error_names_both_tables() {
+        let road_bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/work-plan/路线图测试样例.xlsx"
+        ))
+        .unwrap();
+        let week_bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/work-plan/周报表测试样例.xlsx"
+        ))
+        .unwrap();
+        let r_sheet = first_visible_sheet(&road_bytes, "重点路线甲");
+        let w_sheet = first_visible_sheet(&week_bytes, "周工作推进乙");
+        let err = parse_import_sheets(vec![r_sheet, w_sheet], Vec::new())
+            .expect_err("混合类型工作簿必须报错");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("重点路线甲"), "报错应列出路线图表名：{msg}");
+        assert!(msg.contains("周工作推进乙"), "报错应列出周报表名：{msg}");
+        assert!(
+            msg.contains("路线图") && msg.contains("周工作报表"),
+            "报错应同时点明两类工作表：{msg}"
+        );
+    }
+
+    #[test]
+    fn warnings_over_limit_keep_structural_quota_and_exact_omission_count() {
+        // 纯 250 条行级提示：前 200 条保留 + 1 条精确省略汇总，共 201 条。
+        let mut pure: Vec<String> = (1..=250)
+            .map(|i| format!("第 {i} 行：模拟行级提示"))
+            .collect();
+        cap_warnings(&mut pure);
+        assert_eq!(pure.len(), 201);
+        assert_eq!(pure[0], "第 1 行：模拟行级提示");
+        assert_eq!(pure[199], "第 200 行：模拟行级提示");
+        assert_eq!(
+            pure[200],
+            "导入提示共 250 条，已显示前 200 条，另有 50 条提示已省略。"
+        );
+
+        // 7 条结构级 + 248 条行级 = 255：结构级全保留优先，再补 193 条行级，共省略 55 条。
+        let mut mixed: Vec<String> = (1..=7)
+            .map(|i| format!("工作簿结构级提示 {i}"))
+            .chain((1..=248).map(|i| format!("第 {i} 行：模拟行级提示")))
+            .collect();
+        cap_warnings(&mut mixed);
+        assert_eq!(mixed.len(), 201);
+        for (i, item) in mixed.iter().take(7).enumerate() {
+            assert_eq!(item, &format!("工作簿结构级提示 {}", i + 1));
+        }
+        assert_eq!(mixed[7], "第 1 行：模拟行级提示");
+        assert_eq!(mixed[199], "第 193 行：模拟行级提示");
+        assert_eq!(
+            mixed[200],
+            "导入提示共 255 条，已显示前 200 条，另有 55 条提示已省略。"
+        );
+
+        // 不超上限不截断。
+        let mut small = vec!["第 1 行：只有一条".to_string()];
+        cap_warnings(&mut small);
+        assert_eq!(small.len(), 1);
+    }
 
     #[test]
     fn detects_the_two_sample_kinds() {
@@ -161,6 +640,7 @@ mod tests {
                     "2026-12-14".into(),
                 ],
                 filter: WeeklyFilter::default(),
+                current_week: String::new(),
             },
         )
         .unwrap();
@@ -185,7 +665,7 @@ pub(crate) fn synthetic_roadmap() -> crate::work_plan::model::RoadmapDoc {
         RoadNode {
             id: id.into(),
             name: name.into(),
-            due_ym: due.into(),
+            due_date: crate::work_plan::week::normalize_due_date(due),
             deliverable: deliverable.into(),
             acceptance: acceptance.into(),
             acceptance_items: Vec::new(),
@@ -722,6 +1202,7 @@ pub(crate) fn write_synthetic_samples() {
         &WeeklyExportOptions {
             weeks,
             filter: WeeklyFilter::default(),
+            current_week: String::new(),
         },
     )
     .unwrap();
@@ -847,7 +1328,11 @@ fn large_roadmap_for_test() -> crate::work_plan::model::RoadmapDoc {
                 nodes.push(RoadNode {
                     id: format!("large-road-{ci}-{local}-{ni}"),
                     name: node_name,
-                    due_ym: add_months((2026, 3), due_offset as i32),
+                    due_date: format!(
+                        "{}-{:02}",
+                        add_months((2026, 3), due_offset as i32),
+                        5 + (seq % 20)
+                    ),
                     deliverable,
                     acceptance,
                     acceptance_items: Vec::new(),
@@ -1140,6 +1625,7 @@ fn write_large_work_plan_testbooks() {
         &WeeklyExportOptions {
             weeks: weeks.clone(),
             filter: WeeklyFilter::default(),
+            current_week: String::new(),
         },
     )
     .unwrap();

@@ -1460,7 +1460,10 @@ impl GongwenApp {
                         }
                     }
                 }
+                #[cfg(feature = "task-assistant")]
                 let plan_warnings = self.refresh_work_plan_after_sync(Some(&summary.changed_ids));
+                #[cfg(not(feature = "task-assistant"))]
+                let plan_warnings: Vec<String> = Vec::new();
                 if !plan_warnings.is_empty() {
                     message.push_str(&format!(" 工作计划同步提示：{}", plan_warnings.join("；")));
                 }
@@ -1579,7 +1582,10 @@ impl GongwenApp {
                 {
                     self.refresh_detail(id);
                 }
+                #[cfg(feature = "task-assistant")]
                 let plan_warnings = self.refresh_work_plan_after_sync(Some(&[id]));
+                #[cfg(not(feature = "task-assistant"))]
+                let plan_warnings: Vec<String> = Vec::new();
                 self.status = if plan_warnings.is_empty() {
                     "待处理分支已合并为新的可见版本。".into()
                 } else {

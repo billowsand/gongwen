@@ -240,6 +240,7 @@ impl GongwenApp {
         if let TabRef::DraftPdf(key) = closing {
             self.draft_pdfs.tabs.remove(&key);
         }
+        #[cfg(feature = "task-assistant")]
         if let TabRef::Plan(id) = closing {
             self.work_plan_ui.forget_tab(id);
         }
@@ -597,6 +598,19 @@ impl GongwenApp {
                     Some(page) => TabRef::Page(page),
                     None => continue,
                 },
+                manuscript::OpenTab::Plan(id) => {
+                    // 只恢复稿件行仍存在且确实是计划壳（roadmap / weekly）的计划标签。
+                    let Some(store) = self.manuscript_store.as_ref() else {
+                        continue;
+                    };
+                    let Ok(doc_type) = store.document_type_of(*id) else {
+                        continue;
+                    };
+                    if !matches!(doc_type.as_str(), "roadmap" | "weekly") {
+                        continue;
+                    }
+                    TabRef::Plan(*id)
+                }
             };
             if ord == active {
                 restored_active = tabs.len();
@@ -629,7 +643,8 @@ impl GongwenApp {
                     Some(manuscript::OpenTab::Manuscript(id))
                 }
                 TabRef::Page(page) => Some(manuscript::OpenTab::Page(page.key().to_string())),
-                TabRef::Pdf(_) | TabRef::DraftPdf(_) | TabRef::Plan(_) => None,
+                TabRef::Plan(id) => Some(manuscript::OpenTab::Plan(*id)),
+                TabRef::Pdf(_) | TabRef::DraftPdf(_) => None,
             })
             .collect();
         // 过滤掉未入库的稿件后下标会错位，按身份重新定位当前这一格。
@@ -643,7 +658,9 @@ impl GongwenApp {
                     tabs.iter()
                         .position(|t| *t == manuscript::OpenTab::Manuscript(id))
                 }
-                TabRef::Plan(_) => None,
+                TabRef::Plan(id) => tabs
+                    .iter()
+                    .position(|t| *t == manuscript::OpenTab::Plan(*id)),
                 TabRef::Page(page) => tabs
                     .iter()
                     .position(|t| *t == manuscript::OpenTab::Page(page.key().to_string())),
@@ -1470,5 +1487,135 @@ mod autosave_tests {
         );
         assert!(!reader.search_content("磁盘", 10).unwrap().is_empty());
         assert!(!app.docs[0].is_dirty());
+    }
+}
+
+#[cfg(test)]
+mod session_plan_tests {
+    use super::*;
+    use crate::app::management_samples::fixture;
+
+    fn create_plan_shell(app: &mut GongwenApp, kind: &str, title: &str) -> i64 {
+        app.manuscript_store
+            .as_mut()
+            .unwrap()
+            .create_plan_shell(kind, title, "", "{\"id\":\"session-test\"}")
+            .unwrap()
+    }
+
+    #[test]
+    fn session_with_plan_tab_roundtrips_and_restores_active() {
+        let mut app = fixture();
+        let p1 = create_plan_shell(&mut app, "roadmap", "路线图一");
+        let p2 = create_plan_shell(&mut app, "weekly", "周计划二");
+        let p3 = create_plan_shell(&mut app, "roadmap", "路线图三");
+        let expected_tabs = vec![
+            TabRef::Plan(p1),
+            TabRef::Page(NavPage::Settings),
+            TabRef::Plan(p2),
+            TabRef::Plan(p3),
+        ];
+
+        // Plan 位于首、中、尾，且活动标签分别指向各个 Plan。
+        for active in [0usize, 2, 3] {
+            app.tabs = expected_tabs.clone();
+            app.active_tab = active;
+            app.remember_session();
+
+            // 模拟重启前内存标签不同。
+            app.tabs = vec![TabRef::Page(NavPage::Manuscript)];
+            app.active_tab = 0;
+            app.restore_session();
+
+            assert_eq!(
+                app.tabs, expected_tabs,
+                "活动下标 {active} 恢复标签列表不一致"
+            );
+            assert_eq!(app.active_tab, active, "活动标签必须指回原计划标签");
+            assert!(matches!(app.tabs[app.active_tab], TabRef::Plan(_)));
+        }
+
+        // 其中一个计划后来被删除：恢复时只跳过已删除的计划，其余与活动位置保持正确。
+        app.manuscript_store
+            .as_mut()
+            .unwrap()
+            .shared_conn()
+            .execute("DELETE FROM manuscripts WHERE id=?1", [p2])
+            .unwrap();
+        app.tabs = vec![TabRef::Plan(p1), TabRef::Plan(p2), TabRef::Plan(p3)];
+        app.active_tab = 2;
+        app.remember_session();
+        app.tabs = vec![TabRef::Page(NavPage::Manuscript)];
+        app.active_tab = 0;
+        app.restore_session();
+        assert_eq!(app.tabs, vec![TabRef::Plan(p1), TabRef::Plan(p3)]);
+        assert_eq!(app.active_tab, 1);
+    }
+
+    #[test]
+    fn legacy_open_tabs_rows_without_plan_still_restore() {
+        let mut app = fixture();
+        let ms_id = app
+            .manuscript_store
+            .as_mut()
+            .unwrap()
+            .create(
+                &crate::manuscript::NewManuscript {
+                    snapshot: crate::models::DraftInput {
+                        title_hint: "旧会话公文".into(),
+                        ..Default::default()
+                    },
+                    content_markdown: "# 旧会话公文\n\n正文".into(),
+                    status: crate::models::ManuscriptStatus::Draft,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        // 直接写旧版只有 doc / page 的 open_tabs 行，模拟升级前数据库。
+        app.manuscript_store
+            .as_mut()
+            .unwrap()
+            .shared_conn()
+            .execute_batch(&format!(
+                "DELETE FROM open_tabs;\
+                 INSERT INTO open_tabs(ord, kind, manuscript_id, page, is_active) \
+                 VALUES(0, 'doc', {ms_id}, NULL, 0), (1, 'page', NULL, 'settings', 1);"
+            ))
+            .unwrap();
+
+        app.tabs = vec![TabRef::Page(NavPage::Manuscript)];
+        app.active_tab = 0;
+        app.restore_session();
+        assert_eq!(app.tabs.len(), 2);
+        assert!(matches!(app.tabs[0], TabRef::Doc(_)));
+        assert_eq!(app.tabs[1], TabRef::Page(NavPage::Settings));
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.docs[0].manuscript_id, Some(ms_id));
+
+        // 新保存写入 Plan 再读回同样保持顺序与活动标记。
+        let plan_ms = create_plan_shell(&mut app, "weekly", "后续新建周计划");
+        app.manuscript_store
+            .as_mut()
+            .unwrap()
+            .save_open_tabs(
+                &[
+                    manuscript::OpenTab::Manuscript(ms_id),
+                    manuscript::OpenTab::Plan(plan_ms),
+                    manuscript::OpenTab::Page("settings".into()),
+                ],
+                1,
+            )
+            .unwrap();
+        app.restore_session();
+        assert_eq!(
+            app.tabs,
+            vec![
+                TabRef::Doc(app.docs[0].key),
+                TabRef::Plan(plan_ms),
+                TabRef::Page(NavPage::Settings),
+            ]
+        );
+        assert_eq!(app.active_tab, 1);
     }
 }

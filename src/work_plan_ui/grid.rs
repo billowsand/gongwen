@@ -146,6 +146,82 @@ fn measure_height_styled(
     (lines * 21.0 + 12.0).max(base)
 }
 
+#[derive(Clone, Default)]
+struct DeferredHoverBuffer {
+    items: Vec<(egui::LayerId, egui::Rect, String)>,
+}
+
+fn hover_buffer_id() -> egui::Id {
+    egui::Id::unique("work_plan_deferred_hover_buffer")
+}
+
+fn defer_tooltip(ui: &egui::Ui, rect: egui::Rect, full: &str) {
+    let visible = rect.intersect(ui.clip_rect());
+    if !visible.is_positive() || full.trim().is_empty() {
+        return;
+    }
+    let layer = ui.layer_id();
+    ui.ctx().data_mut(|data| {
+        data.get_temp_mut_or_default::<DeferredHoverBuffer>(hover_buffer_id())
+            .items
+            .push((layer, visible, full.trim().to_string()));
+    });
+}
+
+/// 帧末统一弹出唯一命中的截断格全文 tooltip。
+/// 走 egui 原生 `Tooltip`（`Order::Tooltip` 层，纯文本非交互自动 `interactable(false)`），
+/// 锚定在格子外侧留 gap，既不遮挡格子，也不拦截下面行/单元格的左键点击与右键菜单。
+pub(crate) fn flush_cell_hover(ctx: &egui::Context) {
+    let items = ctx.data_mut(|data| {
+        std::mem::take(
+            &mut data
+                .get_temp_mut_or_default::<DeferredHoverBuffer>(hover_buffer_id())
+                .items,
+        )
+    });
+    if items.is_empty() || ctx.memory(|m| m.top_modal_layer().is_some()) || ctx.any_popup_open() {
+        return;
+    }
+    let tooltip_delay = ctx.global_style().interaction.tooltip_delay;
+    let (pointer, since_move, since_click, since_scroll) = ctx.input(|input| {
+        (
+            input.pointer.hover_pos(),
+            input.pointer.time_since_last_movement(),
+            input.pointer.time_since_last_click(),
+            input.time_since_last_scroll(),
+        )
+    });
+    let Some(pointer) = pointer else {
+        return;
+    };
+    // 与原生 should_show_tooltip 相同的延迟与「刚点击完不立即弹」抑制规则。
+    if since_move < tooltip_delay || since_scroll < tooltip_delay || since_click < since_move + 0.1
+    {
+        return;
+    }
+    let best = items
+        .into_iter()
+        .filter(|(_, rect, _)| rect.contains(pointer))
+        .min_by(|(_, a, _), (_, b, _)| {
+            a.area()
+                .partial_cmp(&b.area())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    if let Some((layer, rect, full)) = best {
+        let owner_id = egui::Id::unique((
+            "work_plan_deferred_cell_tip",
+            rect.min.x.to_bits(),
+            rect.min.y.to_bits(),
+            rect.max.x.to_bits(),
+            rect.max.y.to_bits(),
+        ));
+        egui::Tooltip::always_open(ctx.clone(), layer, owner_id, rect).show(|ui| {
+            ui.set_max_width(ui.spacing().tooltip_width);
+            ui.add(egui::Label::new(full));
+        });
+    }
+}
+
 pub(crate) fn text_cell_mode(
     ui: &mut egui::Ui,
     rect: egui::Rect,
@@ -155,10 +231,25 @@ pub(crate) fn text_cell_mode(
     color: egui::Color32,
     wrap: bool,
 ) -> egui::Response {
+    text_cell_mode_with_tip(ui, rect, text, center, bold, color, wrap, None)
+}
+
+/// 与 `text_cell_mode` 相同，但可指定自定义悬停提示（用于按月/季显示时悬停给出完整日期）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn text_cell_mode_with_tip(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    text: &str,
+    center: bool,
+    bold: bool,
+    color: egui::Color32,
+    wrap: bool,
+    tip: Option<&str>,
+) -> egui::Response {
     if wrap {
         let response = ui.interact(rect, ui.next_auto_id(), egui::Sense::hover());
         let full = text.trim();
-        if full.is_empty() {
+        if full.is_empty() || !rect.intersects(ui.clip_rect()) {
             return response;
         }
         let font = egui::FontId::proportional(if bold { 13.0 } else { 12.5 });
@@ -169,25 +260,29 @@ pub(crate) fn text_cell_mode(
         } else {
             rect.left() + CELL_PAD_X
         };
-        let y = rect.center().y - galley.size().y / 2.0;
+        // 换行模式统一顶端对齐，保证同一行各列首行基线一致。
+        let y = rect.top() + WRAP_PAD_Y;
         ui.painter().galley(egui::pos2(x, y), galley, color);
-        if response.hovered() {
-            response.clone().on_hover_text(full);
-        }
+        defer_tooltip(ui, rect, tip.unwrap_or(full));
         return response;
     }
-    text_cell_inner(ui, rect, text, center, bold, color)
+    text_cell_inner_with_tip(ui, rect, text, center, bold, color, tip)
 }
 
-fn text_cell_inner(
+fn text_cell_inner_with_tip(
     ui: &mut egui::Ui,
     rect: egui::Rect,
     text: &str,
     center: bool,
     bold: bool,
     color: egui::Color32,
+    tip: Option<&str>,
 ) -> egui::Response {
     let response = ui.interact(rect, ui.next_auto_id(), egui::Sense::hover());
+    if !rect.intersects(ui.clip_rect()) {
+        return response;
+    }
+    let had_newline = text.contains(['\n', '\r']);
     let full = text.trim().replace(['\n', '\r'], " ");
     if full.is_empty() {
         return response;
@@ -202,6 +297,7 @@ fn text_cell_inner(
     let galley = ui
         .painter()
         .layout_no_wrap(full.clone(), font.clone(), color);
+    let truncated = galley.size().x > max_w || had_newline;
     let (draw_galley, draw_x) = if galley.size().x <= max_w {
         let x = if center {
             rect.center().x - galley.size().x / 2.0
@@ -281,10 +377,79 @@ fn text_cell_inner(
     let y = rect.center().y - draw_galley.size().y / 2.0;
     ui.painter()
         .galley(egui::pos2(draw_x, y), draw_galley, color);
-    if response.hovered() {
-        response.clone().on_hover_text(text.trim());
+    if truncated || had_newline || tip.is_some() {
+        defer_tooltip(ui, rect, tip.unwrap_or(text));
     }
     response
+}
+
+/// 固定冻结表头 + 单一 `ScrollArea::both` 表体（替代外层横向 + 内层纵向双 ScrollArea 嵌套）。
+///
+/// 外层横向套内层纵向时，内层纵向行常会画进外层横向滚动条区域；本助手把表体放进唯一双向滚动区，
+/// 表头在同一外框顶部用当前 `clamped_offset().x` 与 `out.inner_rect` 同步横向平移，表头区域与滚动条严格不相交。
+pub(crate) fn frozen_header_table<R>(
+    ui: &mut egui::Ui,
+    id_salt: impl egui::AsIdSalt,
+    scaled_cols: &[Col],
+    header_h: f32,
+    add_body: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let view_w = ui.available_width().max(200.0);
+    let outer_h = ui.available_height().max(header_h + 80.0);
+    let (outer_rect, _) = ui.allocate_exact_size(egui::vec2(view_w, outer_h), egui::Sense::hover());
+    let header_rect = egui::Rect::from_min_max(
+        outer_rect.min,
+        egui::pos2(outer_rect.right(), outer_rect.top() + header_h),
+    );
+    let body_rect = egui::Rect::from_min_max(
+        egui::pos2(outer_rect.left(), header_rect.bottom()),
+        outer_rect.max,
+    );
+    let total_w = total_width(scaled_cols);
+    let mut body_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(body_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    body_ui.set_clip_rect(body_rect);
+    let out = egui::ScrollArea::both()
+        .id_salt(id_salt)
+        .max_height(body_rect.height())
+        .min_scrolled_height(0.0)
+        .min_scrolled_width(0.0)
+        .auto_shrink([false, false])
+        .scroll_bar_visibility(
+            egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+        )
+        .show(&mut body_ui, |ui| {
+            ui.set_width(total_w);
+            ui.set_min_width(total_w);
+            add_body(ui)
+        });
+
+    let offset_x = out.state.clamped_offset().x;
+    let content_left = out.inner_rect.left();
+    let mut header_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(egui::Rect::from_min_max(
+                egui::pos2(content_left - offset_x, header_rect.top()),
+                egui::pos2(
+                    content_left - offset_x + total_w.max(view_w) + view_w,
+                    header_rect.bottom(),
+                ),
+            ))
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    header_ui.set_clip_rect(header_rect);
+    header_ui
+        .painter()
+        .rect_filled(header_rect, 0.0, theme::surface_sunk());
+    header_row(&mut header_ui, scaled_cols, header_h);
+    header_ui.painter().line_segment(
+        [header_rect.left_top(), header_rect.right_top()],
+        egui::Stroke::new(1.0, theme::border()),
+    );
+    out.inner
 }
 
 /// 绘制固定宽度的表头（列名只出现一次）。

@@ -481,6 +481,20 @@ fn font_choice_row(
     outcome
 }
 
+fn compensated_min_inner_size(old_zoom: f32, new_zoom: f32) -> egui::Vec2 {
+    let old = if old_zoom.is_finite() && old_zoom > 0.0 {
+        old_zoom
+    } else {
+        1.0
+    };
+    let new = if new_zoom.is_finite() && new_zoom > 0.0 {
+        new_zoom
+    } else {
+        1.0
+    };
+    egui::vec2(760.0 * new / old, 600.0 * new / old)
+}
+
 impl GongwenApp {
     /// 切换主题并立即生效：写入配置、刷新全局样式与窗口图标、保存。
     /// 设置页的主题卡片与应用菜单的「外观主题」子菜单共用这一入口。
@@ -632,8 +646,14 @@ impl GongwenApp {
             1.0
         };
         self.config.ui_scale = scale;
-        // set_zoom_factor 在帧末统一生效，避免本帧已按旧比例量过的控件错位。
+        // set_zoom_factor 在下一帧 begin_pass 才写入 options.zoom_factor，而本帧末的
+        // MinInnerSize 命令仍按旧 ppp 换算物理像素；先按比例补偿，避免缩放 1.5 后窗口还能
+        // 被拖小到 506×400pt，或缩小缩放后仍锁在旧物理最小尺寸。
+        let old_zoom = ctx.zoom_factor();
         ctx.set_zoom_factor(scale);
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
+            compensated_min_inner_size(old_zoom, scale),
+        ));
         ctx.request_repaint();
         self.status = format!("界面缩放已调整为 {:.0}%。", scale * 100.0);
         if let Err(error) = self.save_preference(|c| c.ui_scale = scale) {
@@ -2325,5 +2345,19 @@ mod tests {
         );
         harness.state_mut().apply_paper_mode(original_paper);
         crate::storage::set_test_config_dir(None);
+    }
+}
+
+#[cfg(test)]
+mod ui_scale_min_size_tests {
+    use super::compensated_min_inner_size;
+
+    #[test]
+    fn compensated_min_size_produces_target_physical_points() {
+        for (old, new, native) in [(1.0f32, 1.5f32, 1.0f32), (1.5, 0.8, 1.25), (1.0, 1.75, 1.5)] {
+            let cmd = compensated_min_inner_size(old, new);
+            assert!((cmd.x * native * old - 760.0 * native * new).abs() < 0.01);
+            assert!((cmd.y * native * old - 600.0 * native * new).abs() < 0.01);
+        }
     }
 }

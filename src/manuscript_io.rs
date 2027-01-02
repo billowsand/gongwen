@@ -685,6 +685,7 @@ fn validate_manifest(manifest: &Manifest) -> Result<()> {
         if !matches!(document_type, "roadmap" | "weekly") {
             bail!("稿件包包含未知类型：{document_type}");
         }
+        #[cfg(feature = "task-assistant")]
         let check_payload = |payload: &str, what: &str| -> Result<()> {
             match document_type {
                 "roadmap" => {
@@ -698,6 +699,10 @@ fn validate_manifest(manifest: &Manifest) -> Result<()> {
                 }
             }
             Ok(())
+        };
+        #[cfg(not(feature = "task-assistant"))]
+        let check_payload = |_payload: &str, what: &str| -> Result<()> {
+            bail!("当前构建未启用工作计划模块，无法处理{what}");
         };
         check_payload(&record.content_markdown, "当前正文")?;
         for revision in &record.revisions {
@@ -1913,14 +1918,19 @@ mod tests {
         manifest.records[0].document_type = Some("unknown".into());
         let error = validate_manifest(&manifest).unwrap_err();
         assert!(format!("{error:#}").contains("未知类型"));
-        manifest.records[0].document_type = Some("roadmap".into());
-        manifest.records[0].content_markdown =
-            crate::work_plan::encode_roadmap(&crate::work_plan::RoadmapDoc::blank("测试")).unwrap();
-        assert!(validate_manifest(&manifest).is_ok());
-        manifest.records[0].document_type = Some("weekly".into());
-        manifest.records[0].content_markdown =
-            crate::work_plan::encode_weekly(&crate::work_plan::WeeklyDoc::blank("测试")).unwrap();
-        assert!(validate_manifest(&manifest).is_ok());
+        #[cfg(feature = "task-assistant")]
+        {
+            manifest.records[0].document_type = Some("roadmap".into());
+            manifest.records[0].content_markdown =
+                crate::work_plan::encode_roadmap(&crate::work_plan::RoadmapDoc::blank("测试"))
+                    .unwrap();
+            assert!(validate_manifest(&manifest).is_ok());
+            manifest.records[0].document_type = Some("weekly".into());
+            manifest.records[0].content_markdown =
+                crate::work_plan::encode_weekly(&crate::work_plan::WeeklyDoc::blank("测试"))
+                    .unwrap();
+            assert!(validate_manifest(&manifest).is_ok());
+        }
     }
 
     #[test]

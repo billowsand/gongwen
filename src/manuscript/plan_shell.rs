@@ -114,35 +114,31 @@ impl ManuscriptStore {
     where
         F: FnOnce(&Connection) -> Result<()>,
     {
-        let status = self.status_of(id)?.context("工作计划不存在")?;
-        if status == ManuscriptStatus::Archived {
-            bail!("已归档的工作计划不可修改");
-        }
         let snapshot = Self::plan_placeholder(title);
-        let changed = self.manuscript_version_changed(id, &snapshot, payload, notes)?;
         let snapshot_json = serde_json::to_string(&snapshot)?;
         let now = Local::now().to_rfc3339();
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<bool> {
+            // 状态检查与变更判断必须在写锁内做，避免与并发写入竞态。
+            let status = self.status_of(id)?.context("工作计划不存在")?;
+            if status == ManuscriptStatus::Archived {
+                bail!("已归档的工作计划不可修改");
+            }
+            let changed = self.manuscript_version_changed(id, &snapshot, payload, notes)?;
+            if !changed {
+                // 无内容变化：不写 wp_*、不刷壳 updated_at、不递增 wp_docs.revision、不产空版本。
+                return Ok(false);
+            }
             write_plan(&self.conn)?;
             self.conn.execute(
                 "UPDATE manuscripts SET title=?2, snapshot_json=?3, content_markdown=?4, notes=?5, updated_at=?6 WHERE id=?1",
                 params![id, title.trim(), snapshot_json, payload, notes, now],
             )?;
-            if changed {
-                self.commit_manuscript_version(
-                    id,
-                    version_name,
-                    comment,
-                    &snapshot,
-                    payload,
-                    notes,
-                )?;
-            }
-            Ok(())
+            self.commit_manuscript_version(id, version_name, comment, &snapshot, payload, notes)?;
+            Ok(true)
         })();
         match result {
-            Ok(()) => {
+            Ok(changed) => {
                 self.conn.execute_batch("COMMIT")?;
                 Ok(changed)
             }
@@ -201,10 +197,19 @@ impl ManuscriptStore {
         if !is_valid_document_type(document_type) {
             bail!("未知的稿件类型：{document_type}");
         }
-        self.conn.execute(
-            "UPDATE manuscripts SET document_type=?2 WHERE id=?1",
-            params![id, document_type],
-        )?;
+        // 非公文（路线图 / 周工作计划）不进公文 FTS 与发文自动台账：
+        // 导入流程先按普通公文 create（写了 FTS/台账）再改类型，这里在同一写操作里清掉孤儿行。
+        crate::platform::db::with_immediate_transaction(&self.conn, |conn| -> Result<()> {
+            conn.execute(
+                "UPDATE manuscripts SET document_type=?2 WHERE id=?1",
+                params![id, document_type],
+            )?;
+            if document_type != "manuscript" {
+                super::search::remove_row(conn, id)?;
+                super::ledger::remove_auto(conn, id)?;
+            }
+            Ok(())
+        })?;
         Ok(())
     }
 

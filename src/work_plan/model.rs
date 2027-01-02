@@ -3,6 +3,8 @@
 //! 界面加载一份文档后就在内存里改，保存时整份事务写回；因此这里都是可克隆的
 //! 纯数据，不带数据库句柄。编号、id 在新建时由程序生成，之后保持稳定。
 
+use super::week;
+use crate::time_util::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 /// 节点填报状态。默认不进入路线图报表，只用于界面筛选与颜色区分。
@@ -49,8 +51,30 @@ impl NodeStatus {
             Self::Todo => "未开始",
             Self::Doing => "进行中",
             Self::Done => "已完成",
+            Self::Delayed => "已延期",
+        }
+    }
+
+    /// 紧凑徽标里的两字标签；完整含义由 `label()`、图例与悬停提示给出。
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::None => "未评",
+            Self::Todo => "待启",
+            Self::Doing => "推进",
+            Self::Done => "完成",
             Self::Delayed => "延期",
         }
+    }
+
+    pub fn from_filter_text(value: &str) -> Option<Self> {
+        let value = value.trim();
+        Self::ALL.into_iter().find(|status| {
+            !value.is_empty()
+                && (status.label() == value
+                    || status.short_label() == value
+                    || status.as_str() == value
+                    || (value == "延期" && *status == Self::Delayed))
+        })
     }
 }
 
@@ -69,14 +93,15 @@ pub struct AcceptItem {
     pub done: bool,
 }
 
-/// 路线图节点：报表里的一行（D–I 列），时间节点只精确到年月。
+/// 路线图节点：报表里的一行（D–I 列），时间节点存储精确到年月日 `YYYY-MM-DD`。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoadNode {
     pub id: String,
     /// 节点任务（样表 D 列，落在「重点任务」合并表头下）。
     pub name: String,
-    /// `YYYY-MM`；空表示未填。
-    pub due_ym: String,
+    /// `YYYY-MM-DD`；空表示未填。兼容读取旧版 `due_ym`（`YYYY-MM`）字段。
+    #[serde(default, alias = "due_ym")]
+    pub due_date: String,
     pub deliverable: String,
     pub acceptance: String,
     #[serde(default)]
@@ -113,23 +138,156 @@ impl RoadNode {
             .join("\n");
     }
 
-    /// 节点完成状态由检验标准条目达成情况决定：全部达成 = 已完成，部分达成 = 进行中，
-    /// 未达成 = 未开始；还没有条目时沿用人工填写的状态。
+    /// 按终稿口径实时推导状态（基准日为当前本机日期）：
+    /// 全部达成 → 已完成；未全部达成且到期日早于基准日（到期当天不算延期）→ 已延期；
+    /// 部分达成且未过期 → 进行中；未达成且未过期 → 未开始（无检验条目时保留明确的
+    /// 人工未评/进行中状态）。
     pub fn effective_status(&self) -> NodeStatus {
-        let items = self.acceptance_list();
-        if items.is_empty() {
-            return self.status;
-        }
-        let total = items.len();
-        let done = items.iter().filter(|item| item.done).count();
-        if done == total {
-            NodeStatus::Done
-        } else if done > 0 {
-            NodeStatus::Doing
+        let today = crate::time_util::Local::now().date_naive();
+        self.effective_status_at(today)
+    }
+
+    /// 可注入基准日期的版本，供导出、同步和确定性测试共用同一规则。
+    pub fn effective_status_at(&self, reference: NaiveDate) -> NodeStatus {
+        let (total, done) = if !self.acceptance_items.is_empty() {
+            (
+                self.acceptance_items.len(),
+                self.acceptance_items
+                    .iter()
+                    .filter(|item| item.done)
+                    .count(),
+            )
         } else {
-            NodeStatus::Todo
+            (
+                self.acceptance
+                    .split(['\n', '\r'])
+                    .filter(|line| !line.trim().is_empty())
+                    .count(),
+                0,
+            )
+        };
+        if total > 0 && done == total {
+            return NodeStatus::Done;
+        }
+        if let Some(due) =
+            week::parse_due_date(&self.due_date).or_else(|| week::parse_due_input(&self.due_date))
+            && due < reference
+        {
+            return NodeStatus::Delayed;
+        }
+        if done > 0 {
+            return NodeStatus::Doing;
+        }
+        if total > 0 {
+            return NodeStatus::Todo;
+        }
+        self.status
+    }
+}
+
+/// 未指定责任人的稳定筛选键（仅内存筛选使用，不写入业务 JSON）。
+pub const UNASSIGNED_OWNER_KEY: &str = "\u{1e}unassigned";
+/// 未分组周任务的稳定筛选键（空 `group_id` 本身同时代表“不限组别”，故用显式键区分）。
+pub const UNGROUPED_GROUP_KEY: &str = "\u{1e}ungrouped";
+
+/// 责任人显示名：去掉表格里常见的“（职务 / 单位）”括注，保留可辨认的姓名。
+pub fn owner_short_name(raw: &str) -> String {
+    let raw = raw.trim();
+    let short = raw
+        .split_once(['（', '('])
+        .map(|(name, _)| name.trim())
+        .unwrap_or(raw);
+    if short.is_empty() {
+        raw.to_string()
+    } else {
+        short.to_string()
+    }
+}
+
+/// 责任人括注里的职务 / 单位；没有括注时返回空串。
+pub fn owner_role(raw: &str) -> String {
+    let raw = raw.trim();
+    raw.split_once(['（', '('])
+        .map(|(_, role)| {
+            role.strip_suffix('）')
+                .or_else(|| role.strip_suffix(')'))
+                .unwrap_or(role)
+                .trim()
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+/// 负责人分组的稳定身份键：同名不同职务/单位不串人，完全相同的「姓名+括注」归为一组。
+pub fn owner_identity_key(raw: &str) -> String {
+    format!("{}\u{1f}{}", owner_short_name(raw), owner_role(raw))
+}
+
+/// 按常见分隔符拆分多人姓名，但忽略括号内的分隔符（如「张三（教务、学工）」）。
+pub fn split_owner_names(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '（' | '(' | '[' | '【' => {
+                depth += 1;
+                current.push(ch);
+            }
+            '）' | ')' | ']' | '】' => {
+                depth = depth.saturating_sub(1);
+                current.push(ch);
+            }
+            '、' | '，' | ',' | '；' | ';' | '\n' | '\r' | '/' if depth == 0 => {
+                let part = current.trim();
+                if !part.is_empty() && !parts.iter().any(|item| item == part) {
+                    parts.push(part.to_string());
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
         }
     }
+    let part = current.trim();
+    if !part.is_empty() && !parts.iter().any(|item| item == part) {
+        parts.push(part.to_string());
+    }
+    parts
+}
+
+/// 周任务在展示/筛选层看到的个人负责人列表（支持一格写多人，不改原存储数组）。
+pub fn week_task_owner_names(task: &WeekTask) -> Vec<String> {
+    let mut names = Vec::new();
+    for raw in &task.owners {
+        for name in split_owner_names(raw) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+/// 路线图节点在展示/筛选层看到的个人负责人列表；单位仍按原 `responsible` 行保存。
+pub fn road_node_owner_names(node: &RoadNode) -> Vec<String> {
+    let mut names = Vec::new();
+    for pair in &node.responsible {
+        for name in split_owner_names(&pair.owner) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+pub fn week_task_matches_owner_key(task: &WeekTask, key: &str) -> bool {
+    if key == UNASSIGNED_OWNER_KEY {
+        return week_task_owner_names(task).is_empty();
+    }
+    week_task_owner_names(task)
+        .iter()
+        .any(|name| owner_identity_key(name) == key)
 }
 
 /// 重点任务：报表里编号 / 子类别 / 重点任务三列纵向合并的一组节点。
@@ -181,6 +339,17 @@ impl RoadmapDoc {
             revision: 1,
             manuscript_id: 0,
             categories: Vec::new(),
+        }
+    }
+
+    /// 把所有节点的日期字段规范为 `YYYY-MM-DD`（旧版 `YYYY-MM` 补月末，非标准原文保留）。
+    pub fn normalize_due_dates(&mut self) {
+        for category in &mut self.categories {
+            for task in &mut category.tasks {
+                for node in &mut task.nodes {
+                    node.due_date = week::normalize_due_date(&node.due_date);
+                }
+            }
         }
     }
 
@@ -239,6 +408,26 @@ impl WeekStatus {
             Self::Watch => "推进有难度/需关注",
             Self::Lag => "节点滞后/未完成",
         }
+    }
+
+    /// 状态列与卡片胶囊里的统一短标签。
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::None => "未评",
+            Self::Normal => "正常",
+            Self::Watch => "关注",
+            Self::Lag => "滞后",
+        }
+    }
+
+    pub fn from_filter_text(value: &str) -> Option<Self> {
+        let value = value.trim();
+        Self::ALL.into_iter().find(|status| {
+            !value.is_empty()
+                && (status.label() == value
+                    || status.short_label() == value
+                    || status.as_str() == value)
+        })
     }
     /// 样表图例的三色底色。
     pub fn rgb(self) -> Option<u32> {
@@ -358,22 +547,43 @@ impl WeeklyDoc {
             .unwrap_or("")
     }
 
-    /// 把周条目整理成规范形式：去掉空条目与已删除任务留下的孤立条目，去重并按
-    /// `(task_id, week_start)` 排序。规范化后的 JSON 载荷与数据库回读结果一致，
-    /// 否则同步比对会反复认为壳被改动而整份重写 `wp_*`。
+    /// 把周条目整理成规范形式：可解析的日期统一归到周一，去掉空条目与已删除任务留下的
+    /// 孤立条目，同键重复项合并非空文本与状态（不静默丢填报），再按
+    /// `(task_id, week_start)` 排序。规范化后的 JSON 载荷与数据库回读结果一致。
     pub fn normalize_entries(&mut self) {
         let tasks: std::collections::HashSet<&str> =
             self.tasks.iter().map(|task| task.id.as_str()).collect();
-        let mut entries: Vec<WeekEntry> = std::mem::take(&mut self.entries)
-            .into_iter()
-            .filter(|entry| !entry.is_empty() && tasks.contains(entry.task_id.as_str()))
-            .collect();
-        entries.sort_by(|a, b| {
-            (a.task_id.as_str(), a.week_start.as_str())
-                .cmp(&(b.task_id.as_str(), b.week_start.as_str()))
-        });
-        entries.dedup_by(|a, b| a.task_id == b.task_id && a.week_start == b.week_start);
-        self.entries = entries;
+        let mut by_key: std::collections::BTreeMap<(String, String), WeekEntry> =
+            std::collections::BTreeMap::new();
+        for mut entry in std::mem::take(&mut self.entries) {
+            if entry.is_empty() || !tasks.contains(entry.task_id.as_str()) {
+                continue;
+            }
+            entry.week_start = week::normalize_week_start(&entry.week_start);
+            if crate::work_plan::week::parse_date(&entry.week_start).is_none() {
+                continue;
+            }
+            if let Some(existing) =
+                by_key.get_mut(&(entry.task_id.clone(), entry.week_start.clone()))
+            {
+                if existing.plan.trim().is_empty() {
+                    existing.plan = entry.plan;
+                } else if !entry.plan.trim().is_empty() && !existing.plan.contains(&entry.plan) {
+                    existing.plan = format!("{}\n{}", existing.plan, entry.plan);
+                }
+                if existing.exec.trim().is_empty() {
+                    existing.exec = entry.exec;
+                } else if !entry.exec.trim().is_empty() && !existing.exec.contains(&entry.exec) {
+                    existing.exec = format!("{}\n{}", existing.exec, entry.exec);
+                }
+                if existing.status == WeekStatus::None && entry.status != WeekStatus::None {
+                    existing.status = entry.status;
+                }
+            } else {
+                by_key.insert((entry.task_id.clone(), entry.week_start.clone()), entry);
+            }
+        }
+        self.entries = by_key.into_values().collect();
     }
 
     pub fn canonicalized(&self) -> Self {
@@ -406,7 +616,8 @@ pub fn encode_weekly(doc: &WeeklyDoc) -> anyhow::Result<String> {
 }
 
 pub fn decode_roadmap(payload: &str) -> anyhow::Result<RoadmapDoc> {
-    let doc: RoadmapDoc = serde_json::from_str(payload)?;
+    let mut doc: RoadmapDoc = serde_json::from_str(payload)?;
+    doc.normalize_due_dates();
     Ok(doc)
 }
 
@@ -414,4 +625,156 @@ pub fn decode_weekly(payload: &str) -> anyhow::Result<WeeklyDoc> {
     let mut doc: WeeklyDoc = serde_json::from_str(payload)?;
     doc.normalize_entries();
     Ok(doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delayed_status_follows_due_day_and_acceptance_rules() {
+        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        let mut node = RoadNode {
+            due_date: "2026-12-31".into(),
+            acceptance_items: vec![
+                AcceptItem {
+                    text: "甲".into(),
+                    done: true,
+                },
+                AcceptItem {
+                    text: "乙".into(),
+                    done: false,
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            node.effective_status_at(day(2027, 1, 1)),
+            NodeStatus::Delayed
+        );
+        // 到期日当天仍未过期。
+        assert_eq!(
+            node.effective_status_at(day(2026, 12, 31)),
+            NodeStatus::Doing
+        );
+        assert_eq!(
+            node.effective_status_at(day(2026, 12, 15)),
+            NodeStatus::Doing
+        );
+        node.acceptance_items[1].done = true;
+        assert_eq!(node.effective_status_at(day(2027, 1, 1)), NodeStatus::Done);
+
+        let mut unassessed = RoadNode {
+            due_date: "2027-06-15".into(),
+            status: NodeStatus::None,
+            ..Default::default()
+        };
+        assert_eq!(
+            unassessed.effective_status_at(day(2027, 1, 1)),
+            NodeStatus::None
+        );
+        // 手工录到 6 月 15 日的节点 6 月 16 日即延期。
+        unassessed.due_date = "2027-06-15".into();
+        assert_eq!(
+            unassessed.effective_status_at(day(2027, 6, 15)),
+            NodeStatus::None
+        );
+        assert_eq!(
+            unassessed.effective_status_at(day(2027, 6, 16)),
+            NodeStatus::Delayed
+        );
+        unassessed.due_date = "2026-12".into();
+        assert_eq!(
+            unassessed.effective_status_at(day(2026, 12, 31)),
+            NodeStatus::None,
+            "临时 YYYY-MM 输入也按月末兜底，月末当天未延期"
+        );
+        assert_eq!(
+            unassessed.effective_status_at(day(2027, 1, 1)),
+            NodeStatus::Delayed
+        );
+    }
+
+    #[test]
+    fn legacy_due_ym_json_decodes_to_month_end() {
+        let payload = r#"{
+            "id":"r1","title":"旧路线图","note":"",
+            "categories":[{"id":"c1","name":"甲","tasks":[{"id":"t1","code":"1","subcategory":"","name":"任务",
+                "nodes":[
+                    {"id":"n1","name":"二月节点","due_ym":"2024-02","deliverable":"","acceptance":"","responsible":[],"status":"none"},
+                    {"id":"n2","name":"六月节点","due_ym":"2026-06","deliverable":"","acceptance":"","responsible":[],"status":"none"},
+                    {"id":"n3","name":"待定节点","due_ym":"待定","deliverable":"","acceptance":"","responsible":[],"status":"todo"}
+                ]}]}]
+        }"#;
+        let doc = decode_roadmap(payload).unwrap();
+        let nodes = &doc.categories[0].tasks[0].nodes;
+        assert_eq!(nodes[0].due_date, "2024-02-29");
+        assert_eq!(nodes[1].due_date, "2026-06-30");
+        assert_eq!(nodes[2].due_date, "待定");
+        let encoded = encode_roadmap(&doc).unwrap();
+        assert!(encoded.contains("\"due_date\":\"2026-06-30\""));
+        assert!(!encoded.contains("due_ym"));
+    }
+
+    #[test]
+    fn owner_splitting_and_partial_pairs_keep_identity() {
+        assert_eq!(
+            split_owner_names("张三（教务、学工）、李四, 王五/赵六"),
+            vec!["张三（教务、学工）", "李四", "王五", "赵六"]
+        );
+        assert_ne!(
+            owner_identity_key("张伟（教务处）"),
+            owner_identity_key("张伟（后勤处）")
+        );
+        let node = RoadNode {
+            responsible: vec![
+                Responsible {
+                    unit: "工程办".into(),
+                    owner: String::new(),
+                },
+                Responsible {
+                    unit: "办公室".into(),
+                    owner: "张三、李四".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(road_node_owner_names(&node), vec!["张三", "李四"]);
+        assert_eq!(node.responsible.len(), 2, "不改存储责任行数");
+    }
+
+    #[test]
+    fn weekly_normalization_merges_same_monday_without_losing_text() {
+        let mut doc = WeeklyDoc {
+            tasks: vec![WeekTask {
+                id: "t1".into(),
+                name: "任务".into(),
+                ..Default::default()
+            }],
+            entries: vec![
+                WeekEntry {
+                    task_id: "t1".into(),
+                    week_start: "2026-11-04".into(),
+                    plan: "周三补充".into(),
+                    status: WeekStatus::Watch,
+                    ..Default::default()
+                },
+                WeekEntry {
+                    task_id: "t1".into(),
+                    week_start: "2026-11-02".into(),
+                    plan: "周一计划".into(),
+                    exec: "周一执行".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        doc.normalize_entries();
+        assert_eq!(doc.entries.len(), 1);
+        assert_eq!(doc.entries[0].week_start, "2026-11-02");
+        assert!(doc.entries[0].plan.contains("周一计划"));
+        assert!(doc.entries[0].plan.contains("周三补充"));
+        assert_eq!(doc.entries[0].exec, "周一执行");
+        assert_eq!(doc.entries[0].status, WeekStatus::Watch);
+    }
 }

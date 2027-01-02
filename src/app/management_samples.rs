@@ -35,11 +35,9 @@ pub(crate) fn fixture() -> GongwenApp {
         };
     #[cfg(feature = "task-assistant")]
     let task_store = crate::task_assistant::Store::open(std::path::Path::new(":memory:")).ok();
-    let work_plan_db = std::env::temp_dir().join(format!(
-        "gongwen-work-plan-sample-{}.db",
-        uuid::Uuid::new_v4()
-    ));
-    let work_plan_store = crate::work_plan::Store::open(&work_plan_db).ok();
+    // 直接用内存库，避免每次 fixture() 在系统 temp 遗留 .db/.wal/.shm 文件。
+    #[cfg(feature = "task-assistant")]
+    let work_plan_store = crate::work_plan::Store::open(":memory:").ok();
     let mut app = GongwenApp {
         applied_theme: config.theme,
         omarchy_generation: theme::omarchy::generation(),
@@ -564,7 +562,7 @@ fn smartisan_management_samples() {
                         .show_separator_line(false)
                         .frame(egui::Frame::NONE)
                         .show(ui, |ui| app.window_titlebar(ui));
-                    egui::CentralPanel::default()
+                    egui::containers::panel::CentralPanel::default()
                         .frame(egui::Frame::NONE)
                         .show(ui, |ui| {
                             theme::smartisan::management_page(ui, |ui| match page {
@@ -647,7 +645,7 @@ fn smartisan_draft_ledger_hint_sample() {
                     .show_separator_line(false)
                     .frame(egui::Frame::NONE)
                     .show(ui, |ui| app.window_titlebar(ui));
-                egui::CentralPanel::default()
+                egui::containers::panel::CentralPanel::default()
                     .frame(egui::Frame::NONE)
                     .show(ui, |ui| {
                         app.draft_page().create_ui(ui);
@@ -699,7 +697,7 @@ fn theme_settings_samples() {
                 },
                 |ui| {
                     app.sync_system_theme(ui.ctx());
-                    egui::CentralPanel::default()
+                    egui::containers::panel::CentralPanel::default()
                         .frame(egui::Frame::NONE.fill(theme::surface()))
                         .show(ui, |ui| {
                             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -779,7 +777,7 @@ fn smartisan_document_chrome_samples() {
                         .show_separator_line(false)
                         .frame(theme::panel(theme::surface(), 10))
                         .show(ui, |ui| app.draft_page().ribbon(ui));
-                    egui::CentralPanel::default()
+                    egui::containers::panel::CentralPanel::default()
                         .frame(egui::Frame::NONE.fill(theme::surface()))
                         .show(ui, |_| {});
                 },
@@ -1180,12 +1178,15 @@ fn work_plan_samples() {
         ("week_delete_modal_compact", 840.0, 578.0),
         ("export_modal_compact", 840.0, 578.0),
     ];
-    let only = std::env::var("WORK_PLAN_SAMPLES_ONLY").ok();
+    let only = std::env::var("WORK_PLAN_SAMPLES_ONLY").unwrap_or_default();
+    let tokens: Vec<&str> = only
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .collect();
+    let out_dir = std::env::var("WORK_PLAN_SAMPLES_DIR").unwrap_or_else(|_| "tmp".to_string());
     for (index, &(scene, width, height)) in scenes.iter().enumerate() {
-        if only
-            .as_deref()
-            .is_some_and(|filter| !scene.contains(filter))
-        {
+        if !tokens.is_empty() && !tokens.iter().any(|token| scene.contains(token)) {
             continue;
         }
         let base = scene.strip_suffix("_compact").unwrap_or(scene);
@@ -1319,10 +1320,1229 @@ fn work_plan_samples() {
                     output,
                     size,
                     theme::canvas(),
-                    std::path::Path::new(&format!("tmp/work-plan-{scene}.png")),
+                    &std::path::Path::new(&out_dir).join(format!("work-plan-{scene}.png")),
                 );
             }
         }
     }
     theme::set_current(crate::models::ThemeName::default());
+    theme::reconfigure_style(&ctx);
+}
+
+#[cfg(feature = "task-assistant")]
+#[derive(Clone, Copy)]
+enum VisualTheme {
+    Named(crate::models::ThemeName),
+    Omarchy(&'static str),
+}
+
+#[cfg(feature = "task-assistant")]
+#[derive(Clone, Copy)]
+enum VisualTarget {
+    Road(i64),
+    RoadLong(i64),
+    Week(i64),
+    WeekEdge(i64),
+    WeekLong(i64),
+    Library,
+    ImportPreview,
+}
+
+#[cfg(feature = "task-assistant")]
+struct VisualCase {
+    name: &'static str,
+    theme: VisualTheme,
+    width: f32,
+    height: f32,
+    target: VisualTarget,
+    debug: Option<&'static str>,
+}
+
+/// 多主题、多窗口尺寸（含真实外壳顶底栏扣减）工作计划视觉验收矩阵。
+/// 运行示例：`cargo test --locked work_plan_visual_matrix -- --ignored --nocapture --test-threads=1`
+/// 可用 `WORK_PLAN_VISUAL_ONLY="gantt5y,nord"`（逗号分隔子串）只重跑指定样张。
+#[test]
+#[ignore = "生成多主题多尺寸工作计划视觉验收样张"]
+#[cfg(feature = "task-assistant")]
+fn work_plan_visual_matrix() {
+    use crate::work_plan::{
+        AcceptItem, Responsible, RoadNode, RoadTask, WeekEntry, WeekGroup, WeekStatus,
+    };
+
+    let ctx = egui::Context::default();
+    theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+    theme::configure_icons(&ctx);
+    theme::configure_style(&ctx);
+
+    let road_bytes = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/work-plan/路线图测试样例.xlsx"
+    ))
+    .unwrap();
+    let base_road = match crate::work_plan::xlsx::parse_import(&road_bytes)
+        .unwrap()
+        .doc
+    {
+        crate::work_plan::ImportedDoc::Roadmap(doc) => *doc,
+        _ => unreachable!(),
+    };
+    let week_bytes = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/work-plan/周报表测试样例.xlsx"
+    ))
+    .unwrap();
+    let base_week = match crate::work_plan::xlsx::parse_import(&week_bytes)
+        .unwrap()
+        .doc
+    {
+        crate::work_plan::ImportedDoc::Weekly(doc) => *doc,
+        _ => unreachable!(),
+    };
+
+    // 构造 5 年跨度、同月多节点、未排期、未评、空任务与热力档位并存的路线图边界样例。
+    let mut road_doc = base_road.clone();
+    road_doc.title = "中心2026—2030年度重点工作推进路线图".into();
+    road_doc.note =
+        "视觉验收边界样例：覆盖勾选进度、延期、未评、同月聚合、未排期与五年跨度。".into();
+    {
+        let first_cat = &mut road_doc.categories[0];
+        let first_task = &mut first_cat.tasks[0];
+        if let Some(template) = first_task.nodes.first().cloned() {
+            for (i, label) in [
+                "同月第一批课程资源联合验收与专家评审意见闭环",
+                "同月第二批实践基地安全评估与整改复核",
+                "同月第三批示范教材出版与平台上线检查",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let mut n = template.clone();
+                n.id = uuid::Uuid::new_v4().to_string();
+                n.name = (*label).to_string();
+                n.due_date = format!("2026-06-{:02}", 10 + i * 8);
+                n.acceptance_items = vec![
+                    AcceptItem {
+                        text: "完成校内预审与材料归档".into(),
+                        done: i == 0,
+                    },
+                    AcceptItem {
+                        text: "通过校外专家组复核".into(),
+                        done: false,
+                    },
+                ];
+                n.sync_acceptance_text();
+                n.status = n.effective_status();
+                first_task.nodes.push(n);
+            }
+        }
+        // 未排期节点。
+        first_task.nodes.push(RoadNode {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "待明确启动窗口的校企协同预研专项（时间节点暂未确定）".into(),
+            due_date: String::new(),
+            deliverable: "预研论证报告".into(),
+            acceptance: "形成论证结论".into(),
+            acceptance_items: vec![AcceptItem {
+                text: "形成论证结论".into(),
+                done: false,
+            }],
+            responsible: vec![Responsible {
+                unit: "发展规划处".into(),
+                owner: "高远".into(),
+            }],
+            status: crate::work_plan::NodeStatus::Todo,
+        });
+        // 未评节点（无验收条目且人工状态 None），触发看板第五列。
+        first_cat.tasks[1].nodes.push(RoadNode {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "待明确验收口径的储备改革项目".into(),
+            due_date: "2028-05-31".into(),
+            deliverable: String::new(),
+            acceptance: String::new(),
+            acceptance_items: Vec::new(),
+            responsible: vec![Responsible {
+                unit: "质量办".into(),
+                owner: "林悦".into(),
+            }],
+            status: crate::work_plan::NodeStatus::None,
+        });
+        // 刚建尚未添加节点的空重点任务。
+        first_cat.tasks.push(RoadTask {
+            id: uuid::Uuid::new_v4().to_string(),
+            code: "99".into(),
+            subcategory: "新兴方向".into(),
+            name: "刚立项尚未拆分节点的重点任务".into(),
+            nodes: Vec::new(),
+        });
+    }
+    // 五年后续年度节点 + 热力计数档位（同一人同月 1/2/3/4+ 个节点）。
+    let extra_specs = [
+        ("2027-03", "周明", "教务处"),
+        ("2027-04", "林悦", "教研中心"),
+        ("2027-04", "林悦", "教研中心"),
+        ("2027-05", "高远", "质量办"),
+        ("2027-05", "高远", "质量办"),
+        ("2027-05", "高远", "质量办"),
+        ("2027-06", "赵岚", "办公室"),
+        ("2027-06", "赵岚", "办公室"),
+        ("2027-06", "赵岚", "办公室"),
+        ("2027-06", "赵岚", "办公室"),
+        ("2028-03", "周明", "教务处"),
+        ("2028-09", "林悦", "教研中心"),
+        ("2029-04", "高远", "质量办"),
+        ("2029-10", "赵岚", "办公室"),
+        ("2030-05", "周明", "教务处"),
+        ("2030-11", "林悦", "教研中心"),
+    ];
+    for (idx, (due, owner, unit)) in extra_specs.iter().enumerate() {
+        let cat_idx = idx % road_doc.categories.len().min(4);
+        let task_idx = idx % road_doc.categories[cat_idx].tasks.len().max(1);
+        let task = &mut road_doc.categories[cat_idx].tasks[task_idx];
+        let mut n = task.nodes.first().cloned().unwrap_or_else(|| RoadNode {
+            name: "节点".into(),
+            acceptance_items: vec![AcceptItem {
+                text: "验收标准".into(),
+                done: false,
+            }],
+            ..Default::default()
+        });
+        n.id = uuid::Uuid::new_v4().to_string();
+        n.name = format!("五年规划跨阶段专项节点 {}（{due}）", idx + 1);
+        n.due_date = crate::work_plan::week::normalize_due_date(due);
+        n.acceptance_items = vec![
+            AcceptItem {
+                text: "阶段成果材料齐全并归档".into(),
+                done: idx % 3 == 0,
+            },
+            AcceptItem {
+                text: "完成阶段评审".into(),
+                done: idx % 4 == 0,
+            },
+        ];
+        n.sync_acceptance_text();
+        n.responsible = vec![Responsible {
+            unit: (*unit).into(),
+            owner: (*owner).into(),
+        }];
+        n.status = n.effective_status();
+        task.nodes.push(n);
+    }
+
+    // 周计划边界样例：当前周四种状态、未指派、多人分隔、同名不同单位负责人。
+    let mut week_edge_doc = base_week.clone();
+    week_edge_doc.title = "中心办公室周工作任务统筹推进表（边界验收）".into();
+    let group_id = week_edge_doc
+        .groups
+        .first()
+        .map(|g| g.id.clone())
+        .unwrap_or_default();
+    if week_edge_doc.groups.is_empty() {
+        week_edge_doc.groups.push(WeekGroup {
+            id: group_id.clone(),
+            name: "综合协调".into(),
+        });
+    }
+    let target_week = "2026-11-02".to_string();
+    for (i, st) in [
+        WeekStatus::Lag,
+        WeekStatus::Watch,
+        WeekStatus::Normal,
+        WeekStatus::None,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(task) = week_edge_doc.tasks.get(i) {
+            let tid = task.id.clone();
+            if let Some(entry) = week_edge_doc
+                .entries
+                .iter_mut()
+                .find(|e| e.task_id == tid && e.week_start == target_week)
+            {
+                entry.status = st;
+            } else {
+                week_edge_doc.entries.push(WeekEntry {
+                    task_id: tid,
+                    week_start: target_week.clone(),
+                    plan: "按本周计划推进重点环节并同步阶段进展".into(),
+                    exec: "已完成前期准备，部分事项仍需跨部门协调".into(),
+                    status: st,
+                });
+            }
+        }
+    }
+    let extra_week_tasks = [
+        (
+            "专项预研待分工事项（尚未指定负责人）",
+            vec![],
+            WeekStatus::None,
+        ),
+        (
+            "跨部门联合调研与材料汇总",
+            vec!["张三、李四"],
+            WeekStatus::Watch,
+        ),
+        (
+            "学期教学运行设备台账核对与隐患销项",
+            vec!["王敏（教务处）"],
+            WeekStatus::Lag,
+        ),
+        (
+            "学生宿舍夜间安全联合巡查与整改回访",
+            vec!["王敏（后勤处）"],
+            WeekStatus::Normal,
+        ),
+    ];
+    for (i, (name, owners, status)) in extra_week_tasks.iter().enumerate() {
+        let tid = uuid::Uuid::new_v4().to_string();
+        week_edge_doc.tasks.push(crate::work_plan::WeekTask {
+            id: tid.clone(),
+            group_id: group_id.clone(),
+            code: format!("8-{}", i + 1),
+            name: (*name).into(),
+            source: "视觉验收边界样例".into(),
+            owners: owners.iter().map(|s| (*s).to_string()).collect(),
+            archived: false,
+        });
+        week_edge_doc.entries.push(WeekEntry {
+            task_id: tid,
+            week_start: target_week.clone(),
+            plan: "核对责任分工与时间节点，形成可检查的阶段清单与问题台账".into(),
+            exec: "正在推进中，部分外部数据仍在等待确认".into(),
+            status: *status,
+        });
+    }
+
+    let mut week_long_doc = week_edge_doc.clone();
+    week_long_doc.title = "中心办公室2027年度跨部门重点工作周推进统筹台账（长标题验收版）".into();
+
+    let mut road_long_doc = road_doc.clone();
+    road_long_doc.title = "中心2026—2030年跨周期高质量发展重点工作推进路线图（修订送审稿）".into();
+
+    let mut app = fixture();
+    let (road_ms, road_long_ms, week_ms, week_edge_ms, week_long_ms) = {
+        let store = app.work_plan_store.as_mut().unwrap();
+        let r1 = store.import_roadmap(road_doc).unwrap().manuscript_id;
+        let r2 = store.import_roadmap(road_long_doc).unwrap().manuscript_id;
+        let w1 = store.import_weekly(base_week).unwrap().manuscript_id;
+        let w2 = store.import_weekly(week_edge_doc).unwrap().manuscript_id;
+        let w3 = store.import_weekly(week_long_doc).unwrap().manuscript_id;
+        (r1, r2, w1, w2, w3)
+    };
+    app.status = "就绪 · 本地数据已保存".into();
+
+    use crate::models::ThemeName as T;
+    use VisualTarget as TG;
+    use VisualTheme as VT;
+    let cases = vec![
+        VisualCase {
+            name: "mw-gantt1y-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_gantt_1y"),
+        },
+        VisualCase {
+            name: "nord-gantt1y-1280",
+            theme: VT::Named(T::Nord),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_gantt_1y"),
+        },
+        VisualCase {
+            name: "smart-gantt1y-1280",
+            theme: VT::Named(T::Smartisan),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_gantt_1y"),
+        },
+        VisualCase {
+            name: "mw-gantt1y-760",
+            theme: VT::Named(T::MoonWhite),
+            width: 760.0,
+            height: 600.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_gantt_1y"),
+        },
+        VisualCase {
+            name: "nord-gantt1y-760",
+            theme: VT::Named(T::Nord),
+            width: 760.0,
+            height: 600.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_gantt_1y"),
+        },
+        VisualCase {
+            name: "mw-gantt3y-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_gantt_3y"),
+        },
+        VisualCase {
+            name: "nord-gantt3y-1280",
+            theme: VT::Named(T::Nord),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_gantt_3y"),
+        },
+        VisualCase {
+            name: "mw-gantt3y-760",
+            theme: VT::Named(T::MoonWhite),
+            width: 760.0,
+            height: 600.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_gantt_3y"),
+        },
+        VisualCase {
+            name: "mw-gantt5y-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_gantt_5y"),
+        },
+        VisualCase {
+            name: "nord-gantt5y-1280",
+            theme: VT::Named(T::Nord),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_gantt_5y"),
+        },
+        VisualCase {
+            name: "mw-gantt5y-1920",
+            theme: VT::Named(T::MoonWhite),
+            width: 1920.0,
+            height: 1080.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_gantt_5y"),
+        },
+        VisualCase {
+            name: "mw-gantt5y-2560",
+            theme: VT::Named(T::MoonWhite),
+            width: 2560.0,
+            height: 1440.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_gantt_5y"),
+        },
+        VisualCase {
+            name: "mw-gantt5y-760",
+            theme: VT::Named(T::MoonWhite),
+            width: 760.0,
+            height: 600.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_gantt_5y"),
+        },
+        VisualCase {
+            name: "nord-gantt5y-760",
+            theme: VT::Named(T::Nord),
+            width: 760.0,
+            height: 600.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_gantt_5y"),
+        },
+        VisualCase {
+            name: "mw-gantt5y-months-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_gantt_5y_months"),
+        },
+        VisualCase {
+            name: "mw-matrix1y-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_matrix_1y"),
+        },
+        VisualCase {
+            name: "nord-matrix1y-1280",
+            theme: VT::Named(T::Nord),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_matrix_1y"),
+        },
+        VisualCase {
+            name: "mw-matrix5y-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_matrix_5y"),
+        },
+        VisualCase {
+            name: "nord-matrix5y-760",
+            theme: VT::Named(T::Nord),
+            width: 760.0,
+            height: 600.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_matrix_5y"),
+        },
+        VisualCase {
+            name: "mw-matrix-760",
+            theme: VT::Named(T::MoonWhite),
+            width: 760.0,
+            height: 600.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_matrix"),
+        },
+        VisualCase {
+            name: "nord-matrix-1280",
+            theme: VT::Named(T::Nord),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_matrix"),
+        },
+        VisualCase {
+            name: "mw-kanban-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_kanban"),
+        },
+        VisualCase {
+            name: "nord-kanban-1280",
+            theme: VT::Named(T::Nord),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_kanban"),
+        },
+        VisualCase {
+            name: "mdex-kanban-1280",
+            theme: VT::Named(T::Mdex),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_kanban"),
+        },
+        VisualCase {
+            name: "smart-kanban-1280",
+            theme: VT::Named(T::Smartisan),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_kanban"),
+        },
+        VisualCase {
+            name: "mdexd-kanban-1280",
+            theme: VT::Named(T::MdexDark),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_kanban"),
+        },
+        VisualCase {
+            name: "gruv-kanban-1280",
+            theme: VT::Named(T::GruvboxDark),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_kanban"),
+        },
+        VisualCase {
+            name: "rose-kanban-1280",
+            theme: VT::Omarchy("rose-pine"),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_kanban"),
+        },
+        VisualCase {
+            name: "latte-kanban-1280",
+            theme: VT::Omarchy("catppuccin-latte"),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_kanban"),
+        },
+        VisualCase {
+            name: "mw-kanban-760",
+            theme: VT::Named(T::MoonWhite),
+            width: 760.0,
+            height: 600.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_kanban"),
+        },
+        VisualCase {
+            name: "nord-kanban-760",
+            theme: VT::Named(T::Nord),
+            width: 760.0,
+            height: 600.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_kanban"),
+        },
+        VisualCase {
+            name: "nord-kanban-expanded-760",
+            theme: VT::Named(T::Nord),
+            width: 760.0,
+            height: 600.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_kanban_expanded"),
+        },
+        VisualCase {
+            name: "mw-owner-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::WeekEdge(week_edge_ms),
+            debug: Some("owner"),
+        },
+        VisualCase {
+            name: "nord-owner-1280",
+            theme: VT::Named(T::Nord),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::WeekEdge(week_edge_ms),
+            debug: Some("owner"),
+        },
+        VisualCase {
+            name: "mdex-owner-1280",
+            theme: VT::Named(T::Mdex),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::WeekEdge(week_edge_ms),
+            debug: Some("owner"),
+        },
+        VisualCase {
+            name: "smart-owner-1280",
+            theme: VT::Named(T::Smartisan),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::WeekEdge(week_edge_ms),
+            debug: Some("owner"),
+        },
+        VisualCase {
+            name: "rose-owner-1280",
+            theme: VT::Omarchy("rose-pine"),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::WeekEdge(week_edge_ms),
+            debug: Some("owner"),
+        },
+        VisualCase {
+            name: "latte-owner-1280",
+            theme: VT::Omarchy("catppuccin-latte"),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::WeekEdge(week_edge_ms),
+            debug: Some("owner"),
+        },
+        VisualCase {
+            name: "mw-owner-760",
+            theme: VT::Named(T::MoonWhite),
+            width: 760.0,
+            height: 600.0,
+            target: TG::WeekEdge(week_edge_ms),
+            debug: Some("owner"),
+        },
+        VisualCase {
+            name: "nord-owner-760",
+            theme: VT::Named(T::Nord),
+            width: 760.0,
+            height: 600.0,
+            target: TG::WeekEdge(week_edge_ms),
+            debug: Some("owner"),
+        },
+        VisualCase {
+            name: "mdexd-owner-760",
+            theme: VT::Named(T::MdexDark),
+            width: 760.0,
+            height: 600.0,
+            target: TG::WeekEdge(week_edge_ms),
+            debug: Some("owner"),
+        },
+        VisualCase {
+            name: "mw-owner-focus-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Week(week_ms),
+            debug: Some("owner_focus"),
+        },
+        VisualCase {
+            name: "nord-owner-focus-1280",
+            theme: VT::Named(T::Nord),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Week(week_ms),
+            debug: Some("owner_focus"),
+        },
+        VisualCase {
+            name: "mw-week-status-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::WeekEdge(week_edge_ms),
+            debug: Some("week"),
+        },
+        VisualCase {
+            name: "nord-week-status-1280",
+            theme: VT::Named(T::Nord),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::WeekEdge(week_edge_ms),
+            debug: Some("week"),
+        },
+        VisualCase {
+            name: "omwhite-week-status-1280",
+            theme: VT::Omarchy("white"),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::WeekEdge(week_edge_ms),
+            debug: Some("week"),
+        },
+        VisualCase {
+            name: "nord-week-status-760",
+            theme: VT::Named(T::Nord),
+            width: 760.0,
+            height: 600.0,
+            target: TG::WeekEdge(week_edge_ms),
+            debug: Some("week"),
+        },
+        VisualCase {
+            name: "mw-week-matrix-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::WeekEdge(week_edge_ms),
+            debug: Some("matrix"),
+        },
+        VisualCase {
+            name: "nord-week-matrix-760",
+            theme: VT::Named(T::Nord),
+            width: 760.0,
+            height: 600.0,
+            target: TG::WeekEdge(week_edge_ms),
+            debug: Some("matrix"),
+        },
+        VisualCase {
+            name: "nord-timeline-1280",
+            theme: VT::Named(T::Nord),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Week(week_ms),
+            debug: Some("timeline"),
+        },
+        VisualCase {
+            name: "mw-timeline-760",
+            theme: VT::Named(T::MoonWhite),
+            width: 760.0,
+            height: 600.0,
+            target: TG::Week(week_ms),
+            debug: Some("timeline"),
+        },
+        VisualCase {
+            name: "nord-timeline-empty-760",
+            theme: VT::Named(T::Nord),
+            width: 760.0,
+            height: 600.0,
+            target: TG::Week(week_ms),
+            debug: Some("timeline_empty"),
+        },
+        VisualCase {
+            name: "mw-matrix-status-filter-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::WeekEdge(week_edge_ms),
+            debug: Some("matrix_status_filter"),
+        },
+        VisualCase {
+            name: "mw-owner-unassigned-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::WeekEdge(week_edge_ms),
+            debug: Some("owner_unassigned"),
+        },
+        VisualCase {
+            name: "nord-owner-same-name-1280",
+            theme: VT::Named(T::Nord),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Week(week_ms),
+            debug: Some("owner_same_name"),
+        },
+        VisualCase {
+            name: "mdex-week-all-statuses-1280",
+            theme: VT::Named(T::Mdex),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Week(week_ms),
+            debug: Some("week_all_statuses"),
+        },
+        VisualCase {
+            name: "mw-road-grid-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: None,
+        },
+        VisualCase {
+            name: "nord-road-grid-1280",
+            theme: VT::Named(T::Nord),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: None,
+        },
+        VisualCase {
+            name: "mdex-road-grid-1280",
+            theme: VT::Named(T::Mdex),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: None,
+        },
+        VisualCase {
+            name: "mw-road-wrap-760",
+            theme: VT::Named(T::MoonWhite),
+            width: 760.0,
+            height: 600.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_wrap"),
+        },
+        VisualCase {
+            name: "nord-road-grid-760",
+            theme: VT::Named(T::Nord),
+            width: 760.0,
+            height: 600.0,
+            target: TG::Road(road_ms),
+            debug: None,
+        },
+        VisualCase {
+            name: "mw-long-title-road-760",
+            theme: VT::Named(T::MoonWhite),
+            width: 760.0,
+            height: 600.0,
+            target: TG::RoadLong(road_long_ms),
+            debug: Some("road_gantt_1y"),
+        },
+        VisualCase {
+            name: "nord-long-title-week-760",
+            theme: VT::Named(T::Nord),
+            width: 760.0,
+            height: 600.0,
+            target: TG::WeekLong(week_long_ms),
+            debug: None,
+        },
+        VisualCase {
+            name: "nord-node-modal-760",
+            theme: VT::Named(T::Nord),
+            width: 760.0,
+            height: 600.0,
+            target: TG::Road(road_ms),
+            debug: Some("node_modal"),
+        },
+        VisualCase {
+            name: "mw-node-modal-1024x538",
+            theme: VT::Named(T::MoonWhite),
+            width: 1024.0,
+            height: 538.0,
+            target: TG::Road(road_ms),
+            debug: Some("node_modal"),
+        },
+        VisualCase {
+            name: "nord-modal-long-error-760",
+            theme: VT::Named(T::Nord),
+            width: 760.0,
+            height: 600.0,
+            target: TG::Road(road_ms),
+            debug: Some("modal_long_error"),
+        },
+        VisualCase {
+            name: "mw-week-modal-long-error-760",
+            theme: VT::Named(T::MoonWhite),
+            width: 760.0,
+            height: 600.0,
+            target: TG::Week(week_ms),
+            debug: Some("week_modal_long_error"),
+        },
+        VisualCase {
+            name: "nord-week-group-modal-760",
+            theme: VT::Named(T::Nord),
+            width: 760.0,
+            height: 600.0,
+            target: TG::Week(week_ms),
+            debug: Some("week_group_manage_modal"),
+        },
+        VisualCase {
+            name: "mw-library-760",
+            theme: VT::Named(T::MoonWhite),
+            width: 760.0,
+            height: 600.0,
+            target: TG::Library,
+            debug: None,
+        },
+        VisualCase {
+            name: "nord-library-1280",
+            theme: VT::Named(T::Nord),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Library,
+            debug: None,
+        },
+        VisualCase {
+            name: "mw-import-preview-760",
+            theme: VT::Named(T::MoonWhite),
+            width: 760.0,
+            height: 600.0,
+            target: TG::ImportPreview,
+            debug: None,
+        },
+        VisualCase {
+            name: "nord-import-preview-1280",
+            theme: VT::Named(T::Nord),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::ImportPreview,
+            debug: None,
+        },
+        // ── 节点日期精度（年月日存储 / 月末补全 / 四种显示粒度 / 日刻度 / 日历录入）专项样张 ──
+        VisualCase {
+            name: "date-grid-day-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: None,
+        },
+        VisualCase {
+            name: "date-grid-month-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_date_month"),
+        },
+        VisualCase {
+            name: "date-grid-quarter-nord-1280",
+            theme: VT::Named(T::Nord),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_date_quarter"),
+        },
+        VisualCase {
+            name: "date-grid-year-1280",
+            theme: VT::Named(T::Smartisan),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_date_year"),
+        },
+        VisualCase {
+            name: "date-grid-day-wrap-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_date_day_wrap"),
+        },
+        VisualCase {
+            name: "date-grid-day-nord-760",
+            theme: VT::Named(T::Nord),
+            width: 760.0,
+            height: 600.0,
+            target: TG::Road(road_ms),
+            debug: None,
+        },
+        VisualCase {
+            name: "date-grid-quarter-840",
+            theme: VT::Named(T::MoonWhite),
+            width: 840.0,
+            height: 578.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_date_quarter"),
+        },
+        VisualCase {
+            name: "date-kanban-day-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_kanban"),
+        },
+        VisualCase {
+            name: "date-kanban-quarter-nord-1280",
+            theme: VT::Named(T::Nord),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_kanban_date_quarter"),
+        },
+        VisualCase {
+            name: "date-gantt-day-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_gantt_day"),
+        },
+        VisualCase {
+            name: "date-gantt-day-nord-1280",
+            theme: VT::Named(T::Nord),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_gantt_day"),
+        },
+        VisualCase {
+            name: "date-matrix-day-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("road_matrix_day"),
+        },
+        VisualCase {
+            name: "date-node-modal-month-hint-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("node_modal_due_month_hint"),
+        },
+        VisualCase {
+            name: "date-node-modal-bad-date-1280",
+            theme: VT::Named(T::Nord),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("node_modal_due_bad"),
+        },
+        VisualCase {
+            name: "date-node-modal-calendar-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::Road(road_ms),
+            debug: Some("node_modal"),
+        },
+        VisualCase {
+            name: "date-node-modal-calendar-nord-760",
+            theme: VT::Named(T::Nord),
+            width: 760.0,
+            height: 600.0,
+            target: TG::Road(road_ms),
+            debug: Some("node_modal"),
+        },
+        VisualCase {
+            name: "date-import-preview-1280",
+            theme: VT::Named(T::MoonWhite),
+            width: 1280.0,
+            height: 900.0,
+            target: TG::ImportPreview,
+            debug: None,
+        },
+    ];
+
+    let only = std::env::var("WORK_PLAN_VISUAL_ONLY").unwrap_or_default();
+    let tokens: Vec<&str> = only
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let out_dir = std::env::var("WORK_PLAN_VISUAL_DIR")
+        .unwrap_or_else(|_| "tmp/visual-verify/work-plan-review/matrix".to_string());
+
+    let mut canvas = crate::ui_snapshot::Canvas::default();
+    for (case_index, case) in cases.iter().enumerate() {
+        if !tokens.is_empty() && !tokens.iter().any(|token| case.name.contains(token)) {
+            continue;
+        }
+        match case.theme {
+            VisualTheme::Named(name) => theme::set_current(name),
+            VisualTheme::Omarchy(file) => {
+                let path = format!(
+                    "{}/tests/fixtures/omarchy/{file}.toml",
+                    env!("CARGO_MANIFEST_DIR")
+                );
+                let text = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|e| panic!("读 {path} 失败：{e}"));
+                let palette = theme::omarchy::theme_from_toml_for_test(&text)
+                    .expect("Omarchy fixture 应能解析");
+                theme::set_theme_palette_for_test(palette);
+            }
+        }
+        theme::set_current_paper(crate::models::PaperMode::Follow);
+        // 清掉组件临时状态（滚动、Area、弹窗）但必须保留 mem.options（styles/theme_preference 存于其中），
+        // 并在清空之后应用字体与样式，避免 new_font_definitions 被清掉导致中文方框。
+        ctx.memory_mut(|mem| {
+            let keep_options = mem.options.clone();
+            *mem = egui::Memory::default();
+            mem.options = keep_options;
+        });
+        theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+        theme::configure_style(&ctx);
+
+        app.work_plan_ui = crate::work_plan_ui::State::default();
+        app.status = "就绪 · 本地数据已保存".into();
+        app.manuscript_section = work_plan::ManuscriptSection::Roadmap;
+        app.tabs = vec![TabRef::Page(NavPage::Manuscript)];
+        app.active_tab = 0;
+        match case.target {
+            TG::Road(ms) | TG::RoadLong(ms) => {
+                app.tabs = vec![TabRef::Plan(ms)];
+                app.work_plan_ui.debug_open = case.debug;
+            }
+            TG::Week(ms) | TG::WeekEdge(ms) | TG::WeekLong(ms) => {
+                app.tabs = vec![TabRef::Plan(ms)];
+                app.work_plan_ui.debug_open = case.debug;
+            }
+            TG::Library | TG::ImportPreview => {
+                app.manuscript_section = work_plan::ManuscriptSection::Roadmap;
+                if matches!(case.target, TG::ImportPreview) {
+                    let mut preview = crate::work_plan::xlsx::parse_import(&road_bytes).unwrap();
+                    for i in 1..=36 {
+                        preview.warnings.push(format!(
+                            "工作表「路线图 (汇总)」第 {} 行「时间节点」：示例日期格式不规范，已保留原文并提示核对。",
+                            i + 20
+                        ));
+                    }
+                    app.work_plan_ui.import_title = match &preview.doc {
+                        crate::work_plan::ImportedDoc::Roadmap(doc) => doc.title.clone(),
+                        _ => String::new(),
+                    };
+                    app.work_plan_ui.import_preview = Some(preview);
+                }
+            }
+        }
+
+        let size = egui::vec2(case.width, case.height);
+        let click_calendar = case.name.contains("calendar");
+        let btn_rect_id = egui::Id::unique("test_due_calendar_btn_rect");
+        for frame in 0..8u32 {
+            let mut events: Vec<egui::Event> = Vec::new();
+            if click_calendar {
+                let btn_center = ctx
+                    .data(|d| d.get_temp::<egui::Rect>(btn_rect_id))
+                    .map(|r| r.center());
+                match (frame, btn_center) {
+                    (2, Some(center)) => events.push(egui::Event::PointerMoved(center)),
+                    (3, Some(center)) => events.push(egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    }),
+                    (4, Some(center)) => {
+                        events.push(egui::Event::PointerButton {
+                            pos: center,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    time: Some((case_index as u32 * 10 + frame) as f64 * 0.1),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    // 精确复刻真实外壳：顶栏 40(Smartisan)/41(其它)，底栏 31，
+                    // 非 Smartisan CentralPanel 四边 8pt 边距；Smartisan 再由 management_page 加真实纸边。
+                    let smart = theme::smartisan::active();
+                    let top_h = if smart { 40.0 } else { 41.0 };
+                    let root = ui.max_rect();
+                    let top_rect = egui::Rect::from_min_max(
+                        root.min,
+                        egui::pos2(root.right(), root.top() + top_h),
+                    );
+                    let bottom_rect = egui::Rect::from_min_max(
+                        egui::pos2(root.left(), root.bottom() - 31.0),
+                        root.max,
+                    );
+                    let middle_rect = egui::Rect::from_min_max(
+                        egui::pos2(root.left(), top_rect.bottom()),
+                        egui::pos2(root.right(), bottom_rect.top()),
+                    );
+                    let inner_rect = if smart {
+                        middle_rect
+                    } else {
+                        middle_rect.shrink(8.0)
+                    };
+                    ui.painter().rect_filled(top_rect, 0.0, theme::surface());
+                    ui.painter()
+                        .rect_filled(bottom_rect, 0.0, theme::surface_sunk());
+                    ui.painter().hline(
+                        top_rect.x_range(),
+                        top_rect.bottom(),
+                        egui::Stroke::new(1.0, theme::border()),
+                    );
+                    ui.painter().hline(
+                        bottom_rect.x_range(),
+                        bottom_rect.top(),
+                        egui::Stroke::new(1.0, theme::border()),
+                    );
+                    ui.painter().text(
+                        egui::pos2(top_rect.left() + 12.0, top_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        "公文助手 · 工作计划",
+                        egui::FontId::proportional(13.0),
+                        theme::text(),
+                    );
+                    let status_text = if app.work_plan_ui.import_preview.is_some() {
+                        "解析完成，等待确认导入".to_string()
+                    } else {
+                        app.status.clone()
+                    };
+                    ui.painter().text(
+                        egui::pos2(bottom_rect.left() + 12.0, bottom_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        status_text,
+                        egui::FontId::proportional(theme::font_sizes::SMALL),
+                        theme::text_soft(),
+                    );
+
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(inner_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    child.set_clip_rect(inner_rect.intersect(root));
+                    theme::smartisan::management_page(&mut child, |ui| match case.target {
+                        TG::Road(ms)
+                        | TG::RoadLong(ms)
+                        | TG::Week(ms)
+                        | TG::WeekEdge(ms)
+                        | TG::WeekLong(ms) => {
+                            app.plan_tab_ui(ui, ms);
+                        }
+                        TG::Library | TG::ImportPreview => {
+                            app.manuscript_section_switch(ui);
+                            app.work_plan_library_ui(ui, crate::work_plan::DocKind::Roadmap);
+                        }
+                    });
+                },
+            );
+            if frame < 7 {
+                canvas.absorb(&mut output.textures_delta);
+            } else {
+                let path = std::path::Path::new(&out_dir).join(format!("{}.png", case.name));
+                canvas.render(&ctx, output, size, theme::canvas(), &path);
+            }
+        }
+        println!("rendered {}", case.name);
+    }
+    theme::set_current(crate::models::ThemeName::default());
+    theme::reconfigure_style(&ctx);
 }

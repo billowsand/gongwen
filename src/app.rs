@@ -1672,6 +1672,10 @@ impl GongwenApp {
                             self.plan_tab_ui(ui, manuscript_id)
                         })
                     }
+                    #[cfg(not(feature = "task-assistant"))]
+                    TabRef::Plan(_) => {
+                        content_ui.colored_label(theme::warn(), "当前构建未启用工作计划模块。");
+                    }
                     #[cfg(feature = "ai-workbench")]
                     TabRef::Page(NavPage::AiPrompts) => self.ai_manage_ui(&mut content_ui),
                     #[cfg(feature = "ai-workbench")]

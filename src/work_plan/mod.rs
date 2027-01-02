@@ -11,5 +11,6 @@ pub mod week;
 pub mod xlsx;
 
 pub use model::*;
-pub use store::{DocKind, PlanDoc, Store};
+pub use store::{DocKind, DocSummary, PlanDoc, Store};
+pub use week::DateGranularity;
 pub use xlsx::{ImportPreview, ImportedDoc, RoadmapFilter, WeeklyExportOptions, WeeklyFilter};

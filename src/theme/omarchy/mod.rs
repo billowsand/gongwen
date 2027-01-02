@@ -65,6 +65,13 @@ pub(crate) fn available() -> bool {
 }
 
 /// 换算好的界面配色；从未读到过时为 `None`。
+#[cfg(test)]
+pub(crate) fn theme_from_toml_for_test(text: &str) -> Option<Theme> {
+    colors::parse(text)
+        .ok()
+        .map(|colors| derive::derive(&colors))
+}
+
 pub(crate) fn palette() -> Option<Theme> {
     LOADED
         .read()
