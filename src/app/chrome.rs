@@ -339,6 +339,7 @@ fn shown_tabs_for_usable(desired: &[f32], active_tab: usize, usable: f32) -> Vec
 pub(crate) enum TabMenuAction {
     Close,
     CloseOthersSaved,
+    #[cfg(feature = "task-assistant")]
     CloseOtherPlans,
     Save,
     Commit,
@@ -1383,6 +1384,7 @@ impl GongwenApp {
             TabMenuAction::Close => {
                 self.request_close_tab(tab);
             }
+            #[cfg(feature = "task-assistant")]
             TabMenuAction::CloseOtherPlans => {
                 let keep_ref = self.tabs.get(tab).cloned();
                 let mut indices: Vec<usize> = (0..self.tabs.len())

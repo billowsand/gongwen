@@ -1319,7 +1319,7 @@ pub(crate) fn apply_plan_input_visuals(ui: &mut egui::Ui) {
 }
 
 fn plan_scroll_style() -> egui::style::ScrollStyle {
-    egui::style::ScrollStyle {
+    let mut style = egui::style::ScrollStyle {
         floating: true,
         bar_width: 9.0,
         floating_width: 5.0,
@@ -1332,7 +1332,9 @@ fn plan_scroll_style() -> egui::style::ScrollStyle {
         active_handle_opacity: 0.65,
         interact_handle_opacity: 0.85,
         ..egui::style::ScrollStyle::solid()
-    }
+    };
+    style.fade.strength = 0.0;
+    style
 }
 
 /// 模态浮窗外框：半透明表面 + 阴影 + 遮罩，背景不可操作。
@@ -2140,6 +2142,7 @@ mod plan_shell_style_tests {
         );
         assert!(s.dormant_handle_opacity > 0.2 && s.dormant_handle_opacity < 0.6);
         assert!(s.active_handle_opacity > s.dormant_handle_opacity);
+        assert_eq!(s.fade.strength, 0.0);
     }
 }
 

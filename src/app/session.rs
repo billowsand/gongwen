@@ -597,14 +597,12 @@ impl GongwenApp {
                     TabRef::Doc(key)
                 }
                 manuscript::OpenTab::Page(name) => {
-                    let (key, query) = name
-                        .split_once('?')
-                        .map(|(key, query)| (key, Some(query)))
-                        .unwrap_or((name.as_str(), None));
+                    let key = name.split_once('?').map_or(name.as_str(), |(key, _)| key);
                     #[cfg(feature = "task-assistant")]
-                    if key == NavPage::Manuscript.key()
+                    if let Some((_, query)) = name.split_once('?')
+                        && key == NavPage::Manuscript.key()
                         && let Some(section) = query
-                            .and_then(|q| q.strip_prefix("section="))
+                            .strip_prefix("section=")
                             .and_then(crate::app::work_plan::ManuscriptSection::parse)
                     {
                         restored_section = Some(section);

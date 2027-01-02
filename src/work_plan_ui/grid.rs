@@ -189,6 +189,31 @@ pub(crate) fn fit_widths(cols: &[Col], available: f32) -> Vec<f32> {
         .collect()
 }
 
+/// 在区块结束偏移列表中选出不超过 max_budget 的最大整区块高度；整表单放得下则取内容总高。
+pub(crate) fn snap_node_body_height(offsets: &[f32], total_h: f32, max_budget: f32) -> f32 {
+    let cap = max_budget.max(140.0);
+    if total_h <= cap {
+        return total_h.clamp(80.0, cap);
+    }
+    for &off in offsets.iter().rev() {
+        if off <= cap && off >= 120.0 {
+            return off;
+        }
+    }
+    cap.min(total_h)
+}
+
+#[cfg(test)]
+mod unit_span_tests {
+    #[test]
+    fn snap_node_body_height_lands_on_whole_section_boundaries() {
+        let offsets = [120.0, 240.0, 380.0, 520.0];
+        assert!((super::snap_node_body_height(&offsets, 520.0, 400.0) - 380.0).abs() < 0.01);
+        assert!((super::snap_node_body_height(&offsets, 350.0, 400.0) - 350.0).abs() < 0.01);
+        assert!((super::snap_node_body_height(&[], 300.0, 150.0) - 150.0).abs() < 0.01);
+    }
+}
+
 /// 宽度足够时按权重铺满；窄窗口下各列不压到低于可读宽度，超出部分交给
 /// 外层横向滚动。`minimums` 必须与 `cols` 等长。
 pub(crate) fn scaled_cols_min(cols: &[Col], available: f32, minimums: &[f32]) -> Vec<Col> {

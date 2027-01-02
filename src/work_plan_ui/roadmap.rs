@@ -2030,46 +2030,50 @@ fn roadmap_filter_bar(
             tool_divider(ui);
         }
 
-        // 起止日期区间组（原子不拆行）。
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            ui.spacing_mut().interact_size.y = TOOL_H;
-            let date_w = if roomy { 88.0 } else { 80.0 };
-            tool_field(
-                ui,
-                &mut filter.due_from,
-                "开始日期",
-                date_w,
-                Some("含当天：可填 2026-07-15；只填 2026-07 按 1 日，只填 2026 按 1 月 1 日；右侧按钮日历点选"),
-            );
-            date_input::compact_picker(
-                ui,
-                egui::Id::unique(("road_filter_due_from_cal", manuscript_id)),
-                &mut filter.due_from,
-                "选择开始日期",
-            );
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new("~")
-                        .size(12.0)
-                        .color(theme::text_soft()),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
-            );
-            tool_field(
-                ui,
-                &mut filter.due_to,
-                "结束日期",
-                date_w,
-                Some("含当天：可填 2026-07-15；只填 2026-07 按当月最后一天，只填 2026 按 12 月 31 日；右侧按钮日历点选"),
-            );
-            date_input::compact_picker(
-                ui,
-                egui::Id::unique(("road_filter_due_to_cal", manuscript_id)),
-                &mut filter.due_to,
-                "选择结束日期",
-            );
-        });
+        let date_w = if roomy { 88.0 } else { 80.0 };
+        let date_group_w = date_w * 2.0 + 86.0;
+        ui.allocate_ui_with_layout(
+            egui::vec2(date_group_w, TOOL_H),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.spacing_mut().interact_size.y = TOOL_H;
+                tool_field(
+                    ui,
+                    &mut filter.due_from,
+                    "开始日期",
+                    date_w,
+                    Some("含当天：可填 2026-07-15；只填 2026-07 按 1 日，只填 2026 按 1 月 1 日；右侧按钮日历点选"),
+                );
+                date_input::compact_picker(
+                    ui,
+                    egui::Id::unique(("road_filter_due_from_cal", manuscript_id)),
+                    &mut filter.due_from,
+                    "选择开始日期",
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new("~")
+                            .size(12.0)
+                            .color(theme::text_soft()),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend),
+                );
+                tool_field(
+                    ui,
+                    &mut filter.due_to,
+                    "结束日期",
+                    date_w,
+                    Some("含当天：可填 2026-07-15；只填 2026-07 按当月最后一天，只填 2026 按 12 月 31 日；右侧按钮日历点选"),
+                );
+                date_input::compact_picker(
+                    ui,
+                    egui::Id::unique(("road_filter_due_to_cal", manuscript_id)),
+                    &mut filter.due_to,
+                    "选择结束日期",
+                );
+            },
+        );
 
         if show_date_granularity {
             ui.horizontal(|ui| {
@@ -2923,6 +2927,117 @@ fn grid_table(
     let widths: Vec<f32> = scaled.iter().map(|c| c.width).collect();
     let total_w: f32 = widths.iter().sum();
     let show_cat_band = groups.len() > 1;
+    fn calc_task_rows(
+        ui: &egui::Ui,
+        task: &RoadTask,
+        nodes_for_task: &[(usize, &RoadNode)],
+        widths: &[f32],
+        wrap: bool,
+        date_granularity: DateGranularity,
+        archived: bool,
+    ) -> (Vec<f32>, f32) {
+        let code_font = grid::font_ui(12.5);
+        let sub_font = grid::font_h2(13.5);
+        let task_font = grid::font_h1(13.0);
+        let body_font = grid::font_body(grid::body_cell_size());
+        let resp_texts: Vec<String> = nodes_for_task
+            .iter()
+            .map(|(_, n)| responsible_text(n))
+            .collect();
+        let mut node_heights: Vec<f32> = nodes_for_task
+            .iter()
+            .enumerate()
+            .map(|(i, (_, node))| {
+                let status = node.effective_status();
+                let badge_nat = status_badge_natural_width(ui, status);
+                let name_w = (widths[3] - 8.0 - badge_nat).max(40.0);
+                let items = node.acceptance_list();
+                let mut h = ROAD_ROW_H
+                    .max(grid::measure_cell_height(
+                        ui,
+                        node.name.trim(),
+                        name_w,
+                        &body_font,
+                        wrap,
+                        ROAD_ROW_H,
+                    ))
+                    .max(grid::measure_cell_height(
+                        ui,
+                        node.deliverable.trim(),
+                        widths[5],
+                        &body_font,
+                        wrap,
+                        ROAD_ROW_H,
+                    ))
+                    .max(acceptance_cell_height(ui, &items, widths[6], wrap))
+                    .max(grid::measure_cell_height(
+                        ui,
+                        &resp_texts[i],
+                        widths[7],
+                        &body_font,
+                        wrap,
+                        ROAD_ROW_H,
+                    ))
+                    .max(grid::measure_cell_height(
+                        ui,
+                        &grid_due_text(&node.due_date, date_granularity),
+                        widths[4],
+                        &code_font,
+                        false,
+                        ROAD_ROW_H,
+                    ));
+                if !wrap {
+                    h = h.min(COMPACT_ACCEPT_MAX_H);
+                }
+                h
+            })
+            .collect();
+        let mut group_h: f32 = node_heights.iter().sum::<f32>().max(ROAD_ROW_H);
+        let task_text_h = if wrap {
+            [
+                grid::measure_cell_height(
+                    ui,
+                    task.code.trim(),
+                    widths[0],
+                    &code_font,
+                    true,
+                    ROAD_ROW_H,
+                ),
+                grid::measure_cell_height(
+                    ui,
+                    task.subcategory.trim(),
+                    widths[1],
+                    &sub_font,
+                    true,
+                    ROAD_ROW_H,
+                ),
+                grid::measure_cell_height(
+                    ui,
+                    task.name.trim(),
+                    widths[2],
+                    &task_font,
+                    true,
+                    ROAD_ROW_H,
+                ),
+            ]
+            .into_iter()
+            .fold(ROAD_ROW_H, f32::max)
+        } else {
+            ROAD_ROW_H
+        };
+        let add_btn_reserve = if archived { 0.0 } else { 32.0 };
+        let min_task_h = task_text_h + add_btn_reserve;
+        if min_task_h > group_h {
+            if nodes_for_task.is_empty() {
+                group_h = min_task_h;
+            } else if let Some(last) = node_heights.last_mut() {
+                *last += min_task_h - group_h;
+                group_h = min_task_h;
+            }
+        }
+        (node_heights, group_h)
+    }
+
     grid::frozen_header_table(ui, "road_table_frozen_body", &scaled, HEADER_H, |ui| {
         ui.set_width(total_w);
         ui.set_min_width(total_w);
@@ -3007,97 +3122,15 @@ fn grid_table(
                     .iter()
                     .map(|(_, n)| responsible_text(n))
                     .collect();
-                let mut node_heights: Vec<f32> = nodes_for_task
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (_, node))| {
-                        let status = node.effective_status();
-                        let badge_nat = status_badge_natural_width(ui, status);
-                        let name_w = (widths[3] - 8.0 - badge_nat).max(40.0);
-                        let items = node.acceptance_list();
-                        let mut h = ROAD_ROW_H
-                            .max(grid::measure_cell_height(
-                                ui,
-                                node.name.trim(),
-                                name_w,
-                                &body_font,
-                                wrap,
-                                ROAD_ROW_H,
-                            ))
-                            .max(grid::measure_cell_height(
-                                ui,
-                                node.deliverable.trim(),
-                                widths[5],
-                                &body_font,
-                                wrap,
-                                ROAD_ROW_H,
-                            ))
-                            .max(acceptance_cell_height(ui, &items, widths[6], wrap))
-                            .max(grid::measure_cell_height(
-                                ui,
-                                &resp_texts[i],
-                                widths[7],
-                                &body_font,
-                                wrap,
-                                ROAD_ROW_H,
-                            ))
-                            .max(grid::measure_cell_height(
-                                ui,
-                                &grid_due_text(&node.due_date, date_granularity),
-                                widths[4],
-                                &code_font,
-                                false,
-                                ROAD_ROW_H,
-                            ));
-                        if !wrap {
-                            h = h.min(COMPACT_ACCEPT_MAX_H);
-                        }
-                        h
-                    })
-                    .collect();
-                let mut group_h: f32 = node_heights.iter().sum::<f32>().max(ROAD_ROW_H);
-                let task_text_h = if wrap {
-                    [
-                        grid::measure_cell_height(
-                            ui,
-                            task.code.trim(),
-                            widths[0],
-                            &code_font,
-                            true,
-                            ROAD_ROW_H,
-                        ),
-                        grid::measure_cell_height(
-                            ui,
-                            task.subcategory.trim(),
-                            widths[1],
-                            &sub_font,
-                            true,
-                            ROAD_ROW_H,
-                        ),
-                        grid::measure_cell_height(
-                            ui,
-                            task.name.trim(),
-                            widths[2],
-                            &task_font,
-                            true,
-                            ROAD_ROW_H,
-                        ),
-                    ]
-                    .into_iter()
-                    .fold(ROAD_ROW_H, f32::max)
-                } else {
-                    ROAD_ROW_H
-                };
-                let add_btn_reserve = if archived { 0.0 } else { 32.0 };
-                let min_task_h = task_text_h + add_btn_reserve;
-                if min_task_h > group_h {
-                    if nodes_for_task.is_empty() {
-                        group_h = min_task_h;
-                    } else if let Some(last) = node_heights.last_mut() {
-                        *last += min_task_h - group_h;
-                        group_h = min_task_h;
-                    }
-                }
+                let (node_heights, group_h) = calc_task_rows(
+                    ui,
+                    task,
+                    &nodes_for_task,
+                    &widths,
+                    wrap,
+                    date_granularity,
+                    archived,
+                );
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(total_w, group_h), egui::Sense::hover());
                 let is_selected = selected_task.as_deref() == Some(task.id.as_str());
@@ -4682,7 +4715,22 @@ fn node_modal(
     let mut remove_pair: Option<usize> = None;
     let mut move_pair_req: Option<(usize, isize)> = None;
 
-    let body_height = modal_body_height(ctx, 512.0);
+    let max_budget = (ctx.content_rect().height() - 190.0).clamp(140.0, 520.0);
+    let snap_h_id = session_key.with("node_body_snap_h");
+    let snap_locked_id = session_key.with("node_body_snap_locked");
+    let budget_id = session_key.with("node_body_snap_budget");
+    let stored_budget = ctx.data(|d| d.get_temp::<f32>(budget_id));
+    let needs_reset = is_new_session || stored_budget != Some(max_budget);
+    if needs_reset {
+        ctx.data_mut(|d| {
+            d.insert_temp(snap_locked_id, false);
+            d.insert_temp(snap_h_id, max_budget);
+            d.insert_temp(budget_id, max_budget);
+        });
+    }
+    let budget = ctx.data(|d| d.get_temp::<f32>(budget_id).unwrap_or(max_budget));
+    let snap_locked = ctx.data(|d| d.get_temp::<bool>(snap_locked_id).unwrap_or(false));
+    let body_height = ctx.data(|d| d.get_temp::<f32>(snap_h_id).unwrap_or(budget));
     let (choice, dismissed) = floating_modal(
         ctx,
         egui::Id::unique(("road_node_modal", tab.manuscript_id)),
@@ -4718,7 +4766,9 @@ fn node_modal(
                     _ => (Vec::new(), Vec::new(), false),
                 };
 
-            egui::ScrollArea::vertical()
+            let sec_ends_cell: std::cell::RefCell<(Vec<f32>, f32)> =
+                std::cell::RefCell::new((Vec::new(), body_height));
+            let sa = egui::ScrollArea::vertical()
                 .id_salt("road_node_modal_scroll")
                 .scroll([false, true])
                 .auto_shrink([false, false])
@@ -4726,6 +4776,8 @@ fn node_modal(
                 .min_scrolled_height(body_height)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    let content_top_y = ui.cursor().top();
+                    let mut local_ends: Vec<f32> = Vec::new();
                     // 所属类别 / 所属重点任务联动下拉（含 0 节点空任务）。
                     let total_w = ui.available_width();
                     let two_col = total_w >= 380.0;
@@ -4874,6 +4926,7 @@ fn node_modal(
                         );
                     }
                     ui.add_space(6.0);
+                    local_ends.push(ui.cursor().top() - content_top_y);
 
                     ui.label("节点任务");
                     let name_id = modal_name_text_id(tab.manuscript_id, "node");
@@ -4888,6 +4941,7 @@ fn node_modal(
                     );
                     request_modal_name_focus_once(ui.ctx(), tab.manuscript_id, "node", name_id);
                     ui.add_space(6.0);
+                    local_ends.push(ui.cursor().top() - content_top_y);
 
                     // 时间节点（年月日录入 + 中文日历 + 月末快捷）+ 宽容提示 + 状态区。
                     let full_w = ui.available_width();
@@ -4958,6 +5012,7 @@ fn node_modal(
                         });
                     }
                     ui.add_space(6.0);
+                    local_ends.push(ui.cursor().top() - content_top_y);
 
                     ui.label("成果形式");
                     fixed_text_area(
@@ -4969,6 +5024,7 @@ fn node_modal(
                         "",
                     );
                     ui.add_space(6.0);
+                    local_ends.push(ui.cursor().top() - content_top_y);
 
                     ui.label("检验标准（可留空；勾选表示已达成，状态自动推导）");
                     let item_count = node.acceptance_items.len();
@@ -5115,6 +5171,7 @@ fn node_modal(
                             }
                         }
                         ui.add_space(8.0);
+                        local_ends.push(ui.cursor().top() - content_top_y);
                     }
                     ui.add_space(6.0);
                     let add_accept_resp = ui
@@ -5136,6 +5193,7 @@ fn node_modal(
                         node.acceptance_items.push(AcceptItem::default());
                     }
                     ui.add_space(6.0);
+                    local_ends.push(ui.cursor().top() - content_top_y);
 
                     // 责任单位 / 责任人。
                     ui.label("责任单位 / 责任人（一一对应，填报顺序首位为主责）");
@@ -5236,6 +5294,7 @@ fn node_modal(
                             }
                         }
                         ui.add_space(4.0);
+                        local_ends.push(ui.cursor().top() - content_top_y);
                     }
                     if ui
                         .add(theme::icon_text_button(
@@ -5247,10 +5306,35 @@ fn node_modal(
                     {
                         node.responsible.push(Responsible::default());
                     }
-
+                    local_ends.push(ui.cursor().top() - content_top_y);
+                    let total_h = local_ends.last().copied().unwrap_or(body_height);
+                    *sec_ends_cell.borrow_mut() = (local_ends, total_h);
                 });
+            let (sec_vec, total_h) = sec_ends_cell.take();
+            if !snap_locked {
+                let next_h = grid::snap_node_body_height(&sec_vec, total_h, budget);
+                ctx.data_mut(|d| {
+                    d.insert_temp(snap_h_id, next_h);
+                    if (next_h - body_height).abs() < 0.5 {
+                        d.insert_temp(snap_locked_id, true);
+                    }
+                });
+            }
+            ui.painter().line_segment(
+                [
+                    egui::pos2(sa.inner_rect.left(), sa.inner_rect.bottom()),
+                    egui::pos2(sa.inner_rect.right(), sa.inner_rect.bottom()),
+                ],
+                egui::Stroke::new(1.0, theme::border_strong()),
+            );
+            ui.add_space(4.0);
+            let slot_top = ui.cursor().top();
+            let slot_rect = egui::Rect::from_min_max(
+                egui::pos2(sa.inner_rect.left(), slot_top),
+                egui::pos2(sa.inner_rect.right(), slot_top + 40.0),
+            );
             let save_enabled = can_save && !node.name.trim().is_empty();
-            modal_edit_buttons(
+            let choice = modal_edit_buttons(
                 ui,
                 tab.modal_error.as_deref(),
                 if editing.is_some() {
@@ -5260,7 +5344,21 @@ fn node_modal(
                 },
                 save_enabled,
                 editing.is_some(),
-            )
+            );
+            if tab
+                .modal_error
+                .as_deref()
+                .is_none_or(|e| e.trim().is_empty())
+            {
+                ui.painter().text(
+                    egui::pos2(slot_rect.left() + 2.0, slot_rect.top() + 11.0),
+                    egui::Align2::LEFT_CENTER,
+                    "提示：Ctrl+Enter 保存 · 勾选检验标准自动推导状态，留空可手动设定",
+                    egui::FontId::proportional(theme::font_sizes::SMALL),
+                    theme::text_soft(),
+                );
+            }
+            choice
         },
     );
 
