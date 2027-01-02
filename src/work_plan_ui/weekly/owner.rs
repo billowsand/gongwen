@@ -5,20 +5,19 @@
 //! 使用外框精确高度 + 固定头 / 预览列表 / 固定底脚三段 rect，保证各列等高、底脚同 y。
 
 use super::{
-    duplicate_task_modal, edit_modal, effective_weekly_filter, new_task_modal, shift_week_start,
-    task_group_id, week_status_badge, week_status_bg, week_status_color,
+    ALL_GROUP_KEY, TaskMenuContext, WeeklyEditRequest, edit_modal, effective_weekly_filter, grid,
+    new_task_modal, shift_week_start, task_context_menu_items, week_status_badge,
 };
 use crate::theme;
 use crate::work_plan::{
     UNASSIGNED_OWNER_KEY, UNGROUPED_GROUP_KEY, WeekEntry, WeekStatus, WeekTask, WeeklyDoc,
     WeeklyFilter, owner_identity_key, owner_role, owner_short_name, week_task_owner_names,
 };
-use crate::work_plan_ui::{DeleteTarget, Modal, WeeklyView, selected_label, status_badge};
+use crate::work_plan_ui::{Modal, WeeklyView, selected_label};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 
 const COLUMN_PREVIEW: usize = 5;
-const OWNER_PAGE_SIZE: usize = 6;
 const MIN_COL_W: f32 = 188.0;
 const COL_GAP: f32 = 8.0;
 const SCROLLBAR_RESERVE: f32 = 10.0;
@@ -207,7 +206,10 @@ pub(super) fn owner_column_width(avail_w: f32, count: usize) -> (f32, f32) {
     let column_width = if min_total <= usable_w {
         (usable_w - COL_GAP * (count_f - 1.0)) / count_f
     } else {
-        MIN_COL_W
+        let fit_f = ((usable_w + COL_GAP) / (MIN_COL_W + COL_GAP))
+            .floor()
+            .max(1.0);
+        (usable_w - COL_GAP * (fit_f - 1.0)) / fit_f
     };
     let total_width = count_f * column_width + COL_GAP * (count_f - 1.0);
     (column_width, total_width)
@@ -235,9 +237,11 @@ pub(super) fn show(
     archived: bool,
     pending_modal: &mut Option<Modal>,
     archive_task: &mut Option<String>,
+    edit_requests: &mut Vec<WeeklyEditRequest>,
 ) {
-    // group_tab 允许传 tab 原 id（未分组 ""）或已转换的 UNGROUPED_GROUP_KEY。
-    let group_key = group_tab.map(|g| if g.is_empty() { UNGROUPED_GROUP_KEY } else { g });
+    let group_key = group_tab
+        .filter(|g| *g != ALL_GROUP_KEY)
+        .map(|g| if g.is_empty() { UNGROUPED_GROUP_KEY } else { g });
     let base_filter = effective_weekly_filter(
         doc,
         WeeklyView::Owner,
@@ -260,7 +264,7 @@ pub(super) fn show(
         .as_ref()
         .and_then(|key| columns.iter().position(|column| &column.info.key == key));
 
-    let all_label = format!("全部责任人 {}", base_indices.len());
+    let all_label = "全部负责人".to_string();
     let tab_labels: Vec<String> = columns
         .iter()
         .map(|column| owner_tab_label(column, &columns))
@@ -338,7 +342,7 @@ pub(super) fn show(
                 }
                 ui.label(
                     egui::RichText::new(format!(
-                        "当前筛选 {} 项 · {} 位负责人",
+                        "共 {} 项任务 · {} 位负责人",
                         base_indices.len(),
                         person_count
                     ))
@@ -346,7 +350,7 @@ pub(super) fn show(
                     .color(theme::text_soft()),
                 )
                 .on_hover_text(format!(
-                    "当前筛选 {} 项任务 · {} 位负责人（多负责人任务分别计入各列） · 状态按当前周判定",
+                    "当前筛选共 {} 项任务 · {} 位负责人（多负责人任务分别计入各负责人列） · 状态按当前周判定",
                     base_indices.len(),
                     person_count
                 ));
@@ -385,6 +389,7 @@ pub(super) fn show(
             archived,
             pending_modal,
             archive_task,
+            edit_requests,
         );
     } else {
         show_all_columns(
@@ -398,6 +403,7 @@ pub(super) fn show(
             archived,
             pending_modal,
             archive_task,
+            edit_requests,
         );
     }
 }
@@ -466,27 +472,6 @@ pub(super) fn counts_for(
     counts
 }
 
-fn status_icon(status: WeekStatus) -> Option<theme::Icon> {
-    match status {
-        WeekStatus::Normal => Some(theme::Icon::Check),
-        WeekStatus::Watch => Some(theme::Icon::ClipboardCheck),
-        WeekStatus::Lag => Some(theme::Icon::TriangleAlert),
-        WeekStatus::None => None,
-    }
-}
-
-/// 计数状态徽标：图标/空心圈 + `短标签 N`，字色统一 `theme::text()`。
-fn count_badge(ui: &mut egui::Ui, status: WeekStatus, count: usize) {
-    status_badge(
-        ui,
-        &format!("{} {}", status.short_label(), count),
-        week_status_color(status),
-        week_status_bg(status),
-        status == WeekStatus::None,
-        status_icon(status),
-    );
-}
-
 /// 列头里独立的「滞后 N / 关注 N / 未评 N」小标签：前置形状点 + `theme::text()` 文字，
 /// 绝不把整串文字涂成低对比状态色。
 fn stat_dot_tag(ui: &mut egui::Ui, text: &str, color: egui::Color32, hollow: bool) {
@@ -514,12 +499,6 @@ fn stat_dot_tag(ui: &mut egui::Ui, text: &str, color: egui::Color32, hollow: boo
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), text));
 }
 
-fn fixed_child(ui: &mut egui::Ui, rect: egui::Rect, layout: egui::Layout) -> egui::Ui {
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
-    child.set_clip_rect(rect.intersect(ui.clip_rect()));
-    child
-}
-
 #[allow(clippy::too_many_arguments)]
 fn show_all_columns(
     ui: &mut egui::Ui,
@@ -532,6 +511,7 @@ fn show_all_columns(
     archived: bool,
     pending_modal: &mut Option<Modal>,
     archive_task: &mut Option<String>,
+    edit_requests: &mut Vec<WeeklyEditRequest>,
 ) {
     let (column_width, total_width) = owner_column_width(ui.available_width(), columns.len());
     let panel_h = (ui.available_height() - 2.0).max(200.0);
@@ -541,23 +521,24 @@ fn show_all_columns(
         .scroll_bar_visibility(
             egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
         )
-        .auto_shrink([false, false])
+        .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.set_width(total_width);
             ui.set_min_width(total_width);
-            ui.set_height(panel_h);
-            let (origin, _) =
-                ui.allocate_exact_size(egui::vec2(total_width, panel_h), egui::Sense::hover());
+            let view_h = (ui.available_height() - 6.0).max(120.0);
+            let (origin_rect, _) =
+                ui.allocate_exact_size(egui::vec2(total_width, view_h), egui::Sense::hover());
+            let origin_x = origin_rect.left();
+            let origin_y = origin_rect.top();
             let clip = ui.clip_rect();
             for (ci, column) in columns.iter().enumerate() {
-                let left = origin.left() + ci as f32 * (column_width + COL_GAP);
-                // 视口外的列只推进占位，不排版内容、不注册卡片点击。
+                let left = origin_x + ci as f32 * (column_width + COL_GAP);
                 if left + column_width < clip.left() || left > clip.right() {
                     continue;
                 }
                 let outer = egui::Rect::from_min_size(
-                    egui::pos2(left, origin.top()),
-                    egui::vec2(column_width, panel_h),
+                    egui::pos2(left, origin_y),
+                    egui::vec2(column_width, view_h),
                 );
                 draw_owner_column(
                     ui,
@@ -572,9 +553,16 @@ fn show_all_columns(
                     archived,
                     pending_modal,
                     archive_task,
+                    edit_requests,
                 );
             }
         });
+}
+
+fn fixed_child(ui: &mut egui::Ui, rect: egui::Rect, layout: egui::Layout) -> egui::Ui {
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    child
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -591,8 +579,8 @@ fn draw_owner_column(
     archived: bool,
     pending_modal: &mut Option<Modal>,
     archive_task: &mut Option<String>,
+    edit_requests: &mut Vec<WeeklyEditRequest>,
 ) {
-    // 容器沉底（surface_sunk）+ 描边，内部卡片用 surface，层级与看板/theme::card 统一。
     ui.painter().rect(
         outer,
         theme::chrome_radius(6),
@@ -604,25 +592,31 @@ fn draw_owner_column(
     let inner_w = inner.width();
     let counts = counts_for(&column.indices, doc, entries);
 
-    // 1) 固定头部三段（总高 66px）
-    let r1_rect = egui::Rect::from_min_size(inner.min, egui::vec2(inner_w, 22.0));
-    let mut r1 = fixed_child(
-        ui,
-        r1_rect,
-        egui::Layout::left_to_right(egui::Align::Center),
+    let head_avail_rect = egui::Rect::from_min_max(
+        inner.min,
+        egui::pos2(
+            inner.right(),
+            (inner.bottom() - 40.0).max(inner.top() + 80.0),
+        ),
     );
+    let mut head = fixed_child(
+        ui,
+        head_avail_rect,
+        egui::Layout::top_down(egui::Align::Min),
+    );
+    head.spacing_mut().item_spacing.y = 3.0;
     let name_label = owner_display_label(&column.info, columns);
     egui::containers::Sides::new()
         .shrink_left()
         .height(22.0)
         .show(
-            &mut r1,
+            &mut head,
             |left_ui| {
                 left_ui
                     .add(
                         egui::Label::new(
                             egui::RichText::new(&name_label)
-                                .strong()
+                                .font(grid::font_h1(13.0))
                                 .color(theme::text()),
                         )
                         .truncate(),
@@ -643,23 +637,9 @@ fn draw_owner_column(
                 );
             },
         );
-
-    let r2_rect = egui::Rect::from_min_size(
-        egui::pos2(inner.left(), inner.top() + 23.0),
-        egui::vec2(inner_w, 17.0),
-    );
-    let mut r2 = fixed_child(
-        ui,
-        r2_rect,
-        egui::Layout::left_to_right(egui::Align::Center),
-    );
-    let role_text = if column.info.role.is_empty() {
-        String::new()
-    } else {
-        column.info.role.clone()
-    };
+    let role_text = column.info.role.clone();
     if !role_text.is_empty() {
-        r2.add(
+        head.add(
             egui::Label::new(
                 egui::RichText::new(&role_text)
                     .size(theme::font_sizes::SMALL)
@@ -669,89 +649,74 @@ fn draw_owner_column(
         )
         .on_hover_text(role_text);
     }
-
-    let r3_rect = egui::Rect::from_min_size(
-        egui::pos2(inner.left(), inner.top() + 42.0),
-        egui::vec2(inner_w, 20.0),
-    );
-    let mut r3 = fixed_child(
-        ui,
-        r3_rect,
-        egui::Layout::left_to_right(egui::Align::Center),
-    );
-    r3.spacing_mut().item_spacing.x = 8.0;
-    if counts.lag == 0 && counts.watch == 0 {
-        r3.label(
-            egui::RichText::new("无滞后/关注")
-                .size(theme::font_sizes::SMALL)
-                .color(theme::text_soft()),
-        );
-    } else {
-        if counts.lag > 0 {
+    head.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if counts.lag == 0 && counts.watch == 0 {
+            ui.label(
+                egui::RichText::new("无滞后/关注")
+                    .size(theme::font_sizes::SMALL)
+                    .color(theme::text_soft()),
+            );
+        } else {
+            if counts.lag > 0 {
+                stat_dot_tag(ui, &format!("滞后 {}", counts.lag), theme::danger(), false);
+            }
+            if counts.watch > 0 {
+                stat_dot_tag(ui, &format!("关注 {}", counts.watch), theme::warn(), false);
+            }
+        }
+        if counts.none > 0 {
             stat_dot_tag(
-                &mut r3,
-                &format!("滞后 {}", counts.lag),
-                theme::danger(),
-                false,
+                ui,
+                &format!("未评 {}", counts.none),
+                theme::text_soft(),
+                true,
             );
         }
-        if counts.watch > 0 {
-            stat_dot_tag(
-                &mut r3,
-                &format!("关注 {}", counts.watch),
-                theme::warn(),
-                false,
-            );
-        }
-    }
-    if counts.none > 0 {
-        stat_dot_tag(
-            &mut r3,
-            &format!("未评 {}", counts.none),
-            theme::text_soft(),
-            true,
-        );
-    }
-    grid_line(
-        ui,
-        inner.left(),
-        inner.top() + 65.0,
-        inner.right(),
-        inner.top() + 65.0,
-        theme::border(),
-    );
+    });
 
-    // 2) 固定底脚槽（所有列同一 y，即使 0 项也保留入口）
     let footer_h = 34.0;
     let footer_rect = egui::Rect::from_min_max(
         egui::pos2(inner.left(), inner.bottom() - footer_h),
         inner.max,
     );
-    grid_line(
-        ui,
-        inner.left(),
-        footer_rect.top() - 2.0,
-        inner.right(),
-        footer_rect.top() - 2.0,
-        theme::border(),
+    ui.painter().line_segment(
+        [
+            egui::pos2(inner.left(), footer_rect.top() - 2.0),
+            egui::pos2(inner.right(), footer_rect.top() - 2.0),
+        ],
+        egui::Stroke::new(1.0, theme::border()),
     );
     let footer_label = if column.indices.len() > COLUMN_PREVIEW {
         format!("查看全部 {} 项", column.indices.len())
     } else {
         "进入个人视图".to_string()
     };
-    let btn_rect = footer_rect.shrink2(egui::vec2(0.0, 2.0));
-    let footer_btn = ui.put(
-        btn_rect,
-        theme::icon_text_button(theme::Icon::ArrowRight, &footer_label),
+    let mut footer_ui = fixed_child(
+        ui,
+        footer_rect.shrink2(egui::vec2(0.0, 2.0)),
+        egui::Layout::left_to_right(egui::Align::Center),
     );
-    if footer_btn.clicked() {
+    if footer_ui
+        .add(theme::icon_text_button(
+            theme::Icon::ArrowRight,
+            &footer_label,
+        ))
+        .clicked()
+    {
         *owner_selected = Some(column.info.key.clone());
         *owner_page = 0;
     }
 
-    // 3) 中间预览区：固定 rect 内自滚动，永远压不到底脚
-    let list_top = inner.top() + 68.0;
+    let list_top = head.min_rect().bottom() + 8.0;
+    ui.painter().line_segment(
+        [
+            egui::pos2(inner.left(), list_top - 4.0),
+            egui::pos2(inner.right(), list_top - 4.0),
+        ],
+        egui::Stroke::new(1.0, theme::border()),
+    );
+
     let list_bottom = footer_rect.top() - 6.0;
     if list_bottom > list_top + 20.0 {
         let list_rect = egui::Rect::from_min_max(
@@ -759,42 +724,36 @@ fn draw_owner_column(
             egui::pos2(inner.right(), list_bottom),
         );
         let mut list_host = fixed_child(ui, list_rect, egui::Layout::top_down(egui::Align::Min));
-        egui::ScrollArea::vertical()
-            .id_salt(("weekly_owner_col_preview", &column.info.key))
-            .max_height(list_rect.height())
-            .auto_shrink([false, false])
-            .show(&mut list_host, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 6.0;
-                if column.indices.is_empty() {
-                    ui.add_space(8.0);
-                    ui.label(
-                        egui::RichText::new("当前筛选下暂无任务")
-                            .size(theme::font_sizes::SMALL)
-                            .color(theme::text_soft()),
-                    );
-                }
-                for &index in column.indices.iter().take(COLUMN_PREVIEW) {
-                    compact_card(
-                        ui,
-                        doc,
-                        week_now,
-                        entries,
-                        index,
-                        archived,
-                        pending_modal,
-                        archive_task,
-                    );
-                }
-            });
+        list_host.set_width(inner_w);
+        list_host.spacing_mut().item_spacing.y = 5.0;
+        if column.indices.is_empty() {
+            list_host.label(
+                egui::RichText::new("当前筛选下暂无任务")
+                    .size(theme::font_sizes::SMALL)
+                    .color(theme::text_soft()),
+            );
+        }
+        let mut measured_card_h: Option<f32> = None;
+        for &index in column.indices.iter().take(COLUMN_PREVIEW) {
+            if let Some(card_h) = measured_card_h
+                && list_host.cursor().top() + card_h > list_bottom + 0.5
+            {
+                break;
+            }
+            let used_h = compact_card(
+                &mut list_host,
+                doc,
+                week_now,
+                entries,
+                index,
+                archived,
+                pending_modal,
+                archive_task,
+                edit_requests,
+            );
+            measured_card_h = Some(used_h);
+        }
     }
-}
-
-fn grid_line(ui: &mut egui::Ui, x1: f32, y1: f32, x2: f32, y2: f32, color: egui::Color32) {
-    ui.painter().line_segment(
-        [egui::pos2(x1, y1), egui::pos2(x2, y2)],
-        egui::Stroke::new(1.0, color),
-    );
 }
 
 fn next_plan_for(doc: &WeeklyDoc, task_id: &str, week_now: &str) -> String {
@@ -816,77 +775,33 @@ fn context_menu(
     archived: bool,
     pending_modal: &mut Option<Modal>,
     archive_task: &mut Option<String>,
+    edit_requests: &mut Vec<WeeklyEditRequest>,
 ) {
     egui::Popup::context_menu(response).show(|ui| {
         let default_entry = WeekEntry::default();
         let entry = entry.unwrap_or(&default_entry);
-        let next_plan = {
-            let next_week = shift_week_start(week_now, 7);
-            doc.entry(&task.id, &next_week)
-                .map(|entry| entry.plan.clone())
-                .unwrap_or_default()
-        };
-        if archived {
-            if ui
-                .add(theme::menu_item(theme::Icon::Eye, "查看本周详情"))
-                .clicked()
-            {
-                *pending_modal = Some(edit_modal(task_index, task, week_now, entry, &next_plan));
-                ui.close();
-            }
-            return;
-        }
-        if ui
-            .add(theme::menu_item(theme::Icon::Edit, "编辑本周"))
-            .clicked()
-        {
-            *pending_modal = Some(edit_modal(task_index, task, week_now, entry, &next_plan));
-            ui.close();
-        }
-        if ui
-            .add(theme::menu_item(theme::Icon::Copy, "复制为新任务（本周）…"))
-            .clicked()
-        {
-            *pending_modal = Some(duplicate_task_modal(doc, task, week_now, entry, &next_plan));
-            ui.close();
-        }
-        if ui
-            .add(theme::menu_item(theme::Icon::Plus, "在组内新建任务"))
-            .clicked()
-        {
-            *pending_modal = Some(new_task_modal(doc, task_group_id(doc, task), week_now));
-            ui.close();
-        }
-        if !task.archived {
-            if ui
-                .add(theme::menu_item(
-                    theme::Icon::Archive,
-                    "归档此任务（不在日常视图显示）",
-                ))
-                .clicked()
-            {
-                *archive_task = Some(task.id.clone());
-                ui.close();
-            }
-        } else if ui
-            .add(theme::menu_item(
-                theme::Icon::ArchiveRestore,
-                "恢复此任务到日常视图",
-            ))
-            .clicked()
-        {
-            *archive_task = Some(task.id.clone());
-            ui.close();
-        }
-        if ui
-            .add(theme::menu_danger_item(theme::Icon::Trash, "删除任务…"))
-            .clicked()
-        {
-            *pending_modal = Some(Modal::confirm_delete(DeleteTarget::WeeklyTask {
-                index: task_index,
-            }));
-            ui.close();
-        }
+        let next_week = shift_week_start(week_now, 7);
+        let next_plan = doc
+            .entry(&task.id, &next_week)
+            .map(|e| e.plan.as_str())
+            .unwrap_or("");
+        task_context_menu_items(
+            ui,
+            doc,
+            &TaskMenuContext {
+                task_index,
+                task,
+                week_start: week_now,
+                current_week: week_now,
+                entry,
+                next_plan,
+                plan_archived: archived,
+                view_item_label: "查看本周详情",
+            },
+            pending_modal,
+            archive_task,
+            edit_requests,
+        );
     });
 }
 
@@ -900,7 +815,8 @@ fn compact_card(
     archived: bool,
     pending_modal: &mut Option<Modal>,
     archive_task: &mut Option<String>,
-) {
+    edit_requests: &mut Vec<WeeklyEditRequest>,
+) -> f32 {
     let task = &doc.tasks[task_index];
     let status = status_of(task, entries);
     let entry = entries.get(task.id.as_str()).copied();
@@ -1018,7 +934,9 @@ fn compact_card(
         archived,
         pending_modal,
         archive_task,
+        edit_requests,
     );
+    response.rect.height()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1031,6 +949,7 @@ fn large_card(
     archived: bool,
     pending_modal: &mut Option<Modal>,
     archive_task: &mut Option<String>,
+    edit_requests: &mut Vec<WeeklyEditRequest>,
 ) {
     let task = &doc.tasks[task_index];
     let status = status_of(task, entries);
@@ -1190,6 +1109,7 @@ fn large_card(
         archived,
         pending_modal,
         archive_task,
+        edit_requests,
     );
 }
 
@@ -1207,20 +1127,20 @@ fn show_personal(
     archived: bool,
     pending_modal: &mut Option<Modal>,
     archive_task: &mut Option<String>,
+    edit_requests: &mut Vec<WeeklyEditRequest>,
 ) {
-    let counts = counts_for(&column.indices, doc, entries);
     let focus = egui::Frame::new()
         .fill(theme::surface_sunk())
         .stroke(egui::Stroke::new(1.0, theme::border()))
         .corner_radius(theme::chrome_radius(6))
-        .inner_margin(egui::Margin::symmetric(12, 8));
+        .inner_margin(egui::Margin::symmetric(12, 6));
     focus.show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().interact_size.y = 26.0;
             ui.label(
                 egui::RichText::new(&column.info.short)
-                    .strong()
-                    .size(theme::font_sizes::BODY)
+                    .font(grid::font_h1(14.0))
                     .color(theme::text()),
             );
             if !column.info.role.is_empty() {
@@ -1230,16 +1150,14 @@ fn show_personal(
                         .color(theme::text_soft()),
                 );
             }
-            ui.separator();
             ui.label(
-                egui::RichText::new(format!("负责任务 {} 项", column.indices.len()))
+                egui::RichText::new(format!("当前筛选负责任务 {} 项", column.indices.len()))
                     .size(theme::font_sizes::SMALL)
-                    .color(theme::text()),
+                    .color(theme::text_soft()),
+            )
+            .on_hover_text(
+                "状态筛选请在上方点击状态胶囊；此处数量与当前筛选结果一致，不再重复显示状态徽标",
             );
-            count_badge(ui, WeekStatus::Normal, counts.normal);
-            count_badge(ui, WeekStatus::Watch, counts.watch);
-            count_badge(ui, WeekStatus::Lag, counts.lag);
-            count_badge(ui, WeekStatus::None, counts.none);
             if ui
                 .add(theme::icon_text_button(
                     theme::Icon::ArrowLeft,
@@ -1298,16 +1216,19 @@ fn show_personal(
         return;
     }
 
-    let pages = column.indices.len().div_ceil(OWNER_PAGE_SIZE).max(1);
-    *owner_page = (*owner_page).min(pages - 1);
-    let from = *owner_page * OWNER_PAGE_SIZE;
-    let to = (from + OWNER_PAGE_SIZE).min(column.indices.len());
     let avail_w = ui.available_width();
     let (columns, card_width) = personal_card_metrics(avail_w);
+    let avail_h_before_list = ui.available_height();
+    let per_page = owner_personal_page_size(avail_h_before_list, columns);
+    let pages = column.indices.len().div_ceil(per_page).max(1);
+    *owner_page = (*owner_page).min(pages - 1);
+    let from = (*owner_page * per_page).min(column.indices.len());
+    let to = (from + per_page).min(column.indices.len());
+    let list_h = (avail_h_before_list - 40.0).max(80.0);
     let gap = 10.0;
     egui::ScrollArea::vertical()
         .id_salt("weekly_owner_personal_v")
-        .max_height((ui.available_height() - 40.0).max(80.0))
+        .max_height(list_h)
         .auto_shrink([false, true])
         .show(ui, |ui| {
             egui::Grid::new(("weekly_owner_personal_grid", &column.info.key))
@@ -1326,6 +1247,7 @@ fn show_personal(
                                 archived,
                                 pending_modal,
                                 archive_task,
+                                edit_requests,
                             );
                         });
                         if (offset + 1) % columns == 0 {
@@ -1392,6 +1314,14 @@ fn show_personal(
                 }
             },
         );
+}
+
+pub(super) fn owner_personal_page_size(avail_h: f32, columns: usize) -> usize {
+    const CARD_PITCH_H: f32 = 168.0;
+    const FOOTER_RESERVE: f32 = 44.0;
+    let usable_h = (avail_h - FOOTER_RESERVE).max(CARD_PITCH_H);
+    let rows = (usable_h / CARD_PITCH_H).floor().max(1.0) as usize;
+    (rows * columns.max(1)).clamp(1, 8)
 }
 
 fn clear_filter_text_and_status(filter: &mut WeeklyFilter, status_filter: &mut String) {
@@ -1670,14 +1600,38 @@ mod tests {
         assert!(cw_small > 200.0);
         assert!(tw_small <= 760.0);
 
-        // 列数很多时按最小宽受控横滚
         let (cw_many, tw_many) = owner_column_width(1200.0, 40);
-        assert_eq!(cw_many, MIN_COL_W);
+        assert!(cw_many >= MIN_COL_W);
         assert!(tw_many > 1200.0);
+        let usable = 1200.0 - SCROLLBAR_RESERVE;
+        let mut whole_cols = 0usize;
+        while ((whole_cols + 1) as f32) * cw_many + (whole_cols as f32) * COL_GAP <= usable + 0.01 {
+            whole_cols += 1;
+        }
+        assert_eq!(whole_cols, 6);
+        assert!((6.0 * cw_many + 5.0 * COL_GAP - usable).abs() < 0.01);
+        assert!(6.0 * (cw_many + COL_GAP) >= usable + COL_GAP - 0.01);
 
         // 个人视图断点 700
         assert_eq!(personal_card_metrics(699.0).0, 1);
         assert_eq!(personal_card_metrics(700.0).0, 2);
         assert_eq!(personal_card_metrics(1280.0).0, 2);
+    }
+
+    #[test]
+    fn owner_personal_page_size_adapts_to_height_and_clamps_range() {
+        assert_eq!(
+            owner_personal_page_size(40.0, 1),
+            1,
+            "极矮视口至少放 1 张卡片"
+        );
+        assert_eq!(
+            owner_personal_page_size(120.0, 2),
+            2,
+            "只容 1 行时双列放 2 张"
+        );
+        assert_eq!(owner_personal_page_size(2000.0, 2), 8, "高视口封顶 8 张");
+        let mid = owner_personal_page_size(450.0, 2);
+        assert!((1..=8).contains(&mid) && mid.is_multiple_of(2));
     }
 }

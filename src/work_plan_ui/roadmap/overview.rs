@@ -6,9 +6,9 @@
 
 use super::timeline::{self, TimelineModel};
 use super::{
-    blank_node, category_filter_dropdown, copied_node, ellipsize_width, next_road_task_code,
-    node_matches_filter, node_status_badge, status_color, status_icon, status_menu_icon,
-    status_soft_bg,
+    RoadEditAction, blank_node, category_filter_dropdown, copied_node, ellipsize_width,
+    ensure_official_fonts, grid_due_text, next_road_task_code, node_matches_filter,
+    node_status_badge, status_color, status_menu_icon, status_soft_bg,
 };
 use crate::theme;
 use crate::time_util::{Datelike, NaiveDate};
@@ -17,6 +17,7 @@ use crate::work_plan::{
     UNASSIGNED_OWNER_KEY, owner_identity_key, owner_role, owner_short_name, road_node_owner_names,
     week,
 };
+use crate::work_plan_ui::grid;
 use crate::work_plan_ui::{
     DeleteTarget, HorizonPreset, Modal, RoadmapView, TOOL_H, TimelineGranularity, band_child_ui,
     band_right_child_ui, compact_segmented, compact_selected_label, seg_labels_width,
@@ -26,13 +27,42 @@ use eframe::egui;
 use std::collections::HashMap;
 
 const GANTT_PAGE_SIZE: usize = 10;
-const KANBAN_PREVIEW: usize = 4;
 const GANTT_HEADER_H: f32 = 52.0;
 const GANTT_BAND_H: f32 = 28.0;
-const GANTT_ROW_H: f32 = 56.0;
+const GANTT_ROW_H: f32 = 84.0;
+const GANTT_COMPACT_ROW_H: f32 = 56.0;
+const KANBAN_CARD_H: f32 = 134.0;
+const KANBAN_CARD_SLOT_H: f32 = 142.0;
 const MATRIX_HEADER_H: f32 = 50.0;
 const MATRIX_ROW_H: f32 = 52.0;
 const MATRIX_FOOTER_H: f32 = 28.0;
+
+#[derive(Clone, Debug)]
+pub(super) enum OverviewAction {
+    EditRoadTask(RoadEditAction),
+    SetManualStatus { node_id: String, status: NodeStatus },
+}
+
+fn overview_actions_key() -> egui::Id {
+    egui::Id::unique("road_overview_action_queue")
+}
+
+fn queue_action(ctx: &egui::Context, action: OverviewAction) {
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<Vec<OverviewAction>>(overview_actions_key())
+            .push(action);
+    });
+}
+
+pub(super) fn drain_actions(ctx: &egui::Context) -> Vec<OverviewAction> {
+    ctx.data_mut(|d| {
+        std::mem::take(d.get_temp_mut_or_default::<Vec<OverviewAction>>(overview_actions_key()))
+    })
+}
+
+pub(super) fn manual_status_editable(node: &RoadNode) -> bool {
+    node.acceptance_list().is_empty()
+}
 
 #[derive(Clone, Copy)]
 struct NodeRef<'a> {
@@ -92,25 +122,29 @@ pub(super) fn show_view(
     doc: &RoadmapDoc,
     view: RoadmapView,
     filter: &mut RoadmapFilter,
+    effective_filter: &RoadmapFilter,
     horizon: &mut HorizonPreset,
     granularity: &mut TimelineGranularity,
     date_granularity: DateGranularity,
     gantt_page: &mut usize,
     matrix_cell: &mut Option<(String, String)>,
-    kanban_expanded: &mut [bool; 5],
+    selected_task: &mut Option<String>,
     pending_modal: &mut Option<Modal>,
     archived: bool,
     manuscript_id: i64,
 ) {
+    ensure_official_fonts(ui.ctx());
     match view {
         RoadmapView::Gantt => gantt_view(
             ui,
             doc,
             filter,
+            effective_filter,
             horizon,
             granularity,
             date_granularity,
             gantt_page,
+            selected_task,
             pending_modal,
             archived,
             manuscript_id,
@@ -119,6 +153,7 @@ pub(super) fn show_view(
             ui,
             doc,
             filter,
+            effective_filter,
             horizon,
             granularity,
             date_granularity,
@@ -131,10 +166,12 @@ pub(super) fn show_view(
             ui,
             doc,
             filter,
+            effective_filter,
             date_granularity,
-            kanban_expanded,
+            selected_task,
             pending_modal,
             archived,
+            manuscript_id,
         ),
         RoadmapView::Grid => {}
     }
@@ -431,7 +468,7 @@ pub(super) fn filter_summary(
                 .filter(|n| n.node.effective_status() == NodeStatus::Delayed)
                 .count();
             Some(format!(
-                "任务 {} · 节点 {} · 验收 {}/{} · 延期 {}",
+                "任务 {} · 节点 {} · 检验达成 {}/{} · 逾期 {}",
                 rows.len(),
                 refs.len(),
                 done,
@@ -447,10 +484,10 @@ pub(super) fn filter_summary(
             });
             let percent = (done * 100).checked_div(total).unwrap_or(0);
             Some(format!(
-                "节点 {} · 验收 {}/{} · {percent}%",
+                "节点 {} · 检验达成 {}/{} · 检验达成率 {percent}%",
                 refs.len(),
                 done,
-                total
+                total,
             ))
         }
         _ => None,
@@ -533,6 +570,36 @@ fn node_card_context_menu(
         }
         if ui
             .add(theme::menu_item(theme::Icon::ArrowRight, "移动到其他任务…"))
+            .clicked()
+        {
+            open_node(pending_modal, node);
+            ui.close();
+        }
+        ui.separator();
+        if manual_status_editable(node.node) {
+            for st in [NodeStatus::Todo, NodeStatus::Doing, NodeStatus::Done] {
+                let text = format!("设为{}", st.label());
+                if ui
+                    .add(theme::menu_item(status_menu_icon(st), &text))
+                    .on_hover_text("无检验标准节点：直接修改手动状态并保存版本（Ctrl+Z 可撤销）")
+                    .clicked()
+                {
+                    queue_action(
+                        ui.ctx(),
+                        OverviewAction::SetManualStatus {
+                            node_id: node.node.id.clone(),
+                            status: st,
+                        },
+                    );
+                    ui.close();
+                }
+            }
+        } else if ui
+            .add(theme::menu_item(
+                theme::Icon::SquareCheck,
+                "打开并确认检验标准",
+            ))
+            .on_hover_text("有检验标准的节点状态由勾选自动推导，打开节点逐条确认达成情况")
             .clicked()
         {
             open_node(pending_modal, node);
@@ -709,6 +776,7 @@ fn timeline_bar(
     ui: &mut egui::Ui,
     doc: &RoadmapDoc,
     filter: &mut RoadmapFilter,
+    effective_filter: &RoadmapFilter,
     horizon: &mut HorizonPreset,
     granularity: &mut TimelineGranularity,
     range_label: &str,
@@ -717,6 +785,7 @@ fn timeline_bar(
     unplaced_refs: &[NodeRef<'_>],
     pending_modal: &mut Option<Modal>,
     legend: TimelineLegend,
+    gantt_labels_toggle: Option<(egui::Id, bool)>,
 ) -> TimelineControlOutcome {
     let categories: Vec<(String, String)> = doc
         .categories
@@ -725,7 +794,7 @@ fn timeline_bar(
         .collect();
     let legend_tip = match legend {
         TimelineLegend::Gantt => {
-            "图例与口径说明\n· 图标与颜色对应节点状态（已完成 / 进行中 / 未开始 / 已延期 / 未评）\n· 虚线：同一任务首末节点时间跨度（非工期，不代表依赖关系）\n· 方块数字：任务内节点序号；落点按真实日期偏移，位置接近的节点聚合徽标可点击展开\n· 视野外 / 未排期节点不计入图上落点，可用左侧按钮跳转或查看"
+            "图例与口径说明\n· 菱形：节点到期里程碑；实心绿=已完成、实心蓝=进行中、实心红=逾期、空心深色=未开始、空心灰=未评\n· 淡虚线：同一任务首末节点参考跨度（非工期，也不代表依赖关系）\n· 落点按真实日期偏移，位置接近的节点聚合成计数徽标，单击展开完整列表；里程碑文字标签默认上下两排错开\n· 视野外 / 未排期节点不计入图上落点，可用左侧按钮跳转或查看"
                 .to_string()
         }
         TimelineLegend::Matrix { unassigned, unplaced } => {
@@ -741,7 +810,7 @@ fn timeline_bar(
                 ));
             }
             format!(
-                "强度与口径说明\n· 格内数字为该时段桶内节点数，底部色段为投入档位（0–4+）\n· 主:协 = 首位主责数 : 协作数（按责任填报顺序，可在节点弹窗调整顺序）\n· 只列出当前筛选下有节点的责任人；底行「时段人次（桶内合计）」各桶之和等于人次合计{extra}"
+                "强度与口径说明\n· 格内数字为该时段内节点人次，底部色段为投入档位（0–4+）\n· 「主 m · 协 c」（窄格简写 m:c）表示主责 m 人次、协作 c 人次；主责 = 填报顺序首位责任人（可在节点弹窗调整顺序）\n· 只列出当前筛选下有节点的责任人；底行「时段人次（合计）」各时段之和等于总人次{extra}"
             )
         }
     };
@@ -780,6 +849,12 @@ fn timeline_bar(
             + 22.0;
     }
     let left_est = hor_w + gran_w + range_w + 26.0;
+    let labels_w = if gantt_labels_toggle.is_some() {
+        seg_labels_width(ui, &["标签"]) + 16.0
+    } else {
+        0.0
+    };
+    let left_est = left_est + labels_w;
     let right_w = legend_right_w(ui, legend);
 
     ui.scope(|ui| {
@@ -801,7 +876,8 @@ fn timeline_bar(
                     unplaced_refs,
                     pending_modal,
                     false,
-                    (hor_w, gran_w, range_w),
+                    (hor_w, gran_w, range_w, labels_w),
+                    gantt_labels_toggle,
                 )
             };
             {
@@ -828,14 +904,15 @@ fn timeline_bar(
                     unplaced_refs,
                     pending_modal,
                     true,
-                    (hor_w, gran_w, range_w),
+                    (hor_w, gran_w, range_w, labels_w),
+                    gantt_labels_toggle,
                 )
             })
             .inner;
         if let Some((band, l_rect, r_rect)) = split_band_rects(ui, 0.0, right_w, TOOL_H) {
             if avail_w < 1080.0
                 && let TimelineLegend::Gantt = legend
-                && let Some(text) = filter_summary(doc, filter, RoadmapView::Gantt)
+                && let Some(text) = filter_summary(doc, effective_filter, RoadmapView::Gantt)
             {
                 let mut l_ui = band_child_ui(ui, l_rect);
                 small_caption(&mut l_ui, &text);
@@ -891,7 +968,8 @@ fn render_tl_left_groups(
     unplaced_refs: &[NodeRef<'_>],
     pending_modal: &mut Option<Modal>,
     atomic: bool,
-    widths: (f32, f32, f32),
+    widths: (f32, f32, f32, f32),
+    gantt_labels_toggle: Option<(egui::Id, bool)>,
 ) -> TimelineControlOutcome {
     let mut outcome = TimelineControlOutcome {
         shift_delta: 0,
@@ -915,6 +993,9 @@ fn render_tl_left_groups(
                     && *horizon != value
                 {
                     *horizon = value;
+                    if value != HorizonPreset::Auto && *granularity == TimelineGranularity::Day {
+                        *granularity = TimelineGranularity::Auto;
+                    }
                     outcome.horizon_changed = true;
                     outcome.reset_shift = true;
                 }
@@ -952,6 +1033,18 @@ fn render_tl_left_groups(
             }
         });
     });
+
+    if let Some((labels_key, cur_labels)) = gantt_labels_toggle {
+        run_tl_sub(ui, widths.3, atomic, |ui| {
+            if compact_selected_label(ui, cur_labels, "标签")
+                .on_hover_text("显示 / 隐藏里程碑文字标签（开启时按上下两排错开避免重叠）")
+                .clicked()
+            {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(labels_key, !cur_labels));
+            }
+        });
+    }
 
     run_tl_sub(ui, widths.2, atomic, |ui| {
         ui.add(
@@ -1134,22 +1227,7 @@ fn paint_gantt_legend_item(ui: &mut egui::Ui, status: NodeStatus) {
     let w = galley.size().x + 20.0;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 22.0), egui::Sense::hover());
     let cy = rect.center().y;
-    let icon_box =
-        egui::Rect::from_center_size(egui::pos2(rect.left() + 6.0, cy), egui::vec2(12.0, 12.0));
-    if let Some(icon) = status_icon(status) {
-        icon.image_sized(12.0)
-            .tint(status_color(status))
-            .paint_at(ui, icon_box);
-    } else if status == NodeStatus::None {
-        ui.painter().circle_stroke(
-            icon_box.center(),
-            3.6,
-            egui::Stroke::new(1.3, status_color(status)),
-        );
-    } else {
-        ui.painter()
-            .circle_filled(icon_box.center(), 3.8, status_color(status));
-    }
+    paint_diamond(ui.painter(), egui::pos2(rect.left() + 8.0, cy), 6.0, status);
     ui.painter().galley(
         egui::pos2(rect.left() + 16.0, cy - galley.size().y / 2.0),
         galley,
@@ -1252,20 +1330,34 @@ fn mini_action(ui: &mut egui::Ui, label: &str) -> egui::Response {
 
 fn paint_status_marker(ui: &mut egui::Ui, status: NodeStatus) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-    if let Some(icon) = status_icon(status) {
-        icon.image_sized(12.0)
-            .tint(status_color(status))
-            .paint_at(ui, rect);
-    } else if status == NodeStatus::None {
-        ui.painter().circle_stroke(
-            rect.center(),
-            3.6,
-            egui::Stroke::new(1.3, status_color(status)),
-        );
+    paint_diamond(ui.painter(), rect.center(), 5.5, status);
+}
+
+pub(super) fn paint_diamond(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    half: f32,
+    status: NodeStatus,
+) {
+    let cx = center.x;
+    let cy = center.y;
+    let pts = vec![
+        egui::pos2(cx, cy - half),
+        egui::pos2(cx + half, cy),
+        egui::pos2(cx, cy + half),
+        egui::pos2(cx - half, cy),
+    ];
+    let fg = status_color(status);
+    let filled = matches!(
+        status,
+        NodeStatus::Doing | NodeStatus::Done | NodeStatus::Delayed
+    );
+    let (fill, stroke) = if filled {
+        (fg, egui::Stroke::new(1.0, theme::surface()))
     } else {
-        ui.painter()
-            .circle_filled(rect.center(), 3.8, status_color(status));
-    }
+        (theme::surface(), egui::Stroke::new(1.7, fg))
+    };
+    painter.add(egui::Shape::convex_polygon(pts, fill, stroke));
 }
 
 fn legend_right_w(ui: &egui::Ui, legend: TimelineLegend) -> f32 {
@@ -1455,7 +1547,7 @@ fn draw_dashed_hline(painter: &egui::Painter, y: f32, x1: f32, x2: f32, color: e
         let end = (x + 4.0).min(x2);
         painter.line_segment(
             [egui::pos2(x, y), egui::pos2(end, y)],
-            egui::Stroke::new(1.5, color),
+            egui::Stroke::new(1.0, color),
         );
         x += 7.0;
     }
@@ -1475,10 +1567,6 @@ fn shift_for_target_date(
 ) -> i32 {
     let (base_start, _, _) =
         timeline::resolve_window(filter, horizon, granularity, refs_minmax, today_date(), 0);
-    if granularity != TimelineGranularity::Day && horizon != HorizonPreset::Auto {
-        let year_start = NaiveDate::from_ymd_opt(target.year(), 1, 1).unwrap_or(target);
-        return timeline::months_between(base_start, year_start);
-    }
     let mut guess = timeline::months_between(base_start, target);
     for _ in 0..24 {
         let (ws, we, _) = timeline::resolve_window(
@@ -1501,41 +1589,68 @@ fn shift_for_target_date(
     guess
 }
 
+fn paint_task_code_and_name(ui: &egui::Ui, rect: egui::Rect, code: &str, name: &str) {
+    let code_font = grid::font_ui(12.5);
+    let name_font = grid::font_h1(13.0);
+    let lh = grid::line_height_of(&name_font);
+    let mut job = egui::text::LayoutJob::default();
+    if !code.trim().is_empty() {
+        job.append(
+            &format!("{}  ", code.trim()),
+            0.0,
+            egui::text::TextFormat {
+                font_id: code_font,
+                color: theme::text_soft(),
+                line_height: Some(lh),
+                ..Default::default()
+            },
+        );
+    }
+    job.append(
+        name.trim(),
+        0.0,
+        egui::text::TextFormat {
+            font_id: name_font,
+            color: theme::text(),
+            line_height: Some(lh),
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = (rect.width() - 14.0).max(16.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let galley = ui.painter().layout_job(job);
+    let pos = egui::pos2(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5);
+    ui.painter().galley(pos, galley, theme::text());
+}
+
 #[allow(clippy::too_many_arguments)]
 fn gantt_view(
     ui: &mut egui::Ui,
     doc: &RoadmapDoc,
     filter: &mut RoadmapFilter,
+    effective_filter: &RoadmapFilter,
     horizon: &mut HorizonPreset,
     granularity: &mut TimelineGranularity,
     date_granularity: DateGranularity,
     page: &mut usize,
+    selected_task: &mut Option<String>,
     pending_modal: &mut Option<Modal>,
     archived: bool,
     manuscript_id: i64,
 ) {
     // 筛选签名变化时重置页码。
     let sig_key = egui::Id::unique(("road_gantt_filter_sig", manuscript_id));
-    let sig = format!(
-        "{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}",
-        filter.due_from,
-        filter.due_to,
-        filter.category_id,
-        filter.category,
-        filter.subcategory,
-        filter.owner,
-        filter.unit,
-        filter.status,
-        filter.keyword
-    );
+    let sig = format!("{effective_filter:?}");
     let prev_sig = ui.ctx().data(|d| d.get_temp::<String>(sig_key));
     if prev_sig.as_deref() != Some(sig.as_str()) {
         *page = 0;
         ui.ctx().data_mut(|d| d.insert_temp(sig_key, sig));
     }
 
-    let refs = collect_refs(doc, filter);
-    let all_rows = collect_gantt_tasks(doc, filter);
+    let refs = collect_refs(doc, effective_filter);
+    let all_rows = collect_gantt_tasks(doc, effective_filter);
     let unplaced_refs: Vec<NodeRef<'_>> = refs
         .iter()
         .copied()
@@ -1572,7 +1687,14 @@ fn gantt_view(
             (model, notice, outside)
         };
 
-    let (preview_model, _, outside_preview) = build_model(filter, shift, *horizon, *granularity);
+    let (preview_model, _, outside_preview) =
+        build_model(effective_filter, shift, *horizon, *granularity);
+    let labels_key = egui::Id::unique(("road_gantt_labels_on", manuscript_id));
+    let auto_labels_on = preview_model.window_months() <= 18 || preview_model.bucket_w >= 44.0;
+    let labels_on_pre = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(labels_key))
+        .unwrap_or(auto_labels_on);
     let range_label = timeline::window_range_label(&preview_model);
     let range_tip = if preview_model.unit == TimelineGranularity::Day {
         format!(
@@ -1593,6 +1715,7 @@ fn gantt_view(
         ui,
         doc,
         filter,
+        effective_filter,
         horizon,
         granularity,
         &range_label,
@@ -1601,14 +1724,19 @@ fn gantt_view(
         &unplaced_refs,
         pending_modal,
         TimelineLegend::Gantt,
+        Some((labels_key, labels_on_pre)),
     );
+    let labels_on = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(labels_key))
+        .unwrap_or(labels_on_pre);
     if outcome.horizon_changed || outcome.reset_shift {
         shift = 0;
         *page = 0;
     }
     shift += outcome.shift_delta;
 
-    let (mut model, mut notice, _) = build_model(filter, shift, *horizon, *granularity);
+    let (mut model, mut notice, _) = build_model(effective_filter, shift, *horizon, *granularity);
     if outcome.jump_outside {
         // 找最早一个视野外节点日期并跳到它所在区间。
         let mut outside_dates: Vec<NaiveDate> = refs
@@ -1619,14 +1747,14 @@ fn gantt_view(
         outside_dates.sort();
         if let Some(target_d) = outside_dates.first().copied() {
             shift = shift_for_target_date(
-                filter,
+                effective_filter,
                 *horizon,
                 *granularity,
                 refs_due_minmax(&refs),
                 target_d,
             );
             let (rebuilt_model, rebuilt_notice, _) =
-                build_model(filter, shift, *horizon, *granularity);
+                build_model(effective_filter, shift, *horizon, *granularity);
             model = rebuilt_model;
             notice = rebuilt_notice;
         }
@@ -1661,7 +1789,11 @@ fn gantt_view(
     let mut lines: Vec<GanttLine> = Vec::new();
     let mut last_ci: Option<usize> = None;
     let mut y_off = 0.0f32;
-    let task_row_h = GANTT_ROW_H;
+    let task_row_h = if labels_on {
+        GANTT_ROW_H
+    } else {
+        GANTT_COMPACT_ROW_H
+    };
     for (page_idx, row) in page_rows.iter().enumerate() {
         if last_ci != Some(row.category_index) {
             last_ci = Some(row.category_index);
@@ -1690,7 +1822,7 @@ fn gantt_view(
             y_off,
             h: task_row_h,
         });
-        y_off += GANTT_ROW_H;
+        y_off += task_row_h;
     }
 
     let body_h = y_off;
@@ -1717,7 +1849,57 @@ fn gantt_view(
     let panel_h = (fit_content_h + bar_use + 4.0)
         .min((raw_avail_h - pager_h - 4.0).max(GANTT_HEADER_H + 60.0));
 
+    let left_row_parts = |row_screen: egui::Rect,
+                          has_nodes: bool,
+                          unplaced_n: usize|
+     -> (
+        egui::Rect,
+        egui::Rect,
+        Option<egui::Rect>,
+        Option<egui::Rect>,
+    ) {
+        let top_pad = ((row_screen.height() - 50.0) * 0.5).max(4.0);
+        let title_top = row_screen.top() + top_pad;
+        let sub_top = title_top + 26.0;
+        let title_rect = egui::Rect::from_min_max(
+            egui::pos2(row_screen.left(), title_top),
+            egui::pos2(row_screen.right() - 6.0, title_top + 24.0),
+        );
+        if !has_nodes {
+            let text_rect = egui::Rect::from_min_max(
+                egui::pos2(row_screen.left(), sub_top),
+                egui::pos2(row_screen.right() - 92.0, sub_top + 20.0),
+            );
+            let btn = if archived {
+                None
+            } else {
+                Some(egui::Rect::from_min_size(
+                    egui::pos2(row_screen.right() - 86.0, sub_top - 1.0),
+                    egui::vec2(78.0, 22.0),
+                ))
+            };
+            (title_rect, text_rect, btn, None)
+        } else {
+            let btn_reserve = if unplaced_n == 0 { 0.0 } else { 76.0 };
+            let sub_rect = egui::Rect::from_min_max(
+                egui::pos2(row_screen.left(), sub_top),
+                egui::pos2(row_screen.right() - 8.0 - btn_reserve, sub_top + 20.0),
+            );
+            let unplaced_btn = if unplaced_n > 0 {
+                Some(egui::Rect::from_min_size(
+                    egui::pos2(row_screen.right() - btn_reserve - 4.0, sub_top),
+                    egui::vec2((btn_reserve - 4.0).max(44.0), 21.0),
+                ))
+            } else {
+                None
+            };
+            (title_rect, sub_rect, None, unplaced_btn)
+        }
+    };
+
     let mut canvas_min = egui::Pos2::ZERO;
+    #[cfg(test)]
+    let mut test_gantt_label_rows: Vec<(egui::Rect, Vec<egui::Rect>)> = Vec::new();
     let out = egui::ScrollArea::both()
         .id_salt(("roadmap_gantt_scroll", manuscript_id))
         .max_height(panel_h)
@@ -1735,7 +1917,7 @@ fn gantt_view(
             let origin = canvas.min;
             let clip = ui.clip_rect();
             let x_tl = origin.x + task_w;
-            let view_bottom = canvas.bottom().max(clip.bottom());
+            let view_bottom = canvas.bottom();
 
             ui.painter().rect_filled(
                 egui::Rect::from_min_max(
@@ -1838,17 +2020,12 @@ fn gantt_view(
                             let first_x = x_tl + points.first().unwrap().0;
                             let last_x = x_tl + points.last().unwrap().0;
                             if last_x - first_x >= 8.0 {
-                                draw_dashed_hline(
-                                    ui.painter(),
-                                    cy,
-                                    first_x,
-                                    last_x,
-                                    theme::text_soft(),
-                                );
+                                let subtle = mix_color(theme::surface(), theme::text_soft(), 0.28);
+                                draw_dashed_hline(ui.painter(), cy, first_x, last_x, subtle);
                             }
                         }
                         let clusters = timeline::layout_gantt_clusters(&points);
-                        for cluster in clusters {
+                        for cluster in &clusters {
                             let hit_rect = cluster.hit_rect(x_tl, cy);
                             if !hit_rect.intersects(vis_timeline) {
                                 continue;
@@ -1859,16 +2036,316 @@ fn gantt_view(
                                 task,
                                 row.category_index,
                                 row.task_index,
-                                &cluster,
+                                cluster,
                                 date_granularity,
                                 pending_modal,
                                 archived,
                             );
                         }
+                        if labels_on {
+                            let mut label_items: Vec<(f32, String, String)> =
+                                Vec::with_capacity(clusters.len());
+                            for cluster in &clusters {
+                                let first_node = &task.nodes[cluster.members[0]];
+                                let due = node_due(first_node);
+                                let (full, compact) = if cluster.members.len() == 1 {
+                                    let prefix: String =
+                                        first_node.name.trim().chars().take(6).collect();
+                                    match due {
+                                        Some(d) if model.unit == TimelineGranularity::Day => (
+                                            format!("{}月{}日·{}", d.month(), d.day(), prefix),
+                                            format!("{}日", d.day()),
+                                        ),
+                                        Some(d) => (
+                                            format!("{}月·{}", d.month(), prefix),
+                                            format!("{}月", d.month()),
+                                        ),
+                                        None => (prefix.clone(), prefix),
+                                    }
+                                } else {
+                                    let m = due.map(|d| d.month()).unwrap_or(1);
+                                    (
+                                        format!("{m}月·{}个节点", cluster.members.len()),
+                                        format!("{m}月·{}", cluster.members.len()),
+                                    )
+                                };
+                                label_items.push((cluster.center_x, full, compact));
+                            }
+                            let lane_tops = timeline::gantt_label_lane_tops(y0, y1 - y0);
+                            let label_font = grid::font_ui(11.5);
+                            let measure = |s: &str| {
+                                ui.painter()
+                                    .layout_no_wrap(
+                                        s.to_string(),
+                                        label_font.clone(),
+                                        theme::text(),
+                                    )
+                                    .size()
+                                    .x
+                            };
+                            let placed = timeline::layout_gantt_labels(
+                                &label_items,
+                                x_tl,
+                                lane_tops,
+                                x_tl + 2.0,
+                                (x_tl + model.total_w - 2.0).max(x_tl + 20.0),
+                                measure,
+                            );
+                            #[cfg(test)]
+                            let mut row_label_rects = Vec::new();
+                            for (label_rect, text) in placed {
+                                if !label_rect.is_positive() || text.is_empty() {
+                                    continue;
+                                }
+                                #[cfg(test)]
+                                row_label_rects.push(label_rect);
+                                if !label_rect.intersects(vis_timeline) {
+                                    continue;
+                                }
+                                ui.painter().rect_filled(label_rect, 3.0, theme::surface());
+                                let g = ui.painter().layout_no_wrap(
+                                    text,
+                                    label_font.clone(),
+                                    theme::text(),
+                                );
+                                ui.painter().galley(
+                                    egui::pos2(
+                                        label_rect.center().x - g.size().x * 0.5,
+                                        label_rect.center().y - g.size().y * 0.5,
+                                    ),
+                                    g,
+                                    theme::text(),
+                                );
+                            }
+                            #[cfg(test)]
+                            test_gantt_label_rows.push((
+                                egui::Rect::from_min_max(
+                                    egui::pos2(x_tl, y0),
+                                    egui::pos2(x_tl + model.total_w, y1),
+                                ),
+                                row_label_rects,
+                            ));
+                        }
                         ui.painter().line_segment(
                             [egui::pos2(x_tl, y1), egui::pos2(canvas.right(), y1)],
                             egui::Stroke::new(1.0, theme::border()),
                         );
+                    }
+                }
+            }
+            // 冻结左列的交互命中注册在主 ScrollArea 同一 LayerId 上（左 Area 保持 interactable(false)
+            // 不进入 layer_id_at 与 hit_test，滚轮穿透滚动；行点击/双击/右键菜单与按钮在主层正常命中）。
+            let left_hit_x0 = clip.left();
+            let left_hit_clip = egui::Rect::from_min_max(
+                egui::pos2(left_hit_x0, clip.top() + GANTT_HEADER_H),
+                egui::pos2(left_hit_x0 + task_w, clip.bottom()),
+            );
+            for line in &lines {
+                let GanttLine::Task { row_idx, .. } = line else {
+                    continue;
+                };
+                let y0 = origin.y + GANTT_HEADER_H + line.y_off();
+                let y1 = y0 + line.height();
+                let row_screen = egui::Rect::from_min_max(
+                    egui::pos2(left_hit_x0, y0),
+                    egui::pos2(left_hit_x0 + task_w, y1),
+                );
+                let row_hit_rect = row_screen.intersect(left_hit_clip);
+                if row_hit_rect.height() < 4.0 {
+                    continue;
+                }
+                let row = &page_rows[*row_idx];
+                let ci = row.category_index;
+                let ti = row.task_index;
+                let task = &doc.categories[ci].tasks[ti];
+                let row_resp = ui.interact(
+                    row_hit_rect,
+                    egui::Id::unique(("road_gantt_left_row", task.id.as_str())),
+                    egui::Sense::click(),
+                );
+                row_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Button,
+                        ui.is_enabled(),
+                        format!("甘特任务 {}", task.name.trim()),
+                    )
+                });
+                let row_resp = row_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(
+                        "单击选中任务行 · 双击编辑重点任务 · 单击右侧菱形查看节点 · 右键更多操作",
+                    );
+                if row_resp.clicked() {
+                    *selected_task = Some(task.id.clone());
+                }
+                if row_resp.double_clicked() && !archived {
+                    *selected_task = Some(task.id.clone());
+                    *pending_modal = Some(Modal::RoadTask {
+                        category: ci,
+                        editing: Some(ti),
+                        code: task.code.clone(),
+                        subcategory: task.subcategory.clone(),
+                        name: task.name.clone(),
+                    });
+                }
+                egui::Popup::context_menu(&row_resp).show(|ui| {
+                    if !archived {
+                        if ui
+                            .add(theme::menu_item(theme::Icon::Edit, "编辑重点任务…"))
+                            .clicked()
+                        {
+                            *selected_task = Some(task.id.clone());
+                            *pending_modal = Some(Modal::RoadTask {
+                                category: ci,
+                                editing: Some(ti),
+                                code: task.code.clone(),
+                                subcategory: task.subcategory.clone(),
+                                name: task.name.clone(),
+                            });
+                            ui.close();
+                        }
+                        if ui
+                            .add(theme::menu_item(theme::Icon::Plus, "在此任务下新建节点…"))
+                            .clicked()
+                        {
+                            *selected_task = Some(task.id.clone());
+                            *pending_modal = Some(Modal::Node {
+                                category: ci,
+                                task: ti,
+                                editing: None,
+                                node: blank_node(),
+                            });
+                            ui.close();
+                        }
+                        if ui
+                            .add(theme::menu_item(theme::Icon::Copy, "复制重点任务"))
+                            .clicked()
+                        {
+                            queue_action(
+                                ui.ctx(),
+                                OverviewAction::EditRoadTask(RoadEditAction::CopyTask(ci, ti)),
+                            );
+                            ui.close();
+                        }
+                        if ui
+                            .add(theme::menu_danger_item(theme::Icon::Trash, "删除重点任务…"))
+                            .clicked()
+                        {
+                            *pending_modal =
+                                Some(Modal::confirm_delete(DeleteTarget::RoadmapTask {
+                                    category: ci,
+                                    task: ti,
+                                }));
+                            ui.close();
+                        }
+                        ui.separator();
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("{} 的匹配节点", task.name.trim()))
+                            .size(theme::font_sizes::SMALL)
+                            .color(theme::text_soft()),
+                    );
+                    egui::ScrollArea::vertical()
+                        .id_salt(("road_gantt_task_menu", task.id.as_str()))
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            for &ni in &row.node_indices {
+                                let n = &task.nodes[ni];
+                                let label = format!(
+                                    "{}.{} · {} · {}",
+                                    task.code.trim(),
+                                    ni + 1,
+                                    ellipsize_width(ui, n.name.trim(), 180.0, 12.0),
+                                    timeline::node_due_label(n, date_granularity)
+                                );
+                                if ui
+                                    .add(theme::menu_item(theme::Icon::FileText, &label))
+                                    .on_hover_text(format!(
+                                        "{}\n到期：{}",
+                                        n.name.trim(),
+                                        week::format_due_full_tip(&n.due_date)
+                                    ))
+                                    .clicked()
+                                {
+                                    open_node_indices(pending_modal, ci, ti, ni, n);
+                                    ui.close();
+                                }
+                            }
+                        });
+                });
+
+                let unplaced_ni: Vec<usize> = row
+                    .node_indices
+                    .iter()
+                    .copied()
+                    .filter(|&ni| node_due(&task.nodes[ni]).is_none())
+                    .collect();
+                let (_, _, add_btn_rect, unplaced_btn_rect) =
+                    left_row_parts(row_screen, !row.node_indices.is_empty(), unplaced_ni.len());
+                if let Some(btn_rect) = add_btn_rect {
+                    let hit = btn_rect.intersect(left_hit_clip);
+                    if hit.height() >= 6.0 {
+                        let btn_resp = ui.interact(
+                            hit,
+                            egui::Id::unique(("gantt_empty_add_node_btn", task.id.as_str())),
+                            egui::Sense::click(),
+                        );
+                        btn_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, "添加节点")
+                        });
+                        let btn_resp = btn_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("在这项任务下新建节点");
+                        if btn_resp.clicked() {
+                            *pending_modal = Some(Modal::Node {
+                                category: ci,
+                                task: ti,
+                                editing: None,
+                                node: blank_node(),
+                            });
+                        }
+                    }
+                }
+                if let Some(btn_rect) = unplaced_btn_rect {
+                    let hit = btn_rect.intersect(left_hit_clip);
+                    if hit.height() >= 6.0 {
+                        let btn = ui.interact(
+                            hit,
+                            egui::Id::unique(("gantt_unplaced_menu_btn", task.id.as_str())),
+                            egui::Sense::click(),
+                        );
+                        btn.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                true,
+                                format!("未排期 {}", unplaced_ni.len()),
+                            )
+                        });
+                        egui::Popup::menu(&btn).show(|ui| {
+                            for &ni in &unplaced_ni {
+                                let n = &task.nodes[ni];
+                                let due_str = if n.due_date.trim().is_empty() {
+                                    "未填".into()
+                                } else {
+                                    n.due_date.trim().to_string()
+                                };
+                                if ui
+                                    .add(theme::menu_item(
+                                        theme::Icon::Calendar,
+                                        &format!(
+                                            "{}.{} · {}（{due_str}）",
+                                            task.code.trim(),
+                                            ni + 1,
+                                            ellipsize_width(ui, n.name.trim(), 170.0, 12.0)
+                                        ),
+                                    ))
+                                    .clicked()
+                                {
+                                    open_node_indices(pending_modal, ci, ti, ni, n);
+                                    ui.close();
+                                }
+                            }
+                        });
                     }
                 }
             }
@@ -1878,20 +2355,68 @@ fn gantt_view(
     // ScrollArea 内容原点 canvas_min = inner.min - offset；左列 Area 行 y = canvas_min.y + HEADER_H + row_y，
     // 顶表头桶 k 的屏幕 x = canvas_min.x + task_w + k*bucket_w，与内容绘制公式逐项相等。
     let inner = out.inner_rect;
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::unique(("road_test_gantt_debug", manuscript_id)),
+            (
+                out.id,
+                inner,
+                task_w,
+                out.state.clamped_offset().y,
+                test_gantt_label_rows,
+            ),
+        );
+    });
     let ctx = ui.ctx().clone();
 
     let left_area_h = (inner.height() - GANTT_HEADER_H).max(0.0);
     egui::Area::new(egui::Id::unique(("roadmap_gantt_left_body", manuscript_id)))
         .order(egui::Order::Middle)
         .movable(false)
-        .interactable(true)
+        // 冻结覆盖层自身不参与 layer_id_at 命中：滚轮落在上面的指针仍属于主 ScrollArea，
+        // 滚轮滚动不再被左列 Area 劫持；子控件（行 click / 按钮 / 右键菜单）走 hit_test 照常可点。
+        .interactable(false)
         .constrain(false)
         .fixed_pos(egui::pos2(inner.left(), inner.top() + GANTT_HEADER_H))
         .show(&ctx, |ui| {
+            fn paint_cell_line(
+                ui: &egui::Ui,
+                rect: egui::Rect,
+                text: &str,
+                font: egui::FontId,
+                color: egui::Color32,
+            ) {
+                if text.trim().is_empty() {
+                    return;
+                }
+                let lh = grid::line_height_of(&font);
+                let mut job = egui::text::LayoutJob::single_section(
+                    text.to_owned(),
+                    egui::text::TextFormat {
+                        font_id: font,
+                        color,
+                        line_height: Some(lh),
+                        ..Default::default()
+                    },
+                );
+                job.wrap.max_width = (rect.width() - 12.0).max(8.0);
+                job.wrap.max_rows = 1;
+                job.wrap.overflow_character = Some('…');
+                let galley = ui.painter().layout_job(job);
+                ui.painter().galley(
+                    egui::pos2(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5),
+                    galley,
+                    color,
+                );
+            }
+
             let (rect, _) =
                 ui.allocate_exact_size(egui::vec2(task_w, left_area_h), egui::Sense::hover());
             let vis_clip = rect.intersect(ui.clip_rect());
             ui.set_clip_rect(vis_clip);
+            let pointer = ui.input(|i| i.pointer.hover_pos());
+            let focused_id = ui.ctx().memory(|m| m.focused());
             ui.painter().rect_filled(rect, 0.0, theme::surface());
             for line in &lines {
                 let sy0 = canvas_min.y + GANTT_HEADER_H + line.y_off();
@@ -1907,17 +2432,7 @@ fn gantt_view(
                         );
                         ui.painter()
                             .rect_filled(band_rect, 0.0, theme::surface_sunk());
-                        crate::work_plan_ui::grid::text_cell(
-                            ui,
-                            egui::Rect::from_min_max(
-                                egui::pos2(rect.left() + 2.0, sy0),
-                                egui::pos2(rect.right() - 4.0, sy1),
-                            ),
-                            label,
-                            false,
-                            true,
-                            theme::text(),
-                        );
+                        paint_cell_line(ui, band_rect, label, grid::font_h1(13.0), theme::text());
                         ui.painter().line_segment(
                             [egui::pos2(rect.left(), sy1), egui::pos2(rect.right(), sy1)],
                             egui::Stroke::new(1.0, theme::border()),
@@ -1932,80 +2447,58 @@ fn gantt_view(
                             egui::pos2(rect.left(), sy0),
                             egui::pos2(rect.right(), sy1),
                         );
-                        let row_resp = ui.interact(
-                            row_screen,
-                            egui::Id::unique(("road_gantt_left_row", task.id.as_str(), ci)),
-                            egui::Sense::click(),
-                        );
-                        let fill = if row_resp.hovered() {
+                        let is_sel = selected_task.as_deref() == Some(task.id.as_str());
+                        let row_hovered = pointer.is_some_and(|p| row_screen.contains(p));
+                        let fill = if is_sel {
+                            theme::accent_soft()
+                        } else if row_hovered {
                             theme::surface_hover()
                         } else {
                             theme::surface()
                         };
                         ui.painter().rect_filled(row_screen, 0.0, fill);
+                        if is_sel {
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_size(
+                                    row_screen.min,
+                                    egui::vec2(3.0, row_screen.height()),
+                                ),
+                                0.0,
+                                theme::accent(),
+                            );
+                        }
 
-                        let title_rect = egui::Rect::from_min_max(
-                            egui::pos2(row_screen.left() + 2.0, sy0 + 2.0),
-                            egui::pos2(row_screen.right() - 6.0, sy0 + 26.0),
-                        );
-                        crate::work_plan_ui::grid::text_cell(
-                            ui,
-                            title_rect,
-                            &format!("{}  {}", task.code.trim(), task.name.trim()),
-                            false,
-                            true,
-                            theme::text(),
-                        );
+                        let unplaced_n = row
+                            .node_indices
+                            .iter()
+                            .filter(|&&ni| node_due(&task.nodes[ni]).is_none())
+                            .count();
+                        let (title_rect, sub_rect, add_btn_rect, unplaced_btn_rect) =
+                            left_row_parts(row_screen, !row.node_indices.is_empty(), unplaced_n);
+                        paint_task_code_and_name(ui, title_rect, &task.code, &task.name);
 
-                        // 副行：验收/节点统计 + 未排期入口（或空任务添加节点）。
                         let (done, total) = row.node_indices.iter().fold((0, 0), |acc, &ni| {
                             let (d, t) = acceptance_counts(&task.nodes[ni]);
                             (acc.0 + d, acc.1 + t)
                         });
-                        let unplaced_ni: Vec<usize> = row
-                            .node_indices
-                            .iter()
-                            .copied()
-                            .filter(|&ni| node_due(&task.nodes[ni]).is_none())
-                            .collect();
                         if row.node_indices.is_empty() {
-                            let text_rect = egui::Rect::from_min_max(
-                                egui::pos2(row_screen.left() + 2.0, sy0 + 28.0),
-                                egui::pos2(row_screen.right() - 92.0, sy1 - 2.0),
-                            );
-                            crate::work_plan_ui::grid::text_cell(
+                            paint_cell_line(
                                 ui,
-                                text_rect,
+                                sub_rect,
                                 "暂无节点",
-                                false,
-                                false,
+                                grid::font_ui(11.5),
                                 theme::text_soft(),
                             );
-                            if !archived {
-                                let btn_rect = egui::Rect::from_min_max(
-                                    egui::pos2(row_screen.right() - 86.0, sy1 - 32.0),
-                                    egui::pos2(row_screen.right() - 8.0, sy1 - 8.0),
-                                );
-                                // 纯 painter 精确矩形外框 + interact 命中：外框宽高完全由 btn_rect 决定，
-                                // 不受 Button 内建 min_size/字体行高撑高后被 clip 截断的影响；底边距下一色带顶边 8px。
-                                let btn_resp = ui.interact(
-                                    btn_rect,
-                                    egui::Id::unique((
-                                        "gantt_empty_add_node_btn",
-                                        task.id.as_str(),
-                                        sy0.to_bits(),
-                                    )),
-                                    egui::Sense::click(),
-                                );
-                                let fill = if btn_resp.hovered() {
-                                    theme::surface_hover()
-                                } else {
-                                    theme::surface()
-                                };
+                            if let Some(btn_rect) = add_btn_rect {
+                                let btn_hovered = pointer.is_some_and(|p| btn_rect.contains(p));
                                 ui.painter().rect(
                                     btn_rect,
                                     theme::chrome_radius(6),
-                                    fill,
+                                    if btn_hovered {
+                                        theme::surface_hover()
+                                    } else {
+                                        theme::surface()
+                                    },
                                     egui::Stroke::new(1.0, theme::border_strong()),
                                     egui::StrokeKind::Inside,
                                 );
@@ -2016,80 +2509,35 @@ fn gantt_view(
                                     egui::FontId::proportional(theme::font_sizes::SMALL),
                                     theme::text(),
                                 );
-                                let btn_resp = btn_resp
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text("在这项任务下新建节点");
-                                btn_resp.widget_info(|| {
-                                    egui::WidgetInfo::labeled(egui::Role::Button, true, "添加节点")
-                                });
-                                if btn_resp.clicked() {
-                                    *pending_modal = Some(Modal::Node {
-                                        category: ci,
-                                        task: ti,
-                                        editing: None,
-                                        node: blank_node(),
-                                    });
-                                }
                             }
                         } else {
-                            let btn_reserve = if unplaced_ni.is_empty() { 0.0 } else { 76.0 };
-                            let sub_rect = egui::Rect::from_min_max(
-                                egui::pos2(row_screen.left() + 2.0, sy0 + 28.0),
-                                egui::pos2(row_screen.right() - 8.0 - btn_reserve, sy1 - 2.0),
-                            );
-                            crate::work_plan_ui::grid::text_cell(
+                            paint_cell_line(
                                 ui,
                                 sub_rect,
-                                &format!(
-                                    "验收 {done}/{total} · {}/{}",
-                                    row.node_indices.len(),
-                                    task.nodes.len()
-                                ),
-                                false,
-                                false,
+                                &format!("检验达成 {done}/{total}"),
+                                grid::font_ui(11.5),
                                 theme::text_soft(),
                             );
-                            if !unplaced_ni.is_empty() {
-                                let btn_rect = egui::Rect::from_min_max(
-                                    egui::pos2(row_screen.right() - btn_reserve - 4.0, sy0 + 28.0),
-                                    egui::pos2(row_screen.right() - 8.0, sy0 + 49.0),
-                                );
-                                let btn = ui.put(
+                            if let Some(btn_rect) = unplaced_btn_rect {
+                                let btn_hovered = pointer.is_some_and(|p| btn_rect.contains(p));
+                                ui.painter().rect(
                                     btn_rect,
-                                    egui::Button::new(
-                                        egui::RichText::new(format!(
-                                            "未排期 {}",
-                                            unplaced_ni.len()
-                                        ))
-                                        .size(theme::font_sizes::SMALL)
-                                        .color(theme::text()),
-                                    ),
+                                    theme::chrome_radius(5),
+                                    if btn_hovered {
+                                        theme::surface_hover()
+                                    } else {
+                                        theme::surface()
+                                    },
+                                    egui::Stroke::new(1.0, theme::border()),
+                                    egui::StrokeKind::Inside,
                                 );
-                                egui::Popup::menu(&btn).show(|ui| {
-                                    for &ni in &unplaced_ni {
-                                        let n = &task.nodes[ni];
-                                        let due_str = if n.due_date.trim().is_empty() {
-                                            "未填".into()
-                                        } else {
-                                            n.due_date.trim().to_string()
-                                        };
-                                        if ui
-                                            .add(theme::menu_item(
-                                                theme::Icon::Calendar,
-                                                &format!(
-                                                    "{}.{} · {}（{due_str}）",
-                                                    task.code.trim(),
-                                                    ni + 1,
-                                                    ellipsize_width(ui, n.name.trim(), 170.0, 12.0)
-                                                ),
-                                            ))
-                                            .clicked()
-                                        {
-                                            open_node_indices(pending_modal, ci, ti, ni, n);
-                                            ui.close();
-                                        }
-                                    }
-                                });
+                                ui.painter().text(
+                                    btn_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    format!("未排期 {unplaced_n}"),
+                                    egui::FontId::proportional(theme::font_sizes::SMALL),
+                                    theme::text(),
+                                );
                             }
                         }
 
@@ -2097,74 +2545,15 @@ fn gantt_view(
                             [egui::pos2(rect.left(), sy1), egui::pos2(rect.right(), sy1)],
                             egui::Stroke::new(1.0, theme::border()),
                         );
-                        row_resp.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::Role::Button,
-                                ui.is_enabled(),
-                                format!("甘特任务 {}", task.name.trim()),
-                            )
-                        });
-                        if row_resp.has_focus() {
+                        let row_id = egui::Id::unique(("road_gantt_left_row", task.id.as_str()));
+                        if focused_id == Some(row_id) {
                             ui.painter().rect_stroke(
                                 row_screen.shrink(1.0),
                                 0.0,
-                                egui::Stroke::new(2.0, theme::accent()),
+                                egui::Stroke::new(1.5, theme::accent()),
                                 egui::StrokeKind::Inside,
                             );
                         }
-                        let row_resp = row_resp
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(if row.node_indices.is_empty() {
-                                "空重点任务（暂无匹配节点）".to_string()
-                            } else {
-                                "单击打开当前显示的首个节点；右键查看本任务匹配节点列表".to_string()
-                            });
-                        if row_resp.clicked() {
-                            if let Some(&ni) = row.node_indices.first() {
-                                open_node_indices(pending_modal, ci, ti, ni, &task.nodes[ni]);
-                            } else if !archived {
-                                *pending_modal = Some(Modal::Node {
-                                    category: ci,
-                                    task: ti,
-                                    editing: None,
-                                    node: blank_node(),
-                                });
-                            }
-                        }
-                        egui::Popup::context_menu(&row_resp).show(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!("{} 的匹配节点", task.name.trim()))
-                                    .size(theme::font_sizes::SMALL)
-                                    .color(theme::text_soft()),
-                            );
-                            egui::ScrollArea::vertical()
-                                .id_salt(("road_gantt_task_menu", task.id.as_str()))
-                                .max_height(220.0)
-                                .show(ui, |ui| {
-                                    for &ni in &row.node_indices {
-                                        let n = &task.nodes[ni];
-                                        let label = format!(
-                                            "{}.{} · {} · {}",
-                                            task.code.trim(),
-                                            ni + 1,
-                                            ellipsize_width(ui, n.name.trim(), 180.0, 12.0),
-                                            timeline::node_due_label(n, date_granularity)
-                                        );
-                                        if ui
-                                            .add(theme::menu_item(theme::Icon::FileText, &label))
-                                            .on_hover_text(format!(
-                                                "{}\n到期：{}",
-                                                n.name.trim(),
-                                                week::format_due_full_tip(&n.due_date)
-                                            ))
-                                            .clicked()
-                                        {
-                                            open_node_indices(pending_modal, ci, ti, ni, n);
-                                            ui.close();
-                                        }
-                                    }
-                                });
-                        });
                     }
                 }
             }
@@ -2182,7 +2571,7 @@ fn gantt_view(
     egui::Area::new(egui::Id::unique(("roadmap_gantt_header", manuscript_id)))
         .order(egui::Order::Middle)
         .movable(false)
-        .interactable(true)
+        .interactable(false)
         .constrain(false)
         .fixed_pos(egui::pos2(inner.left() + task_w, inner.top()))
         .show(&ctx, |ui| {
@@ -2238,7 +2627,7 @@ fn gantt_view(
     egui::Area::new(egui::Id::unique(("roadmap_gantt_corner", manuscript_id)))
         .order(egui::Order::Middle)
         .movable(false)
-        .interactable(true)
+        .interactable(false)
         .constrain(false)
         .fixed_pos(inner.min)
         .show(&ctx, |ui| {
@@ -2353,21 +2742,7 @@ fn draw_gantt_cluster(
     if k == 1 {
         let node = first_node;
         let status = node.effective_status();
-        let rect = egui::Rect::from_center_size(center, egui::vec2(22.0, 22.0));
-        painter.rect_filled(rect, 4.0, status_soft_bg(status));
-        painter.rect_stroke(
-            rect,
-            4.0,
-            egui::Stroke::new(1.5, status_color(status)),
-            egui::StrokeKind::Inside,
-        );
-        painter.text(
-            center,
-            egui::Align2::CENTER_CENTER,
-            (ni_short_text(first_ni)).as_str(),
-            egui::FontId::proportional(if first_ni + 1 >= 100 { 10.5 } else { 12.0 }),
-            theme::text(),
-        );
+        paint_diamond(painter, center, 7.5, status);
         let resp = ui.interact(
             *hit_rect,
             egui::Id::unique(("road_gantt_node_marker", task.id.as_str(), first_ni)),
@@ -2523,8 +2898,9 @@ fn draw_gantt_cluster(
     let resp = resp
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(format!(
-            "位置接近的 {k} 个节点（{}\n单击展开列表逐个打开",
+            "位置接近的 {k} 个节点（首个：{}；{}）\n单击展开完整列表逐个打开",
             task.nodes[first_ni].name.trim(),
+            week::format_due_full_tip(&task.nodes[first_ni].due_date),
         ));
     let _ = resp.clicked();
     egui::Popup::menu(&resp).width(320.0).show(|ui| {
@@ -2573,10 +2949,6 @@ fn draw_gantt_cluster(
     });
 }
 
-fn ni_short_text(ni: usize) -> String {
-    (ni + 1).to_string()
-}
-
 // ───────────────────────────── 责任矩阵 ─────────────────────────────
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2585,11 +2957,33 @@ enum NarrowMatrixPane {
     Detail,
 }
 
+pub(super) fn matrix_layout_widths(
+    view_w: f32,
+    owner_w: f32,
+    bar_use: f32,
+) -> (bool, f32, f32, f32, f32) {
+    let wide = view_w >= 1120.0;
+    let side_w = if wide {
+        (view_w * 0.27).clamp(268.0, 348.0)
+    } else {
+        0.0
+    };
+    let gap = if wide { 10.0 } else { 0.0 };
+    let table_w = if wide {
+        (view_w - side_w - gap).max(480.0)
+    } else {
+        view_w
+    };
+    let timeline_budget = (table_w - 2.0 - owner_w - bar_use - 4.0).max(160.0);
+    (wide, side_w, table_w, timeline_budget, gap)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn matrix_view(
     ui: &mut egui::Ui,
     doc: &RoadmapDoc,
     filter: &mut RoadmapFilter,
+    effective_filter: &RoadmapFilter,
     horizon: &mut HorizonPreset,
     granularity: &mut TimelineGranularity,
     date_granularity: DateGranularity,
@@ -2598,30 +2992,29 @@ fn matrix_view(
     archived: bool,
     manuscript_id: i64,
 ) {
-    let refs = collect_refs(doc, filter);
+    let refs = collect_refs(doc, effective_filter);
     let owners = owners_from_refs(&refs);
     let shift_key = egui::Id::unique(("road_matrix_window_shift", manuscript_id));
     let mut shift = read_shift(ui.ctx(), shift_key, manuscript_id, *horizon);
     let view_w = ui.available_width();
+    let bar_use = ui.spacing().scroll.allocated_width();
     let owner_w = if view_w < 560.0 { 140.0 } else { 158.0 };
+    let (wide_layout, side_w, table_w, timeline_budget, side_gap) =
+        matrix_layout_widths(view_w, owner_w, bar_use);
 
     let build_model =
-        |filter: &RoadmapFilter, shift_val: i32, h: HorizonPreset, g: TimelineGranularity| {
+        |model_filter: &RoadmapFilter, shift_val: i32, h: HorizonPreset, g: TimelineGranularity| {
             let (start, end, notice) = timeline::resolve_window(
-                filter,
+                model_filter,
                 h,
                 g,
                 refs_due_minmax(&refs),
                 today_date(),
                 shift_val,
             );
-            // 矩阵桶宽下限 56 保证「数字 + 主:协」两排可读，超出受控横滚；够宽仍铺满。
-            let view_timeline_w = (view_w - owner_w - 14.0).max(160.0);
-            let mut model = TimelineModel::new(start, end, g, view_timeline_w);
-            if model.buckets.len() as f32 * 56.0 > view_timeline_w {
-                model.bucket_w = 56.0;
-                model.total_w = model.bucket_w * model.buckets.len() as f32;
-            }
+            let mut model = TimelineModel::new(start, end, g, timeline_budget);
+            model.bucket_w = model.bucket_w.max(56.0);
+            model.total_w = model.bucket_w * model.buckets.len() as f32;
             let outside = refs
                 .iter()
                 .filter(|n| node_due(n.node).is_some_and(|d| model.bucket_index_of(d).is_none()))
@@ -2629,7 +3022,8 @@ fn matrix_view(
             (model, notice, outside)
         };
 
-    let (preview_model, _, outside_preview) = build_model(filter, shift, *horizon, *granularity);
+    let (preview_model, _, outside_preview) =
+        build_model(effective_filter, shift, *horizon, *granularity);
     let unplaced_refs: Vec<NodeRef<'_>> = refs
         .iter()
         .copied()
@@ -2659,6 +3053,7 @@ fn matrix_view(
         ui,
         doc,
         filter,
+        effective_filter,
         horizon,
         granularity,
         &range_label,
@@ -2670,12 +3065,13 @@ fn matrix_view(
             unassigned: preview_unassigned,
             unplaced: unplaced_count,
         },
+        None,
     );
     if outcome.horizon_changed || outcome.reset_shift {
         shift = 0;
     }
     shift += outcome.shift_delta;
-    let (mut model, _, _) = build_model(filter, shift, *horizon, *granularity);
+    let (mut model, _, _) = build_model(effective_filter, shift, *horizon, *granularity);
     if outcome.jump_outside {
         let mut dates_out: Vec<NaiveDate> = refs
             .iter()
@@ -2685,13 +3081,13 @@ fn matrix_view(
         dates_out.sort();
         if let Some(target_d) = dates_out.first().copied() {
             shift = shift_for_target_date(
-                filter,
+                effective_filter,
                 *horizon,
                 *granularity,
                 refs_due_minmax(&refs),
                 target_d,
             );
-            model = build_model(filter, shift, *horizon, *granularity).0;
+            model = build_model(effective_filter, shift, *horizon, *granularity).0;
         }
     }
     write_shift(ui.ctx(), shift_key, manuscript_id, *horizon, shift);
@@ -2739,12 +3135,11 @@ fn matrix_view(
         *matrix_cell = Some((owners[oi].key.clone(), date_iso(model.buckets[bi].start)));
     }
 
-    let avail_w = ui.available_width();
-    if avail_w >= 1120.0 {
-        let gap = 10.0;
-        let side_w = (avail_w * 0.27).clamp(268.0, 348.0);
-        let table_w = (avail_w - side_w - gap).max(480.0);
+    let avail_w = view_w;
+    if wide_layout {
+        let gap = side_gap;
         let panel_h = ui.available_height().max(160.0);
+        let mut wide_double: Option<(usize, usize)> = None;
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
@@ -2752,7 +3147,7 @@ fn matrix_view(
                 egui::vec2(table_w, panel_h),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    draw_matrix_table_panel(
+                    wide_double = draw_matrix_table_panel(
                         ui,
                         &owners,
                         &model,
@@ -2762,6 +3157,7 @@ fn matrix_view(
                         &per_row_total,
                         &mut selected,
                         matrix_cell,
+                        pending_modal,
                         owner_w,
                         table_w,
                         panel_h,
@@ -2793,6 +3189,20 @@ fn matrix_view(
         if let Some((oi, bi)) = selected {
             *matrix_cell = Some((owners[oi].key.clone(), date_iso(model.buckets[bi].start)));
         }
+        let hint_key = egui::Id::unique("road_matrix_double_hint_global");
+        if let Some((oi, bi)) = wide_double {
+            let entries = &cells[oi][bi].entries;
+            if entries.len() == 1 {
+                open_node(pending_modal, &refs[entries[0]]);
+                ui.ctx().data_mut(|d| d.remove_temp::<String>(hint_key));
+            } else if entries.len() > 1 {
+                let text = format!(
+                    "该时段有 {} 个匹配节点，已在右侧明细面板列出（单击卡片打开）",
+                    entries.len()
+                );
+                ui.ctx().data_mut(|d| d.insert_temp(hint_key, text));
+            }
+        }
     } else {
         let pane_key = egui::Id::unique(("road_matrix_narrow_pane", manuscript_id));
         let mut pane = ui.ctx().data(|d| {
@@ -2806,6 +3216,13 @@ fn matrix_view(
                 })
                 .unwrap_or(NarrowMatrixPane::Grid)
         });
+        if pane == NarrowMatrixPane::Detail
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+            && ui.ctx().memory(|m| m.top_modal_layer().is_none())
+            && !ui.ctx().egui_wants_keyboard_input()
+        {
+            pane = NarrowMatrixPane::Grid;
+        }
         match pane {
             NarrowMatrixPane::Grid => {
                 // 严格按当前可用高度扣除底部固定信息条后给表体面板，绝不用 .max(130) 把表体强撑进底部横条。
@@ -2825,12 +3242,13 @@ fn matrix_view(
                     &per_row_total,
                     &mut selected,
                     matrix_cell,
+                    pending_modal,
                     owner_w,
                     avail_w,
                     table_panel_h,
                     manuscript_id,
                 );
-                if double_clicked {
+                if double_clicked.is_some() {
                     pane = NarrowMatrixPane::Detail;
                 }
                 // 固定单行高 32px 底部信息条：不换行不撑高，文字省略号、按钮完整可见，绝不被表体覆盖。
@@ -2969,11 +3387,12 @@ fn draw_matrix_table_panel(
     per_row_total: &[usize],
     selected: &mut Option<(usize, usize)>,
     matrix_cell: &mut Option<(String, String)>,
+    pending_modal: &mut Option<Modal>,
     owner_w: f32,
     panel_w: f32,
     panel_h: f32,
     manuscript_id: i64,
-) -> bool {
+) -> Option<(usize, usize)> {
     let outer_frame = egui::Frame::new()
         .fill(theme::surface())
         .stroke(egui::Stroke::new(1.0, theme::border()))
@@ -2994,6 +3413,7 @@ fn draw_matrix_table_panel(
         per_row_total,
         selected,
         matrix_cell,
+        pending_modal,
         owner_w,
         (panel_w - 2.0).max(100.0),
         real_view_h,
@@ -3008,24 +3428,25 @@ fn draw_matrix_table_inner(
     ui: &mut egui::Ui,
     owners: &[OwnerInfo],
     model: &TimelineModel,
-    _refs: &[NodeRef<'_>],
+    refs: &[NodeRef<'_>],
     cells: &[Vec<MatrixCell>],
     per_bucket_total: &[usize],
     per_row_total: &[usize],
     selected: &mut Option<(usize, usize)>,
     matrix_cell: &mut Option<(String, String)>,
+    pending_modal: &mut Option<Modal>,
     owner_w: f32,
     view_w: f32,
     view_h: f32,
     manuscript_id: i64,
-) -> bool {
+) -> Option<(usize, usize)> {
     if owners.is_empty() || model.buckets.is_empty() {
         ui.label(
             egui::RichText::new("当前筛选下没有可显示的负责人或时间桶。")
                 .size(theme::font_sizes::SMALL)
                 .color(theme::text_soft()),
         );
-        return false;
+        return None;
     }
 
     let bucket_count = model.buckets.len();
@@ -3038,12 +3459,13 @@ fn draw_matrix_table_inner(
     let scroll_h = (view_h - MATRIX_FOOTER_H - item_gap_y - 2.0).max(32.0);
 
     // 方向键移动选中格：在矩阵悬停且无文本输入焦点，或矩阵格获得焦点时响应。
-    let mut arrow_delta: Option<(isize, isize)> = None;
-    let mut double_clicked_cell = false;
+    let mut double_clicked_pos: Option<(usize, usize)> = None;
 
     let mut canvas_min = egui::Pos2::ZERO;
+    let mut owner_row_clicked: Option<usize> = None;
     let out = egui::ScrollArea::both()
         .id_salt(("roadmap_matrix_table", manuscript_id))
+        .animated(false)
         .max_height(scroll_h)
         .min_scrolled_height(0.0)
         .auto_shrink([false, false])
@@ -3099,13 +3521,10 @@ fn draw_matrix_table_inner(
             // 键盘方向键：若焦点在本矩阵任一格上（或鼠标在矩阵内且无控件焦点）。
             let focused_id = ui.ctx().memory(|m| m.focused());
             let focus_in_matrix = focused_id.is_some_and(|fid| cell_ids.contains(&fid));
-            let pointer_in_matrix = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| {
-                let view_rect = egui::Rect::from_min_max(
-                    egui::pos2(origin.x, origin.y),
-                    egui::pos2(origin.x + view_w, origin.y + view_h),
-                );
-                view_rect.contains(p)
-            });
+            let pointer_in_matrix = ui
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| clip.contains(p));
+            let mut arrow_delta: Option<(isize, isize)> = None;
             if focus_in_matrix || (pointer_in_matrix && focused_id.is_none()) {
                 let right =
                     ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight));
@@ -3169,13 +3588,22 @@ fn draw_matrix_table_inner(
                         }
                     }
 
-                    // 不在左侧冻结列可视区内才注册格子交互（冻结 Area 覆盖下方不抢点击）。
-                    if !rect.intersects(vis_cells) {
+                    let cell_vis = rect.intersect(egui::Rect::from_min_max(
+                        egui::pos2(clip.left() + owner_w, clip.top()),
+                        clip.max,
+                    ));
+                    if cell_vis.width() < 8.0
+                        || cell_vis.height() < 8.0
+                        || !rect.intersects(vis_cells)
+                    {
                         continue;
                     }
 
-                    let resp =
-                        ui.interact(rect, cell_ids[oi * bucket_count + bi], egui::Sense::click());
+                    let resp = ui.interact(
+                        cell_vis,
+                        cell_ids[oi * bucket_count + bi],
+                        egui::Sense::click(),
+                    );
                     let owner_label = &owners[oi];
                     let range_text = bucket_range_text(model, bi);
                     let tip = if count > 0 {
@@ -3207,12 +3635,64 @@ fn draw_matrix_table_inner(
                         *matrix_cell =
                             Some((owners[oi].key.clone(), date_iso(model.buckets[bi].start)));
                         resp.request_focus();
+                        ui.ctx().data_mut(|d| {
+                            d.remove_temp::<String>(egui::Id::unique(
+                                "road_matrix_double_hint_global",
+                            ))
+                        });
                     }
                     if resp.double_clicked() {
                         *selected = Some((oi, bi));
                         *matrix_cell =
                             Some((owners[oi].key.clone(), date_iso(model.buckets[bi].start)));
-                        double_clicked_cell = true;
+                        double_clicked_pos = Some((oi, bi));
+                    }
+                    {
+                        let ctx_menu_ui = &resp;
+                        egui::Popup::context_menu(ctx_menu_ui).show(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} · {}",
+                                    owner_label.short, range_text
+                                ))
+                                .size(theme::font_sizes::SMALL)
+                                .color(theme::text_soft()),
+                            );
+                            if cell.entries.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("该时段暂无匹配节点")
+                                        .color(theme::text_soft()),
+                                );
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("road_matrix_cell_menu", manuscript_id, oi, bi))
+                                    .max_height(240.0)
+                                    .show(ui, |ui| {
+                                        for &ri in &cell.entries {
+                                            let nr = &refs[ri];
+                                            let label = format!(
+                                                "{} · {}",
+                                                nr.node.name.trim(),
+                                                timeline::node_due_label(
+                                                    nr.node,
+                                                    DateGranularity::Day
+                                                )
+                                            );
+                                            if ui
+                                                .add(theme::menu_item(
+                                                    theme::Icon::FileText,
+                                                    &ellipsize_width(ui, &label, 280.0, 12.5),
+                                                ))
+                                                .on_hover_text(&label)
+                                                .clicked()
+                                            {
+                                                open_node(pending_modal, nr);
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                            }
+                        });
                     }
                     if resp.hovered() {
                         ui.painter().rect_stroke(
@@ -3240,20 +3720,18 @@ fn draw_matrix_table_inner(
                     if count > 0 {
                         let sub_text = if owner_label.is_unassigned {
                             "未指派".to_string()
-                        } else if bucket_w >= 84.0 {
-                            let full = format!("主{}/协{}", cell.primary, cell.coop);
+                        } else {
+                            let full = format!("主 {} · 协 {}", cell.primary, cell.coop);
                             let gw = ui
                                 .painter()
                                 .layout_no_wrap(full.clone(), font_sub.clone(), theme::text_soft())
                                 .size()
                                 .x;
-                            if gw <= bucket_w - 6.0 {
+                            if gw <= bucket_w - 4.0 {
                                 full
                             } else {
                                 format!("{}:{}", cell.primary, cell.coop)
                             }
-                        } else {
-                            format!("{}:{}", cell.primary, cell.coop)
                         };
                         let gw = ui
                             .painter()
@@ -3302,38 +3780,93 @@ fn draw_matrix_table_inner(
                     }
                 }
             }
+
+            if let Some((do_dy, do_dx)) = arrow_delta
+                && let Some((oi_ref, bi_ref)) = selected
+            {
+                let noi = (*oi_ref as isize + do_dy).clamp(0, owners.len() as isize - 1) as usize;
+                let nbi = (*bi_ref as isize + do_dx).clamp(0, bucket_count as isize - 1) as usize;
+                *selected = Some((noi, nbi));
+                *matrix_cell = Some((owners[noi].key.clone(), date_iso(model.buckets[nbi].start)));
+                let next_id = cell_ids[noi * bucket_count + nbi];
+                ui.ctx().memory_mut(|m| m.request_focus(next_id));
+                let nx0 = origin.x + owner_w + nbi as f32 * bucket_w;
+                let ny0 = origin.y + MATRIX_HEADER_H + noi as f32 * MATRIX_ROW_H;
+                let adjusted = egui::Rect::from_min_max(
+                    egui::pos2(nx0 - owner_w, ny0 - MATRIX_HEADER_H),
+                    egui::pos2(nx0 + bucket_w, ny0 + MATRIX_ROW_H),
+                );
+                ui.scroll_to_rect(adjusted, None);
+            }
+
+            let owner_hit_x0 = clip.left();
+            let owner_hit_clip = egui::Rect::from_min_max(
+                egui::pos2(owner_hit_x0, clip.top() + MATRIX_HEADER_H),
+                egui::pos2(owner_hit_x0 + owner_w, clip.bottom()),
+            );
+            for (oi, owner) in owners.iter().enumerate() {
+                let sy0 = origin.y + MATRIX_HEADER_H + oi as f32 * MATRIX_ROW_H;
+                let sy1 = sy0 + MATRIX_ROW_H;
+                let row_screen = egui::Rect::from_min_max(
+                    egui::pos2(owner_hit_x0, sy0),
+                    egui::pos2(owner_hit_x0 + owner_w, sy1),
+                );
+                let hit_rect = row_screen.intersect(owner_hit_clip);
+                if hit_rect.height() < 4.0 {
+                    continue;
+                }
+                let resp = ui.interact(
+                    hit_rect,
+                    egui::Id::unique(("road_matrix_owner_row", manuscript_id, owner.key.as_str())),
+                    egui::Sense::click(),
+                );
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Button,
+                        ui.is_enabled(),
+                        format!("责任人 {}", owner.short),
+                    )
+                });
+                let resp = resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!(
+                        "{} {}\n点击选中该负责人首个时段",
+                        owner.short, owner.role
+                    ));
+                if resp.clicked() {
+                    owner_row_clicked = Some(oi);
+                }
+            }
         });
 
-    if let Some((do_dy, do_dx)) = arrow_delta
-        && let Some((oi_ref, bi_ref)) = selected
-    {
-        let noi = (*oi_ref as isize + do_dy).clamp(0, owners.len() as isize - 1) as usize;
-        let nbi = (*bi_ref as isize + do_dx).clamp(0, bucket_count as isize - 1) as usize;
-        *selected = Some((noi, nbi));
-        *matrix_cell = Some((owners[noi].key.clone(), date_iso(model.buckets[nbi].start)));
-        let next_id = egui::Id::unique((
-            "road_matrix_cell_id",
-            manuscript_id,
-            owners[noi].key.as_str(),
-            nbi,
-        ));
-        ui.ctx().memory_mut(|m| m.request_focus(next_id));
-    }
-
     let inner = out.inner_rect;
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::unique(("road_test_matrix_geometry", manuscript_id)),
+            (
+                model.total_w,
+                (inner.width() - owner_w).max(0.0),
+                out.state.clamped_offset().x,
+                (out.content_size.x - inner.width()).max(0.0),
+                out.id,
+                inner,
+                owner_w,
+            ),
+        );
+    });
     let offset = out.state.clamped_offset();
     let ctx = ui.ctx().clone();
 
     // 冻结左列 Area（按 offset.y 偏移，行 y 公式与 canvas 完全相等）。
     let left_h = (inner.height() - MATRIX_HEADER_H).max(0.0);
-    let mut owner_row_clicked: Option<usize> = None;
     egui::Area::new(egui::Id::unique((
         "roadmap_matrix_left_area",
         manuscript_id,
     )))
     .order(egui::Order::Middle)
     .movable(false)
-    .interactable(true)
+    .interactable(false)
     .constrain(false)
     .fixed_pos(egui::pos2(inner.left(), inner.top() + MATRIX_HEADER_H))
     .show(&ctx, |ui| {
@@ -3360,12 +3893,10 @@ fn draw_matrix_table_inner(
                 egui::pos2(rect.left(), sy0),
                 egui::pos2(rect.right(), sy1),
             );
-            let resp = ui.interact(
-                row_screen,
-                egui::Id::unique(("road_matrix_owner_row", manuscript_id, owner.key.as_str())),
-                egui::Sense::click(),
-            );
-            if resp.hovered() {
+            let row_hovered = ui
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| row_screen.contains(p));
+            if row_hovered {
                 ui.painter()
                     .rect_filled(row_screen, 0.0, theme::surface_hover());
             }
@@ -3405,22 +3936,6 @@ fn draw_matrix_table_inner(
                 ],
                 egui::Stroke::new(1.0, theme::border()),
             );
-            resp.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::Role::Button,
-                    ui.is_enabled(),
-                    format!("责任人 {}", owner.short),
-                )
-            });
-            let resp = resp
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(format!(
-                    "{} {}\n点击选中该负责人首个时段",
-                    owner.short, owner.role
-                ));
-            if resp.clicked() {
-                owner_row_clicked = Some(oi);
-            }
         }
         ui.painter().line_segment(
             [
@@ -3451,7 +3966,7 @@ fn draw_matrix_table_inner(
     )))
     .order(egui::Order::Middle)
     .movable(false)
-    .interactable(true)
+    .interactable(false)
     .constrain(false)
     .fixed_pos(egui::pos2(inner.left() + owner_w, inner.top()))
     .show(&ctx, |ui| {
@@ -3484,7 +3999,7 @@ fn draw_matrix_table_inner(
     )))
     .order(egui::Order::Middle)
     .movable(false)
-    .interactable(true)
+    .interactable(false)
     .constrain(false)
     .fixed_pos(inner.min)
     .show(&ctx, |ui| {
@@ -3515,7 +4030,6 @@ fn draw_matrix_table_inner(
         );
     });
 
-    // 固定底部「时段人次（桶内合计）」行：在 ScrollArea 外下方，横向随 offset.x 同步平移。
     let (footer_rect, footer_resp) =
         ui.allocate_exact_size(egui::vec2(view_w, MATRIX_FOOTER_H), egui::Sense::hover());
     let footer_clip = egui::Rect::from_min_max(
@@ -3568,8 +4082,10 @@ fn draw_matrix_table_inner(
             theme::text(),
         );
     }
-    footer_resp.on_hover_text("时段人次（桶内合计）：每列合计为该时间桶内所有负责人的人次之和，各桶之和等于顶部人次总数。");
-    double_clicked_cell
+    footer_resp.on_hover_text(
+        "时段合计：每列合计为该时段内所有负责人的人次之和，各时段之和等于顶部总人次。",
+    );
+    double_clicked_pos
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3713,20 +4229,30 @@ fn draw_matrix_side_body_inner(
     );
     if owner.is_unassigned {
         ui.label(
-            egui::RichText::new(format!("本桶 {} 个未指派节点", cell.entries.len()))
+            egui::RichText::new(format!("本时段 {} 个未指派节点", cell.entries.len()))
                 .size(theme::font_sizes::SMALL)
                 .color(theme::text_soft()),
         );
     } else {
         ui.label(
             egui::RichText::new(format!(
-                "本桶 {} 个节点 · 主责 {} · 协作 {}",
+                "本时段 {} 个节点 · 主责 {} · 协作 {}",
                 cell.entries.len(),
                 cell.primary,
                 cell.coop
             ))
             .size(theme::font_sizes::SMALL)
             .color(theme::text_soft()),
+        );
+    }
+    if let Some(hint) = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(egui::Id::unique("road_matrix_double_hint_global")))
+    {
+        ui.label(
+            egui::RichText::new(hint)
+                .size(theme::font_sizes::SMALL)
+                .color(theme::text()),
         );
     }
     ui.add_space(4.0);
@@ -3921,51 +4447,136 @@ fn draw_matrix_node_card(
 
 // ───────────────────────────── 推进看板 ─────────────────────────────
 
+fn kanban_selected_key(manuscript_id: i64) -> egui::Id {
+    egui::Id::unique(("road_kanban_selected_card", manuscript_id))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn kanban_view(
     ui: &mut egui::Ui,
     doc: &RoadmapDoc,
     filter: &mut RoadmapFilter,
+    effective_filter: &RoadmapFilter,
     date_granularity: DateGranularity,
-    expanded: &mut [bool; 5],
+    selected_task: &mut Option<String>,
     pending_modal: &mut Option<Modal>,
     archived: bool,
+    manuscript_id: i64,
 ) {
-    let refs = collect_refs(doc, filter);
+    let refs = collect_refs(doc, effective_filter);
     if refs.is_empty() {
         draw_overview_empty(ui, doc, filter, pending_modal, archived, 0.0);
         return;
     }
 
-    let mut specs: Vec<(NodeStatus, &'static str)> = vec![
-        (NodeStatus::Todo, "尚未启动，等待排期"),
-        (NodeStatus::Doing, "正在推进，验收部分达成"),
-        (NodeStatus::Done, "验收条目全部达成"),
-        (NodeStatus::Delayed, "已过到期日仍未闭环"),
+    let hints = [
+        "尚未评定验收状态",
+        "尚未启动，等待排期",
+        "正在推进，检验部分达成",
+        "检验条目全部达成",
+        "已过到期日仍未闭环",
     ];
-    if refs
-        .iter()
-        .any(|node| node.node.effective_status() == NodeStatus::None)
-    {
-        specs.insert(0, (NodeStatus::None, "尚未评定验收状态"));
-    }
+    let specs: Vec<(NodeStatus, &'static str)> = NodeStatus::ALL.into_iter().zip(hints).collect();
 
-    let gap = 8.0f32;
-    let n = specs.len() as f32;
+    let columns_nodes: Vec<Vec<NodeRef<'_>>> = specs
+        .iter()
+        .map(|(status, _)| {
+            let mut nodes: Vec<NodeRef<'_>> = refs
+                .iter()
+                .copied()
+                .filter(|node| node.node.effective_status() == *status)
+                .collect();
+            nodes.sort_by(|a, b| {
+                let da = node_due(a.node);
+                let db = node_due(b.node);
+                (da.is_none(), da, a.task.code.trim(), a.node_index).cmp(&(
+                    db.is_none(),
+                    db,
+                    b.task.code.trim(),
+                    b.node_index,
+                ))
+            });
+            nodes
+        })
+        .collect();
+
+    let narrow = ui.available_width() < 1000.0;
+    let gap = if narrow { 6.0f32 } else { 8.0f32 };
+    let n = specs.len();
     let avail_w = ui.available_width().max(1.0);
-    let ideal_min_col = 176.0f32;
-    let (width, _total_width) = if n * ideal_min_col + gap * (n - 1.0) <= avail_w {
-        let w = (avail_w - gap * (n - 1.0)) / n;
-        (w, n * w + gap * (n - 1.0))
+    let width = if narrow {
+        236.0
     } else {
-        // 窄屏按恰好两列铺满当前视口：第 3 列从视口右缘之外开始，不会露出半截底按钮文字。
-        let w = ((avail_w - gap * 2.0) / 2.0).max(200.0);
-        (w, n * w + gap * (n - 1.0))
+        ((avail_w - gap * (n as f32 - 1.0)) / n as f32).max(176.0)
     };
 
-    let avail_h = ui.available_height().max(100.0);
+    let mut scroll_to_col: Option<usize> = None;
+    if narrow {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (ci, (status, _)) in specs.iter().enumerate() {
+                let label = status.label();
+                let count = columns_nodes[ci].len();
+                let chip_text = format!("{label} {count}");
+                let font = grid::font_ui(11.5);
+                let galley = ui.painter().layout_no_wrap(chip_text, font, theme::text());
+                let pill_w = (galley.size().x + 24.0).max(54.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(pill_w, 24.0), egui::Sense::hover());
+                let resp = ui
+                    .interact(
+                        rect,
+                        egui::Id::unique(("road_kanban_anchor", manuscript_id, ci)),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, format!("定位到{label}列"))
+                });
+                ui.painter()
+                    .rect_filled(rect, 12.0, status_soft_bg(*status));
+                ui.painter().rect_stroke(
+                    rect,
+                    12.0,
+                    egui::Stroke::new(
+                        1.0,
+                        if *status == NodeStatus::None {
+                            theme::border_strong()
+                        } else {
+                            theme::border()
+                        },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().circle_filled(
+                    egui::pos2(rect.left() + 8.0, rect.center().y),
+                    3.0,
+                    status_color(*status),
+                );
+                ui.painter().galley(
+                    egui::pos2(rect.left() + 14.0, rect.center().y - galley.size().y * 0.5),
+                    galley,
+                    theme::text(),
+                );
+                let resp = resp.on_hover_text(format!("滚动定位到「{label}」列（{count} 个节点）"));
+                if resp.clicked() {
+                    scroll_to_col = Some(ci);
+                }
+            }
+        });
+        ui.add_space(4.0);
+    }
 
-    egui::ScrollArea::horizontal()
-        .id_salt("roadmap_kanban_scroll")
+    let avail_h = ui.available_height().max(100.0);
+    let mut selected_card = ui
+        .ctx()
+        .data(|d| d.get_temp::<Option<String>>(kanban_selected_key(manuscript_id)))
+        .flatten();
+
+    let out = egui::ScrollArea::horizontal()
+        .id_salt(("roadmap_kanban_scroll", manuscript_id))
+        .animated(false)
         .scroll([true, false])
         .max_height(avail_h)
         .min_scrolled_height(0.0)
@@ -3974,52 +4585,58 @@ fn kanban_view(
             egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
         )
         .show(ui, |ui| {
-            // 在闭包内读取真实内视口高度并留出 4px 底部安全余量，保证列底框与「展开其余」底框绝不被裁剪。
             let column_height = (ui.available_height() - 4.0).max(60.0);
             ui.spacing_mut().item_spacing.x = gap;
             ui.spacing_mut().item_spacing.y = 0.0;
-            // 显式横向布局：ScrollArea 内层 ui 默认继承外层 top_down，必须套 horizontal，
-            // 否则各列按 allocate_exact_size 竖向向下堆叠、后面的列被挤出可视区。
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for (status, hint) in specs {
-                    let toggle_index = NodeStatus::ALL
-                        .iter()
-                        .position(|s| *s == status)
-                        .unwrap_or(0);
-                    let mut nodes: Vec<NodeRef<'_>> = refs
-                        .iter()
-                        .copied()
-                        .filter(|node| node.node.effective_status() == status)
-                        .collect();
-                    nodes.sort_by(|a, b| {
-                        let da = node_due(a.node);
-                        let db = node_due(b.node);
-                        (da.is_none(), da, a.task.code.trim(), a.node_index).cmp(&(
-                            db.is_none(),
-                            db,
-                            b.task.code.trim(),
-                            b.node_index,
-                        ))
-                    });
-                    draw_kanban_column(
-                        ui,
-                        status,
-                        hint,
-                        &nodes,
-                        width,
-                        column_height,
-                        expanded[toggle_index],
-                        toggle_index,
-                        expanded,
-                        date_granularity,
-                        pending_modal,
-                        archived,
-                    );
-                }
-            });
+            let col_rects: Vec<egui::Rect> = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let mut rects = Vec::with_capacity(specs.len());
+                    for ((status, hint), nodes) in specs.iter().zip(columns_nodes.iter()) {
+                        let col_rect = draw_kanban_column(
+                            ui,
+                            *status,
+                            hint,
+                            nodes,
+                            width,
+                            column_height,
+                            date_granularity,
+                            &mut selected_card,
+                            selected_task,
+                            pending_modal,
+                            archived,
+                        );
+                        rects.push(col_rect);
+                    }
+                    rects
+                })
+                .inner;
+            if let Some(ci) = scroll_to_col
+                && let Some(target) = col_rects.get(ci)
+            {
+                ui.scroll_to_rect(*target, Some(egui::Align::Min));
+            }
         });
+
+    if ui.ctx().memory(|m| m.top_modal_layer().is_none())
+        && !ui.ctx().egui_wants_keyboard_input()
+        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+        && let Some(sel_id) = selected_card.as_deref()
+        && let Some(nr) = refs.iter().find(|r| r.node.id == sel_id)
+    {
+        open_node(pending_modal, nr);
+    }
+
+    let _ = out.inner_rect;
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(kanban_selected_key(manuscript_id), selected_card);
+        #[cfg(test)]
+        d.insert_temp(
+            egui::Id::unique(("road_test_kanban_viewport", manuscript_id)),
+            (out.inner_rect, out.state.clamped_offset().x),
+        );
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4030,13 +4647,12 @@ fn draw_kanban_column(
     nodes: &[NodeRef<'_>],
     width: f32,
     height: f32,
-    is_expanded: bool,
-    toggle_index: usize,
-    expanded: &mut [bool; 5],
     date_granularity: DateGranularity,
+    selected_card: &mut Option<String>,
+    selected_task: &mut Option<String>,
     pending_modal: &mut Option<Modal>,
     archived: bool,
-) {
+) -> egui::Rect {
     let label = status.label();
     let (col_rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let inner = col_rect.shrink2(egui::vec2(6.0, 6.0));
@@ -4072,21 +4688,36 @@ fn draw_kanban_column(
     let header_rect =
         egui::Rect::from_min_max(inner.min, egui::pos2(inner.right(), inner.top() + 30.0));
     // 用五种不同状态图标代替四枚同形圆点：即使某主题相近色也不只靠颜色区分状态。
-    status_menu_icon(status)
-        .image_sized(14.0)
-        .tint(status_color(status))
-        .paint_at(
-            &child,
-            egui::Rect::from_center_size(
-                egui::pos2(header_rect.left() + 10.0, header_rect.center().y),
-                egui::vec2(14.0, 14.0),
-            ),
+    if status == NodeStatus::None {
+        child.painter().circle_stroke(
+            egui::pos2(header_rect.left() + 10.0, header_rect.center().y),
+            5.0,
+            egui::Stroke::new(1.6, status_color(NodeStatus::None)),
         );
-    child.painter().text(
-        egui::pos2(header_rect.left() + 21.0, header_rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::proportional(13.5),
+    } else {
+        status_menu_icon(status)
+            .image_sized(14.0)
+            .tint(status_color(status))
+            .paint_at(
+                &child,
+                egui::Rect::from_center_size(
+                    egui::pos2(header_rect.left() + 10.0, header_rect.center().y),
+                    egui::vec2(14.0, 14.0),
+                ),
+            );
+    }
+    let header_label_font = grid::font_h1(13.5);
+    let label_galley =
+        child
+            .painter()
+            .layout_no_wrap(label.to_owned(), header_label_font, theme::text());
+    let label_w = label_galley.size().x;
+    child.painter().galley(
+        egui::pos2(
+            header_rect.left() + 21.0,
+            header_rect.center().y - label_galley.size().y * 0.5,
+        ),
+        label_galley,
         theme::text(),
     );
     // 计数胶囊（文字高对比 text）。
@@ -4129,9 +4760,9 @@ fn draw_kanban_column(
         theme::text(),
     );
     // 中间位置在宽度允许时写简短提示。
-    let hint_left = header_rect.left() + 24.0 + label.len() as f32 * 13.5;
+    let hint_left = header_rect.left() + 21.0 + label_w + 6.0;
     let hint_right = pill_rect.left() - 8.0;
-    if hint_right - hint_left >= 44.0 {
+    if hint_right - hint_left >= 36.0 {
         let hint_show = ellipsize_width(
             &child,
             hint,
@@ -4139,7 +4770,7 @@ fn draw_kanban_column(
             theme::font_sizes::SMALL,
         );
         child.painter().text(
-            egui::pos2(hint_left + 4.0, header_rect.center().y),
+            egui::pos2(hint_left, header_rect.center().y),
             egui::Align2::LEFT_CENTER,
             hint_show,
             font12.clone(),
@@ -4153,36 +4784,37 @@ fn draw_kanban_column(
         ],
         egui::Stroke::new(1.0, theme::border()),
     );
-    child
-        .interact(
-            header_rect,
-            egui::Id::unique(("road_kanban_head", status.as_str())),
-            egui::Sense::hover(),
+    let head_resp = child.interact(
+        header_rect,
+        egui::Id::unique(("road_kanban_head", status.as_str())),
+        egui::Sense::hover(),
+    );
+    head_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Label,
+            ui.is_enabled(),
+            format!("看板列标题 {label}"),
         )
-        .on_hover_text(format!("{label}：{hint}（{count_text} 项）"));
+    });
+    head_resp.on_hover_text(format!("{label}：{hint}（{count_text} 项）"));
 
-    // 固定底部「展开其余 / 收起」槽位。
-    let has_more = nodes.len() > KANBAN_PREVIEW;
-    let footer_h = if has_more { 32.0 } else { 0.0 };
-    let footer_top = inner.bottom() - footer_h;
-
-    // 中间列表区：严格取 header_bottom..footer_top，卡片绝不压底按钮。
     let list_top = header_rect.bottom() + 4.0;
-    let list_bottom = if has_more {
-        (footer_top - 4.0).max(list_top + 16.0)
+    let list_bottom = inner.bottom();
+    let whole_slots = ((list_bottom - list_top) / KANBAN_CARD_SLOT_H)
+        .floor()
+        .max(1.0) as usize;
+    let visible_slots = whole_slots.min(nodes.len().max(1));
+    let snapped_h = (visible_slots as f32 * KANBAN_CARD_SLOT_H).min(list_bottom - list_top);
+    let list_bottom = if nodes.is_empty() {
+        list_bottom
     } else {
-        inner.bottom()
+        (list_top + snapped_h).min(list_bottom)
     };
     let list_rect = egui::Rect::from_min_max(
         egui::pos2(inner.left(), list_top),
         egui::pos2(inner.right(), list_bottom),
     );
     let list_h = list_rect.height().max(20.0);
-    let shown = if is_expanded {
-        nodes.len()
-    } else {
-        nodes.len().min(KANBAN_PREVIEW)
-    };
 
     let mut list_ui = child.new_child(
         egui::UiBuilder::new()
@@ -4190,7 +4822,7 @@ fn draw_kanban_column(
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     list_ui.set_clip_rect(list_rect.intersect(child.clip_rect()));
-    egui::ScrollArea::vertical()
+    let col_scroll = egui::ScrollArea::vertical()
         .id_salt(("roadmap_kanban_column", status.as_str()))
         .max_height(list_h)
         .min_scrolled_height(list_h)
@@ -4198,8 +4830,9 @@ fn draw_kanban_column(
         .scroll_bar_visibility(
             egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
         )
-        .show(&mut list_ui, |ui| {
-            if shown == 0 {
+        .show_viewport(&mut list_ui, |ui, viewport| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if nodes.is_empty() {
                 ui.add_space(6.0);
                 ui.add(
                     egui::Label::new(
@@ -4211,269 +4844,341 @@ fn draw_kanban_column(
                 );
                 return;
             }
-            for node in &nodes[..shown] {
-                kanban_card(ui, node, list_h, date_granularity, pending_modal, archived);
+            let total_n = nodes.len();
+            let first = ((viewport.min.y / KANBAN_CARD_SLOT_H).floor().max(0.0) as usize)
+                .saturating_sub(1)
+                .min(total_n);
+            let end = (((viewport.max.y / KANBAN_CARD_SLOT_H).ceil().max(0.0) as usize) + 1)
+                .min(total_n)
+                .max(first);
+            let card_w = ui.available_width();
+            if first > 0 {
+                ui.allocate_exact_size(
+                    egui::vec2(card_w, first as f32 * KANBAN_CARD_SLOT_H),
+                    egui::Sense::hover(),
+                );
+            }
+            for node in nodes.iter().take(end).skip(first) {
+                let (slot_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(card_w, KANBAN_CARD_SLOT_H),
+                    egui::Sense::hover(),
+                );
+                kanban_card(
+                    ui,
+                    slot_rect,
+                    node,
+                    selected_card,
+                    selected_task,
+                    date_granularity,
+                    pending_modal,
+                    archived,
+                );
+            }
+            if end < total_n {
+                ui.allocate_exact_size(
+                    egui::vec2(card_w, (total_n - end) as f32 * KANBAN_CARD_SLOT_H),
+                    egui::Sense::hover(),
+                );
             }
         });
+    let _ = col_scroll.content_size.y;
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::unique(("road_test_kanban_col_scroll", status.as_str())),
+            (col_scroll.id, list_rect, col_scroll.content_size.y),
+        );
+    });
 
-    if has_more {
-        child.painter().line_segment(
-            [
-                egui::pos2(inner.left(), footer_top),
-                egui::pos2(inner.right(), footer_top),
-            ],
-            egui::Stroke::new(1.0, theme::border()),
-        );
-        let btn_rect = egui::Rect::from_min_max(
-            egui::pos2(inner.left(), footer_top + 4.0),
-            egui::pos2(inner.right(), (footer_top + 30.0).min(inner.bottom())),
-        );
-        let btn_label = if is_expanded {
-            "收起".to_string()
-        } else {
-            format!("展开其余 {} 项", nodes.len() - KANBAN_PREVIEW)
-        };
-        let clicked = child
-            .put(
-                btn_rect,
-                egui::Button::new(
-                    egui::RichText::new(btn_label)
-                        .size(theme::font_sizes::SMALL)
-                        .color(theme::text()),
-                )
-                .min_size(egui::vec2(btn_rect.width(), 24.0)),
-            )
-            .clicked();
-        if clicked {
-            expanded[toggle_index] = !expanded[toggle_index];
-        }
+    col_rect
+}
+
+fn draw_card_text_slot(
+    ui: &mut egui::Ui,
+    h: f32,
+    text: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+    max_rows: usize,
+) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::hover());
+    if text.trim().is_empty() {
+        return;
     }
+    let lh = grid::line_height_of(&font);
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::text::TextFormat {
+            font_id: font,
+            color,
+            line_height: Some(lh),
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = rect.width().max(8.0);
+    job.wrap.max_rows = max_rows.max(1);
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(rect.min, galley, color);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn kanban_card(
     ui: &mut egui::Ui,
+    slot_rect: egui::Rect,
     node_ref: &NodeRef<'_>,
-    list_height: f32,
+    selected_card: &mut Option<String>,
+    selected_task: &mut Option<String>,
     date_granularity: DateGranularity,
     pending_modal: &mut Option<Modal>,
     archived: bool,
 ) {
-    // 三档卡片密度：宽窗高窗舒展显示；紧凑高度露 ≥3 张；极矮列表保证 3 张完整可见。
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum CardDensity {
-        Standard,
-        Compact,
-        Mini,
-    }
-    let density = if list_height >= 4.0 * 110.0 {
-        CardDensity::Standard
-    } else if list_height >= 3.0 * 86.0 {
-        CardDensity::Compact
-    } else {
-        CardDensity::Mini
-    };
-
     let node = node_ref.node;
-    let frame = egui::Frame::new()
-        .fill(theme::surface())
-        .stroke(egui::Stroke::new(1.0, theme::border()))
-        .corner_radius(theme::chrome_radius(6))
-        .inner_margin(egui::Margin::same(if density == CardDensity::Mini {
-            6
-        } else {
-            8
-        }));
+    let card_rect = egui::Rect::from_min_max(
+        slot_rect.min,
+        egui::pos2(
+            slot_rect.right(),
+            (slot_rect.top() + KANBAN_CARD_H).min(slot_rect.bottom()),
+        ),
+    );
+    let selected = selected_card.as_deref() == Some(node.id.as_str());
+    let card_resp = ui.interact(
+        card_rect,
+        egui::Id::unique(("roadmap_kanban_card", node.id.as_str())),
+        egui::Sense::click(),
+    );
+    let fill = if selected {
+        theme::accent_soft()
+    } else if card_resp.hovered() {
+        theme::surface_hover()
+    } else {
+        theme::surface()
+    };
+    let stroke_c = if selected {
+        theme::accent()
+    } else if card_resp.hovered() {
+        theme::border_strong()
+    } else {
+        theme::border()
+    };
+    ui.painter()
+        .rect_filled(card_rect, theme::chrome_radius(6), fill);
+    ui.painter().rect_stroke(
+        card_rect,
+        theme::chrome_radius(6),
+        egui::Stroke::new(if selected { 1.8 } else { 1.0 }, stroke_c),
+        egui::StrokeKind::Inside,
+    );
+    let card_label = format!("看板卡片 {}", node.name.trim());
+    card_resp
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, card_label.clone()));
+
     let (done, total) = acceptance_counts(node);
     let status = node.effective_status();
 
-    let card = theme::clickable_card(
-        ui,
-        ("roadmap_kanban_card", node.id.as_str()),
-        frame,
-        false,
-        |ui| {
-            // 占满卡片净宽（由父列表扣除滚动条后的真实宽度决定），不手减像素留死白。
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = if density == CardDensity::Mini {
-                1.5
-            } else {
-                3.0
-            };
-
-            // 第一行：类别/编号 与 到期月。
-            egui::containers::Sides::new()
-                .height(16.0)
-                .shrink_left()
-                .show(
-                    ui,
-                    |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(format!(
-                                    "{} · {}.{}",
-                                    node_ref.category.name.trim(),
-                                    node_ref.task.code.trim(),
-                                    node_ref.node_index + 1
-                                ))
-                                .size(theme::font_sizes::SMALL)
-                                .color(theme::text_soft()),
-                            )
-                            .truncate(),
-                        );
-                    },
-                    |ui| {
-                        let has_due = node_due(node).is_some();
-                        let due_text = if node.due_date.trim().is_empty() {
-                            "未排期".to_string()
-                        } else {
-                            week::format_due_compact(&node.due_date, date_granularity)
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(due_text)
-                                    .size(theme::font_sizes::SMALL)
-                                    .color(if has_due {
-                                        theme::text_soft()
-                                    } else {
-                                        theme::text()
-                                    }),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(week::format_due_full_tip(&node.due_date));
-                    },
-                );
-
-            // 第二行：节点名（strong truncate）。
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(node.name.trim())
-                        .strong()
-                        .size(if density == CardDensity::Mini {
-                            13.0
-                        } else {
-                            13.5
-                        })
-                        .color(theme::text()),
-                )
-                .truncate(),
-            )
-            .on_hover_text(node.name.trim());
-
-            if density == CardDensity::Standard {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(node_ref.task.name.trim())
-                            .size(theme::font_sizes::SMALL)
-                            .color(theme::text_soft()),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(node_ref.task.name.trim());
-            }
-
-            // 底部行：进度短线（带描边轨道 + 状态色填充）与验收计数同行。
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let text = format!("验收 {done}/{total}");
-                let font = egui::FontId::proportional(theme::font_sizes::SMALL);
-                let text_w = ui
-                    .painter()
-                    .layout_no_wrap(text.clone(), font.clone(), theme::text_soft())
-                    .size()
-                    .x;
-                let bar_w = (ui.available_width() - text_w - 10.0).max(24.0);
-                let (bar, _) = ui.allocate_exact_size(egui::vec2(bar_w, 6.0), egui::Sense::hover());
-                ui.painter().rect_filled(bar, 3.0, theme::surface_sunk());
-                ui.painter().rect_stroke(
-                    bar,
-                    3.0,
-                    egui::Stroke::new(1.0, theme::border_strong()),
-                    egui::StrokeKind::Inside,
-                );
-                if total > 0 && done > 0 {
-                    let ratio = (done as f32 / total as f32).clamp(0.05, 1.0);
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_max(
-                            bar.min + egui::vec2(1.0, 1.0),
-                            egui::pos2(
-                                bar.left() + 1.0 + (bar.width() - 2.0) * ratio,
-                                bar.bottom() - 1.0,
-                            ),
-                        ),
-                        2.0,
-                        status_color(status),
-                    );
-                }
-                ui.label(
-                    egui::RichText::new(text)
-                        .size(theme::font_sizes::SMALL)
-                        .color(theme::text_soft()),
-                );
-            });
-
-            if density != CardDensity::Mini {
-                let owners = road_node_owner_names(node).join("、");
-                let units = node
-                    .responsible
-                    .iter()
-                    .map(|p| p.unit.trim())
-                    .filter(|u| !u.is_empty())
-                    .fold(Vec::<String>::new(), |mut acc, u| {
-                        if !acc.iter().any(|x| x == u) {
-                            acc.push(u.to_string());
-                        }
-                        acc
-                    })
-                    .join(" / ");
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!(
-                            "{} · {}",
-                            if owners.is_empty() {
-                                "未填责任人".into()
-                            } else {
-                                owners.clone()
-                            },
-                            if units.is_empty() {
-                                "未填单位".into()
-                            } else {
-                                units.clone()
-                            }
-                        ))
-                        .size(theme::font_sizes::SMALL)
-                        .color(theme::text_soft()),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(format!("责任人：{owners}\n责任单位：{units}"));
-            }
-        },
+    let inner_rect = card_rect.shrink2(egui::vec2(10.0, 6.0));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
     );
-    let response = card.response;
+    child.set_clip_rect(card_rect.intersect(ui.clip_rect()));
+    child.style_mut().interaction.selectable_labels = false;
+    child.spacing_mut().item_spacing.y = 2.0;
+    child.spacing_mut().interact_size.y = 16.0;
+
+    {
+        let (meta_rect, _) = child.allocate_exact_size(
+            egui::vec2(child.available_width(), 16.0),
+            egui::Sense::hover(),
+        );
+        let due_text = if node.due_date.trim().is_empty() {
+            "未排期".to_string()
+        } else {
+            grid_due_text(&node.due_date, date_granularity)
+        };
+        let date_font = grid::font_ui(11.5);
+        let date_g =
+            child
+                .painter()
+                .layout_no_wrap(due_text.clone(), date_font.clone(), theme::text_soft());
+        let date_x = (meta_rect.right() - date_g.size().x).max(meta_rect.left() + 20.0);
+        let left_text = format!(
+            "{} · {}",
+            node_ref.category.name.trim(),
+            node_ref.task.code.trim()
+        );
+        let left_font = grid::font_ui(11.0);
+        let mut job = egui::text::LayoutJob::single_section(
+            left_text,
+            egui::text::TextFormat {
+                font_id: left_font,
+                color: theme::text_soft(),
+                line_height: Some(16.0),
+                ..Default::default()
+            },
+        );
+        job.wrap.max_width = (date_x - meta_rect.left() - 8.0).max(24.0);
+        job.wrap.max_rows = 1;
+        job.wrap.overflow_character = Some('…');
+        let left_g = child.painter().layout_job(job);
+        child
+            .painter()
+            .galley(meta_rect.min, left_g, theme::text_soft());
+        child.painter().galley(
+            egui::pos2(date_x, meta_rect.center().y - date_g.size().y * 0.5),
+            date_g,
+            theme::text_soft(),
+        );
+        let date_hit = egui::Rect::from_min_max(
+            egui::pos2(date_x, meta_rect.top()),
+            meta_rect.right_bottom(),
+        );
+        child
+            .interact(
+                date_hit,
+                egui::Id::unique(("road_kanban_due_hover", node.id.as_str())),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(week::format_due_full_tip(&node.due_date));
+    }
+
+    let title_font = grid::font_body(13.5);
+    let title_h = grid::line_height_of(&title_font) * 2.0;
+    draw_card_text_slot(
+        &mut child,
+        title_h,
+        node.name.trim(),
+        title_font,
+        theme::text(),
+        2,
+    );
+
+    draw_card_text_slot(
+        &mut child,
+        17.5,
+        &format!("任务：{}", node_ref.task.name.trim()),
+        grid::font_ui(12.0),
+        theme::text_soft(),
+        1,
+    );
+
+    let mut owner_names: Vec<String> = Vec::new();
+    for raw in road_node_owner_names(node) {
+        let short = owner_short_name(&raw);
+        if !owner_names.contains(&short) {
+            owner_names.push(short);
+        }
+    }
+    let owners_display = if owner_names.is_empty() {
+        "未填责任人".to_string()
+    } else {
+        owner_names.join("、")
+    };
+    draw_card_text_slot(
+        &mut child,
+        17.5,
+        &owners_display,
+        grid::font_ui(12.0),
+        theme::text(),
+        1,
+    );
+
+    {
+        let (slot, _) = child.allocate_exact_size(
+            egui::vec2(child.available_width(), 18.0),
+            egui::Sense::hover(),
+        );
+        if total > 0 {
+            let label_text = format!("检验达成 {done}/{total}");
+            let label_font = grid::font_ui(11.5);
+            let lg = child
+                .painter()
+                .layout_no_wrap(label_text, label_font, theme::text());
+            let track_w = (slot.width() - lg.size().x - 8.0).max(32.0);
+            let track = egui::Rect::from_min_size(
+                egui::pos2(slot.left(), slot.center().y - 4.0),
+                egui::vec2(track_w, 8.0),
+            );
+            child
+                .painter()
+                .rect_filled(track, 3.0, theme::surface_sunk());
+            child.painter().rect_stroke(
+                track,
+                3.0,
+                egui::Stroke::new(1.0, theme::border_strong()),
+                egui::StrokeKind::Inside,
+            );
+            if done > 0 {
+                let it = track.shrink(1.0);
+                let ratio = (done as f32 / total as f32).clamp(0.0, 1.0);
+                let fw = (it.width() * ratio).max(2.5).min(it.width());
+                child.painter().rect_filled(
+                    egui::Rect::from_min_size(it.min, egui::vec2(fw, it.height())),
+                    2.0,
+                    status_color(status),
+                );
+            }
+            child.painter().galley(
+                egui::pos2(track.right() + 6.0, slot.center().y - lg.size().y * 0.5),
+                lg,
+                theme::text(),
+            );
+        } else {
+            let font = grid::font_ui(11.5);
+            child.painter().text(
+                egui::pos2(slot.left(), slot.center().y),
+                egui::Align2::LEFT_CENTER,
+                format!("未设检验标准 · {}", status.label()),
+                font,
+                theme::text_soft(),
+            );
+        }
+    }
+
+    let owners_full = road_node_owner_names(node).join("、");
+    let units_full = node
+        .responsible
+        .iter()
+        .map(|p| p.unit.trim())
+        .filter(|u| !u.is_empty())
+        .collect::<Vec<_>>()
+        .join("、");
     let status_hint = format!(
-        "{} · {} · {}\n状态：{}\n单击{}，右键更多",
+        "{}\n类别：{} · 任务：{}\n状态：{} · 到期：{}\n责任人：{}\n责任单位：{}\n单击选中，双击或 Enter {}",
+        node.name.trim(),
         node_ref.category.name.trim(),
         node_ref.task.name.trim(),
-        node_ref.node.name.trim(),
         status.label(),
+        week::format_due_full_tip(&node.due_date),
+        if owners_full.is_empty() {
+            "未填写".to_string()
+        } else {
+            owners_full
+        },
+        if units_full.is_empty() {
+            "未填写".to_string()
+        } else {
+            units_full
+        },
         if archived {
             "查看只读详情"
         } else {
             "编辑"
         }
     );
-    let response = response.on_hover_text(status_hint);
+    let response = card_resp.on_hover_text(status_hint);
     node_card_context_menu(ui, &response, node_ref, pending_modal, archived);
     if response.clicked() {
+        *selected_card = Some(node.id.clone());
+        *selected_task = Some(node_ref.task.id.clone());
+        response.request_focus();
+    }
+    if response.double_clicked() && !crate::work_plan_ui::modal_click_guarded(ui) {
         open_node(pending_modal, node_ref);
     }
-    ui.add_space(if density == CardDensity::Mini {
-        3.0
-    } else {
-        4.0
-    });
 }
 
 #[cfg(test)]
@@ -4645,5 +5350,78 @@ mod tests {
             assert_eq!(model.buckets.len(), expect_buckets);
             assert_eq!(model.unit, expect_unit);
         }
+    }
+
+    #[test]
+    fn manual_status_editable_matrix_width_budget_and_summary_labels_pure() {
+        let mut n = node("n-status", "2026-06", &["周明"]);
+        assert!(!manual_status_editable(&n), "有验收条目时状态由检验推导");
+        n.acceptance_items.clear();
+        n.acceptance = "旧文本标准".into();
+        assert!(
+            !manual_status_editable(&n),
+            "acceptance 文本回退仍产生条目时 effective_status 也非纯手动"
+        );
+        n.acceptance.clear();
+        assert!(
+            manual_status_editable(&n),
+            "无条目无回退文本时是手动状态节点"
+        );
+
+        let (wide, side_w, table_w, budget, gap) = matrix_layout_widths(1256.0, 158.0, 4.0);
+        assert!(wide);
+        assert!(
+            (budget - (table_w - 2.0 - 158.0 - 4.0 - 4.0)).abs() < 0.01,
+            "模型时间预算须留出外框与滚动条安全余量：budget={budget}, table_w={table_w}"
+        );
+        let table_actual_inner_w = (table_w - 2.0 - 158.0 - 4.0).max(160.0);
+        assert!(
+            budget <= table_actual_inner_w,
+            "预算不超真实 ScrollArea 内时间区宽度"
+        );
+        assert!(side_w + gap + table_w <= 1256.0 + 0.01);
+
+        let mut doc = RoadmapDoc::blank("摘要测试");
+        doc.categories.push(RoadCategory {
+            id: "cs".into(),
+            name: "类".into(),
+            tasks: vec![RoadTask {
+                id: "ts".into(),
+                code: "1".into(),
+                name: "任务".into(),
+                nodes: vec![node("sn", "2026-06-15", &[])],
+                ..Default::default()
+            }],
+        });
+        let s = filter_summary(&doc, &RoadmapFilter::default(), RoadmapView::Kanban)
+            .expect("看板摘要存在");
+        assert!(
+            s.contains("检验达成率") && !s.contains("验收 0/0"),
+            "摘要标签清晰：{s}"
+        );
+        let g = filter_summary(&doc, &RoadmapFilter::default(), RoadmapView::Gantt)
+            .expect("甘特摘要存在");
+        assert!(
+            g.contains("检验达成") && g.contains("逾期"),
+            "甘特摘要标签清晰：{g}"
+        );
+
+        assert!(drain_actions_test_empty_isolated());
+    }
+
+    fn drain_actions_test_empty_isolated() -> bool {
+        let ctx = egui::Context::default();
+        assert!(drain_actions(&ctx).is_empty());
+        queue_action(
+            &ctx,
+            OverviewAction::SetManualStatus {
+                node_id: "q-node".into(),
+                status: NodeStatus::Doing,
+            },
+        );
+        let drained = drain_actions(&ctx);
+        assert_eq!(drained.len(), 1);
+        assert!(drain_actions(&ctx).is_empty());
+        true
     }
 }

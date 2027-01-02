@@ -1,4 +1,3 @@
-//! 工作计划标签页界面：中间是只读分析视图（筛选、统计、表格），增删改全部走悬浮弹窗。
 //!
 //! 计划已从任务助手迁到稿件库：左栏文档列表不再存在，入口是稿件管理的「路线图 /
 //! 周工作计划」分类与打开后的计划标签页。编辑弹窗用 `egui::Modal` + `ModalGuard`
@@ -120,25 +119,17 @@ pub(crate) enum LoadedDoc {
     Weekly(Box<WeeklyDoc>),
 }
 
-/// 支持行内编辑的周计划文本字段（编号、任务名称、负责人只走档案弹窗，不混入行内文本编辑）。
-#[allow(dead_code)] // Wave 1 周表行内编辑接入后移除
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WeeklyTextField {
-    /// 本周计划 `entry.plan`。
     Plan,
-    /// 本周情况 `entry.exec`。
     Exec,
-    /// 下周计划：写入 `week_start + 7` 对应 entry 的 `plan`。
     NextPlan,
 }
 
-/// 正在进行的单元格行内编辑草稿；保存成功或 Esc 取消后清空。
-#[allow(dead_code)] // Wave 1 周表行内编辑接入后移除
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InlineEditState {
     pub task_id: String,
     pub field: WeeklyTextField,
-    /// 基准周（周一日期 `YYYY-MM-DD`）；`NextPlan` 保存时写 `week_start + 7`。
     pub week_start: String,
     pub draft: String,
 }
@@ -224,6 +215,14 @@ impl Modal {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LibraryStatusFilter {
+    #[default]
+    All,
+    Active,
+    Archived,
+}
+
 pub(crate) struct PlanTab {
     pub kind: DocKind,
     pub manuscript_id: i64,
@@ -256,8 +255,6 @@ pub(crate) struct PlanTab {
     pub gantt_page: usize,
     /// `(owner_key, 桶起始日 YYYY-MM-DD)`；owner_key 为 `owner_identity_key`。
     pub matrix_cell: Option<(String, String)>,
-    /// 按 `NodeStatus::ALL` 顺序保存五类列的展开状态（含“未评”）。
-    pub kanban_expanded: [bool; 5],
     // 导出周选择
     pub export_panel: bool,
     pub export_candidates: Vec<String>,
@@ -265,12 +262,8 @@ pub(crate) struct PlanTab {
     // 弹窗
     pub modal: Option<Modal>,
     pub modal_error: Option<String>,
-    /// 表格当前选中任务 id（单击选中、方向键移动、Delete/Ctrl+C 等键盘动作的目标）。
-    #[allow(dead_code)] // Wave 1 表格行选中接入后移除
     pub selected_task: Option<String>,
-    /// 单元格行内编辑状态（周计划文本格使用；None 表示不在行内编辑）。
     pub inline_edit: Option<InlineEditState>,
-    /// 轻量操作级撤销快照栈：行内保存、状态切换、勾选标准前压入 `doc.clone()`（最多 20 条）。
     pub undo_stack: Vec<LoadedDoc>,
 }
 
@@ -311,7 +304,6 @@ impl PlanTab {
             date_granularity: DateGranularity::Day,
             gantt_page: 0,
             matrix_cell: None,
-            kanban_expanded: [false; 5],
             export_panel: false,
             export_candidates: Vec::new(),
             export_selected: BTreeSet::new(),
@@ -323,8 +315,6 @@ impl PlanTab {
         }
     }
 
-    /// 在一次即时落库修改前压入操作前快照，供 Ctrl+Z 撤销。
-    #[allow(dead_code)] // Wave 1 行内编辑与勾选接入撤销栈后移除
     pub fn push_undo(&mut self) {
         const MAX_UNDO: usize = 20;
         if self.undo_stack.len() >= MAX_UNDO {
@@ -357,19 +347,11 @@ pub struct State {
     pub import_modal_error: Option<String>,
     pub import_busy: bool,
     pub request_import: bool,
-    /// 计划页内点「从 Excel 导入更新」时预选的更新目标壳 id（库页导入或新建副本为 None）。
-    #[allow(dead_code)] // Wave 1 导入接线接入后移除
     pub request_import_target_ms: Option<i64>,
-    /// 用户按 Ctrl+F 后下一帧请求聚焦当前计划筛选关键词框。
     pub filter_focus_requested: bool,
-    /// 稿件库计划分类卡片当前选中壳 id 与行内重命名草稿。
-    #[allow(dead_code)] // Wave 1 计划库桌面交互接入后移除
     pub library_selected: Option<i64>,
-    #[allow(dead_code)] // Wave 1 计划库桌面交互接入后移除
     pub library_rename: Option<(i64, String)>,
-    /// 计划库状态过滤：0 = 全部，1 = 进行中（非归档），2 = 已归档。
-    #[allow(dead_code)] // Wave 1 计划库桌面交互接入后移除
-    pub library_status_filter: u8,
+    pub library_status_filter: LibraryStatusFilter,
     #[cfg(test)]
     pub debug_open: Option<&'static str>,
     #[cfg(test)]
@@ -396,8 +378,6 @@ impl State {
         self.tabs.remove(&manuscript_id);
     }
 
-    /// 在已打开的计划标签页内请求「从 Excel 导入更新到当前计划」。
-    #[allow(dead_code)] // Wave 1 计划内导入入口接入后移除
     pub fn request_import_into(&mut self, manuscript_id: i64) {
         self.request_import = true;
         self.request_import_target_ms = Some(manuscript_id);
@@ -1047,8 +1027,27 @@ pub(crate) fn show_plan_tab(
                 }
                 "road_kanban_expanded" => {
                     tab.roadmap_view = RoadmapView::Kanban;
-                    // 展开所有可溢出列（索引 0 在未评列存在时是未评，真正显示「展开其余」的未开始列索引为 1）。
-                    tab.kanban_expanded = [true; 5];
+                }
+                "week_inline_edit" => {
+                    if let LoadedDoc::Weekly(doc) = &tab.doc {
+                        let week_now = tab.week.clone();
+                        let task = doc.tasks.iter().filter(|t| !t.archived).max_by_key(|t| {
+                            doc.entry(&t.id, &week_now)
+                                .map(|e| e.exec.chars().count() + e.plan.chars().count())
+                                .unwrap_or(0)
+                        });
+                        if let Some(task) = task {
+                            tab.selected_task = Some(task.id.clone());
+                            let edit = weekly::make_inline_edit(
+                                doc,
+                                &task.id,
+                                WeeklyTextField::Exec,
+                                &week_now,
+                            );
+                            weekly::request_inline_focus(ui.ctx(), &task.id, WeeklyTextField::Exec);
+                            tab.inline_edit = Some(edit);
+                        }
+                    }
                 }
                 "road_node_delete_modal" => {
                     if let LoadedDoc::Roadmap(doc) = &tab.doc {
@@ -1216,7 +1215,12 @@ pub(crate) fn show_plan_tab(
                         candidates.sort();
                         candidates.dedup();
                         tab.export_candidates = candidates.clone();
-                        tab.export_selected = candidates.into_iter().collect();
+                        let default_weeks = weekly::matrix_window_weeks(&tab.week);
+                        tab.export_selected = candidates
+                            .iter()
+                            .filter(|week| default_weeks.contains(week))
+                            .cloned()
+                            .collect();
                         tab.export_panel = true;
                     }
                 }
@@ -1240,7 +1244,6 @@ pub(crate) fn show_plan_tab(
             }
         });
     }
-    // 计划标签页级快捷键（弹窗打开时不拦截弹窗内文本编辑与弹窗快捷键）。
     if tab.modal.is_none() {
         let typing = ui.ctx().egui_wants_keyboard_input();
         let (undo, find) = ui.ctx().input_mut(|input| {
@@ -1256,31 +1259,11 @@ pub(crate) fn show_plan_tab(
         if find {
             state.filter_focus_requested = true;
         }
-        if undo
-            && tab.inline_edit.is_none()
-            && let Some(prev) = tab.pop_undo()
-        {
-            let backup = prev.clone();
-            let result = match prev {
-                LoadedDoc::Roadmap(mut doc) => store
-                    .save_roadmap_with_comment(&mut doc, "撤销上一操作")
-                    .map(|_| ()),
-                LoadedDoc::Weekly(mut doc) => store
-                    .save_weekly_with_comment(&mut doc, "撤销上一操作")
-                    .map(|_| ()),
-            };
-            match result {
-                Ok(()) => {
-                    if let Err(error) = tab.reload(store) {
-                        tab.error = Some(format!("撤销后刷新失败：{error}"));
-                    } else {
-                        state.ok("已撤销上一操作");
-                    }
-                }
-                Err(error) => {
-                    tab.undo_stack.push(backup);
-                    tab.error = Some(format!("撤销失败：{error:#}"));
-                }
+        if undo && tab.inline_edit.is_none() {
+            match apply_plan_undo(&mut tab, store) {
+                Ok(true) => state.ok("已撤销上一操作"),
+                Ok(false) => {}
+                Err(error) => tab.error = Some(error),
             }
         }
     }
@@ -1295,12 +1278,61 @@ pub(crate) fn show_plan_tab(
     state.tabs.insert(manuscript_id, tab);
 }
 
-/// 计划页与计划弹窗内的文本输入框统一用凹底 + 清晰描边，避免 `surface` 底色与弹窗同色导致输入框隐形。
-/// 只在局部作用域生效，不改变起草页或全局 TextEdit 外观。
+pub(crate) fn apply_plan_undo(tab: &mut PlanTab, store: &mut Store) -> Result<bool, String> {
+    let Some(mut prev) = tab.pop_undo() else {
+        return Ok(false);
+    };
+    let current_rev = match &tab.doc {
+        LoadedDoc::Roadmap(doc) => doc.revision,
+        LoadedDoc::Weekly(doc) => doc.revision,
+    };
+    match &mut prev {
+        LoadedDoc::Roadmap(doc) => doc.revision = current_rev,
+        LoadedDoc::Weekly(doc) => doc.revision = current_rev,
+    }
+    let backup = prev.clone();
+    let saved = match prev {
+        LoadedDoc::Roadmap(mut doc) => store
+            .save_roadmap_with_comment(&mut doc, "撤销上一操作")
+            .map(|_| ()),
+        LoadedDoc::Weekly(mut doc) => store
+            .save_weekly_with_comment(&mut doc, "撤销上一操作")
+            .map(|_| ()),
+    };
+    match saved {
+        Ok(()) => match tab.reload(store) {
+            Ok(()) => Ok(true),
+            Err(error) => Err(format!("撤销后刷新失败：{error:#}")),
+        },
+        Err(error) => {
+            tab.undo_stack.push(backup);
+            Err(format!("撤销失败：{error:#}"))
+        }
+    }
+}
+
 pub(crate) fn apply_plan_input_visuals(ui: &mut egui::Ui) {
     ui.visuals_mut().text_edit_bg_color = Some(theme::surface_sunk());
     ui.visuals_mut().extreme_bg_color = theme::surface_sunk();
     ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0, theme::border_strong());
+    ui.spacing_mut().scroll = plan_scroll_style();
+}
+
+fn plan_scroll_style() -> egui::style::ScrollStyle {
+    egui::style::ScrollStyle {
+        floating: true,
+        bar_width: 9.0,
+        floating_width: 5.0,
+        floating_allocated_width: 4.0,
+        foreground_color: true,
+        dormant_background_opacity: 0.0,
+        active_background_opacity: 0.0,
+        interact_background_opacity: 0.0,
+        dormant_handle_opacity: 0.40,
+        active_handle_opacity: 0.65,
+        interact_handle_opacity: 0.85,
+        ..egui::style::ScrollStyle::solid()
+    }
 }
 
 /// 模态浮窗外框：半透明表面 + 阴影 + 遮罩，背景不可操作。
@@ -1856,6 +1888,9 @@ pub(crate) fn tool_field(
             .desired_width(width)
             .margin(egui::Margin::symmetric(7, 3)),
     );
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, ui.is_enabled(), hint)
+    });
     match tip {
         Some(tip) => resp.on_hover_text(tip),
         None => resp,
@@ -2030,6 +2065,14 @@ pub(crate) fn modal_body_height(ctx: &egui::Context, desired: f32) -> f32 {
 
 /// 定高多行输入框：`desired_rows` 只是最小行数，长文本会让 egui 的 TextEdit 自己长高。
 /// 这里把输入框放进固定高度的独立滚动区，内容再长也只在本框内滚动，不推动表单和弹窗。
+pub(crate) fn fixed_text_area_metrics(ui: &egui::Ui, rows: usize) -> (f32, f32) {
+    let row_height = ui.text_style_height(&egui::TextStyle::Body).max(1.0);
+    let inner_height = (row_height * rows as f32 + 4.0).max(row_height + 4.0);
+    let stroke_w = ui.visuals().widgets.inactive.bg_stroke.width;
+    let outer_height = inner_height + (4.0 + stroke_w) * 2.0;
+    (inner_height, outer_height)
+}
+
 pub(crate) fn fixed_text_area(
     ui: &mut egui::Ui,
     id: impl egui::AsIdSalt,
@@ -2038,14 +2081,12 @@ pub(crate) fn fixed_text_area(
     text: &mut String,
     hint: &str,
 ) -> egui::Response {
-    let row_height = ui.text_style_height(&egui::TextStyle::Body).max(1.0);
-    let inner_height = (row_height * rows as f32 + 4.0).max(row_height + 4.0);
+    let (inner_height, outer_height) = fixed_text_area_metrics(ui, rows);
     let width = width.min(ui.available_width()).max(24.0);
     let visuals = ui.visuals().clone();
     let stroke = visuals.widgets.inactive.bg_stroke;
     let horizontal_margin = 8.0;
     let vertical_margin = 4.0;
-    let outer_height = inner_height + (vertical_margin + stroke.width) * 2.0;
     // 外框直接按给定矩形绘制并固定宽高；内部滚动内容多少都不能反过来改变外框尺寸。
     // 这比用 Frame 包内容可靠：Frame 的尺寸由内容决定，长文本或滚动条状态会差几像素。
     let (rect, response) =
@@ -2085,6 +2126,21 @@ pub(crate) fn fixed_text_area(
             )
         });
     response
+}
+
+#[cfg(test)]
+mod plan_shell_style_tests {
+    #[test]
+    fn plan_scroll_style_hides_track_and_softens_handle() {
+        let s = super::plan_scroll_style();
+        assert!(s.floating, "浮动滚动条不挤占表格宽度");
+        assert_eq!(
+            s.dormant_background_opacity, 0.0,
+            "轨道背景全透明，不画全宽色条"
+        );
+        assert!(s.dormant_handle_opacity > 0.2 && s.dormant_handle_opacity < 0.6);
+        assert!(s.active_handle_opacity > s.dormant_handle_opacity);
+    }
 }
 
 #[cfg(test)]
@@ -2197,6 +2253,25 @@ mod tests {
             harness.run();
         }
         harness.run();
+    }
+
+    fn double_click_at(harness: &mut egui_kittest::Harness<'_, PlanBench>, pos: egui::Pos2) {
+        harness.event(egui::Event::PointerMoved(pos));
+        harness.run();
+        let t0 = harness.ctx.input(|i| i.time) + 2.0;
+        harness.input_mut().time = Some(t0);
+        harness.input_mut().predicted_dt = 0.05;
+        for pressed in [true, false, true, false] {
+            harness.input_mut().events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        harness.step();
+        harness.input_mut().time = None;
+        harness.run_steps(2);
     }
 
     #[test]
@@ -2362,7 +2437,7 @@ mod tests {
         let row = find_text_center(harness.output().shapes.as_slice(), "课表编排")
             .expect("应能定位周任务行文本");
         right_click(&mut harness, row);
-        harness.get_by_label("编辑本周").click();
+        harness.get_by_label("编辑本周填报…").click();
         harness.run();
         harness
             .get_by_label("删除这个任务（连同所有周的填报）")
@@ -2426,11 +2501,22 @@ mod tests {
             .expect("战略全景任务行应可见");
         left_click(&mut harness, task);
         assert!(
-            harness.query_by_label("编辑节点").is_some(),
-            "点战略全景任务名应打开既有节点编辑弹窗"
+            harness.query_by_label("编辑节点").is_none()
+                && harness.query_by_label("编辑重点任务").is_none(),
+            "单击甘特左任务行只选中任务，不应直接打开节点编辑弹窗"
+        );
+        double_click_at(&mut harness, task);
+        harness.run_steps(2);
+        assert!(
+            harness.query_by_label("编辑重点任务").is_some(),
+            "双击甘特左任务行应打开重点任务编辑弹窗"
         );
         harness.key_press(egui::Key::Escape);
-        harness.run();
+        harness.run_steps(3);
+        assert!(
+            harness.query_by_label("编辑重点任务").is_none(),
+            "Esc 应关闭重点任务弹窗"
+        );
 
         let matrix = find_text_center(harness.output().shapes.as_slice(), "责任矩阵")
             .expect("应能定位责任矩阵页签");
@@ -2460,7 +2546,6 @@ mod tests {
             find_text_center(harness.output().shapes.as_slice(), "未开始").is_some(),
             "推进看板应显示状态列"
         );
-        // 样表按派生状态分布：未开始 4、进行中 0、已完成 0、已延期 8；首列首张可见卡必为未开始首项。
         let card = find_text_center(
             harness.output().shapes.as_slice(),
             "发布数据资源目录管理办法",
@@ -2468,8 +2553,14 @@ mod tests {
         .expect("推进看板首屏应显示未开始列第一张节点卡片");
         left_click(&mut harness, card);
         assert!(
+            harness.query_by_label("编辑节点").is_none(),
+            "单击看板卡片只选中卡片，不应直接打开编辑弹窗"
+        );
+        double_click_at(&mut harness, card);
+        harness.run_steps(2);
+        assert!(
             harness.query_by_label("编辑节点").is_some(),
-            "点看板卡片应打开既有节点编辑弹窗"
+            "双击看板卡片应打开节点编辑弹窗"
         );
     }
 

@@ -14,7 +14,7 @@ use super::{
 use crate::theme;
 use crate::work_plan::{
     AcceptItem, DateGranularity, NodeStatus, Responsible, RoadCategory, RoadNode, RoadTask,
-    RoadmapDoc, RoadmapFilter, Store, week,
+    RoadmapDoc, RoadmapFilter, Store, owner_short_name, week,
 };
 use eframe::egui;
 
@@ -24,22 +24,265 @@ mod timeline;
 
 /// 列宽权重；实际渲染时按页面可用宽度等比缩放，铺满页面、不产生横向滚动条。
 const ROAD_COLS: [Col; 8] = [
-    Col::new("编号", 52.0, true),
-    Col::new("子类别", 90.0, false),
-    Col::new("重点任务", 180.0, false),
-    Col::new("节点任务", 210.0, false),
-    Col::new("时间节点", 106.0, true),
-    Col::new("成果形式", 150.0, false),
+    Col::new("编号", 56.0, true),
+    Col::new("子类别", 96.0, false),
+    Col::new("重点任务", 190.0, false),
+    Col::new("节点任务", 240.0, false),
+    Col::new("时间节点", 112.0, true),
+    Col::new("成果形式", 140.0, false),
     Col::new("检验标准（勾选表示已达成）", 330.0, false),
     Col::new("责任单位 · 责任人", 190.0, false),
 ];
 
 /// 840 宽紧凑窗口仍能完整放下八列的可读下限；再窄时改由横向滚动承载。
-const ROAD_MIN_COLS: [f32; 8] = [40.0, 58.0, 92.0, 108.0, 90.0, 84.0, 194.0, 128.0];
+const ROAD_MIN_COLS: [f32; 8] = [40.0, 64.0, 96.0, 144.0, 104.0, 88.0, 190.0, 132.0];
 
-/// 节点行基础行高：容纳第 4 列上方 22px 状态徽标 + 下方节点名首行（或 1–2 条勾选行）。
-const ROAD_ROW_H: f32 = 52.0;
-const ACCEPT_ITEM_PITCH: f32 = 28.0;
+const ROAD_ROW_H: f32 = 48.0;
+const ACCEPT_ITEM_PITCH: f32 = 24.0;
+const COMPACT_ACCEPT_PREVIEW: usize = 2;
+const COMPACT_ACCEPT_SUMMARY_H: f32 = 20.0;
+const COMPACT_ACCEPT_MAX_H: f32 = 96.0;
+const ACCEPT_TEXT_LEFT_INSET: f32 = 18.0;
+const ACCEPT_TEXT_RIGHT_INSET: f32 = 6.0;
+
+pub(super) fn ensure_official_fonts(ctx: &egui::Context) {
+    let target = theme::official_family(theme::FONT_HEITI);
+    let registered = ctx.fonts(|f| f.families().contains(&target));
+    if !registered {
+        theme::configure_fonts(ctx, &crate::models::FontConfig::default());
+    }
+}
+
+fn modal_name_text_id(manuscript_id: i64, kind: &str) -> egui::Id {
+    egui::Id::unique(("road_modal_name_focus", manuscript_id, kind))
+}
+
+fn modal_name_focus_key(manuscript_id: i64, kind: &str) -> egui::Id {
+    egui::Id::unique(("road_modal_name_focused_once", manuscript_id, kind))
+}
+
+fn sync_modal_focus_session(ctx: &egui::Context, manuscript_id: i64, open_modal: Option<&Modal>) {
+    let active_kind = match open_modal {
+        Some(Modal::Category { .. }) => Some("category"),
+        Some(Modal::RoadTask { .. }) => Some("task"),
+        Some(Modal::Node { .. }) => Some("node"),
+        _ => None,
+    };
+    for kind in ["category", "task", "node"] {
+        if active_kind != Some(kind) {
+            ctx.data_mut(|d| d.remove_temp::<bool>(modal_name_focus_key(manuscript_id, kind)));
+        }
+    }
+}
+
+fn request_modal_name_focus_once(
+    ctx: &egui::Context,
+    manuscript_id: i64,
+    kind: &str,
+    name_id: egui::Id,
+) {
+    let key = modal_name_focus_key(manuscript_id, kind);
+    let done = ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    if !done {
+        ctx.memory_mut(|m| m.request_focus(name_id));
+        ctx.data_mut(|d| d.insert_temp(key, true));
+    }
+}
+
+pub(crate) const ALL_CATEGORIES_TAB: usize = 0;
+
+pub(crate) fn active_category_index(category_tab: usize, category_count: usize) -> Option<usize> {
+    if category_tab == ALL_CATEGORIES_TAB || category_count == 0 {
+        None
+    } else {
+        Some((category_tab - 1).min(category_count - 1))
+    }
+}
+
+pub(crate) fn active_category_filter(tab: &PlanTab) -> Option<usize> {
+    let count = match &tab.doc {
+        LoadedDoc::Roadmap(doc) => doc.categories.len(),
+        _ => 0,
+    };
+    active_category_index(tab.category_tab, count)
+}
+
+pub(crate) fn category_tab_for_real(ci: usize) -> usize {
+    ci.saturating_add(1)
+}
+
+pub(crate) fn resolve_effective_filter(
+    filter: &RoadmapFilter,
+    last_valid_dates: Option<&(String, String)>,
+) -> (RoadmapFilter, bool, Option<(String, String)>) {
+    if filter.validation_error().is_none() {
+        let pair = (filter.due_from.clone(), filter.due_to.clone());
+        return (filter.clone(), false, Some(pair));
+    }
+    let mut effective = filter.clone();
+    match last_valid_dates {
+        Some((from, to)) => {
+            effective.due_from = from.clone();
+            effective.due_to = to.clone();
+        }
+        None => {
+            effective.due_from.clear();
+            effective.due_to.clear();
+        }
+    }
+    (effective, true, last_valid_dates.cloned())
+}
+
+fn has_grid_node_filters(filter: &RoadmapFilter) -> bool {
+    !filter.due_from.trim().is_empty()
+        || !filter.due_to.trim().is_empty()
+        || !filter.subcategory.trim().is_empty()
+        || !filter.owner.trim().is_empty()
+        || !filter.unit.trim().is_empty()
+        || !filter.status.trim().is_empty()
+        || !filter.keyword.trim().is_empty()
+}
+
+pub(crate) type GridVisibleGroup<'a> = (usize, &'a RoadCategory, Vec<(usize, usize, &'a RoadNode)>);
+
+pub(crate) fn grid_visible_groups<'a>(
+    doc: &'a RoadmapDoc,
+    filter: &RoadmapFilter,
+    active_cat: Option<usize>,
+) -> Vec<GridVisibleGroup<'a>> {
+    let indices: Vec<usize> = match active_cat {
+        Some(ci) if ci < doc.categories.len() => vec![ci],
+        _ => (0..doc.categories.len()).collect(),
+    };
+    let filter_empty = !has_grid_node_filters(filter);
+    let mut groups = Vec::new();
+    for ci in indices {
+        let category = &doc.categories[ci];
+        let visible_nodes: Vec<(usize, usize, &RoadNode)> = category
+            .tasks
+            .iter()
+            .enumerate()
+            .flat_map(|(ti, task)| {
+                task.nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, node)| node_matches_filter(filter, category, task, node))
+                    .map(move |(ni, node)| (ti, ni, node))
+            })
+            .collect();
+        if filter_empty || !visible_nodes.is_empty() {
+            groups.push((ci, category, visible_nodes));
+        }
+    }
+    groups
+}
+
+pub(crate) fn build_roadmap_export_filter(
+    filter: &RoadmapFilter,
+    doc: &RoadmapDoc,
+    view: RoadmapView,
+    active_cat: Option<usize>,
+) -> RoadmapFilter {
+    let mut out = filter.clone();
+    if view == RoadmapView::Grid {
+        if let Some(ci) = active_cat.filter(|&i| i < doc.categories.len()) {
+            let cat = &doc.categories[ci];
+            out.category_id = cat.id.clone();
+            out.category = cat.name.trim().to_string();
+        } else {
+            out.category_id.clear();
+            out.category.clear();
+        }
+    }
+    out
+}
+
+pub(crate) fn strip_display_index_prefix(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    let digit_end = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    if digit_end == 0 {
+        return trimmed;
+    }
+    let after = &trimmed[digit_end..];
+    let rest = after
+        .strip_prefix('、')
+        .or_else(|| after.strip_prefix('.'))
+        .or_else(|| after.strip_prefix('．'));
+    let Some(rest) = rest else {
+        return trimmed;
+    };
+    let rest_trim = rest.trim_start();
+    if rest_trim.is_empty() || rest_trim.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return trimmed;
+    }
+    rest_trim
+}
+
+pub(crate) fn short_unit_name(unit: &str) -> &str {
+    let t = unit.trim();
+    for (idx, ch) in t.char_indices() {
+        if ch == '（' || ch == '(' {
+            let head = t[..idx].trim();
+            return if head.is_empty() { t } else { head };
+        }
+    }
+    t
+}
+
+pub(crate) fn grid_due_text(due_date: &str, g: DateGranularity) -> String {
+    if g == DateGranularity::Day {
+        if let Some(date) = week::parse_due_input(due_date) {
+            return week::format_date(date);
+        }
+        return due_date.trim().to_string();
+    }
+    week::format_due_by_granularity(due_date, g)
+}
+
+fn acceptance_cell_height(ui: &egui::Ui, items: &[AcceptItem], width: f32, wrap: bool) -> f32 {
+    let non_empty: Vec<&AcceptItem> = items
+        .iter()
+        .filter(|item| !item.text.trim().is_empty())
+        .collect();
+    if !wrap {
+        let shown = non_empty.len().min(COMPACT_ACCEPT_PREVIEW) as f32;
+        let summary_h = if non_empty.len() > COMPACT_ACCEPT_PREVIEW {
+            COMPACT_ACCEPT_SUMMARY_H
+        } else {
+            0.0
+        };
+        return (shown * ACCEPT_ITEM_PITCH + summary_h + 10.0)
+            .clamp(ROAD_ROW_H, COMPACT_ACCEPT_MAX_H);
+    }
+    let font = grid::font_body(grid::body_cell_size());
+    if non_empty.is_empty() {
+        return grid::measure_cell_height(
+            ui,
+            "未设检验标准（可在编辑弹窗中手动设定状态）",
+            width,
+            &font,
+            true,
+            ROAD_ROW_H,
+        );
+    }
+    let text_w = (width - ACCEPT_TEXT_LEFT_INSET - ACCEPT_TEXT_RIGHT_INSET).max(24.0);
+    non_empty
+        .iter()
+        .map(|item| {
+            grid::measure_cell_height(
+                ui,
+                strip_display_index_prefix(&item.text),
+                text_w,
+                &font,
+                true,
+                ACCEPT_ITEM_PITCH,
+            )
+        })
+        .sum::<f32>()
+        + 10.0
+}
 
 /// 行内右键/菜单触发的即时结构调整；统一在表格借用结束后落库并 reload，避免半截内存态。
 #[derive(Clone, Debug)]
@@ -100,7 +343,7 @@ pub(super) fn status_icon(status: NodeStatus) -> Option<theme::Icon> {
 
 pub(super) fn status_menu_icon(status: NodeStatus) -> theme::Icon {
     match status {
-        NodeStatus::None => theme::Icon::Ellipsis,
+        NodeStatus::None => theme::Icon::Square,
         NodeStatus::Todo => theme::Icon::ArrowRight,
         NodeStatus::Doing => theme::Icon::Clock,
         NodeStatus::Done => theme::Icon::Check,
@@ -110,7 +353,7 @@ pub(super) fn status_menu_icon(status: NodeStatus) -> theme::Icon {
 
 /// 网格/卡片内短状态徽标：`fg` 恒为 `theme::text()`，前置色点/空心圈或 SVG 图标，悬停显示完整 `label()`。
 pub(super) fn node_status_badge(ui: &mut egui::Ui, status: NodeStatus) -> egui::Response {
-    node_status_badge_with_text(ui, status, status.short_label(), status.label())
+    node_status_badge_with_text(ui, status, status.label(), status.label())
 }
 
 fn node_status_badge_with_text(
@@ -825,21 +1068,30 @@ pub(super) fn status_counts_excluding_status(
     category: &RoadCategory,
     filter: &RoadmapFilter,
 ) -> ([usize; 5], usize, usize) {
+    status_counts_for_categories(std::iter::once(category), filter)
+}
+
+pub(super) fn status_counts_for_categories<'a>(
+    categories: impl Iterator<Item = &'a RoadCategory>,
+    filter: &RoadmapFilter,
+) -> ([usize; 5], usize, usize) {
     let mut base_filter = filter.clone();
     base_filter.status.clear();
     let mut counts = [0usize; 5];
     let mut visible_node_count = 0usize;
     let mut visible_task_set = std::collections::HashSet::new();
-    for (ti, task) in category.tasks.iter().enumerate() {
-        for node in &task.nodes {
-            if node_matches_filter(&base_filter, category, task, node) {
-                let st = node.effective_status();
-                if let Some(idx) = NodeStatus::ALL.iter().position(|s| *s == st) {
-                    counts[idx] += 1;
-                }
-                if node_matches_filter(filter, category, task, node) {
-                    visible_node_count += 1;
-                    visible_task_set.insert(ti);
+    for (ci, category) in categories.enumerate() {
+        for (ti, task) in category.tasks.iter().enumerate() {
+            for node in &task.nodes {
+                if node_matches_filter(&base_filter, category, task, node) {
+                    let st = node.effective_status();
+                    if let Some(idx) = NodeStatus::ALL.iter().position(|s| *s == st) {
+                        counts[idx] += 1;
+                    }
+                    if node_matches_filter(filter, category, task, node) {
+                        visible_node_count += 1;
+                        visible_task_set.insert((ci, ti));
+                    }
                 }
             }
         }
@@ -851,6 +1103,7 @@ pub(super) fn status_counts_excluding_status(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn show(ui: &mut egui::Ui, store: &mut Store, tab: &mut PlanTab, state: &mut State) {
+    ensure_official_fonts(ui.ctx());
     #[cfg(test)]
     apply_debug_scene(state, tab);
 
@@ -859,19 +1112,16 @@ pub(super) fn show(ui: &mut egui::Ui, store: &mut Store, tab: &mut PlanTab, stat
     let archived = tab.archived;
     let manuscript_id = tab.manuscript_id;
 
-    // 类别 tab 下标先夹紧。
     if let LoadedDoc::Roadmap(doc) = &tab.doc {
-        if doc.categories.is_empty() {
-            tab.category_tab = 0;
-        } else if tab.category_tab >= doc.categories.len() {
-            tab.category_tab = doc.categories.len() - 1;
-        }
+        tab.category_tab = tab.category_tab.min(doc.categories.len());
     }
 
     let mut pending_modal: Option<Modal> = None;
     let mut want_export = false;
+    let mut want_import = false;
     let mut toggle_request: Option<(String, usize)> = None;
     let mut edit_action: Option<RoadEditAction> = None;
+    let mut filter_focus_requested = state.filter_focus_requested;
 
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
@@ -885,14 +1135,14 @@ pub(super) fn show(ui: &mut egui::Ui, store: &mut Store, tab: &mut PlanTab, stat
                 &mut wrap_text,
                 tab.category_tab,
                 &tab.filter.category_id,
+                tab.selected_task.as_deref(),
                 &mut pending_modal,
                 &mut want_export,
+                &mut want_import,
             );
             tab.wrap_text = wrap_text;
         }
 
-        // 视图切换与类别筛选一致性（F20）：
-        // Grid 模式按类别 tab 限定当前类别，清空下拉类别条件；从总览切回时先定位对应类别 tab。
         if road_view == RoadmapView::Grid {
             if previous_view != RoadmapView::Grid
                 && let LoadedDoc::Roadmap(doc) = &tab.doc
@@ -903,7 +1153,7 @@ pub(super) fn show(ui: &mut egui::Ui, store: &mut Store, tab: &mut PlanTab, stat
                         .iter()
                         .position(|c| c.id == tab.filter.category_id)
                     {
-                        tab.category_tab = index;
+                        tab.category_tab = category_tab_for_real(index);
                     }
                 } else if !tab.filter.category.trim().is_empty()
                     && let Some(index) = doc
@@ -911,45 +1161,63 @@ pub(super) fn show(ui: &mut egui::Ui, store: &mut Store, tab: &mut PlanTab, stat
                         .iter()
                         .position(|c| c.name.trim() == tab.filter.category.trim())
                 {
-                    tab.category_tab = index;
+                    tab.category_tab = category_tab_for_real(index);
                 }
             }
             tab.filter.category_id.clear();
             tab.filter.category.clear();
-        } else if let LoadedDoc::Roadmap(doc) = &tab.doc {
-            // 类别被删除导致 category_id 失效时清空。
-            if !tab.filter.category_id.trim().is_empty()
-                && doc
-                    .categories
-                    .iter()
-                    .all(|c| c.id != tab.filter.category_id)
-            {
-                tab.filter.category_id.clear();
-                tab.filter.category.clear();
-            }
+        } else if let LoadedDoc::Roadmap(doc) = &tab.doc
+            && !tab.filter.category_id.trim().is_empty()
+            && doc
+                .categories
+                .iter()
+                .all(|c| c.id != tab.filter.category_id)
+        {
+            tab.filter.category_id.clear();
+            tab.filter.category.clear();
         }
         tab.roadmap_view = road_view;
+    });
 
+    let date_cache_key = egui::Id::unique(("road_last_valid_due_range", manuscript_id));
+    let last_valid_dates = ui
+        .ctx()
+        .data(|d| d.get_temp::<(String, String)>(date_cache_key));
+    let (effective_filter, buffered_dates, next_cache) =
+        resolve_effective_filter(&tab.filter, last_valid_dates.as_ref());
+    if let Some(pair) = next_cache {
+        ui.ctx().data_mut(|d| d.insert_temp(date_cache_key, pair));
+    }
+
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
         if let LoadedDoc::Roadmap(doc) = &tab.doc {
             let categories: Vec<(String, String)> = doc
                 .categories
                 .iter()
                 .map(|c| (c.id.clone(), c.name.clone()))
                 .collect();
-            let summary = overview::filter_summary(doc, &tab.filter, road_view);
-            // 类别下拉：推进看板无独立分类栏放筛选行；明细网格用类别 tab；战略全景/责任矩阵放到右侧与图例同栏。
+            let summary = overview::filter_summary(doc, &effective_filter, road_view);
+            let show_date_granularity =
+                road_view == RoadmapView::Grid || road_view == RoadmapView::Kanban;
             roadmap_filter_bar(
                 ui,
                 &mut tab.filter,
                 &mut tab.date_granularity,
                 &categories,
                 road_view == RoadmapView::Kanban,
+                show_date_granularity,
                 summary,
+                &mut filter_focus_requested,
+                buffered_dates,
+                manuscript_id,
             );
         }
         ui.add_space(2.0);
     });
+    state.filter_focus_requested = filter_focus_requested;
 
+    let mut selected_task = tab.selected_task.clone();
     if road_view == RoadmapView::Grid {
         if let LoadedDoc::Roadmap(doc) = &tab.doc {
             if doc.categories.is_empty() {
@@ -985,35 +1253,18 @@ pub(super) fn show(ui: &mut egui::Ui, store: &mut Store, tab: &mut PlanTab, stat
                     manuscript_id,
                     &mut tab.category_tab,
                     &mut tab.filter,
+                    &effective_filter,
                     archived,
                     &mut edit_action,
                     &mut pending_modal,
                 );
-                let selected = tab.category_tab.min(doc.categories.len() - 1);
-                let category = &doc.categories[selected];
-                let filter_empty = tab.filter.is_empty()
-                    && tab.filter.category_id.trim().is_empty()
-                    && tab.filter.category.trim().is_empty();
-                let visible_nodes: Vec<(usize, usize, &RoadNode)> = category
-                    .tasks
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(ti, task)| {
-                        task.nodes
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, node)| {
-                                node_matches_filter(&tab.filter, category, task, node)
-                            })
-                            .map(move |(ni, node)| (ti, ni, node))
-                    })
-                    .collect();
+                let active_cat = active_category_filter(tab);
+                let groups = grid_visible_groups(doc, &effective_filter, active_cat);
+                let filter_empty = !has_grid_node_filters(&effective_filter);
                 let wrap_text = tab.wrap_text;
                 grid_table(
                     ui,
-                    selected,
-                    category,
-                    &visible_nodes,
+                    &groups,
                     archived,
                     filter_empty,
                     wrap_text,
@@ -1021,6 +1272,7 @@ pub(super) fn show(ui: &mut egui::Ui, store: &mut Store, tab: &mut PlanTab, stat
                     &mut pending_modal,
                     &mut toggle_request,
                     &mut edit_action,
+                    &mut selected_task,
                 );
             }
         }
@@ -1030,44 +1282,59 @@ pub(super) fn show(ui: &mut egui::Ui, store: &mut Store, tab: &mut PlanTab, stat
             doc,
             road_view,
             &mut tab.filter,
+            &effective_filter,
             &mut tab.horizon,
             &mut tab.granularity,
             tab.date_granularity,
             &mut tab.gantt_page,
             &mut tab.matrix_cell,
-            &mut tab.kanban_expanded,
+            &mut selected_task,
             &mut pending_modal,
             archived,
             manuscript_id,
         );
     }
+    tab.selected_task = selected_task;
 
-    // 勾选确认即时落库。
     let mut did_toggle = false;
-    if let Some((node_id, item_index)) = toggle_request.take()
-        && let LoadedDoc::Roadmap(doc) = &mut tab.doc
-    {
-        let mut changed = false;
-        for cat in &mut doc.categories {
-            for task in &mut cat.tasks {
-                if let Some(node) = task.nodes.iter_mut().find(|node| node.id == node_id) {
-                    let mut items = node.acceptance_list();
-                    if let Some(item) = items.get_mut(item_index) {
-                        item.done = !item.done;
-                        node.acceptance_items = items;
-                        node.sync_acceptance_text();
-                        node.status = node.effective_status();
-                        changed = true;
+    if let Some((node_id, item_index)) = toggle_request.take() {
+        let can_toggle = match &tab.doc {
+            LoadedDoc::Roadmap(doc) => doc
+                .categories
+                .iter()
+                .flat_map(|c| c.tasks.iter())
+                .flat_map(|t| t.nodes.iter())
+                .find(|n| n.id == node_id)
+                .and_then(|n| n.acceptance_list().get(item_index).cloned())
+                .is_some_and(|item| !item.text.trim().is_empty()),
+            _ => false,
+        };
+        if can_toggle {
+            tab.push_undo();
+            if let LoadedDoc::Roadmap(doc) = &mut tab.doc {
+                let mut changed = false;
+                for cat in &mut doc.categories {
+                    for task in &mut cat.tasks {
+                        if let Some(node) = task.nodes.iter_mut().find(|node| node.id == node_id) {
+                            let mut items = node.acceptance_list();
+                            if let Some(item) = items.get_mut(item_index) {
+                                item.done = !item.done;
+                                node.acceptance_items = items;
+                                node.sync_acceptance_text();
+                                node.status = node.effective_status();
+                                changed = true;
+                            }
+                            break;
+                        }
                     }
-                    break;
                 }
-            }
-        }
-        did_toggle = changed;
-        if changed {
-            match store.save_roadmap_with_comment(doc, "检验标准确认") {
-                Ok(_) => state.ok("已更新检验标准确认"),
-                Err(error) => state.fail(format!("保存检验标准确认失败：{error:#}")),
+                did_toggle = changed;
+                if changed {
+                    match store.save_roadmap_with_comment(doc, "检验标准确认") {
+                        Ok(_) => state.ok("已更新检验标准确认"),
+                        Err(error) => state.fail(format!("保存检验标准确认失败：{error:#}")),
+                    }
+                }
             }
         }
     }
@@ -1075,35 +1342,95 @@ pub(super) fn show(ui: &mut egui::Ui, store: &mut Store, tab: &mut PlanTab, stat
         tab.error = Some(format!("重新读取计划失败：{error}"));
     }
 
-    // 右键上移/下移/复制任务：原子改内存副本并提交版本。
-    if let Some(action) = edit_action.take() {
-        let mut apply_result = None;
+    let mut edit_actions: Vec<RoadEditAction> = edit_action.take().into_iter().collect();
+    let mut manual_status_actions: Vec<(String, NodeStatus)> = Vec::new();
+    for act in overview::drain_actions(ui.ctx()) {
+        match act {
+            overview::OverviewAction::EditRoadTask(edit) => edit_actions.push(edit),
+            overview::OverviewAction::SetManualStatus { node_id, status } => {
+                manual_status_actions.push((node_id, status));
+            }
+        }
+    }
+
+    for (node_id, status) in manual_status_actions {
+        let can_apply = match &tab.doc {
+            LoadedDoc::Roadmap(doc) => doc
+                .categories
+                .iter()
+                .flat_map(|c| c.tasks.iter())
+                .flat_map(|t| t.nodes.iter())
+                .find(|n| n.id == node_id)
+                .is_some_and(overview::manual_status_editable),
+            _ => false,
+        };
+        if !can_apply {
+            continue;
+        }
+        tab.push_undo();
         if let LoadedDoc::Roadmap(doc) = &mut tab.doc {
+            for cat in &mut doc.categories {
+                let mut hit = false;
+                for task in &mut cat.tasks {
+                    if let Some(node) = task.nodes.iter_mut().find(|n| n.id == node_id) {
+                        node.status = status;
+                        hit = true;
+                        break;
+                    }
+                }
+                if hit {
+                    break;
+                }
+            }
+        }
+        if let Err(err) = save_and_reload(store, tab, state, "调整节点状态") {
+            state.fail(err);
+        }
+    }
+
+    for action in edit_actions {
+        let mut prepared = None;
+        if let LoadedDoc::Roadmap(doc) = &tab.doc {
             let mut temp = doc.clone();
             match move_within_doc(&mut temp, &action) {
                 Ok(keep_cat_id) => {
-                    *doc = temp;
-                    apply_result = Some(Ok(keep_cat_id));
+                    prepared = Some(Ok((
+                        temp,
+                        keep_cat_id,
+                        matches!(action, RoadEditAction::CopyTask(..)),
+                        if let RoadEditAction::CopyTask(ci, _) = &action {
+                            Some(*ci)
+                        } else {
+                            None
+                        },
+                    )))
                 }
-                Err(err) => apply_result = Some(Err(err)),
+                Err(err) => prepared = Some(Err(err)),
             }
         }
-        match apply_result {
-            Some(Ok(keep_cat_id)) => {
-                let comment = match action {
-                    RoadEditAction::CopyTask(..) => "复制重点任务",
-                    _ => "调整排序",
+        match prepared {
+            Some(Ok((temp, keep_cat_id, is_copy_task, copy_ci))) => {
+                tab.push_undo();
+                if let LoadedDoc::Roadmap(doc) = &mut tab.doc {
+                    *doc = temp;
+                }
+                let comment = if is_copy_task {
+                    "复制重点任务"
+                } else {
+                    "调整排序"
                 };
                 if save_and_reload(store, tab, state, comment).is_ok()
                     && let LoadedDoc::Roadmap(doc) = &tab.doc
                 {
-                    if let Some(id) = keep_cat_id
+                    if is_copy_task {
+                        if let Some(copy_ci) = copy_ci {
+                            let ci = copy_ci.min(doc.categories.len().saturating_sub(1));
+                            tab.category_tab = category_tab_for_real(ci);
+                        }
+                    } else if let Some(id) = keep_cat_id
                         && let Some(idx) = doc.categories.iter().position(|c| c.id == id)
                     {
-                        tab.category_tab = idx;
-                    }
-                    if let RoadEditAction::CopyTask(copy_ci, _) = &action {
-                        tab.category_tab = (*copy_ci).min(doc.categories.len().saturating_sub(1));
+                        tab.category_tab = category_tab_for_real(idx);
                     }
                 }
             }
@@ -1116,26 +1443,37 @@ pub(super) fn show(ui: &mut egui::Ui, store: &mut Store, tab: &mut PlanTab, stat
         if let Some(err) = tab.filter.validation_error() {
             state.fail(format!("无法导出：{err}"));
         } else {
-            let filtered = tab.filter.apply(doc);
+            let export_filter = build_roadmap_export_filter(
+                &tab.filter,
+                doc,
+                road_view,
+                active_category_filter(tab),
+            );
+            let filtered = export_filter.apply(doc);
             let matched_nodes: usize = filtered
                 .categories
                 .iter()
                 .flat_map(|c| c.tasks.iter())
                 .map(|t| t.nodes.len())
                 .sum();
-            if !tab.filter.is_empty() && matched_nodes == 0 {
+            if !export_filter.is_empty() && matched_nodes == 0 {
                 state.fail("当前筛选下没有可导出的节点，请调整筛选条件");
             } else {
                 state.action = Some(Action::ExportRoadmap {
                     doc: doc.clone(),
-                    filter: tab.filter.clone(),
+                    filter: export_filter,
                     date_granularity: tab.date_granularity,
                 });
             }
         }
     }
 
+    if want_import {
+        state.request_import_into(manuscript_id);
+    }
+
     let modal = tab.modal.take().or(pending_modal);
+    sync_modal_focus_session(ui.ctx(), manuscript_id, modal.as_ref());
     if let Some(modal) = modal {
         let keep = handle_modal(ui, store, tab, state, modal);
         if let Some(modal) = keep {
@@ -1248,7 +1586,6 @@ fn apply_debug_scene(state: &mut State, tab: &mut PlanTab) {
 
 // ───────────────────────────── 工具条 / 视图切换 / 筛选条 ─────────────────────────────
 
-/// 路线图第 1 栏：标题 + 视图切换 +（明细网格）截断/换行 + 右侧新建/导出/版本/元数据同一栏。
 #[allow(clippy::too_many_arguments)]
 fn roadmap_top_bar(
     ui: &mut egui::Ui,
@@ -1258,8 +1595,10 @@ fn roadmap_top_bar(
     wrap_text: &mut bool,
     category_tab: usize,
     filter_category_id: &str,
+    selected_task: Option<&str>,
     pending_modal: &mut Option<Modal>,
     want_export: &mut bool,
+    want_import: &mut bool,
 ) {
     let title = if doc.title.trim().is_empty() {
         "未命名路线图"
@@ -1269,38 +1608,82 @@ fn roadmap_top_bar(
     let view_labels = ["明细网格", "战略全景", "责任矩阵", "推进看板"];
     let view_w = seg_labels_width(ui, &view_labels);
     let wrap_w = if *view == RoadmapView::Grid {
-        seg_labels_width(ui, &["截断", "换行"]) + 4.0
+        seg_labels_width(ui, &["单行", "换行"]) + 4.0
     } else {
         0.0
     };
-    let actions_w = if archived { 156.0 } else { 312.0 };
+    let actions_w = if archived { 110.0 } else { 248.0 };
 
     // 右槽为 right_to_left 布局：按最右先写顺序 -> 元数据、版本、导出、新建（视觉左到右：新建…元数据）。
     let mut emit_actions_rtl = |ui: &mut egui::Ui| {
-        if !archived
-            && tool_action_button(ui, theme::Icon::Edit, "元数据", false)
+        let more_btn = tool_icon_button(
+            ui,
+            theme::Icon::Ellipsis,
+            "更多操作",
+            "更多操作：导入、版本、元数据",
+        );
+        egui::Popup::menu(&more_btn).width(250.0).show(|ui| {
+            ui.set_min_width(236.0);
+            if ui
+                .add_enabled(
+                    !archived,
+                    theme::menu_item(theme::Icon::Import, "从 Excel 导入更新到当前计划…"),
+                )
+                .on_hover_text(if archived {
+                    "已归档计划为只读，不能导入更新"
+                } else {
+                    "选择 Excel 文件并预填更新到当前计划（追加新版本）"
+                })
+                .clicked()
+            {
+                *want_import = true;
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .add(theme::menu_item(theme::Icon::History, "版本"))
+                .clicked()
+            {
+                *pending_modal = Some(Modal::Versions {
+                    list: Vec::new(),
+                    confirm: None,
+                });
+                ui.close();
+            }
+            if ui
+                .add_enabled(!archived, theme::menu_item(theme::Icon::Edit, "元数据"))
                 .on_hover_text("编辑标题、备注与版本说明")
                 .clicked()
-        {
-            *pending_modal = Some(Modal::Metadata {
-                title: doc.title.clone(),
-                note: doc.note.clone(),
-                comment: String::new(),
-            });
-        }
-        if tool_action_button(ui, theme::Icon::History, "版本", false)
-            .on_hover_text("历史版本与回退")
-            .clicked()
-        {
-            *pending_modal = Some(Modal::Versions {
-                list: Vec::new(),
-                confirm: None,
-            });
-        }
-        if tool_action_button(ui, theme::Icon::FileDown, "导出", false)
-            .on_hover_text("按当前筛选条件导出 Excel")
-            .clicked()
-        {
+            {
+                *pending_modal = Some(Modal::Metadata {
+                    title: doc.title.clone(),
+                    note: doc.note.clone(),
+                    comment: String::new(),
+                });
+                ui.close();
+            }
+        });
+        let export_btn = ui
+            .scope(|ui| {
+                ui.spacing_mut().button_padding = egui::vec2(9.0, 3.0);
+                ui.add(
+                    egui::Button::image_and_text(
+                        theme::Icon::FileDown.image_sized(14.0),
+                        egui::RichText::new("导出")
+                            .size(13.0)
+                            .color(theme::text())
+                            .strong(),
+                    )
+                    .image_tint_follows_text_color(true)
+                    .fill(theme::surface())
+                    .stroke(egui::Stroke::new(1.0, theme::border_strong()))
+                    .corner_radius(theme::chrome_radius(6))
+                    .min_size(egui::vec2(0.0, 26.0)),
+                )
+            })
+            .inner
+            .on_hover_text("按当前筛选条件导出 Excel");
+        if export_btn.clicked() {
             *want_export = true;
         }
         if !archived {
@@ -1361,9 +1744,12 @@ fn roadmap_top_bar(
                     .add(theme::menu_item(theme::Icon::FilePlus, "新建节点…"))
                     .clicked()
                 {
-                    if let Some((ci, ti)) =
-                        default_node_parent(doc, category_tab, filter_category_id)
-                    {
+                    if let Some((ci, ti)) = super::roadmap::default_node_parent(
+                        doc,
+                        category_tab,
+                        filter_category_id,
+                        selected_task,
+                    ) {
                         *pending_modal = Some(Modal::Node {
                             category: ci,
                             task: ti,
@@ -1392,7 +1778,7 @@ fn roadmap_top_bar(
     };
 
     let emit_title = |ui: &mut egui::Ui, max_w: f32| {
-        let chip_room = if archived { 120.0 } else { 66.0 };
+        let chip_room = if archived { 68.0 } else { 4.0 };
         let title_w = (max_w - chip_room).max(48.0);
         ui.allocate_ui_with_layout(
             egui::vec2(title_w, TOOL_H),
@@ -1402,8 +1788,7 @@ fn roadmap_top_bar(
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(title)
-                            .size(15.0)
-                            .strong()
+                            .font(grid::font_title(18.0))
                             .color(theme::text()),
                     )
                     .truncate(),
@@ -1411,7 +1796,6 @@ fn roadmap_top_bar(
                 .on_hover_text(title);
             },
         );
-        theme::chip(ui, "路线图", theme::text(), theme::accent_soft());
         if archived {
             ui.add(
                 egui::Label::new(
@@ -1441,7 +1825,7 @@ fn roadmap_top_bar(
         if *view == RoadmapView::Grid {
             tool_divider(ui);
             compact_segmented(ui, |ui| {
-                if compact_selected_label(ui, !*wrap_text, "截断")
+                if compact_selected_label(ui, !*wrap_text, "单行")
                     .on_hover_text("单行省略显示")
                     .clicked()
                 {
@@ -1571,27 +1955,43 @@ fn default_category_index(
     {
         return idx;
     }
-    category_tab.min(doc.categories.len().saturating_sub(1))
+    active_category_index(category_tab, doc.categories.len())
+        .unwrap_or(ALL_CATEGORIES_TAB)
+        .min(doc.categories.len().saturating_sub(1))
 }
 
 fn default_node_parent(
     doc: &RoadmapDoc,
     category_tab: usize,
     filter_category_id: &str,
+    selected_task: Option<&str>,
 ) -> Option<(usize, usize)> {
+    if let Some(sel) = selected_task.map(str::trim).filter(|s| !s.is_empty()) {
+        for (ci, cat) in doc.categories.iter().enumerate() {
+            for (ti, t) in cat.tasks.iter().enumerate() {
+                if t.id == sel {
+                    return Some((ci, ti));
+                }
+            }
+            for (ti, t) in cat.tasks.iter().enumerate() {
+                if t.nodes.iter().any(|n| n.id == sel) {
+                    return Some((ci, ti));
+                }
+            }
+        }
+    }
     let preferred_ci = default_category_index(doc, category_tab, filter_category_id);
     if let Some(cat) = doc.categories.get(preferred_ci)
         && !cat.tasks.is_empty()
     {
         return Some((preferred_ci, 0));
     }
-    doc.categories.iter().enumerate().find_map(|(ci, cat)| {
-        if cat.tasks.is_empty() {
-            None
-        } else {
-            Some((ci, 0))
+    for (ci, cat) in doc.categories.iter().enumerate() {
+        if !cat.tasks.is_empty() {
+            return Some((ci, 0));
         }
-    })
+    }
+    None
 }
 
 /// 按像素宽度截断字符串（末尾加省略号），保证下拉按钮不被超长类别名撑爆。
@@ -1607,13 +2007,18 @@ pub(super) fn ellipsize_width(ui: &egui::Ui, text: &str, max_w: f32, font_size: 
 }
 
 /// 路线图第 2 栏：紧凑筛选行（起止日期合成区间组 + 日期显示粒度切换，其余条件 hint 内置），右侧可附当前视图计数摘要。
+#[allow(clippy::too_many_arguments)]
 fn roadmap_filter_bar(
     ui: &mut egui::Ui,
     filter: &mut RoadmapFilter,
     date_granularity: &mut DateGranularity,
     categories: &[(String, String)],
     show_category: bool,
+    show_date_granularity: bool,
     summary: Option<String>,
+    filter_focus_requested: &mut bool,
+    buffered_dates: bool,
+    manuscript_id: i64,
 ) {
     let roomy = ui.available_width() >= 1080.0;
     ui.horizontal_wrapped(|ui| {
@@ -1629,13 +2034,19 @@ fn roadmap_filter_bar(
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             ui.spacing_mut().interact_size.y = TOOL_H;
-            let date_w = if roomy { 94.0 } else { 84.0 };
+            let date_w = if roomy { 88.0 } else { 80.0 };
             tool_field(
                 ui,
                 &mut filter.due_from,
                 "开始日期",
                 date_w,
-                Some("含当天：可填 2026-07-15；只填 2026-07 按当月 1 日，只填 2026 按 1 月 1 日"),
+                Some("含当天：可填 2026-07-15；只填 2026-07 按 1 日，只填 2026 按 1 月 1 日；右侧按钮日历点选"),
+            );
+            date_input::compact_picker(
+                ui,
+                egui::Id::unique(("road_filter_due_from_cal", manuscript_id)),
+                &mut filter.due_from,
+                "选择开始日期",
             );
             ui.add(
                 egui::Label::new(
@@ -1650,43 +2061,50 @@ fn roadmap_filter_bar(
                 &mut filter.due_to,
                 "结束日期",
                 date_w,
-                Some("含当天：可填 2026-07-15；只填 2026-07 按当月最后一天，只填 2026 按 12 月 31 日"),
+                Some("含当天：可填 2026-07-15；只填 2026-07 按当月最后一天，只填 2026 按 12 月 31 日；右侧按钮日历点选"),
+            );
+            date_input::compact_picker(
+                ui,
+                egui::Id::unique(("road_filter_due_to_cal", manuscript_id)),
+                &mut filter.due_to,
+                "选择结束日期",
             );
         });
 
-        // 日期文字显示粒度（年 / 季度 / 月 / 日），四视图联动并影响导出时间节点列。
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.spacing_mut().interact_size.y = TOOL_H;
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new("日期显示")
-                        .size(12.0)
-                        .color(theme::text_soft()),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
-            );
-            egui::ComboBox::from_id_salt("roadmap_date_granularity")
-                .selected_text(
-                    egui::RichText::new(format!("按{}", date_granularity.label()))
-                        .size(12.5)
-                        .color(theme::text()),
-                )
-                .width(if roomy { 82.0 } else { 76.0 })
-                .show_ui(ui, |ui| {
-                    for option in DateGranularity::ALL {
-                        let text = format!("按{}", option.label());
-                        if selected_label(ui, *date_granularity == option, &text).clicked() {
-                            *date_granularity = option;
-                            ui.close();
-                        }
-                    }
-                })
-                .response
-                .on_hover_text(
-                    "节点日期显示粒度：明细网格、看板、矩阵明细与导出 Excel 的时间节点列同步变化；悬停日期可看完整年月日",
+        if show_date_granularity {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().interact_size.y = TOOL_H;
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new("日期显示")
+                            .size(12.0)
+                            .color(theme::text_soft()),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend),
                 );
-        });
+                egui::ComboBox::from_id_salt("roadmap_date_granularity")
+                    .selected_text(
+                        egui::RichText::new(format!("按{}", date_granularity.label()))
+                            .size(12.5)
+                            .color(theme::text()),
+                    )
+                    .width(if roomy { 82.0 } else { 76.0 })
+                    .show_ui(ui, |ui| {
+                        for option in DateGranularity::ALL {
+                            let text = format!("按{}", option.label());
+                            if selected_label(ui, *date_granularity == option, &text).clicked() {
+                                *date_granularity = option;
+                                ui.close();
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "节点日期在界面上的显示粒度（明细网格与看板生效）；导出 Excel 恒写完整年月日、不丢日精度；悬停日期可看完整年月日",
+                    );
+            });
+        }
 
         tool_field(
             ui,
@@ -1742,13 +2160,23 @@ fn roadmap_filter_bar(
                 }
             });
 
-        tool_field(
-            ui,
-            &mut filter.keyword,
-            "关键词",
-            if roomy { 122.0 } else { 96.0 },
-            Some("搜索任务、节点、成果、检验标准、类别、责任单位与责任人"),
+        let keyword_w = if roomy { 122.0 } else { 96.0 };
+        let kw_resp = ui.add(
+            egui::TextEdit::singleline(&mut filter.keyword)
+                .hint_text(
+                    egui::RichText::new("关键词")
+                        .size(13.0)
+                        .color(theme::text_soft()),
+                )
+                .font(grid::font_ui(13.0))
+                .desired_width(keyword_w)
+                .margin(egui::Margin::symmetric(7, 3)),
         );
+        if *filter_focus_requested {
+            kw_resp.request_focus();
+            *filter_focus_requested = false;
+        }
+        kw_resp.on_hover_text("搜索任务、节点、成果、检验标准、类别、责任单位与责任人");
 
         let mut clear_clicked = false;
         if !filter.is_empty() || !filter.category_id.trim().is_empty() {
@@ -1761,41 +2189,58 @@ fn roadmap_filter_bar(
         }
 
         if let Some(err) = filter.validation_error() {
-            let short = if err.contains("晚于") || err.contains("倒置") {
-                "开始晚于结束"
+            let (tip_text, font) = if buffered_dates {
+                (
+                    "日期输入未完成，暂按原日期范围筛选".to_string(),
+                    grid::font_ui(12.0),
+                )
             } else {
-                "起止日期无效"
+                ("起止日期无效".to_string(), grid::font_ui(12.0))
             };
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(112.0, 26.0), egui::Sense::hover());
+            let galley = ui.painter().layout_no_wrap(
+                tip_text.clone(),
+                font,
+                theme::warn(),
+            );
+            let pill_w = galley.size().x + 32.0;
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(pill_w.max(96.0), 26.0), egui::Sense::hover());
             ui.painter()
-                .rect_filled(rect, theme::chrome_radius(6), theme::danger_soft());
+                .rect_filled(rect, theme::chrome_radius(6), theme::surface());
+            ui.painter().rect_stroke(
+                rect,
+                theme::chrome_radius(6),
+                egui::Stroke::new(1.0, theme::warn()),
+                egui::StrokeKind::Inside,
+            );
             theme::Icon::TriangleAlert
                 .image_sized(13.0)
-                .tint(theme::danger())
+                .tint(theme::warn())
                 .paint_at(
                     ui,
                     egui::Rect::from_center_size(
-                        egui::pos2(rect.left() + 13.0, rect.center().y),
+                        egui::pos2(rect.left() + 14.0, rect.center().y),
                         egui::vec2(13.0, 13.0),
                     ),
                 );
-            let font = egui::FontId::proportional(theme::font_sizes::SMALL);
-            ui.painter().text(
-                egui::pos2(rect.left() + 23.0, rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                short,
-                font,
-                theme::text(),
+            ui.painter().galley(
+                egui::pos2(
+                    rect.left() + 24.0,
+                    rect.center().y - galley.size().y / 2.0,
+                ),
+                galley,
+                theme::warn(),
             );
             ui.interact(
                 rect,
-                egui::Id::unique(("road_filter_err_tip", short)),
+                egui::Id::unique(("road_filter_err_tip", manuscript_id)),
                 egui::Sense::hover(),
             )
-            .on_hover_text(err);
+            .on_hover_text(format!("{tip_text}\n{err}"));
         }
 
         if roomy && let Some(summary) = summary {
+            let summary_tip = summary.clone();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.spacing_mut().interact_size.y = TOOL_H;
@@ -1806,8 +2251,9 @@ fn roadmap_filter_bar(
                             .size(theme::font_sizes::SMALL)
                             .color(theme::text_soft()),
                     )
-                    .wrap_mode(egui::TextWrapMode::Extend),
-                );
+                    .wrap_mode(egui::TextWrapMode::Truncate),
+                )
+                .on_hover_text(summary_tip);
             });
         }
     });
@@ -1817,14 +2263,18 @@ fn roadmap_filter_bar(
 
 fn category_tabs_total_w(ui: &egui::Ui, doc: &RoadmapDoc, archived: bool) -> f32 {
     let font = egui::FontId::proportional(13.0);
-    let mut w = if archived { 4.0 } else { 32.0 };
-    for (i, category) in doc.categories.iter().enumerate() {
+    let total_tasks: usize = doc.categories.iter().map(|c| c.tasks.len()).sum();
+    let all_galley =
+        ui.painter()
+            .layout_no_wrap(format!("全部  {total_tasks}"), font.clone(), theme::text());
+    let mut w = (if archived { 4.0 } else { 32.0 }) + (all_galley.size().x + 16.0).max(56.0) + 4.0;
+    for category in &doc.categories {
         let label = format!("{}  {}", category.name.trim(), category.tasks.len());
         let galley = ui
             .painter()
             .layout_no_wrap(label, font.clone(), theme::text());
         let tw = galley.size().x.min(220.0);
-        w += (tw + 16.0).max(48.0) + if i > 0 { 4.0 } else { 0.0 };
+        w += (tw + 16.0).max(48.0) + 4.0;
     }
     w
 }
@@ -1848,20 +2298,92 @@ fn category_tabs_strip(
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.spacing_mut().interact_size.y = 26.0;
-            let tab_ids: Vec<egui::Id> = doc
-                .categories
-                .iter()
-                .map(|category| {
-                    egui::Id::unique(("road_category_tab_id", manuscript_id, category.id.as_str()))
-                })
-                .collect();
+            let mut tab_ids: Vec<egui::Id> =
+                vec![egui::Id::unique(("road_category_tab_all", manuscript_id))];
+            tab_ids.extend(doc.categories.iter().map(|category| {
+                egui::Id::unique(("road_category_tab_id", manuscript_id, category.id.as_str()))
+            }));
             let focused_idx = ui.ctx().memory(|m| {
                 m.focused()
                     .and_then(|fid| tab_ids.iter().position(|id| *id == fid))
             });
 
+            {
+                let total_tasks: usize = doc.categories.iter().map(|c| c.tasks.len()).sum();
+                let selected = *category_tab == ALL_CATEGORIES_TAB;
+                let label = format!("全部  {total_tasks}");
+                let text_color = if selected {
+                    theme::text()
+                } else {
+                    theme::text_soft()
+                };
+                let font = egui::FontId::proportional(13.0);
+                let galley = ui.painter().layout_no_wrap(label, font, text_color);
+                let size = egui::vec2((galley.size().x + 16.0).max(56.0), 24.0);
+                let id = tab_ids[0];
+                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                let resp = ui
+                    .interact(rect, id, egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                resp.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::Role::Tab, ui.is_enabled(), selected, "全部")
+                });
+                let bg = if selected {
+                    theme::accent_soft()
+                } else if resp.hovered() {
+                    theme::surface_hover()
+                } else {
+                    theme::surface_sunk()
+                };
+                ui.painter().rect_filled(rect, theme::chrome_radius(5), bg);
+                let stroke_color = if selected {
+                    theme::border_strong()
+                } else {
+                    theme::border()
+                };
+                ui.painter().rect_stroke(
+                    rect,
+                    theme::chrome_radius(5),
+                    egui::Stroke::new(1.0, stroke_color),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().galley(
+                    egui::pos2(
+                        rect.center().x - galley.size().x / 2.0,
+                        rect.center().y - galley.size().y / 2.0,
+                    ),
+                    galley,
+                    text_color,
+                );
+                if selected && (last_selected != Some(ALL_CATEGORIES_TAB) || resp.has_focus()) {
+                    resp.scroll_to_me(Some(egui::Align::Center));
+                }
+                let resp = resp.on_hover_text(
+                    "全部类别：跨类别显示所有重点任务与匹配节点\n单击切换 · 左右方向键切换",
+                );
+                if resp.clicked() {
+                    *category_tab = ALL_CATEGORIES_TAB;
+                    resp.request_focus();
+                }
+                if !archived {
+                    egui::Popup::context_menu(&resp).show(|ui| {
+                        if ui
+                            .add(theme::menu_item(theme::Icon::Folder, "新建类别"))
+                            .clicked()
+                        {
+                            *pending_modal = Some(Modal::Category {
+                                editing: None,
+                                name: String::new(),
+                            });
+                            ui.close();
+                        }
+                    });
+                }
+            }
+
             for (ci, category) in doc.categories.iter().enumerate() {
-                let selected = *category_tab == ci;
+                let enc = category_tab_for_real(ci);
+                let selected = *category_tab == enc;
                 let label = format!("{}  {}", category.name.trim(), category.tasks.len());
                 let text_color = if selected {
                     theme::text()
@@ -1880,7 +2402,7 @@ fn category_tabs_strip(
                     galley
                 };
                 let size = egui::vec2((draw_galley.size().x + 16.0).max(48.0), 24.0);
-                let id = tab_ids[ci];
+                let id = tab_ids[enc];
                 let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
                 let resp = ui.interact(rect, id, egui::Sense::click());
                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1925,7 +2447,7 @@ fn category_tabs_strip(
                         text_color
                     },
                 );
-                if selected && (last_selected != Some(ci) || resp.has_focus()) {
+                if selected && (last_selected != Some(enc) || resp.has_focus()) {
                     resp.scroll_to_me(Some(egui::Align::Center));
                 }
 
@@ -1939,7 +2461,7 @@ fn category_tabs_strip(
                 };
                 let resp = resp.on_hover_text(tip);
                 if resp.clicked() {
-                    *category_tab = ci;
+                    *category_tab = enc;
                     resp.request_focus();
                 }
                 if resp.double_clicked() && !archived {
@@ -2007,22 +2529,21 @@ fn category_tabs_strip(
                 }
             }
 
-            // 类别 tab 焦点在 strip 上时支持左右方向键切换。
             if let Some(cur) = focused_idx {
                 let left =
                     ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft));
                 let right =
                     ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight));
-                let next = if left {
+                let next_enc = if left {
                     cur.checked_sub(1).or(Some(0))
                 } else if right {
-                    Some((cur + 1).min(doc.categories.len().saturating_sub(1)))
+                    Some((cur + 1).min(doc.categories.len()))
                 } else {
                     None
                 };
-                if let Some(next_ci) = next {
-                    *category_tab = next_ci;
-                    ui.ctx().memory_mut(|m| m.request_focus(tab_ids[next_ci]));
+                if let Some(next_enc) = next_enc {
+                    *category_tab = next_enc;
+                    ui.ctx().memory_mut(|m| m.request_focus(tab_ids[next_enc]));
                 }
             }
 
@@ -2136,21 +2657,16 @@ fn status_filter_pill(
 
 fn road_status_pills_row(
     ui: &mut egui::Ui,
-    category: &RoadCategory,
+    category_name: &str,
+    stats: ([usize; 5], usize, usize),
     filter: &mut RoadmapFilter,
     archived: bool,
     rtl: bool,
     show_summary: bool,
 ) {
-    let (status_counts, visible_node_count, visible_task_count) =
-        status_counts_excluding_status(category, filter);
+    let (status_counts, visible_node_count, visible_task_count) = stats;
     ui.spacing_mut().interact_size.y = TOOL_H;
     ui.spacing_mut().item_spacing.x = 4.0;
-    let category_name = if category.name.trim().is_empty() {
-        "未命名类别"
-    } else {
-        category.name.trim()
-    };
     let summary_text = format!("{visible_task_count} 任务 · {visible_node_count} 节点");
     let hint = if archived {
         "点击查看详情"
@@ -2217,14 +2733,8 @@ fn emit_road_status_pill(
     }
 }
 
-fn road_pills_band_w(
-    ui: &egui::Ui,
-    category: &RoadCategory,
-    filter: &RoadmapFilter,
-    show_summary: bool,
-) -> f32 {
-    let (status_counts, visible_node_count, visible_task_count) =
-        status_counts_excluding_status(category, filter);
+fn road_pills_band_w(ui: &egui::Ui, stats: &([usize; 5], usize, usize), show_summary: bool) -> f32 {
+    let (status_counts, visible_node_count, visible_task_count) = *stats;
     let mut w = 0.0;
     for (i, status) in NodeStatus::ALL.iter().enumerate() {
         let text = format!("{} {}", status.label(), status_counts[i]);
@@ -2260,6 +2770,7 @@ fn category_filter_bar(
     manuscript_id: i64,
     category_tab: &mut usize,
     filter: &mut RoadmapFilter,
+    effective_filter: &RoadmapFilter,
     archived: bool,
     edit_action: &mut Option<RoadEditAction>,
     pending_modal: &mut Option<Modal>,
@@ -2267,12 +2778,31 @@ fn category_filter_bar(
     if doc.categories.is_empty() {
         return;
     }
+    let stats_and_name = |cat_tab: usize| -> (String, ([usize; 5], usize, usize)) {
+        match active_category_index(cat_tab, doc.categories.len()) {
+            Some(ci) => {
+                let cat = &doc.categories[ci];
+                let name = if cat.name.trim().is_empty() {
+                    "未命名类别".to_string()
+                } else {
+                    cat.name.trim().to_string()
+                };
+                let stats = status_counts_excluding_status(cat, effective_filter);
+                (name, stats)
+            }
+            None => {
+                let cats: Vec<&RoadCategory> = doc.categories.iter().collect();
+                let stats = status_counts_for_categories(cats.iter().copied(), effective_filter);
+                ("全部类别".to_string(), stats)
+            }
+        }
+    };
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
-        let selected = (*category_tab).min(doc.categories.len() - 1);
+        let (_, initial_stats) = stats_and_name(*category_tab);
         let avail_w = ui.available_width();
         let show_summary = avail_w >= 1080.0;
-        let right_w = road_pills_band_w(ui, &doc.categories[selected], filter, show_summary);
+        let right_w = road_pills_band_w(ui, &initial_stats, show_summary);
         let tabs_w = category_tabs_total_w(ui, doc, archived);
 
         if avail_w >= 170.0 + right_w + 10.0
@@ -2293,12 +2823,13 @@ fn category_filter_bar(
                 );
             }
             // 左侧类别 tab 可能刚切换，右侧状态图例按最新选中类别即时统计。
-            let fresh_idx = (*category_tab).min(doc.categories.len() - 1);
+            let (fresh_name, fresh_stats) = stats_and_name(*category_tab);
             {
                 let mut r_ui = band_right_child_ui(ui, r_rect);
                 road_status_pills_row(
                     &mut r_ui,
-                    &doc.categories[fresh_idx],
+                    &fresh_name,
+                    fresh_stats,
                     filter,
                     archived,
                     true,
@@ -2317,16 +2848,9 @@ fn category_filter_bar(
                 pending_modal,
                 true,
             );
-            let fresh_idx = (*category_tab).min(doc.categories.len() - 1);
+            let (fresh_name, fresh_stats) = stats_and_name(*category_tab);
             ui.horizontal(|ui| {
-                road_status_pills_row(
-                    ui,
-                    &doc.categories[fresh_idx],
-                    filter,
-                    archived,
-                    false,
-                    true,
-                );
+                road_status_pills_row(ui, &fresh_name, fresh_stats, filter, archived, false, true);
             });
         }
         ui.add_space(2.0);
@@ -2338,15 +2862,19 @@ fn category_filter_bar(
 fn responsible_text(node: &RoadNode) -> String {
     node.responsible
         .iter()
-        .map(|pair| match (pair.unit.trim(), pair.owner.trim()) {
-            ("", "") => String::new(),
-            (u, "") => u.to_string(),
-            ("", o) => o.to_string(),
-            (u, o) => format!("{u} / {o}"),
+        .map(|pair| {
+            let unit = short_unit_name(&pair.unit);
+            let owner = owner_short_name(&pair.owner);
+            match (unit.is_empty(), owner.is_empty()) {
+                (true, true) => String::new(),
+                (false, true) => unit.to_string(),
+                (true, false) => owner,
+                (false, false) => format!("{owner}（{unit}）"),
+            }
         })
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("；")
 }
 
 fn open_node_modal(
@@ -2364,12 +2892,23 @@ fn open_node_modal(
     });
 }
 
+fn status_badge_natural_width(ui: &egui::Ui, status: NodeStatus) -> f32 {
+    let font = egui::FontId::proportional(theme::font_sizes::SMALL);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(status.label().to_string(), font, theme::text());
+    let icon_slot = if status_icon(status).is_some() {
+        12.0
+    } else {
+        8.0
+    };
+    icon_slot + galley.size().x + 20.0
+}
+
 #[allow(clippy::too_many_arguments)]
 fn grid_table(
     ui: &mut egui::Ui,
-    ci_real: usize,
-    category: &RoadCategory,
-    visible_nodes: &[(usize, usize, &RoadNode)],
+    groups: &[GridVisibleGroup<'_>],
     archived: bool,
     filter_empty: bool,
     wrap: bool,
@@ -2377,120 +2916,169 @@ fn grid_table(
     pending_modal: &mut Option<Modal>,
     toggle_request: &mut Option<(String, usize)>,
     edit_action: &mut Option<RoadEditAction>,
+    selected_task: &mut Option<String>,
 ) {
-    let avail_w = (ui.available_width() - 16.0).max(300.0);
+    let avail_w = ui.available_width().max(300.0);
     let scaled = grid::scaled_cols_min(&ROAD_COLS, avail_w, &ROAD_MIN_COLS);
     let widths: Vec<f32> = scaled.iter().map(|c| c.width).collect();
     let total_w: f32 = widths.iter().sum();
-    grid::frozen_header_table(
-        ui,
-        ("road_table_frozen_body", ci_real),
-        &scaled,
-        HEADER_H,
-        |ui| {
-            ui.set_width(total_w);
-            ui.set_min_width(total_w);
-            let task_order = visible_task_order(category, visible_nodes, filter_empty);
+    let show_cat_band = groups.len() > 1;
+    grid::frozen_header_table(ui, "road_table_frozen_body", &scaled, HEADER_H, |ui| {
+        ui.set_width(total_w);
+        ui.set_min_width(total_w);
+        if groups.is_empty() {
+            let (msg_rect, _) =
+                ui.allocate_exact_size(egui::vec2(total_w, ROAD_ROW_H), egui::Sense::hover());
+            grid::text_cell_font(
+                ui,
+                msg_rect,
+                "当前筛选条件下没有节点。",
+                grid::font_ui(13.0),
+                false,
+                theme::text_soft(),
+                false,
+                None,
+            );
+            return;
+        }
+        let mut zebra_row = 0usize;
+        for (ci_real, category, group_nodes) in groups {
+            let ci_real = *ci_real;
+            let group_nodes: &[(usize, usize, &RoadNode)] = group_nodes.as_slice();
+            if show_cat_band {
+                let (band_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(total_w, 28.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(band_rect, 0.0, theme::surface_sunk());
+                let band_label = format!(
+                    "{}（{} 项重点任务）",
+                    category.name.trim(),
+                    category.tasks.len()
+                );
+                grid::text_cell_font(
+                    ui,
+                    band_rect,
+                    &band_label,
+                    grid::font_h1(13.5),
+                    false,
+                    theme::text(),
+                    false,
+                    None,
+                );
+                ui.painter().line_segment(
+                    [band_rect.left_bottom(), band_rect.right_bottom()],
+                    egui::Stroke::new(1.5, theme::border_strong()),
+                );
+            }
+            let task_order = visible_task_order(category, group_nodes, filter_empty);
             if task_order.is_empty() {
                 let msg = if filter_empty {
                     "这个类别下还没有重点任务。可右键上方类别 tab 或点右上角「新建」新建重点任务。"
                 } else {
                     "当前筛选条件下没有节点。"
                 };
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(msg)
-                            .size(theme::font_sizes::SMALL)
-                            .color(theme::text_soft()),
-                    )
-                    .wrap(),
+                let (msg_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(total_w, 34.0), egui::Sense::hover());
+                grid::text_cell_font(
+                    ui,
+                    msg_rect,
+                    msg,
+                    grid::font_body(13.5),
+                    false,
+                    theme::text_soft(),
+                    false,
+                    None,
                 );
-                return;
+                continue;
             }
-            for (row_index, ti) in task_order.iter().enumerate() {
+            for ti in &task_order {
                 let task = &category.tasks[*ti];
-                let nodes_for_task: Vec<(usize, &RoadNode)> = visible_nodes
+                let nodes_for_task: Vec<(usize, &RoadNode)> = group_nodes
                     .iter()
                     .filter(|(t, _, _)| t == ti)
                     .map(|(_, ni, node)| (*ni, *node))
                     .collect();
 
-                // 行高预算：第 4 列上方短状态徽标 25px + 下方名称高度；其它列照常换行测量。
+                let code_font = grid::font_ui(12.5);
+                let sub_font = grid::font_h2(13.5);
+                let task_font = grid::font_h1(13.0);
+                let body_font = grid::font_body(grid::body_cell_size());
+                let resp_texts: Vec<String> = nodes_for_task
+                    .iter()
+                    .map(|(_, n)| responsible_text(n))
+                    .collect();
                 let mut node_heights: Vec<f32> = nodes_for_task
                     .iter()
-                    .map(|(_, node)| {
+                    .enumerate()
+                    .map(|(i, (_, node))| {
+                        let status = node.effective_status();
+                        let badge_nat = status_badge_natural_width(ui, status);
+                        let name_w = (widths[3] - 8.0 - badge_nat).max(40.0);
                         let items = node.acceptance_list();
-                        if wrap {
-                            let mut h = 25.0
-                                + grid::measure_height_bold(ui, &node.name, widths[3], true, 22.0);
-                            h = h.max(grid::measure_height(
+                        let mut h = ROAD_ROW_H
+                            .max(grid::measure_cell_height(
                                 ui,
-                                &node.deliverable,
+                                node.name.trim(),
+                                name_w,
+                                &body_font,
+                                wrap,
+                                ROAD_ROW_H,
+                            ))
+                            .max(grid::measure_cell_height(
+                                ui,
+                                node.deliverable.trim(),
                                 widths[5],
-                                true,
+                                &body_font,
+                                wrap,
                                 ROAD_ROW_H,
-                            ));
-                            let item_h: f32 = items
-                                .iter()
-                                .filter(|item| !item.text.trim().is_empty())
-                                .map(|item| {
-                                    grid::measure_height(
-                                        ui,
-                                        &item.text,
-                                        (widths[6] - 44.0).max(30.0),
-                                        true,
-                                        ACCEPT_ITEM_PITCH,
-                                    )
-                                })
-                                .sum::<f32>()
-                                + 12.0;
-                            h = h.max(item_h);
-                            h = h.max(grid::measure_height(
+                            ))
+                            .max(acceptance_cell_height(ui, &items, widths[6], wrap))
+                            .max(grid::measure_cell_height(
                                 ui,
-                                &week::format_due_by_granularity(&node.due_date, date_granularity),
-                                widths[4],
-                                true,
-                                ROAD_ROW_H,
-                            ));
-                            h = h.max(grid::measure_height(
-                                ui,
-                                &responsible_text(node),
+                                &resp_texts[i],
                                 widths[7],
-                                true,
+                                &body_font,
+                                wrap,
+                                ROAD_ROW_H,
+                            ))
+                            .max(grid::measure_cell_height(
+                                ui,
+                                &grid_due_text(&node.due_date, date_granularity),
+                                widths[4],
+                                &code_font,
+                                false,
                                 ROAD_ROW_H,
                             ));
-                            h.max(ROAD_ROW_H)
-                        } else {
-                            let lines = items
-                                .iter()
-                                .filter(|item| !item.text.trim().is_empty())
-                                .count()
-                                .max(1) as f32;
-                            (lines * ACCEPT_ITEM_PITCH + 12.0).max(ROAD_ROW_H)
+                        if !wrap {
+                            h = h.min(COMPACT_ACCEPT_MAX_H);
                         }
+                        h
                     })
                     .collect();
                 let mut group_h: f32 = node_heights.iter().sum::<f32>().max(ROAD_ROW_H);
                 let task_text_h = if wrap {
                     [
-                        grid::measure_height_bold(
+                        grid::measure_cell_height(
                             ui,
                             task.code.trim(),
                             widths[0],
+                            &code_font,
                             true,
                             ROAD_ROW_H,
                         ),
-                        grid::measure_height(
+                        grid::measure_cell_height(
                             ui,
                             task.subcategory.trim(),
                             widths[1],
+                            &sub_font,
                             true,
                             ROAD_ROW_H,
                         ),
-                        grid::measure_height_bold(
+                        grid::measure_cell_height(
                             ui,
                             task.name.trim(),
                             widths[2],
+                            &task_font,
                             true,
                             ROAD_ROW_H,
                         ),
@@ -2500,17 +3088,21 @@ fn grid_table(
                 } else {
                     ROAD_ROW_H
                 };
-                if task_text_h > group_h {
+                let add_btn_reserve = if archived { 0.0 } else { 32.0 };
+                let min_task_h = task_text_h + add_btn_reserve;
+                if min_task_h > group_h {
                     if nodes_for_task.is_empty() {
-                        group_h = task_text_h;
+                        group_h = min_task_h;
                     } else if let Some(last) = node_heights.last_mut() {
-                        *last += task_text_h - group_h;
-                        group_h = task_text_h;
+                        *last += min_task_h - group_h;
+                        group_h = min_task_h;
                     }
                 }
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(total_w, group_h), egui::Sense::hover());
-                grid::row_background(ui, rect, row_index % 2 == 1, false);
+                let is_selected = selected_task.as_deref() == Some(task.id.as_str());
+                grid::row_background_hover(ui, rect, zebra_row % 2 == 1, is_selected, false);
+                zebra_row += 1;
                 let xs = grid::column_x(&widths, rect.left());
 
                 // 先注册合并父格与各行点击响应，再绘制文字与子控件（V04/V05）。
@@ -2518,7 +3110,7 @@ fn grid_table(
                     egui::Rect::from_min_max(rect.min, egui::pos2(xs[3], rect.bottom()));
                 let parent_resp = ui.interact(
                     parent_rect,
-                    egui::Id::unique(("road_parent_cell", task.id.as_str(), row_index)),
+                    egui::Id::unique(("road_parent_cell", task.id.as_str())),
                     egui::Sense::click(),
                 );
                 let parent_resp = parent_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -2547,28 +3139,38 @@ fn grid_table(
                     y_cursor += row_h;
                 }
 
-                // 左侧合并三列文本（先画点击响应后画 cell）。
+                let parent_fonts = [&code_font, &sub_font, &task_font];
                 for (col_index, text) in [
                     (0usize, task.code.trim()),
                     (1, task.subcategory.trim()),
                     (2, task.name.trim()),
                 ] {
+                    let bottom = if col_index == 2 && !archived {
+                        rect.bottom() - 32.0
+                    } else {
+                        rect.bottom()
+                    };
                     let cell_rect = egui::Rect::from_min_max(
                         egui::pos2(xs[col_index], rect.top()),
-                        egui::pos2(xs[col_index + 1], rect.bottom()),
+                        egui::pos2(xs[col_index + 1], bottom.max(rect.top() + 20.0)),
                     );
-                    grid::text_cell_mode(
+                    grid::text_cell_font(
                         ui,
                         cell_rect,
                         text,
+                        parent_fonts[col_index].clone(),
                         ROAD_COLS[col_index].center,
-                        col_index != 1,
                         theme::text(),
                         wrap,
+                        None,
                     );
                 }
 
+                if parent_resp.clicked() {
+                    *selected_task = Some(task.id.clone());
+                }
                 if !archived && parent_resp.double_clicked() {
+                    *selected_task = Some(task.id.clone());
                     *pending_modal = Some(Modal::RoadTask {
                         category: ci_real,
                         editing: Some(*ti),
@@ -2651,23 +3253,76 @@ fn grid_table(
                     });
                 }
 
+                if !archived {
+                    let btn_w = (widths[2] - 12.0).clamp(64.0, 104.0);
+                    let btn_rect = egui::Rect::from_min_size(
+                        egui::pos2(xs[2] + 6.0, rect.bottom() - 28.0),
+                        egui::vec2(btn_w, 22.0),
+                    );
+                    let btn_resp = ui
+                        .interact(
+                            btn_rect,
+                            egui::Id::unique(("road_task_add_node_btn", task.id.as_str())),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let btn_label = format!("{}：添加节点", task.name.trim());
+                    btn_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, btn_label.clone())
+                    });
+                    ui.painter().rect(
+                        btn_rect,
+                        theme::chrome_radius(5),
+                        if btn_resp.hovered() {
+                            theme::surface_hover()
+                        } else {
+                            theme::surface()
+                        },
+                        egui::Stroke::new(1.0, theme::border_strong()),
+                        egui::StrokeKind::Inside,
+                    );
+                    let font = grid::font_ui(11.5);
+                    let galley =
+                        ui.painter()
+                            .layout_no_wrap("＋ 添加节点".to_string(), font, theme::text());
+                    ui.painter().galley(
+                        egui::pos2(
+                            btn_rect.center().x - galley.size().x / 2.0,
+                            btn_rect.center().y - galley.size().y / 2.0,
+                        ),
+                        galley,
+                        theme::text(),
+                    );
+                    let btn_resp = btn_resp.on_hover_text("在这项重点任务下新建节点");
+                    if btn_resp.clicked() {
+                        *selected_task = Some(task.id.clone());
+                        *pending_modal = Some(Modal::Node {
+                            category: ci_real,
+                            task: *ti,
+                            editing: None,
+                            node: blank_node_with_default_item(),
+                        });
+                    }
+                }
+
                 if nodes_for_task.is_empty() {
                     let hint_rect = egui::Rect::from_min_max(
                         egui::pos2(xs[3], rect.top()),
-                        egui::pos2(rect.right(), rect.bottom()),
+                        egui::pos2(xs[6], rect.bottom()),
                     );
-                    grid::text_cell_mode(
+                    grid::text_cell_font(
                         ui,
                         hint_rect,
                         if archived {
                             "暂无节点"
                         } else {
-                            "暂无节点 · 右键重点任务可新建节点"
+                            "暂无节点 · 可点左侧「＋ 添加节点」或右键重点任务新建"
                         },
-                        false,
+                        body_font.clone(),
                         false,
                         theme::text_soft(),
                         wrap,
+                        None,
                     );
                     if !archived {
                         let btn_w = 116.0;
@@ -2702,63 +3357,68 @@ fn grid_table(
                             // 检验标准列左侧复选框槽位一带不触发行双击。
                             let cb_zone = egui::Rect::from_min_max(
                                 egui::pos2(xs[6], row_rect.top()),
-                                egui::pos2(xs[6] + 36.0, row_rect.bottom()),
+                                egui::pos2(xs[6] + ACCEPT_TEXT_LEFT_INSET, row_rect.bottom()),
                             );
                             cb_zone.contains(p)
                         });
 
-                    // 第 4 列：顶部短状态徽标 + 下方节点任务名，绝不重叠。
+                    let badge_nat = status_badge_natural_width(ui, status);
                     paint_node_status_badge_at(
                         ui,
-                        egui::pos2(xs[3] + 8.0, row_rect.top() + 4.0),
-                        (widths[3] - 16.0).max(40.0),
+                        egui::pos2(xs[3] + 5.0, row_rect.center().y - 11.0),
+                        badge_nat,
                         status,
                     );
+                    let name_left = (xs[3] + 8.0 + badge_nat).min(xs[4] - 20.0);
                     let name_cell_rect = egui::Rect::from_min_max(
-                        egui::pos2(xs[3], row_rect.top() + 25.0),
+                        egui::pos2(name_left, row_rect.top()),
                         egui::pos2(xs[4], row_rect.bottom()),
                     );
-                    grid::text_cell_mode(
+                    grid::text_cell_font(
                         ui,
                         name_cell_rect,
                         node.name.trim(),
-                        ROAD_COLS[3].center,
-                        true,
+                        body_font.clone(),
+                        false,
                         theme::text(),
                         wrap,
+                        None,
                     );
 
-                    let due = week::format_due_by_granularity(&node.due_date, date_granularity);
+                    let due = grid_due_text(&node.due_date, date_granularity);
                     let due_tip = week::format_due_full_tip(&node.due_date);
-                    for (col_index, value) in [(4usize, due.as_str()), (5, node.deliverable.trim())]
-                    {
-                        let cell_rect = egui::Rect::from_min_size(
-                            egui::pos2(xs[col_index], row_rect.top()),
-                            egui::vec2(xs[col_index + 1] - xs[col_index], row_rect.height()),
-                        );
-                        if col_index == 4 && !node.due_date.trim().is_empty() {
-                            grid::text_cell_mode_with_tip(
-                                ui,
-                                cell_rect,
-                                value,
-                                ROAD_COLS[col_index].center,
-                                false,
-                                theme::text(),
-                                wrap,
-                                Some(&due_tip),
-                            );
+                    let date_cell_rect = egui::Rect::from_min_max(
+                        egui::pos2(xs[4], row_rect.top()),
+                        egui::pos2(xs[5], row_rect.bottom()),
+                    );
+                    grid::text_cell_font(
+                        ui,
+                        date_cell_rect,
+                        &due,
+                        code_font.clone(),
+                        ROAD_COLS[4].center,
+                        theme::text(),
+                        false,
+                        if !node.due_date.trim().is_empty() {
+                            Some(&due_tip)
                         } else {
-                            grid::text_cell_mode(
-                                ui,
-                                cell_rect,
-                                value,
-                                ROAD_COLS[col_index].center,
-                                false,
-                                theme::text(),
-                                wrap,
-                            );
-                        }
-                    }
+                            None
+                        },
+                    );
+                    let del_cell_rect = egui::Rect::from_min_max(
+                        egui::pos2(xs[5], row_rect.top()),
+                        egui::pos2(xs[6], row_rect.bottom()),
+                    );
+                    grid::text_cell_font(
+                        ui,
+                        del_cell_rect,
+                        node.deliverable.trim(),
+                        body_font.clone(),
+                        false,
+                        theme::text(),
+                        wrap,
+                        None,
+                    );
 
                     let accept_rect = egui::Rect::from_min_max(
                         egui::pos2(xs[6], row_rect.top()),
@@ -2777,17 +3437,18 @@ fn grid_table(
                         cb_rects.iter().any(|r| r.contains(p)) || pointer_over_checkbox_slot
                     });
 
-                    grid::text_cell_mode(
+                    grid::text_cell_font(
                         ui,
                         egui::Rect::from_min_max(
                             egui::pos2(xs[7], row_rect.top()),
                             egui::pos2(rect.right(), row_rect.bottom()),
                         ),
-                        &responsible_text(node),
-                        false,
+                        &resp_texts[offset],
+                        body_font.clone(),
                         false,
                         theme::text(),
                         wrap,
+                        None,
                     );
 
                     // 网格细线画在行内容下层不遮文字，画在线条用极细边框色。
@@ -2928,11 +3589,10 @@ fn grid_table(
                     grid::line(ui, *x, rect.top(), *x, rect.bottom(), theme::border());
                 }
             }
-        },
-    );
+        }
+    });
 }
 
-/// 用原生 `egui::Checkbox` 绘制逐条验收勾选；返回本行所有 checkbox 矩形供行双击避让。
 #[allow(clippy::too_many_arguments)]
 fn paint_acceptance(
     ui: &mut egui::Ui,
@@ -2944,39 +3604,56 @@ fn paint_acceptance(
     toggle_request: &mut Option<(String, usize)>,
 ) -> Vec<egui::Rect> {
     let mut cb_rects = Vec::new();
-    let non_empty_count = items.iter().filter(|i| !i.text.trim().is_empty()).count();
-    if non_empty_count == 0 {
-        grid::text_cell_mode(
+    let non_empty: Vec<(usize, &AcceptItem)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| !i.text.trim().is_empty())
+        .collect();
+    let body_font = grid::font_body(grid::body_cell_size());
+    if non_empty.is_empty() {
+        grid::text_cell_font(
             ui,
             rect,
             "未设检验标准（可在编辑弹窗中手动设定状态）",
-            false,
+            body_font,
             false,
             theme::text_soft(),
             wrap,
+            None,
         );
         return cb_rects;
     }
 
+    let full_list_text = non_empty
+        .iter()
+        .enumerate()
+        .map(|(ord, (_, item))| format!("{}、{}", ord + 1, item.text.trim()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text_left = rect.left() + ACCEPT_TEXT_LEFT_INSET;
+    let text_right = rect.right() - ACCEPT_TEXT_RIGHT_INSET;
+    let text_w = (text_right - text_left).max(24.0);
+
     let mut y = rect.top() + 5.0;
-    for (index, item) in items.iter().enumerate() {
-        if item.text.trim().is_empty() {
-            continue;
-        }
-        let text_width = (rect.width() - 44.0).max(30.0);
+    let limit = if wrap {
+        non_empty.len()
+    } else {
+        non_empty.len().min(COMPACT_ACCEPT_PREVIEW)
+    };
+    for (display_ord, (index, item)) in non_empty.iter().take(limit).enumerate() {
+        let text = strip_display_index_prefix(&item.text);
         let item_h = if wrap {
-            grid::measure_height(ui, &item.text, text_width + 12.0, true, ACCEPT_ITEM_PITCH)
-                .max(ACCEPT_ITEM_PITCH)
+            grid::measure_cell_height(ui, text, text_w, &body_font, true, ACCEPT_ITEM_PITCH)
         } else {
             ACCEPT_ITEM_PITCH
         };
-        let box_rect = egui::Rect::from_min_size(
-            egui::pos2(rect.left() + 4.0, y + 1.0),
-            egui::vec2(28.0, 28.0),
+        let cb_slot = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 2.0, y + 1.0),
+            egui::pos2(rect.left() + 22.0, (y + item_h - 1.0).min(y + 25.0)),
         );
-        let label = format!("检验标准{}：{}", index + 1, item.text.trim());
+        let label = format!("检验标准{}：{}", display_ord + 1, item.text.trim());
         let mut checked = item.done;
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(box_rect).layout(
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cb_slot).layout(
             egui::Layout::centered_and_justified(egui::Direction::TopDown),
         ));
         child.set_clip_rect(child.clip_rect().intersect(rect));
@@ -2987,26 +3664,24 @@ fn paint_acceptance(
         resp.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::CheckBox, !archived, label.clone())
         });
-        if archived {
-            resp.on_hover_text("已归档计划只读，不能修改检验标准");
+        let tip = if archived {
+            "已归档计划只读，不能修改检验标准"
         } else {
-            let clicked = resp.clicked();
-            resp.on_hover_text("确认 / 取消达成（按验收与到期日期自动判定状态）");
-            if clicked {
-                *toggle_request = Some((node_id.to_string(), index));
-            }
+            "确认 / 取消达成（按验收与到期日期自动判定状态）"
+        };
+        let resp = resp.on_hover_text(tip);
+        if !archived && resp.clicked() {
+            *toggle_request = Some((node_id.to_string(), *index));
         }
-        cb_rects.push(box_rect);
+        cb_rects.push(resp.rect);
 
-        let text_rect = egui::Rect::from_min_max(
-            egui::pos2(box_rect.right() + 4.0, y),
-            egui::pos2(rect.right() - 6.0, y + item_h),
-        );
-        grid::text_cell_mode(
+        let text_rect =
+            egui::Rect::from_min_max(egui::pos2(text_left, y), egui::pos2(text_right, y + item_h));
+        grid::text_cell_font(
             ui,
             text_rect,
-            &item.text,
-            false,
+            text,
+            body_font.clone(),
             false,
             if item.done {
                 theme::text_soft()
@@ -3014,8 +3689,35 @@ fn paint_acceptance(
                 theme::text()
             },
             wrap,
+            if wrap { None } else { Some(&full_list_text) },
         );
         y += item_h;
+    }
+    if !wrap && non_empty.len() > COMPACT_ACCEPT_PREVIEW {
+        let summary_rect = egui::Rect::from_min_max(
+            egui::pos2(text_left, y),
+            egui::pos2(
+                text_right,
+                (y + COMPACT_ACCEPT_SUMMARY_H).min(rect.bottom()),
+            ),
+        );
+        let summary_text = format!("…共 {} 条（悬停看全部）", non_empty.len());
+        grid::text_cell_font(
+            ui,
+            summary_rect,
+            &summary_text,
+            grid::font_ui(12.0),
+            false,
+            theme::text_soft(),
+            false,
+            Some(&full_list_text),
+        );
+        ui.interact(
+            summary_rect,
+            egui::Id::unique(("road_accept_summary_tip", node_id)),
+            egui::Sense::hover(),
+        )
+        .on_hover_text(&full_list_text);
     }
     cb_rects
 }
@@ -3276,7 +3978,11 @@ fn delete_confirm_modal(
     }
     if choice == ModalChoice::Save {
         let selected_cat_id = match &tab.doc {
-            LoadedDoc::Roadmap(doc) => doc.categories.get(tab.category_tab).map(|c| c.id.clone()),
+            LoadedDoc::Roadmap(doc) => {
+                active_category_index(tab.category_tab, doc.categories.len())
+                    .and_then(|ci| doc.categories.get(ci))
+                    .map(|c| c.id.clone())
+            }
             _ => None,
         };
         let removed = match &mut tab.doc {
@@ -3295,9 +4001,8 @@ fn delete_confirm_modal(
                 tab.category_tab = selected_cat_id
                     .as_deref()
                     .and_then(|id| doc.categories.iter().position(|c| c.id == id))
-                    .unwrap_or_else(|| {
-                        tab.category_tab.min(doc.categories.len().saturating_sub(1))
-                    });
+                    .map(category_tab_for_real)
+                    .unwrap_or(ALL_CATEGORIES_TAB);
             }
             ctx.data_mut(|d| d.remove_temp::<((u8, usize, usize, usize), String)>(session_key));
             tab.modal_error = None;
@@ -3398,7 +4103,10 @@ fn category_modal(
     editing: Option<usize>,
     mut name: String,
 ) -> Option<Modal> {
+    ensure_official_fonts(ctx);
     let mut delete = false;
+    let mut enter_save = false;
+    let name_id = modal_name_text_id(tab.manuscript_id, "category");
     let body_h = modal_body_height(ctx, 120.0);
     let (choice, dismissed) = floating_modal(
         ctx,
@@ -3417,11 +4125,19 @@ fn category_modal(
                 .scroll([false, true])
                 .show(ui, |ui| {
                     ui.label("类别名称（报表里的通栏分组，如「能力线」）");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut name).desired_width(ui.available_width()),
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut name)
+                            .id(name_id)
+                            .desired_width(ui.available_width()),
                     );
+                    request_modal_name_focus_once(ui.ctx(), tab.manuscript_id, "category", name_id);
+                    // 单行 TextEdit 遇到 Enter 会先 surrender_focus（egui 官方 Enter 提交写法为 lost_focus + key_pressed）。
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        enter_save = true;
+                    }
                 });
-            modal_edit_buttons(
+            let save_enabled = !name.trim().is_empty();
+            let mut choice = modal_edit_buttons(
                 ui,
                 tab.modal_error.as_deref(),
                 if editing.is_some() {
@@ -3429,9 +4145,13 @@ fn category_modal(
                 } else {
                     None
                 },
-                !name.trim().is_empty(),
-                true,
-            )
+                save_enabled,
+                editing.is_some(),
+            );
+            if enter_save && save_enabled {
+                choice = ModalChoice::Save;
+            }
+            choice
         },
     );
     if dismissed || choice == ModalChoice::Cancel {
@@ -3469,7 +4189,8 @@ fn category_modal(
                     if let LoadedDoc::Roadmap(doc) = &tab.doc
                         && !doc.categories.is_empty()
                     {
-                        tab.category_tab = index.min(doc.categories.len() - 1);
+                        tab.category_tab =
+                            category_tab_for_real(index.min(doc.categories.len() - 1));
                     }
                     return None;
                 }
@@ -3494,7 +4215,10 @@ fn task_modal(
     mut subcategory: String,
     mut name: String,
 ) -> Option<Modal> {
+    ensure_official_fonts(ctx);
     let mut delete = false;
+    let mut enter_save = false;
+    let name_id = modal_name_text_id(tab.manuscript_id, "task");
     let target_cat_key = egui::Id::unique((
         "road_task_target_cat",
         tab.manuscript_id,
@@ -3628,16 +4352,19 @@ fn task_modal(
                     }
                     ui.add_space(6.0);
                     ui.label("重点任务名称");
-                    fixed_text_area(
-                        ui,
-                        ("road_task_name", tab.manuscript_id),
-                        2,
-                        ui.available_width(),
-                        &mut name,
-                        "输入重点任务名称",
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut name)
+                            .id(name_id)
+                            .hint_text("输入重点任务名称")
+                            .desired_width(ui.available_width()),
                     );
+                    request_modal_name_focus_once(ui.ctx(), tab.manuscript_id, "task", name_id);
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        enter_save = true;
+                    }
                 });
-            modal_edit_buttons(
+            let save_enabled = can_save && !code.trim().is_empty() && !name.trim().is_empty();
+            let mut choice = modal_edit_buttons(
                 ui,
                 tab.modal_error.as_deref(),
                 if editing.is_some() {
@@ -3645,9 +4372,13 @@ fn task_modal(
                 } else {
                     None
                 },
-                can_save,
-                true,
-            )
+                save_enabled,
+                editing.is_some(),
+            );
+            if enter_save && save_enabled {
+                choice = ModalChoice::Save;
+            }
+            choice
         },
     );
     ctx.data_mut(|d| d.insert_temp(target_cat_key, target_category));
@@ -3709,7 +4440,7 @@ fn task_modal(
                 };
                 if save_and_reload(store, tab, state, comment).is_ok() {
                     tab.modal_error = None;
-                    tab.category_tab = ci;
+                    tab.category_tab = category_tab_for_real(ci);
                     ctx.data_mut(|d| d.remove_temp::<usize>(target_cat_key));
                     return None;
                 }
@@ -3751,24 +4482,63 @@ fn find_node_location(doc: &RoadmapDoc, node_id: &str) -> Option<(usize, usize, 
     None
 }
 
-/// 在指定屏幕矩形内放置一个定宽多行输入框，不改变外框尺寸。
-fn place_acceptance_field(
+fn fixed_text_area_outer_height(ui: &egui::Ui, rows: usize) -> f32 {
+    let row_height = ui.text_style_height(&egui::TextStyle::Body).max(1.0);
+    let inner_height = (row_height * rows as f32 + 4.0).max(row_height + 4.0);
+    let stroke = ui.visuals().widgets.inactive.bg_stroke.width;
+    inner_height + (4.0 + stroke) * 2.0
+}
+
+fn fixed_text_area_with_id(
     ui: &mut egui::Ui,
-    rect: egui::Rect,
+    widget_id: egui::Id,
     id_salt: impl egui::AsIdSalt,
+    rows: usize,
+    width: f32,
     text: &mut String,
     hint: &str,
 ) -> egui::Response {
-    // 多行自动换行：换行只发生在字符边界，不会像横向滚动单行框那样把末尾汉字切掉半个偏旁；
-    // 外框高度按完整 2 行预留，常见标准 2 行内完整显示无需内滚动条。
-    ui.put(
+    let row_height = ui.text_style_height(&egui::TextStyle::Body).max(1.0);
+    let inner_height = (row_height * rows as f32 + 4.0).max(row_height + 4.0);
+    let width = width.min(ui.available_width()).max(24.0);
+    let visuals = ui.visuals().clone();
+    let stroke = visuals.widgets.inactive.bg_stroke;
+    let outer_height = inner_height + (4.0 + stroke.width) * 2.0;
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, outer_height), egui::Sense::hover());
+    ui.painter().rect(
         rect,
-        egui::TextEdit::multiline(text)
-            .id(egui::Id::unique(id_salt))
-            .hint_text(hint.to_owned())
-            .desired_rows(2)
-            .margin(egui::Margin::symmetric(8, 4)),
-    )
+        visuals.widgets.inactive.corner_radius,
+        visuals.text_edit_bg_color(),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let content_rect = rect.shrink2(egui::vec2(8.0 + stroke.width, 4.0 + stroke.width));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(content_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.set_clip_rect(content_rect.intersect(ui.clip_rect()));
+    let inner_width = content_rect.width();
+    egui::ScrollArea::vertical()
+        .id_salt(id_salt)
+        .max_height(inner_height)
+        .min_scrolled_height(inner_height)
+        .auto_shrink([false, false])
+        .scroll([false, true])
+        .show(&mut child, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(text)
+                    .id(widget_id)
+                    .hint_text(hint.to_owned())
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin::ZERO)
+                    .desired_width(inner_width)
+                    .desired_rows(rows),
+            )
+        });
+    response
 }
 
 fn put_icon_btn(
@@ -3851,6 +4621,7 @@ fn node_modal(
     editing: Option<usize>,
     mut node: RoadNode,
 ) -> Option<Modal> {
+    ensure_official_fonts(ctx);
     let session_key = egui::Id::unique(("road_node_modal_session", tab.manuscript_id));
     let doc_node_pos = match &tab.doc {
         LoadedDoc::Roadmap(doc) => find_node_location(doc, &node.id),
@@ -4105,14 +4876,17 @@ fn node_modal(
                     ui.add_space(6.0);
 
                     ui.label("节点任务");
-                    fixed_text_area(
+                    let name_id = modal_name_text_id(tab.manuscript_id, "node");
+                    fixed_text_area_with_id(
                         ui,
+                        name_id,
                         "road_node_name_field",
                         2,
                         ui.available_width(),
                         &mut node.name,
                         "",
                     );
+                    request_modal_name_focus_once(ui.ctx(), tab.manuscript_id, "node", name_id);
                     ui.add_space(6.0);
 
                     // 时间节点（年月日录入 + 中文日历 + 月末快捷）+ 宽容提示 + 状态区。
@@ -4196,60 +4970,74 @@ fn node_modal(
                     );
                     ui.add_space(6.0);
 
-                    // 检验标准编辑区。
-                    ui.label("检验标准（可留空；勾选状态在明细网格确认，状态自动推导）");
+                    ui.label("检验标准（可留空；勾选表示已达成，状态自动推导）");
                     let item_count = node.acceptance_items.len();
+                    #[cfg(test)]
+                    let mut test_accept_rects: Vec<egui::Rect> = Vec::new();
+                    let area_h = fixed_text_area_outer_height(ui, 2);
                     for (ii, item) in node.acceptance_items.iter_mut().enumerate() {
                         let w = ui.available_width();
-                        let spacing = ui.spacing().item_spacing.x;
-                        if w >= 420.0 {
-                            // 单行：checkbox + 定宽文本框 + 右侧固定控制组。
-                            let controls_w = 112.0;
-                            let cb_w = 30.0;
-                            let edit_w = (w - cb_w - controls_w - spacing * 2.0).max(80.0);
-                            let edit_h = (ui.text_style_height(&egui::TextStyle::Body) * 2.0 + 14.0)
-                                .max(44.0);
-                            let (row_rect, _) =
-                                ui.allocate_exact_size(egui::vec2(w, edit_h + 6.0), egui::Sense::hover());
-                            let cb_rect = egui::Rect::from_center_size(
-                                egui::pos2(
-                                    row_rect.left() + 14.0,
-                                    row_rect.center().y,
-                                ),
-                                egui::vec2(28.0, 28.0),
-                            );
-                            let edit_rect = egui::Rect::from_center_size(
-                                egui::pos2(
-                                    cb_rect.right() + spacing + edit_w / 2.0,
-                                    row_rect.center().y,
-                                ),
-                                egui::vec2(edit_w, edit_h),
-                            );
-                            let controls_rect = egui::Rect::from_center_size(
-                                egui::pos2(
-                                    edit_rect.right() + spacing + controls_w / 2.0,
-                                    row_rect.center().y,
-                                ),
-                                egui::vec2(controls_w, 30.0),
-                            );
-                            ui.put(cb_rect, egui::Checkbox::new(&mut item.done, ""));
-                            place_acceptance_field(
-                                ui,
-                                edit_rect,
-                                ("road_node_acceptance_field", ii),
-                                &mut item.text,
-                                "一条可检验的标准",
-                            );
-                            let (up, down, remove) = draw_triple_controls(
-                                ui,
-                                controls_rect,
-                                ii,
-                                item_count,
-                                "检验标准",
-                                "检验标准",
-                                &format!("删除检验标准 {}", ii + 1),
-                                false,
-                            );
+                        let gap = ui.spacing().item_spacing.x;
+                        let cb_slot_w = 26.0f32;
+                        let controls_w = 104.0f32;
+                        if w >= cb_slot_w + controls_w + 160.0 {
+                            let edit_w = (w - cb_slot_w - controls_w - gap * 2.0).max(80.0);
+                            let row_result = ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                let (cb_slot_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(cb_slot_w, area_h),
+                                    egui::Sense::hover(),
+                                );
+                                let cb_resp = ui
+                                    .scope_builder(
+                                        egui::UiBuilder::new()
+                                            .max_rect(cb_slot_rect)
+                                            .layout(egui::Layout::centered_and_justified(
+                                                egui::Direction::TopDown,
+                                            )),
+                                        |ui| ui.add(egui::Checkbox::new(&mut item.done, "")),
+                                    )
+                                    .inner;
+                                cb_resp.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::Role::CheckBox,
+                                        true,
+                                        format!("节点检验标准{}达成", ii + 1),
+                                    )
+                                });
+                                let edit_resp = fixed_text_area(
+                                    ui,
+                                    ("road_node_acceptance_field", ii),
+                                    2,
+                                    edit_w,
+                                    &mut item.text,
+                                    "一条可检验的标准",
+                                );
+                                let _ = edit_resp.rect;
+                                let cw = ui.available_width().min(controls_w).max(40.0);
+                                let (controls_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(cw, area_h),
+                                    egui::Sense::hover(),
+                                );
+                                let triple = draw_triple_controls(
+                                    ui,
+                                    controls_rect,
+                                    ii,
+                                    item_count,
+                                    "检验标准",
+                                    "检验标准",
+                                    &format!("删除检验标准 {}", ii + 1),
+                                    false,
+                                );
+                                #[cfg(test)]
+                                {
+                                    test_accept_rects.push(cb_slot_rect);
+                                    test_accept_rects.push(edit_resp.rect);
+                                    test_accept_rects.push(controls_rect);
+                                }
+                                triple
+                            });
+                            let (up, down, remove) = row_result.inner;
                             if up {
                                 move_item_req = Some((ii, -1));
                             }
@@ -4260,41 +5048,49 @@ fn node_modal(
                                 remove_item = Some(ii);
                             }
                         } else {
-                            // 窄弹窗两行小组：第一行 checkbox + 满宽文本框，第二行右侧控制组。
-                            let edit_h = (ui.text_style_height(&egui::TextStyle::Body) * 2.0 + 14.0)
-                                .max(44.0);
-                            let row_h = edit_h + 34.0 + 4.0;
-                            let (row_rect, _) =
-                                ui.allocate_exact_size(egui::vec2(w, row_h), egui::Sense::hover());
-                            let cb_rect = egui::Rect::from_min_size(
-                                egui::pos2(row_rect.left(), row_rect.top() + 8.0),
-                                egui::vec2(28.0, 28.0),
-                            );
-                            let edit_rect = egui::Rect::from_min_size(
-                                egui::pos2(cb_rect.right() + spacing, row_rect.top()),
-                                egui::vec2(
-                                    (row_rect.right() - (cb_rect.right() + spacing)).max(40.0),
-                                    edit_h,
-                                ),
-                            );
-                            let controls_rect = egui::Rect::from_min_size(
-                                egui::pos2(row_rect.right() - 112.0, edit_rect.bottom() + 4.0),
-                                egui::vec2(112.0, 30.0),
-                            );
-                            ui.put(cb_rect, egui::Checkbox::new(&mut item.done, ""));
-                            place_acceptance_field(
-                                ui,
-                                edit_rect,
-                                ("road_node_acceptance_field", ii),
-                                &mut item.text,
-                                "一条可检验的标准",
-                            );
-                            ui.painter().text(
-                                egui::pos2(row_rect.left() + 6.0, controls_rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                format!("第 {} 条", ii + 1),
-                                egui::FontId::proportional(theme::font_sizes::SMALL),
-                                theme::text_soft(),
+                            let edit_w = (w - cb_slot_w - gap).max(60.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                let (cb_slot_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(cb_slot_w, area_h),
+                                    egui::Sense::hover(),
+                                );
+                                let cb_resp = ui
+                                    .scope_builder(
+                                        egui::UiBuilder::new()
+                                            .max_rect(cb_slot_rect)
+                                            .layout(egui::Layout::centered_and_justified(
+                                                egui::Direction::TopDown,
+                                            )),
+                                        |ui| ui.add(egui::Checkbox::new(&mut item.done, "")),
+                                    )
+                                    .inner;
+                                cb_resp.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::Role::CheckBox,
+                                        true,
+                                        format!("节点检验标准{}达成", ii + 1),
+                                    )
+                                });
+                                let edit_resp = fixed_text_area(
+                                    ui,
+                                    ("road_node_acceptance_field", ii),
+                                    2,
+                                    edit_w,
+                                    &mut item.text,
+                                    "一条可检验的标准",
+                                );
+                                let _ = edit_resp.rect;
+                                #[cfg(test)]
+                                {
+                                    test_accept_rects.push(cb_slot_rect);
+                                    test_accept_rects.push(edit_resp.rect);
+                                }
+                            });
+                            let cw = controls_w.min(w).max(40.0);
+                            let (controls_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(cw, 28.0),
+                                egui::Sense::hover(),
                             );
                             let (up, down, remove) = draw_triple_controls(
                                 ui,
@@ -4306,6 +5102,8 @@ fn node_modal(
                                 &format!("删除检验标准 {}", ii + 1),
                                 false,
                             );
+                            #[cfg(test)]
+                            test_accept_rects.push(controls_rect);
                             if up {
                                 move_item_req = Some((ii, -1));
                             }
@@ -4316,89 +5114,78 @@ fn node_modal(
                                 remove_item = Some(ii);
                             }
                         }
+                        ui.add_space(8.0);
                     }
-                    if ui
+                    ui.add_space(6.0);
+                    let add_accept_resp = ui
                         .add(theme::icon_text_button(
                             theme::Icon::Plus,
                             "添加检验标准",
                         ))
-                        .on_hover_text("添加一条可检验标准")
-                        .clicked()
-                    {
+                        .on_hover_text("添加一条可检验标准");
+                    #[cfg(test)]
+                    test_accept_rects.push(add_accept_resp.rect);
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(
+                            egui::Id::unique(("road_test_node_accept_rects", tab.manuscript_id)),
+                            test_accept_rects,
+                        )
+                    });
+                    if add_accept_resp.clicked() {
                         node.acceptance_items.push(AcceptItem::default());
                     }
                     ui.add_space(6.0);
 
                     // 责任单位 / 责任人。
-                    ui.label("责任单位 / 责任人（一一对应）");
+                    ui.label("责任单位 / 责任人（一一对应，填报顺序首位为主责）");
                     ui.label(
-                        egui::RichText::new("多人用顿号分隔；填报首位为主责，可用右侧按钮调整顺序")
+                        egui::RichText::new("多人用顿号分隔；可用右侧按钮调整顺序")
                             .size(theme::font_sizes::SMALL)
                             .color(theme::text_soft()),
                     );
                     let pair_count = node.responsible.len();
                     for (pi, pair) in node.responsible.iter_mut().enumerate() {
                         let w = ui.available_width();
-                        let spacing = ui.spacing().item_spacing.x;
-                        if w >= 380.0 {
-                            let controls_w = 112.0;
-                            let between_w = 30.0;
-                            let row_h = 32.0;
-                            let (row_rect, _) =
-                                ui.allocate_exact_size(egui::vec2(w, row_h + 4.0), egui::Sense::hover());
-                            let controls_rect = egui::Rect::from_min_size(
-                                egui::pos2(row_rect.right() - controls_w, row_rect.top()),
-                                egui::vec2(controls_w, row_h - 2.0),
-                            );
-                            let left_fields_w =
-                                (controls_rect.left() - spacing - row_rect.left()).max(80.0);
-                            let unit_w = ((left_fields_w - between_w - spacing * 2.0) * 0.52).max(40.0);
-                            let unit_rect = egui::Rect::from_min_size(
-                                egui::pos2(row_rect.left(), row_rect.top()),
-                                egui::vec2(unit_w, row_h - 2.0),
-                            );
-                            let between_rect = egui::Rect::from_min_size(
-                                egui::pos2(unit_rect.right() + spacing, row_rect.top()),
-                                egui::vec2(between_w, row_h - 2.0),
-                            );
-                            let owner_left = between_rect.right() + spacing;
-                            let owner_rect = egui::Rect::from_min_size(
-                                egui::pos2(owner_left, row_rect.top()),
-                                egui::vec2(
-                                    (controls_rect.left() - spacing - owner_left).max(40.0),
-                                    row_h - 2.0,
-                                ),
-                            );
-                            ui.put(
-                                unit_rect,
-                                egui::TextEdit::singleline(&mut pair.unit)
-                                    .hint_text("责任单位")
-                                    .desired_width(unit_w),
-                            );
-                            ui.put(
-                                between_rect,
-                                egui::Label::new(
+                        let gap = ui.spacing().item_spacing.x;
+                        if w >= 420.0 {
+                            let controls_w = 104.0f32;
+                            let between_w = 28.0f32;
+                            let safe = (w - controls_w - between_w - gap * 5.0).max(140.0);
+                            let unit_w = (safe * 0.52).max(50.0);
+                            let owner_w = (safe - unit_w).max(50.0);
+                            let row_out = ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut pair.unit)
+                                        .hint_text("责任单位")
+                                        .desired_width(unit_w),
+                                );
+                                ui.label(
                                     egui::RichText::new("对应")
                                         .size(theme::font_sizes::SMALL)
                                         .color(theme::text_soft()),
-                                ),
-                            );
-                            ui.put(
-                                owner_rect,
-                                egui::TextEdit::singleline(&mut pair.owner)
-                                    .hint_text("责任人")
-                                    .desired_width(owner_rect.width()),
-                            );
-                            let (up, down, remove) = draw_triple_controls(
-                                ui,
-                                controls_rect,
-                                pi,
-                                pair_count,
-                                "责任人行",
-                                "责任人行",
-                                &format!("移除这对 {}", pi + 1),
-                                false,
-                            );
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut pair.owner)
+                                        .hint_text("责任人")
+                                        .desired_width(owner_w),
+                                );
+                                let cw = ui.available_width().min(controls_w).max(40.0);
+                                let (controls_rect, _) =
+                                    ui.allocate_exact_size(egui::vec2(cw, 30.0), egui::Sense::hover());
+                                draw_triple_controls(
+                                    ui,
+                                    controls_rect,
+                                    pi,
+                                    pair_count,
+                                    "责任人行",
+                                    "责任人行",
+                                    &format!("移除这对 {}", pi + 1),
+                                    false,
+                                )
+                            });
+                            let (up, down, remove) = row_out.inner;
                             if up {
                                 move_pair_req = Some((pi, -1));
                             }
@@ -4409,47 +5196,35 @@ fn node_modal(
                                 remove_pair = Some(pi);
                             }
                         } else {
-                            // 窄于 380：第一行单位整宽，第二行责任人 + 右侧固定控制组。
-                            let controls_w = 112.0;
-                            let (row_rect, _) =
-                                ui.allocate_exact_size(egui::vec2(w, 70.0), egui::Sense::hover());
-                            let unit_rect = egui::Rect::from_min_size(
-                                row_rect.min,
-                                egui::vec2(w, 30.0),
-                            );
-                            let owner_rect = egui::Rect::from_min_size(
-                                egui::pos2(row_rect.left(), row_rect.top() + 36.0),
-                                egui::vec2(
-                                    (w - controls_w - spacing).max(40.0),
-                                    30.0,
-                                ),
-                            );
-                            let controls_rect = egui::Rect::from_min_size(
-                                egui::pos2(row_rect.right() - controls_w, row_rect.top() + 36.0),
-                                egui::vec2(controls_w, 30.0),
-                            );
-                            ui.put(
-                                unit_rect,
+                            ui.add(
                                 egui::TextEdit::singleline(&mut pair.unit)
                                     .hint_text("责任单位")
-                                    .desired_width(unit_rect.width()),
+                                    .desired_width(w),
                             );
-                            ui.put(
-                                owner_rect,
-                                egui::TextEdit::singleline(&mut pair.owner)
-                                    .hint_text("责任人")
-                                    .desired_width(owner_rect.width()),
-                            );
-                            let (up, down, remove) = draw_triple_controls(
-                                ui,
-                                controls_rect,
-                                pi,
-                                pair_count,
-                                "责任人行",
-                                "责任人行",
-                                &format!("移除这对 {}", pi + 1),
-                                false,
-                            );
+                            let row_out = ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                let cw = 104.0f32;
+                                let ow = (w - cw - gap * 2.0).max(60.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut pair.owner)
+                                        .hint_text("责任人")
+                                        .desired_width(ow),
+                                );
+                                let avail_cw = ui.available_width().min(cw).max(40.0);
+                                let (controls_rect, _) =
+                                    ui.allocate_exact_size(egui::vec2(avail_cw, 30.0), egui::Sense::hover());
+                                draw_triple_controls(
+                                    ui,
+                                    controls_rect,
+                                    pi,
+                                    pair_count,
+                                    "责任人行",
+                                    "责任人行",
+                                    &format!("移除这对 {}", pi + 1),
+                                    false,
+                                )
+                            });
+                            let (up, down, remove) = row_out.inner;
                             if up {
                                 move_pair_req = Some((pi, -1));
                             }
@@ -4460,6 +5235,7 @@ fn node_modal(
                                 remove_pair = Some(pi);
                             }
                         }
+                        ui.add_space(4.0);
                     }
                     if ui
                         .add(theme::icon_text_button(
@@ -4473,6 +5249,7 @@ fn node_modal(
                     }
 
                 });
+            let save_enabled = can_save && !node.name.trim().is_empty();
             modal_edit_buttons(
                 ui,
                 tab.modal_error.as_deref(),
@@ -4481,8 +5258,8 @@ fn node_modal(
                 } else {
                     None
                 },
-                can_save,
-                true,
+                save_enabled,
+                editing.is_some(),
             )
         },
     );
@@ -5015,6 +5792,7 @@ fn versions_modal(
 mod tests {
     use super::*;
     use crate::work_plan::{RoadCategory, RoadmapDoc};
+    use crate::work_plan_ui::TimelineGranularity;
     use egui_kittest::kittest::{NodeT, Queryable};
 
     fn node(id: &str, name: &str) -> RoadNode {
@@ -5839,6 +6617,19 @@ mod tests {
             .expect("看板卡片应显示节点名");
         left_click(&mut harness, card_pos);
         harness.run_steps(2);
+        assert!(
+            harness
+                .state()
+                .work_plan
+                .tabs
+                .get(&ms_id)
+                .and_then(|t| t.modal.as_ref())
+                .is_none(),
+            "归档看板卡片单击不应打开详情弹窗"
+        );
+
+        double_click_at(&mut harness, card_pos);
+        harness.run_steps(2);
 
         assert!(
             find_text_center(harness.output().shapes.as_slice(), "查看节点详情").is_some(),
@@ -6039,5 +6830,1584 @@ mod tests {
             }
         }
         theme::set_theme_palette_for_test(saved_palette);
+    }
+
+    fn double_click_at(harness: &mut egui_kittest::Harness<'_, PlanBench>, pos: egui::Pos2) {
+        harness.event(egui::Event::PointerMoved(pos));
+        harness.run();
+        let t0 = harness.ctx.input(|i| i.time) + 2.0;
+        harness.input_mut().time = Some(t0);
+        harness.input_mut().predicted_dt = 0.05;
+        for pressed in [true, false, true, false] {
+            harness.input_mut().events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        harness.step();
+        harness.input_mut().time = None;
+        harness.run_steps(2);
+    }
+
+    fn right_click_at(harness: &mut egui_kittest::Harness<'_, PlanBench>, pos: egui::Pos2) {
+        harness.event(egui::Event::PointerMoved(pos));
+        harness.run();
+        for pressed in [true, false] {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            harness.run();
+        }
+        harness.run();
+    }
+
+    fn collect_text_rects(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+    ) -> Vec<(egui::Rect, bool)> {
+        fn walk(
+            s: &egui::epaint::Shape,
+            clip: egui::Rect,
+            needle: &str,
+            out: &mut Vec<(egui::Rect, bool)>,
+        ) {
+            match s {
+                egui::epaint::Shape::Text(t) if t.galley.text().contains(needle) => {
+                    let r = egui::Rect::from_min_size(t.pos, t.galley.size()).intersect(clip);
+                    if r.is_positive() {
+                        out.push((r, t.galley.elided));
+                    }
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for item in v {
+                        walk(item, clip, needle, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, cs.clip_rect, needle, &mut out);
+        }
+        out
+    }
+
+    fn has_text(shapes: &[egui::epaint::ClippedShape], needle: &str) -> bool {
+        !collect_text_rects(shapes, needle).is_empty()
+    }
+
+    fn current_tab_has_modal(harness: &egui_kittest::Harness<'_, PlanBench>) -> bool {
+        let ms = harness.state().manuscript_id;
+        harness
+            .state()
+            .work_plan
+            .tabs
+            .get(&ms)
+            .and_then(|t| t.modal.as_ref())
+            .is_some()
+    }
+
+    fn set_tab_filter_or_view(
+        harness: &mut egui_kittest::Harness<'_, PlanBench>,
+        f: impl FnOnce(&mut PlanTab),
+    ) {
+        let ms = harness.state().manuscript_id;
+        if let Some(tab) = harness.state_mut().work_plan.tabs.get_mut(&ms) {
+            f(tab);
+        }
+    }
+
+    fn current_tab<'a>(
+        harness: &'a egui_kittest::Harness<'_, PlanBench>,
+        ms_id: i64,
+    ) -> Option<&'a PlanTab> {
+        harness.state().work_plan.tabs.get(&ms_id)
+    }
+
+    #[test]
+    fn strip_index_prefix_and_responsible_person_first_and_due_text_pure() {
+        assert_eq!(strip_display_index_prefix("1. 完成材料"), "完成材料");
+        assert_eq!(strip_display_index_prefix("  2、提交报告"), "提交报告");
+        assert_eq!(strip_display_index_prefix("3、 验收"), "验收");
+        assert_eq!(strip_display_index_prefix("12．试点"), "试点");
+        assert_eq!(strip_display_index_prefix("1.5 倍增长"), "1.5 倍增长");
+        assert_eq!(strip_display_index_prefix("2026 年完成"), "2026 年完成");
+        assert_eq!(strip_display_index_prefix("无序号标准"), "无序号标准");
+
+        let mut n = node("nr", "责任测试");
+        n.responsible = vec![
+            Responsible {
+                unit: "教务处（课程建设与教学评价改革专项工作办公室）".into(),
+                owner: "周明".into(),
+            },
+            Responsible {
+                unit: "教研中心".into(),
+                owner: "林悦".into(),
+            },
+            Responsible {
+                unit: String::new(),
+                owner: String::new(),
+            },
+        ];
+        assert_eq!(responsible_text(&n), "周明（教务处）；林悦（教研中心）");
+        assert_eq!(short_unit_name("教务处(职责描述)"), "教务处");
+
+        assert_eq!(
+            grid_due_text("2026-12-31", DateGranularity::Day),
+            "2026-12-31"
+        );
+        assert_eq!(ROAD_MIN_COLS[4], 104.0);
+        assert!(grid_due_text("2026-12-31", DateGranularity::Month).contains("2026"));
+    }
+
+    #[test]
+    fn half_typed_date_buffer_pure_rules() {
+        let base = RoadmapFilter {
+            due_from: "2026-03-01".into(),
+            due_to: "2026-09-30".into(),
+            ..Default::default()
+        };
+        let (eff, buffered, cache) = resolve_effective_filter(&base, None);
+        assert!(!buffered && eff == base);
+        assert_eq!(cache, Some(("2026-03-01".into(), "2026-09-30".into())));
+
+        let mut half = base.clone();
+        half.due_from = "2026-".into();
+        half.keyword = "课".into();
+        let (eff2, buffered2, _) = resolve_effective_filter(&half, cache.as_ref());
+        assert!(buffered2, "半截日期应进入缓冲提示");
+        assert_eq!(eff2.due_from, "2026-03-01");
+        assert_eq!(eff2.due_to, "2026-09-30");
+        assert_eq!(eff2.keyword, "课", "非日期筛选不受日期缓冲影响");
+
+        let (eff_none, buffered_none, _) = resolve_effective_filter(&half, None);
+        assert!(buffered_none && eff_none.due_from.is_empty() && eff_none.due_to.is_empty());
+
+        half.due_from.clear();
+        let (eff_clear, buffered_clear, _) = resolve_effective_filter(&half, cache.as_ref());
+        assert!(!buffered_clear && eff_clear.due_from.is_empty());
+    }
+
+    #[test]
+    fn all_and_specific_category_tab_grid_ids_equal_export_filter_ids() {
+        let mut doc = roadmap_fixture();
+        doc.categories[1].tasks[0].code = "1".into();
+        let filter = RoadmapFilter {
+            keyword: "节点".into(),
+            ..Default::default()
+        };
+        for cat_tab in [ALL_CATEGORIES_TAB, 1usize, 2usize] {
+            let active_cat = active_category_index(cat_tab, doc.categories.len());
+            let groups = grid_visible_groups(&doc, &filter, active_cat);
+            let mut grid_ids: Vec<String> = groups
+                .iter()
+                .flat_map(|(_, _, nodes)| nodes.iter().map(|(_, _, n)| n.id.clone()))
+                .collect();
+            grid_ids.sort();
+
+            let ef = build_roadmap_export_filter(&filter, &doc, RoadmapView::Grid, active_cat);
+            let applied = ef.apply(&doc);
+            let mut export_ids: Vec<String> = applied
+                .categories
+                .iter()
+                .flat_map(|c| c.tasks.iter())
+                .flat_map(|t| t.nodes.iter())
+                .map(|n| n.id.clone())
+                .collect();
+            export_ids.sort();
+
+            let mut matched_ids: Vec<String> = Vec::new();
+            for cat in &doc.categories {
+                for task in &cat.tasks {
+                    for n in &task.nodes {
+                        if ef.matches_node(cat, task, n) {
+                            matched_ids.push(n.id.clone());
+                        }
+                    }
+                }
+            }
+            matched_ids.sort();
+            assert_eq!(
+                grid_ids, export_ids,
+                "cat_tab={cat_tab} Grid 可见集须等于导出 apply 集"
+            );
+            assert_eq!(
+                grid_ids, matched_ids,
+                "cat_tab={cat_tab} matches_node 须一致"
+            );
+        }
+
+        assert_eq!(active_category_index(0, 2), None);
+        assert_eq!(active_category_index(1, 2), Some(0));
+        assert_eq!(active_category_index(2, 2), Some(1));
+        assert_eq!(category_tab_for_real(0), 1);
+    }
+
+    #[test]
+    fn default_node_parent_prefers_selected_task_then_active_category() {
+        let mut doc = roadmap_fixture();
+        doc.categories[0].tasks.push(RoadTask {
+            id: "t-second".into(),
+            code: "9".into(),
+            name: "第二任务".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            default_node_parent(&doc, 2, "", Some("t-second")),
+            Some((0, 1)),
+            "选中重点任务优先作为新建节点默认父任务"
+        );
+        assert_eq!(
+            default_node_parent(&doc, 2, "", Some("n3")),
+            Some((1, 0)),
+            "选中节点时定位其所在任务"
+        );
+        assert_eq!(
+            default_node_parent(&doc, 2, "", None),
+            Some((1, 0)),
+            "未选任务时按具体类别页签首任务"
+        );
+        assert_eq!(
+            default_node_parent(&doc, ALL_CATEGORIES_TAB, "", None),
+            Some((0, 0)),
+            "全部页签未选任务时退回首类别首任务"
+        );
+        let mut empty_cat_doc = doc.clone();
+        empty_cat_doc.categories[0].tasks.clear();
+        assert_eq!(
+            default_node_parent(&empty_cat_doc, 1, "", None),
+            Some((1, 0)),
+            "首选类别无任务时回退到有任务的类别"
+        );
+    }
+
+    #[test]
+    fn half_typed_date_ui_keeps_nodes_valid_filters_clear_restores_and_export_guarded() {
+        let mut doc = roadmap_fixture();
+        doc.categories[0].tasks[0].nodes[0].due_date = "2026-06-15".into();
+        doc.categories[1].tasks[0].nodes[0].due_date = "2026-09-10".into();
+        doc.categories[1].tasks[0].nodes[1].due_date = "2026-10-20".into();
+        let mut harness = plan_harness_from_doc(doc);
+        let ms_id = harness.state().manuscript_id;
+
+        set_tab_filter_or_view(&mut harness, |tab| {
+            tab.filter.due_from = "2026-06-01".into();
+        });
+        harness.run_steps(2);
+
+        let visible_count = |h: &egui_kittest::Harness<'_, PlanBench>| {
+            let tab = current_tab(h, ms_id).unwrap();
+            let LoadedDoc::Roadmap(doc) = &tab.doc else {
+                return 0usize;
+            };
+            let last_valid = h.ctx.data(|d| {
+                d.get_temp::<(String, String)>(egui::Id::unique((
+                    "road_last_valid_due_range",
+                    ms_id,
+                )))
+            });
+            let (eff, _, _) = resolve_effective_filter(&tab.filter, last_valid.as_ref());
+            grid_visible_groups(doc, &eff, active_category_filter(tab))
+                .iter()
+                .map(|(_, _, nodes)| nodes.len())
+                .sum::<usize>()
+        };
+        assert_eq!(visible_count(&harness), 3);
+
+        let due_from_input = harness
+            .query_all_by_role(egui::accesskit::Role::TextInput)
+            .find(|n| n.value().as_deref() == Some("2026-06-01"))
+            .expect("找到开始日期输入框");
+        due_from_input.set_text_value_accesskit("2026-");
+        harness.run_steps(3);
+
+        {
+            let tab = current_tab(&harness, ms_id).unwrap();
+            assert_eq!(tab.filter.due_from, "2026-", "半截文本应已写入筛选草稿");
+            assert!(tab.filter.validation_error().is_some());
+        }
+        assert_eq!(
+            visible_count(&harness),
+            3,
+            "输入半截 2026- 不得把屏幕可见节点数掉到 0"
+        );
+        assert!(
+            has_text(
+                &harness.output().shapes,
+                "日期输入未完成，暂按原日期范围筛选"
+            ),
+            "半截日期期间应显示 warn 缓冲提示"
+        );
+
+        harness.state_mut().work_plan.action = None;
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "导出")
+            .click();
+        harness.run_steps(2);
+        assert!(
+            harness.state().work_plan.action.is_none(),
+            "半截非法日期不得发出导出动作"
+        );
+
+        let due_from_input = harness
+            .query_all_by_role(egui::accesskit::Role::TextInput)
+            .find(|n| n.value().as_deref() == Some("2026-"))
+            .expect("找到仍含半截日期的输入框");
+        due_from_input.set_text_value_accesskit("2026-07-01");
+        harness.run_steps(3);
+        assert_eq!(visible_count(&harness), 2, "完整合法日期应立即生效筛选");
+        assert!(!has_text(
+            &harness.output().shapes,
+            "日期输入未完成，暂按原日期范围筛选"
+        ));
+
+        let due_from_input = harness
+            .query_all_by_role(egui::accesskit::Role::TextInput)
+            .find(|n| n.value().as_deref() == Some("2026-07-01"))
+            .expect("找到合法日期输入框");
+        due_from_input.set_text_value_accesskit("");
+        harness.run_steps(3);
+        assert_eq!(visible_count(&harness), 3, "清空日期应立即恢复全部节点");
+    }
+
+    #[test]
+    fn keyword_focus_and_date_granularity_visibility_and_narrow_topbar() {
+        let mut harness = plan_harness_from_doc(roadmap_fixture());
+        let ms_id = harness.state().manuscript_id;
+        harness.state_mut().work_plan.filter_focus_requested = true;
+        harness.run_steps(2);
+        assert!(
+            !harness.state().work_plan.filter_focus_requested,
+            "关键词框应消费 filter_focus_requested"
+        );
+        assert!(
+            harness.ctx.memory(|m| m.focused()).is_some(),
+            "Ctrl+F 后关键词框获得焦点"
+        );
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::Text("节点".to_string()));
+        harness.run_steps(2);
+        assert_eq!(
+            current_tab(&harness, ms_id).unwrap().filter.keyword,
+            "节点",
+            "聚焦后直接键入文本进入关键词筛选"
+        );
+
+        for (view, expect_date_show) in [
+            (RoadmapView::Grid, true),
+            (RoadmapView::Kanban, true),
+            (RoadmapView::Gantt, false),
+            (RoadmapView::Matrix, false),
+        ] {
+            set_tab_filter_or_view(&mut harness, |tab| tab.roadmap_view = view);
+            harness.run_steps(3);
+            assert_eq!(
+                has_text(&harness.output().shapes, "日期显示"),
+                expect_date_show,
+                "视图 {view:?} 日期显示下拉显隐不符合约定"
+            );
+        }
+
+        set_tab_filter_or_view(&mut harness, |tab| {
+            tab.roadmap_view = RoadmapView::Grid;
+            tab.filter = RoadmapFilter::default();
+        });
+        for width in [760.0, 840.0] {
+            harness.set_size(egui::vec2(width, 900.0));
+            harness.run_steps(3);
+            let mut rects = Vec::new();
+            for label in [
+                "新建",
+                "导出",
+                "明细网格",
+                "战略全景",
+                "责任矩阵",
+                "推进看板",
+            ] {
+                let found = collect_text_rects(&harness.output().shapes, label);
+                assert!(!found.is_empty(), "宽 {width} 工具条应显示「{label}」");
+                rects.push(found[0].0);
+            }
+            for (i, a) in rects.iter().enumerate() {
+                for b in &rects[i + 1..] {
+                    assert!(
+                        !a.intersects(*b),
+                        "宽 {width} 工具条文字重叠：{a:?} vs {b:?}"
+                    );
+                }
+            }
+            let min_y = rects
+                .iter()
+                .map(|r| r.center().y)
+                .fold(f32::INFINITY, f32::min);
+            let max_y = rects
+                .iter()
+                .map(|r| r.center().y)
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                max_y - min_y <= 40.0,
+                "宽 {width} 工具条不应折成 3 行以上（纵向跨度 {:.1}）：{rects:?}",
+                max_y - min_y
+            );
+        }
+    }
+
+    #[test]
+    fn grid_all_categories_cross_category_tab_switch_and_day_date_compact_acceptance() {
+        let mut doc = roadmap_fixture();
+        doc.categories[1].tasks[0].code = "1".into();
+        doc.categories[0].tasks[0].nodes[0].due_date = "2026-12-31".into();
+        doc.categories[0].tasks[0].nodes[0].acceptance_items = (0..6)
+            .map(|i| AcceptItem {
+                text: format!("{}、完成验收细则第{}条", i + 1, i + 1),
+                done: i < 2,
+            })
+            .collect();
+        doc.categories[0].tasks[0].nodes[0].sync_acceptance_text();
+        doc.categories[0].tasks[0].nodes[0].status = NodeStatus::Doing;
+        let raw_first_item = doc.categories[0].tasks[0].nodes[0].acceptance_items[0]
+            .text
+            .clone();
+
+        let mut harness = plan_harness_from_doc(doc);
+        let ms_id = harness.state().manuscript_id;
+        harness.set_size(egui::vec2(780.0, 900.0));
+        harness.run_steps(3);
+
+        assert_eq!(
+            current_tab(&harness, ms_id).unwrap().category_tab,
+            ALL_CATEGORIES_TAB,
+            "默认页签即全部类别（编码 0）"
+        );
+        assert!(
+            has_text(&harness.output().shapes, "课程建设（")
+                && has_text(&harness.output().shapes, "队伍发展（"),
+            "全部页签 Grid 应显示跨类别分组带"
+        );
+        assert!(
+            has_text(&harness.output().shapes, "节点二"),
+            "全部页签 Grid 应同时显示其它类别节点"
+        );
+
+        let date_rects = collect_text_rects(&harness.output().shapes, "2026-12-31");
+        assert!(!date_rects.is_empty(), "应绘制按日 YYYY-MM-DD 日期文本");
+        for (r, elided) in &date_rects {
+            assert!(!elided, "日期格不得带省略号截断：{r:?}");
+            assert!(
+                r.width() + 16.0 <= 110.0,
+                "日期 galley 宽应在 104px 列宽内：{r:?}"
+            );
+        }
+        assert!(
+            has_text(&harness.output().shapes, "…共 6 条（悬停看全部）"),
+            "单行模式超过 2 条检验标准应显示汇总行"
+        );
+        assert!(
+            !has_text(&harness.output().shapes, "完成验收细则第4条"),
+            "单行紧凑模式不应画出第 4 条及以后条目正文"
+        );
+        assert!(
+            has_text(&harness.output().shapes, "完成验收细则第1条"),
+            "第 1 条应剥掉手写前缀后显示"
+        );
+
+        let n1_row = harness.get_by_role_and_label(egui::accesskit::Role::Button, "节点 节点一");
+        assert!(
+            n1_row.rect().height() <= COMPACT_ACCEPT_MAX_H + 0.5,
+            "单行 6 条验收节点行高应封顶 ≤96px，实测 {}",
+            n1_row.rect().height()
+        );
+
+        let cb_rect = harness
+            .get_by_role_and_label(
+                egui::accesskit::Role::CheckBox,
+                &format!("检验标准1：{raw_first_item}"),
+            )
+            .rect();
+        let stripped_rects = collect_text_rects(&harness.output().shapes, "完成验收细则第1条");
+        let stripped_text_x = stripped_rects
+            .iter()
+            .map(|(r, _)| r.left())
+            .min_by(|a, b| a.total_cmp(b))
+            .unwrap();
+        let cb_text_gap = stripped_text_x - cb_rect.right();
+        assert!(
+            (2.0..=12.0).contains(&cb_text_gap),
+            "复选框右缘到文本起点间距应约 6px（2..12），实测 {cb_text_gap:.1}"
+        );
+
+        {
+            let tab = current_tab(&harness, ms_id).unwrap();
+            let LoadedDoc::Roadmap(doc) = &tab.doc else {
+                panic!("应为路线图")
+            };
+            assert_eq!(
+                doc.categories[0].tasks[0].nodes[0].acceptance_items[0].text, raw_first_item,
+                "剥序号仅用于显示，存储原文保持不变"
+            );
+        }
+
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Tab, "队伍发展")
+            .click();
+        harness.run_steps(3);
+        assert_eq!(
+            current_tab(&harness, ms_id).unwrap().category_tab,
+            category_tab_for_real(1),
+            "点击第 2 个类别页签编码必须为 ci+1"
+        );
+        assert!(
+            has_text(&harness.output().shapes, "节点二")
+                && !has_text(&harness.output().shapes, "节点一"),
+            "具体类别页签只显示该类别节点"
+        );
+        harness.key_press(egui::Key::ArrowLeft);
+        harness.run_steps(3);
+        assert_eq!(
+            current_tab(&harness, ms_id).unwrap().category_tab,
+            1,
+            "焦点页签按左方向键回到编码 1（第 1 个类别）"
+        );
+    }
+
+    fn collect_exact_galleys(
+        shapes: &[egui::epaint::ClippedShape],
+        exact: &str,
+    ) -> Vec<egui::Rect> {
+        fn walk(s: &egui::epaint::Shape, clip: egui::Rect, exact: &str, out: &mut Vec<egui::Rect>) {
+            match s {
+                egui::epaint::Shape::Text(t) if t.galley.text() == exact => {
+                    let r = egui::Rect::from_min_size(t.pos, t.galley.size()).intersect(clip);
+                    if r.is_positive() {
+                        out.push(r);
+                    }
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for item in v {
+                        walk(item, clip, exact, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, cs.clip_rect, exact, &mut out);
+        }
+        out
+    }
+
+    fn open_store_roadmap(harness: &egui_kittest::Harness<'_, PlanBench>) -> RoadmapDoc {
+        let ms = harness.state().manuscript_id;
+        match harness.state().store.open_plan(ms).expect("读取计划") {
+            crate::work_plan::PlanDoc::Roadmap(doc) => doc,
+            _ => panic!("应为路线图"),
+        }
+    }
+
+    fn find_node_in_doc<'a>(doc: &'a RoadmapDoc, id: &str) -> Option<&'a RoadNode> {
+        doc.categories
+            .iter()
+            .flat_map(|c| c.tasks.iter())
+            .flat_map(|t| t.nodes.iter())
+            .find(|n| n.id == id)
+    }
+
+    fn assert_rects_pairwise_disjoint(rects: &[egui::Rect], label: &str) {
+        for (i, a) in rects.iter().enumerate() {
+            assert!(
+                a.width() > 4.0 && a.height() > 4.0,
+                "{label} 存在退化/0px 矩形：{a:?}"
+            );
+            for b in &rects[i + 1..] {
+                assert!(!a.intersects(*b), "{label} 矩形重叠：{a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn node_modal_acceptance_rows_nonoverlap_two_sizes_initial_focus_and_hints() {
+        let mut doc = roadmap_fixture();
+        doc.categories[0].tasks[0].nodes[0].acceptance_items = (0..4)
+            .map(|i| AcceptItem {
+                text: format!("检验标准条目第{}条", i + 1),
+                done: false,
+            })
+            .collect();
+        doc.categories[0].tasks[0].nodes[0].responsible = vec![Responsible {
+            unit: "教务处".into(),
+            owner: "周明".into(),
+        }];
+        let orig = doc.categories[0].tasks[0].nodes[0].clone();
+        let mut harness = plan_harness_from_doc(doc);
+        let ms_id = harness.state().manuscript_id;
+
+        for size in [egui::vec2(1280.0, 900.0), egui::vec2(760.0, 600.0)] {
+            set_tab_filter_or_view(&mut harness, |tab| tab.modal = None);
+            harness.run_steps(2);
+            harness.set_size(size);
+            set_tab_filter_or_view(&mut harness, |tab| {
+                tab.modal = Some(Modal::Node {
+                    category: 0,
+                    task: 0,
+                    editing: Some(0),
+                    node: orig.clone(),
+                });
+                tab.modal_error = None;
+            });
+            harness.run_steps(4);
+
+            let rects = harness
+                .ctx
+                .data(|d| {
+                    d.get_temp::<Vec<egui::Rect>>(egui::Id::unique((
+                        "road_test_node_accept_rects",
+                        ms_id,
+                    )))
+                })
+                .expect("节点弹窗记录验收行矩形");
+            assert!(rects.len() >= 4, "{size:?} 验收行控件应已渲染");
+            assert_rects_pairwise_disjoint(&rects, "验收行槽位");
+
+            let btn_rect = harness
+                .get_by_role_and_label(egui::accesskit::Role::Button, "添加检验标准")
+                .rect();
+            for r in &rects {
+                if (r.min.x - btn_rect.min.x).abs() < 0.1 && (r.min.y - btn_rect.min.y).abs() < 0.1
+                {
+                    continue;
+                }
+                assert!(
+                    !r.intersects(btn_rect),
+                    "{size:?} 添加检验标准按钮与验收槽位重叠：{btn_rect:?} vs {r:?}"
+                );
+            }
+            assert!(
+                btn_rect.right() <= size.x + 1.0 && btn_rect.left() >= -1.0,
+                "{size:?} 添加检验标准按钮应在视口宽度内：{btn_rect:?}"
+            );
+
+            assert_eq!(
+                harness.ctx.memory(|m| m.focused()),
+                Some(modal_name_text_id(ms_id, "node")),
+                "{size:?} 节点弹窗首次打开应聚焦节点任务名称框"
+            );
+
+            let cb =
+                harness.get_by_role_and_label(egui::accesskit::Role::CheckBox, "节点检验标准1达成");
+            cb.click();
+            harness.run_steps(3);
+            assert_ne!(
+                harness.ctx.memory(|m| m.focused()),
+                Some(modal_name_text_id(ms_id, "node")),
+                "{size:?} 用户点击复选框后名称框不得抢回焦点"
+            );
+            assert!(
+                has_text(
+                    &harness.output().shapes,
+                    "检验标准（可留空；勾选表示已达成，状态自动推导）"
+                ),
+                "应显示更正后的检验标准提示文案"
+            );
+            assert!(
+                harness
+                    .query_by_label("责任单位 / 责任人（一一对应，填报顺序首位为主责）")
+                    .is_some(),
+                "应显示顶部一次性的责任人说明"
+            );
+
+            let add_btn =
+                harness.get_by_role_and_label(egui::accesskit::Role::Button, "添加检验标准");
+            add_btn.scroll_to_me();
+            harness.run_steps(3);
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::Button, "添加检验标准")
+                .click();
+            harness.run_steps(4);
+            let after_rects = harness
+                .ctx
+                .data(|d| {
+                    d.get_temp::<Vec<egui::Rect>>(egui::Id::unique((
+                        "road_test_node_accept_rects",
+                        ms_id,
+                    )))
+                })
+                .unwrap();
+            assert_rects_pairwise_disjoint(&after_rects, "新增条目后验收行槽位");
+        }
+    }
+
+    #[test]
+    fn category_and_task_modal_focus_enter_save_and_delete_enabled_when_name_empty() {
+        let mut harness = plan_harness_from_doc(roadmap_fixture());
+        let ms_id = harness.state().manuscript_id;
+
+        set_tab_filter_or_view(&mut harness, |tab| {
+            tab.modal = Some(Modal::Category {
+                editing: None,
+                name: "Enter新建类别".into(),
+            });
+        });
+        harness.run_steps(3);
+        assert_eq!(
+            harness.ctx.memory(|m| m.focused()),
+            Some(modal_name_text_id(ms_id, "category")),
+            "类别弹窗首帧聚焦类别名称框"
+        );
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(3);
+        assert!(
+            !current_tab_has_modal(&harness),
+            "类别名有效时普通 Enter 直接保存关闭"
+        );
+        {
+            let tab = current_tab(&harness, ms_id).unwrap();
+            let LoadedDoc::Roadmap(doc) = &tab.doc else {
+                panic!("路线图")
+            };
+            let ci = doc
+                .categories
+                .iter()
+                .position(|c| c.name == "Enter新建类别")
+                .expect("新类别已入库");
+            assert_eq!(tab.category_tab, category_tab_for_real(ci));
+        }
+
+        set_tab_filter_or_view(&mut harness, |tab| {
+            tab.modal = Some(Modal::RoadTask {
+                category: 0,
+                editing: None,
+                code: "88".into(),
+                subcategory: "子类".into(),
+                name: "Enter重点任务".into(),
+            });
+        });
+        harness.run_steps(3);
+        assert_eq!(
+            harness.ctx.memory(|m| m.focused()),
+            Some(modal_name_text_id(ms_id, "task")),
+            "重点任务弹窗首帧聚焦重点任务名称框"
+        );
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(3);
+        assert!(
+            !current_tab_has_modal(&harness),
+            "重点任务有效时普通 Enter 保存关闭"
+        );
+        {
+            let tab = current_tab(&harness, ms_id).unwrap();
+            let LoadedDoc::Roadmap(doc) = &tab.doc else {
+                panic!("路线图")
+            };
+            assert!(
+                doc.categories[0]
+                    .tasks
+                    .iter()
+                    .any(|t| t.name == "Enter重点任务"),
+                "重点任务已入库"
+            );
+            assert_eq!(tab.category_tab, 1);
+        }
+
+        set_tab_filter_or_view(&mut harness, |tab| {
+            tab.modal = Some(Modal::Category {
+                editing: Some(0),
+                name: String::new(),
+            });
+        });
+        harness.run_steps(3);
+        harness
+            .get_by_role_and_label(
+                egui::accesskit::Role::Button,
+                "删除这个类别（连同其下任务与节点）",
+            )
+            .click();
+        harness.run_steps(3);
+        assert!(
+            matches!(
+                current_tab(&harness, ms_id).unwrap().modal,
+                Some(Modal::ConfirmDelete { .. })
+            ),
+            "空草稿名称不得禁用删除按钮"
+        );
+    }
+
+    #[test]
+    fn gantt_left_row_select_vs_double_click_marker_click_and_labels_nonoverlap() {
+        let mut doc = RoadmapDoc::blank("甘特交互测试");
+        let mk_node = |id: &str, name: &str, due: &str| RoadNode {
+            id: id.into(),
+            name: name.into(),
+            due_date: due.into(),
+            acceptance_items: vec![AcceptItem {
+                text: "验收".into(),
+                done: false,
+            }],
+            ..Default::default()
+        };
+        doc.categories = vec![RoadCategory {
+            id: "c-g".into(),
+            name: "甘特类别".into(),
+            tasks: vec![
+                RoadTask {
+                    id: "t-g0".into(),
+                    code: "1".into(),
+                    name: "唯一节点任务".into(),
+                    nodes: vec![mk_node("gn0", "六月调研里程碑", "2026-06-15")],
+                    ..Default::default()
+                },
+                RoadTask {
+                    id: "t-g1".into(),
+                    code: "2".into(),
+                    name: "多节点排期任务".into(),
+                    nodes: vec![
+                        mk_node("gn1", "三月启动节点", "2026-03-10"),
+                        mk_node("gn2", "七月推进节点", "2026-07-15"),
+                        mk_node("gn3", "十月验收节点", "2026-10-20"),
+                    ],
+                    ..Default::default()
+                },
+            ],
+        }];
+        let mut harness = plan_harness_from_doc(doc);
+        let ms_id = harness.state().manuscript_id;
+        set_tab_filter_or_view(&mut harness, |tab| {
+            tab.roadmap_view = RoadmapView::Gantt;
+            tab.horizon = crate::work_plan_ui::HorizonPreset::Auto;
+            tab.granularity = TimelineGranularity::Auto;
+        });
+        harness.set_size(egui::vec2(1280.0, 900.0));
+        harness.run_steps(3);
+
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "日")
+            .click();
+        harness.run_steps(2);
+        assert_eq!(
+            current_tab(&harness, ms_id).unwrap().granularity,
+            TimelineGranularity::Day
+        );
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "1 年")
+            .click();
+        harness.run_steps(2);
+        assert_eq!(
+            current_tab(&harness, ms_id).unwrap().horizon,
+            crate::work_plan_ui::HorizonPreset::Year1
+        );
+        assert_eq!(
+            current_tab(&harness, ms_id).unwrap().granularity,
+            TimelineGranularity::Auto,
+            "点击 1 年固定视野必须将 Day 刻度复位为 Auto"
+        );
+
+        let (_, _, _, _, label_rows) = harness
+            .ctx
+            .data(|d| {
+                d.get_temp::<(
+                    egui::Id,
+                    egui::Rect,
+                    f32,
+                    f32,
+                    Vec<(egui::Rect, Vec<egui::Rect>)>,
+                )>(egui::Id::unique(("road_test_gantt_debug", ms_id)))
+            })
+            .expect("甘特测试几何已记录");
+        assert!(!label_rows.is_empty(), "应有关键任务行绘制标签");
+        for (row_rect, labels) in &label_rows {
+            assert!(!labels.is_empty(), "任务行标签默认开启应有标签");
+            for (i, lr) in labels.iter().enumerate() {
+                assert!(
+                    row_rect.left() - 0.5 <= lr.left()
+                        && lr.right() <= row_rect.right() + 0.5
+                        && row_rect.top() <= lr.top() + 0.5
+                        && lr.bottom() <= row_rect.bottom() - 5.0,
+                    "标签 {lr:?} 必须在任务行 {row_rect:?} 内且离底分隔线 ≥5px"
+                );
+                let cy = row_rect.center().y;
+                assert!(
+                    lr.bottom() <= cy - 8.0 || lr.top() >= cy + 8.0,
+                    "标签不得压菱形中心线：{lr:?} vs cy={cy}"
+                );
+                for other in &labels[i + 1..] {
+                    assert!(!lr.intersects(*other), "甘特标签重叠：{lr:?} vs {other:?}");
+                }
+            }
+        }
+
+        let task_row =
+            harness.get_by_role_and_label(egui::accesskit::Role::Button, "甘特任务 多节点排期任务");
+        let row_rect = task_row.rect();
+        let click_pt = egui::pos2(row_rect.left() + 40.0, row_rect.top() + 14.0);
+        left_click(&mut harness, click_pt);
+        harness.run_steps(2);
+        assert!(
+            !current_tab_has_modal(&harness),
+            "甘特左任务行单击不得打开节点弹窗"
+        );
+        assert_eq!(
+            current_tab(&harness, ms_id)
+                .unwrap()
+                .selected_task
+                .as_deref(),
+            Some("t-g1"),
+            "甘特左任务行单击应写入 selected_task"
+        );
+
+        double_click_at(&mut harness, click_pt);
+        harness.run_steps(2);
+        assert!(
+            matches!(
+                current_tab(&harness, ms_id).unwrap().modal,
+                Some(Modal::RoadTask { category: 0, editing: Some(1), ref name, .. }) if name == "多节点排期任务"
+            ),
+            "甘特左任务行双击应打开 RoadTask 编辑弹窗"
+        );
+
+        set_tab_filter_or_view(&mut harness, |tab| tab.modal = None);
+        harness.run_steps(2);
+
+        let marker_pos = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "节点 1.1 六月调研里程碑")
+            .rect()
+            .center();
+        left_click(&mut harness, marker_pos);
+        harness.run_steps(3);
+        assert!(
+            matches!(
+                current_tab(&harness, ms_id).unwrap().modal,
+                Some(Modal::Node { ref node, editing: Some(0), .. }) if node.id == "gn0"
+            ),
+            "单击甘特菱形 marker 应打开对应节点编辑弹窗"
+        );
+    }
+
+    #[test]
+    fn frozen_left_column_wheel_scrolls_gantt_and_matrix() {
+        let mut doc = RoadmapDoc::blank("冻结滚轮测试");
+        let tasks: Vec<RoadTask> = (0..12)
+            .map(|i| RoadTask {
+                id: format!("tw-{i}"),
+                code: format!("{}", i + 1),
+                name: format!("滚动测试任务{i}"),
+                nodes: vec![RoadNode {
+                    id: format!("nw-{i}"),
+                    name: format!("滚动节点{i}"),
+                    due_date: "2026-06-15".into(),
+                    acceptance_items: vec![AcceptItem {
+                        text: "验收".into(),
+                        done: false,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .collect();
+        doc.categories = vec![RoadCategory {
+            id: "cw".into(),
+            name: "滚轮类别".into(),
+            tasks,
+        }];
+        let mut harness = plan_harness_from_doc(doc);
+        let ms_id = harness.state().manuscript_id;
+        harness.set_size(egui::vec2(1100.0, 680.0));
+        set_tab_filter_or_view(&mut harness, |tab| {
+            tab.roadmap_view = RoadmapView::Gantt;
+            tab.horizon = crate::work_plan_ui::HorizonPreset::Year1;
+            tab.granularity = TimelineGranularity::Auto;
+        });
+        harness.run_steps(3);
+
+        let (gantt_scroll_id, inner_rect, task_w, off_before, _) = harness
+            .ctx
+            .data(|d| {
+                d.get_temp::<(
+                    egui::Id,
+                    egui::Rect,
+                    f32,
+                    f32,
+                    Vec<(egui::Rect, Vec<egui::Rect>)>,
+                )>(egui::Id::unique(("road_test_gantt_debug", ms_id)))
+            })
+            .unwrap();
+        let pt = egui::pos2(
+            inner_rect.left() + task_w * 0.5,
+            (inner_rect.top() + 52.0 + 90.0).min(inner_rect.bottom() - 20.0),
+        );
+        harness.event(egui::Event::PointerMoved(pt));
+        harness.run_steps(2);
+        harness.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            delta: egui::vec2(0.0, -320.0),
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(8);
+        let off_after = egui::containers::scroll_area::State::load(&harness.ctx, gantt_scroll_id)
+            .map(|s| s.clamped_offset().y)
+            .unwrap_or(0.0);
+        assert!(
+            off_after > off_before + 20.0,
+            "鼠标悬停在甘特冻结左列上滚轮也必须滚动主表体：before={off_before}, after={off_after}"
+        );
+
+        let mut mdoc = RoadmapDoc::blank("矩阵滚轮测试");
+        let nodes: Vec<RoadNode> = (0..25)
+            .map(|i| RoadNode {
+                id: format!("mn-{i}"),
+                name: format!("矩阵节点{i}"),
+                due_date: "2026-06-15".into(),
+                responsible: vec![Responsible {
+                    unit: "单位".into(),
+                    owner: format!("责任人{i:02}"),
+                }],
+                acceptance_items: vec![AcceptItem {
+                    text: "验收".into(),
+                    done: false,
+                }],
+                ..Default::default()
+            })
+            .collect();
+        mdoc.categories = vec![RoadCategory {
+            id: "cm".into(),
+            name: "矩阵类".into(),
+            tasks: vec![RoadTask {
+                id: "tm".into(),
+                code: "1".into(),
+                name: "矩阵任务".into(),
+                nodes,
+                ..Default::default()
+            }],
+        }];
+        let mut mh = plan_harness_from_doc(mdoc);
+        let mms = mh.state().manuscript_id;
+        mh.set_size(egui::vec2(900.0, 680.0));
+        set_tab_filter_or_view(&mut mh, |tab| {
+            tab.roadmap_view = RoadmapView::Matrix;
+            tab.horizon = crate::work_plan_ui::HorizonPreset::Year1;
+            tab.granularity = TimelineGranularity::Auto;
+        });
+        mh.run_steps(3);
+
+        let (_, _, _, _, matrix_scroll_id, minner, mowner_w) =
+            mh.ctx
+                .data(|d| {
+                    d.get_temp::<(f32, f32, f32, f32, egui::Id, egui::Rect, f32)>(egui::Id::unique(
+                        ("road_test_matrix_geometry", mms),
+                    ))
+                })
+                .unwrap();
+        let mpt = egui::pos2(
+            minner.left() + mowner_w * 0.5,
+            (minner.top() + 50.0 + 70.0).min(minner.bottom() - 20.0),
+        );
+        let m_off_before = egui::containers::scroll_area::State::load(&mh.ctx, matrix_scroll_id)
+            .map(|s| s.clamped_offset().y)
+            .unwrap_or(0.0);
+        mh.event(egui::Event::PointerMoved(mpt));
+        mh.run_steps(2);
+        mh.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            delta: egui::vec2(0.0, -300.0),
+            modifiers: egui::Modifiers::NONE,
+        });
+        mh.run_steps(8);
+        let m_off_after = egui::containers::scroll_area::State::load(&mh.ctx, matrix_scroll_id)
+            .map(|s| s.clamped_offset().y)
+            .unwrap_or(0.0);
+        assert!(
+            m_off_after > m_off_before + 20.0,
+            "鼠标悬停在矩阵冻结左列上滚轮也必须滚动矩阵表体：before={m_off_before}, after={m_off_after}"
+        );
+    }
+
+    #[test]
+    fn matrix_wide_1y_no_spurious_hscroll_double_click_context_menu_and_narrow_esc() {
+        let doc = RoadmapDoc {
+            categories: vec![RoadCategory {
+                id: "cmx".into(),
+                name: "矩阵类别".into(),
+                tasks: vec![RoadTask {
+                    id: "tmx".into(),
+                    code: "1".into(),
+                    name: "矩阵任务".into(),
+                    nodes: vec![
+                        RoadNode {
+                            id: "mx1".into(),
+                            name: "矩阵独苗甲".into(),
+                            due_date: "2026-03-10".into(),
+                            responsible: vec![Responsible {
+                                unit: "单位".into(),
+                                owner: "赵甲".into(),
+                            }],
+                            ..Default::default()
+                        },
+                        RoadNode {
+                            id: "mx2".into(),
+                            name: "矩阵独苗乙".into(),
+                            due_date: "2026-08-10".into(),
+                            responsible: vec![Responsible {
+                                unit: "单位".into(),
+                                owner: "钱乙".into(),
+                            }],
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+            }],
+            ..RoadmapDoc::blank("矩阵几何测试")
+        };
+        let mut harness = plan_harness_from_doc(doc);
+        let ms_id = harness.state().manuscript_id;
+        harness.set_size(egui::vec2(1280.0, 900.0));
+        set_tab_filter_or_view(&mut harness, |tab| {
+            tab.roadmap_view = RoadmapView::Matrix;
+            tab.horizon = crate::work_plan_ui::HorizonPreset::Year1;
+            tab.granularity = TimelineGranularity::Auto;
+        });
+        harness.run_steps(4);
+
+        let (model_total_w, inner_time_w, offset_x, h_excess, _, _, _) = harness
+            .ctx
+            .data(|d| {
+                d.get_temp::<(f32, f32, f32, f32, egui::Id, egui::Rect, f32)>(egui::Id::unique((
+                    "road_test_matrix_geometry",
+                    ms_id,
+                )))
+            })
+            .unwrap();
+        assert!(
+            model_total_w <= inner_time_w + 2.0 && h_excess <= 0.5 && offset_x.abs() < 0.5,
+            "1280×900 1 年视野不应出现多余横向滚动：total_w={model_total_w}, inner_time_w={inner_time_w}, h_excess={h_excess}"
+        );
+
+        let one_cell = harness
+            .query_all_by_role(egui::accesskit::Role::Button)
+            .find(|n| {
+                n.accesskit_node()
+                    .label()
+                    .as_deref()
+                    .is_some_and(|l| l.starts_with("责任人 ") && l.ends_with(" 1 个节点"))
+            })
+            .expect("存在仅 1 个节点的矩阵格");
+        let cell_pos = one_cell.rect().center();
+        double_click_at(&mut harness, cell_pos);
+        harness.run_steps(3);
+        assert!(
+            matches!(
+                current_tab(&harness, ms_id).unwrap().modal,
+                Some(Modal::Node { .. })
+            ),
+            "宽屏双击单节点矩阵格应直接打开节点弹窗"
+        );
+        set_tab_filter_or_view(&mut harness, |tab| tab.modal = None);
+        harness.run_steps(2);
+
+        harness.set_size(egui::vec2(760.0, 800.0));
+        harness.run_steps(3);
+        let pane_key = egui::Id::unique(("road_matrix_narrow_pane", ms_id));
+        harness.ctx.data_mut(|d| d.insert_temp(pane_key, true));
+        harness.run_steps(3);
+        assert!(
+            has_text(&harness.output().shapes, "返回矩阵"),
+            "窄屏 Detail 子视图应有返回矩阵按钮"
+        );
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(3);
+        assert_eq!(
+            harness.ctx.data(|d| d.get_temp::<bool>(pane_key)),
+            Some(false),
+            "窄屏 Detail 按 Esc 且无弹窗时应切回矩阵 Grid"
+        );
+
+        let cell_pos = harness
+            .query_all_by_role(egui::accesskit::Role::Button)
+            .find(|n| {
+                n.accesskit_node()
+                    .label()
+                    .as_deref()
+                    .is_some_and(|l| l.starts_with("责任人 ") && l.contains("个节点"))
+            })
+            .map(|cell| cell.rect().center())
+            .expect("窄屏矩阵格存在");
+        right_click_at(&mut harness, cell_pos);
+        harness.run_steps(3);
+        let menu_item = harness
+            .query_all_by_role(egui::accesskit::Role::Button)
+            .find(|n| {
+                n.accesskit_node()
+                    .label()
+                    .as_deref()
+                    .is_some_and(|l| l.contains("矩阵独苗") || l.contains("个节点 · "))
+            });
+        assert!(menu_item.is_some(), "右键矩阵格应弹出该时段节点列表菜单");
+    }
+
+    #[test]
+    fn kanban_all_cards_scrollable_no_expand_and_narrow_anchor_and_measured_hint() {
+        let mut doc = RoadmapDoc::blank("看板八卡测试");
+        let nodes: Vec<RoadNode> = (1..=8)
+            .map(|i| RoadNode {
+                id: format!("kb-{i}"),
+                name: format!("看板第{i}号"),
+                due_date: "2099-12-31".into(),
+                acceptance_items: vec![AcceptItem {
+                    text: "未达成标准".into(),
+                    done: false,
+                }],
+                ..Default::default()
+            })
+            .collect();
+        doc.categories = vec![RoadCategory {
+            id: "ckb".into(),
+            name: "看板类别".into(),
+            tasks: vec![RoadTask {
+                id: "tkb".into(),
+                code: "1".into(),
+                name: "看板任务".into(),
+                nodes,
+                ..Default::default()
+            }],
+        }];
+        let mut harness = plan_harness_from_doc(doc);
+        let ms_id = harness.state().manuscript_id;
+        set_tab_filter_or_view(&mut harness, |tab| tab.roadmap_view = RoadmapView::Kanban);
+        harness.set_size(egui::vec2(1280.0, 900.0));
+        harness.run_steps(3);
+
+        assert!(
+            !has_text(&harness.output().shapes, "展开其余"),
+            "看板不再出现「展开其余」按钮"
+        );
+        for i in 1..=5 {
+            assert!(
+                has_text(&harness.output().shapes, &format!("看板第{i}号")),
+                "前 5 张以上卡片首屏应直接渲染（第 {i} 张缺失）"
+            );
+        }
+        let (col_scroll_id, list_rect, content_h) = harness
+            .ctx
+            .data(|d| {
+                d.get_temp::<(egui::Id, egui::Rect, f32)>(egui::Id::unique((
+                    "road_test_kanban_col_scroll",
+                    NodeStatus::Todo.as_str(),
+                )))
+            })
+            .expect("记录未开始列纵向滚动区");
+        assert!(
+            content_h > list_rect.height() + 20.0,
+            "8 张卡片总内容高应超过列视口高、形成纵向滚动：content_h={content_h}, list_h={}",
+            list_rect.height()
+        );
+        harness.event(egui::Event::PointerMoved(list_rect.center()));
+        harness.run_steps(2);
+        harness.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            delta: egui::vec2(0.0, -900.0),
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(10);
+        let off_y = egui::containers::scroll_area::State::load(&harness.ctx, col_scroll_id)
+            .map(|s| s.clamped_offset().y)
+            .unwrap_or(0.0);
+        assert!(off_y > 40.0, "列内滚轮向下滚动生效：offset_y={off_y}");
+        assert!(
+            has_text(&harness.output().shapes, "看板第8号"),
+            "滚动到底后第 8 张卡片应可见可达"
+        );
+        assert!(!has_text(&harness.output().shapes, "展开其余"));
+
+        harness.set_size(egui::vec2(760.0, 900.0));
+        harness.run_steps(3);
+        let (vp_rect, _) = harness
+            .ctx
+            .data(|d| {
+                d.get_temp::<(egui::Rect, f32)>(egui::Id::unique((
+                    "road_test_kanban_viewport",
+                    ms_id,
+                )))
+            })
+            .unwrap();
+        let overdue_header_before = harness.get_by_label("看板列标题 逾期").rect();
+        assert!(
+            overdue_header_before.left() > vp_rect.right(),
+            "窄屏初始横向未滚动时逾期列头在视口右侧之外：header={overdue_header_before:?}, vp={vp_rect:?}"
+        );
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "定位到逾期列")
+            .click();
+        harness.run_steps(4);
+        let overdue_header_after = harness.get_by_label("看板列标题 逾期").rect();
+        assert!(
+            overdue_header_after.left() >= vp_rect.left() - 1.5
+                && overdue_header_after.right() <= vp_rect.right() + 1.5,
+            "点击「逾期」锚点胶囊后逾期列头必须完整滚入可见视口：header={overdue_header_after:?}, vp={vp_rect:?}"
+        );
+    }
+
+    #[test]
+    fn kanban_subtitle_pixel_width_progress_track_and_zero_item_no_00() {
+        let mut doc = roadmap_fixture();
+        doc.categories[0].tasks[0].nodes.clear();
+        doc.categories[0].tasks[0].nodes = vec![
+            RoadNode {
+                id: "n-prog".into(),
+                name: "进度完整节点".into(),
+                due_date: "2099-12-31".into(),
+                acceptance_items: vec![
+                    AcceptItem {
+                        text: "达成项".into(),
+                        done: true,
+                    },
+                    AcceptItem {
+                        text: "未达成项".into(),
+                        done: false,
+                    },
+                ],
+                responsible: vec![Responsible {
+                    unit: "教务处".into(),
+                    owner: "周明".into(),
+                }],
+                ..Default::default()
+            },
+            RoadNode {
+                id: "n-zero".into(),
+                name: "零标准手动态节点".into(),
+                due_date: "2099-12-31".into(),
+                deliverable: String::new(),
+                acceptance_items: Vec::new(),
+                acceptance: String::new(),
+                status: NodeStatus::Doing,
+                responsible: vec![Responsible {
+                    unit: "教研中心".into(),
+                    owner: "林悦".into(),
+                }],
+            },
+        ];
+        let mut harness = plan_harness_from_doc(doc);
+        harness.set_size(egui::vec2(1280.0, 900.0));
+        set_tab_filter_or_view(&mut harness, |tab| tab.roadmap_view = RoadmapView::Kanban);
+        harness.run_steps(3);
+        harness.remove_cursor();
+        harness.run_steps(2);
+
+        let label_rect = collect_exact_galleys(&harness.output().shapes, "进行中")
+            .into_iter()
+            .next()
+            .expect("应画出进行中列头");
+        let hint_rect = collect_text_rects(&harness.output().shapes, "正在推进")
+            .into_iter()
+            .map(|(r, _)| r)
+            .find(|r| (r.center().y - label_rect.center().y).abs() < 4.0)
+            .expect("列头宽度允许时应绘制副提示且不被误挤出");
+        let hint_gap = hint_rect.left() - label_rect.right();
+        assert!(
+            (0.0..=20.0).contains(&hint_gap),
+            "副提示应紧贴实测标签右缘（约 6px，非字节宽误算的 80+px）：gap={hint_gap:.1}"
+        );
+
+        let prog_card = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "看板卡片 进度完整节点")
+            .rect();
+        let zero_card = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "看板卡片 零标准手动态节点")
+            .rect();
+
+        assert!(
+            !has_text(&harness.output().shapes, "验收 0/0"),
+            "0 条检验标准不得出现 验收 0/0"
+        );
+        assert!(
+            collect_text_rects(&harness.output().shapes, "未设检验标准")
+                .iter()
+                .any(|(r, _)| zero_card.contains(r.center())),
+            "0 条标准卡片应显示「未设检验标准」文字"
+        );
+
+        let mut strong_stroke_rects = Vec::new();
+        fn collect_stroke_rects(
+            s: &egui::epaint::Shape,
+            stroke_color: egui::Color32,
+            out: &mut Vec<egui::Rect>,
+        ) {
+            match s {
+                egui::epaint::Shape::Rect(r)
+                    if r.stroke.width >= 0.9 && r.stroke.color == stroke_color =>
+                {
+                    out.push(r.rect);
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for item in v {
+                        collect_stroke_rects(item, stroke_color, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &harness.output().shapes {
+            collect_stroke_rects(&cs.shape, theme::border_strong(), &mut strong_stroke_rects);
+        }
+        assert!(
+            !strong_stroke_rects
+                .iter()
+                .any(|r| zero_card.shrink(3.0).contains(r.center()) && r.height() < 12.0),
+            "0 条检验标准卡片内部不得绘制假进度轨道"
+        );
+        assert!(
+            strong_stroke_rects
+                .iter()
+                .any(|r| prog_card.shrink(3.0).contains(r.center())
+                    && r.height() >= 6.0
+                    && r.height() <= 10.0),
+            "有检验标准卡片应绘制带 border_strong 描边的进度轨道"
+        );
+        assert!(
+            collect_text_rects(&harness.output().shapes, "检验达成 1/2")
+                .iter()
+                .any(|(r, _)| prog_card.contains(r.center())),
+            "有检验标准卡片显示「检验达成 done/total」明确标签"
+        );
+    }
+
+    #[test]
+    fn kanban_manual_status_context_persists_undo_and_derived_status_not_faked() {
+        let mut doc = roadmap_fixture();
+        doc.categories[0].tasks[0].nodes = vec![
+            RoadNode {
+                id: "km-man".into(),
+                name: "手动状态节点".into(),
+                due_date: "2099-12-31".into(),
+                acceptance_items: Vec::new(),
+                acceptance: String::new(),
+                status: NodeStatus::Todo,
+                ..Default::default()
+            },
+            RoadNode {
+                id: "km-der".into(),
+                name: "验收推导节点".into(),
+                due_date: "2099-12-31".into(),
+                acceptance_items: vec![AcceptItem {
+                    text: "自动推导验收".into(),
+                    done: false,
+                }],
+                ..Default::default()
+            },
+        ];
+        let mut harness = plan_harness_from_doc(doc);
+        let ms_id = harness.state().manuscript_id;
+        set_tab_filter_or_view(&mut harness, |tab| tab.roadmap_view = RoadmapView::Kanban);
+        harness.set_size(egui::vec2(1280.0, 900.0));
+        harness.run_steps(3);
+
+        let man_rect = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "看板卡片 手动状态节点")
+            .rect();
+        left_click(&mut harness, man_rect.center());
+        harness.run_steps(2);
+        assert!(
+            !current_tab_has_modal(&harness),
+            "看板单击卡片只选中不打开弹窗"
+        );
+
+        right_click_at(&mut harness, man_rect.center());
+        harness.run_steps(3);
+        harness.get_by_label("设为进行中").click();
+        harness.run_steps(5);
+
+        let saved = open_store_roadmap(&harness);
+        let n = find_node_in_doc(&saved, "km-man").expect("库中仍有手动节点");
+        assert_eq!(n.status, NodeStatus::Doing, "右键设为进行中已写入库");
+        assert_eq!(
+            n.effective_status(),
+            NodeStatus::Doing,
+            "无验收条目时生效状态即为手动状态"
+        );
+        assert!(
+            !current_tab(&harness, ms_id).unwrap().undo_stack.is_empty(),
+            "快捷状态保存前已调用 push_undo 压入撤销栈"
+        );
+
+        for _ in 0..6 {
+            if harness.ctx.memory(|m| m.focused()).is_none() {
+                break;
+            }
+            harness.ctx.memory_mut(|m| {
+                if let Some(fid) = m.focused() {
+                    m.surrender_focus(fid);
+                }
+            });
+            harness.run_steps(1);
+        }
+        assert_eq!(harness.ctx.memory(|m| m.focused()), None);
+        let t_now = harness.ctx.input(|i| i.time) + 5.0;
+        {
+            let input = harness.input_mut();
+            input.time = Some(t_now);
+            input
+                .events
+                .push(egui::Event::ModifiersChanged(egui::Modifiers::CTRL));
+            input.events.push(egui::Event::Key {
+                key: egui::Key::Z,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+                physical_key: None,
+            });
+        }
+        harness.step();
+        harness.input_mut().time = None;
+        harness.run_steps(4);
+        let undone = open_store_roadmap(&harness);
+        assert_eq!(
+            find_node_in_doc(&undone, "km-man").unwrap().status,
+            NodeStatus::Todo,
+            "Ctrl+Z 应撤销刚才的手动状态修改"
+        );
+        assert!(
+            harness
+                .state()
+                .work_plan
+                .notice
+                .as_deref()
+                .is_some_and(|s| s.contains("已撤销上一操作")),
+            "撤销走 root Ctrl+Z 处理器成功保存新版本"
+        );
+        assert!(
+            current_tab(&harness, ms_id).unwrap().undo_stack.is_empty(),
+            "撤销后撤销栈应弹出对应快照"
+        );
+
+        let der_rect = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "看板卡片 验收推导节点")
+            .rect();
+        right_click_at(&mut harness, der_rect.center());
+        harness.run_steps(3);
+        assert!(
+            harness.query_by_label("设为进行中").is_none(),
+            "有检验标准节点右键不得提供会被自动推导覆盖的假状态切换"
+        );
+        harness.get_by_label("打开并确认检验标准").click();
+        harness.run_steps(3);
+        assert!(
+            matches!(
+                current_tab(&harness, ms_id).unwrap().modal,
+                Some(Modal::Node { ref node, .. }) if node.id == "km-der"
+            ),
+            "打开并确认检验标准应打开该节点编辑弹窗"
+        );
     }
 }

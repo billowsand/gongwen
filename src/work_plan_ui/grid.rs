@@ -1,9 +1,3 @@
-//! 工作计划表格共用绘制：列宽分配、公文字体角色、统一测量与绘制、单行截断、网格线与表头。
-//!
-//! 字体角色直接引用 `theme::FONT_*` 已注册的命名族，用户在设置里改公文标题/一级标题/正文/页码字体后
-//! 本模块下一帧自动使用新字体。测量与绘制共用 [`layout_cell`] 与显式 `line_height`，避免行高失配裁行。
-//! 单行省略交给 egui `LayoutJob` 的 `max_rows = 1` + `Galley::elided()`，不另维护字宽截断缓存。
-
 use crate::theme;
 use eframe::egui;
 use std::sync::Arc;
@@ -36,48 +30,34 @@ pub(crate) fn total_width(cols: &[Col]) -> f32 {
     cols.iter().map(|col| col.width).sum()
 }
 
-// ── 公文字体角色（与公文预览、导出共用 FontConfig 配置） ─────────────────────────
-
-/// 标题字体（公文 `FontRole::Title`，默认方正小标宋）。只用于 ≥18px 大标题。
 pub(crate) fn font_title(size: f32) -> egui::FontId {
     egui::FontId::new(size, theme::official_family(theme::FONT_BIAOSONG))
 }
 
-/// 一级标题字体（`FontRole::Heading1`，默认方正黑体）。表头、重点任务、分组通栏。
 pub(crate) fn font_h1(size: f32) -> egui::FontId {
     egui::FontId::new(size, theme::official_family(theme::FONT_HEITI))
 }
 
-/// 二级标题字体（`FontRole::Heading2`，默认方正楷体）。子类别、短引题，字号不小于 13.5。
-#[allow(dead_code)] // Wave 1 周/路线视图接入楷体后移除
 pub(crate) fn font_h2(size: f32) -> egui::FontId {
     egui::FontId::new(size, theme::official_family(theme::FONT_KAITI))
 }
 
-/// 正文字体（`FontRole::Body`，默认方正仿宋）。正文长文本与单元格正文。
-#[allow(dead_code)] // Wave 1 正文格接入仿宋后移除
 pub(crate) fn font_body(size: f32) -> egui::FontId {
     egui::FontId::new(size, theme::official_family(theme::FONT_FANGSONG))
 }
 
-/// 界面无衬线字体（编号、日期数字、状态胶囊、按钮与筛选控件）。
 pub(crate) fn font_ui(size: f32) -> egui::FontId {
     egui::FontId::proportional(size)
 }
 
-/// 表格正文仿宋字号：浅色 14px、暗色 14.5px（暗色下 13px 仿宋细横画发虚，盲测已证）。
-#[allow(dead_code)] // Wave 1 正文格接入仿宋后移除
 pub(crate) fn body_cell_size() -> f32 {
     if theme::current().dark { 14.5 } else { 14.0 }
 }
 
-/// 单元格统一行高：显式 line_height 让 epaint 均分上下余量，仿宋/楷体在格内视觉居中。
 pub(crate) fn line_height_of(font: &egui::FontId) -> f32 {
     (font.size * 1.45 * 10.0).round() / 10.0
 }
 
-/// 兼容包装：`bold=true` 走真黑体字面（不再只是字号加 0.5），`bold=false` 走界面字体。
-/// 新代码优先用 [`text_cell_font`] 显式传角色字体。
 pub(crate) fn default_cell_font(bold: bool) -> egui::FontId {
     if bold { font_h1(13.0) } else { font_ui(12.5) }
 }
@@ -102,53 +82,6 @@ pub(crate) fn text_cell(
     )
 }
 
-pub(crate) fn text_cell_mode(
-    ui: &mut egui::Ui,
-    rect: egui::Rect,
-    text: &str,
-    center: bool,
-    bold: bool,
-    color: egui::Color32,
-    wrap: bool,
-) -> egui::Response {
-    text_cell_font(
-        ui,
-        rect,
-        text,
-        default_cell_font(bold),
-        center,
-        color,
-        wrap,
-        None,
-    )
-}
-
-/// 与 `text_cell_mode` 相同，但可指定自定义悬停提示（用于按月/季显示时悬停给出完整日期）。
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn text_cell_mode_with_tip(
-    ui: &mut egui::Ui,
-    rect: egui::Rect,
-    text: &str,
-    center: bool,
-    bold: bool,
-    color: egui::Color32,
-    wrap: bool,
-    tip: Option<&str>,
-) -> egui::Response {
-    text_cell_font(
-        ui,
-        rect,
-        text,
-        default_cell_font(bold),
-        center,
-        color,
-        wrap,
-        tip,
-    )
-}
-
-/// 指定显式字体的单元格绘制：测量、换行、行高与省略全部一致。
-/// 只在真实省略（或单行模式压平了换行）时弹全文 tooltip；换行模式完整显示时不弹重复提示。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn text_cell_font(
     ui: &mut egui::Ui,
@@ -160,7 +93,16 @@ pub(crate) fn text_cell_font(
     wrap: bool,
     tip: Option<&str>,
 ) -> egui::Response {
-    let response = ui.interact(rect, ui.next_auto_id(), egui::Sense::hover());
+    let response = ui.interact(
+        rect,
+        egui::Id::unique((
+            "grid_cell_font_tip",
+            text,
+            rect.min.x.to_bits(),
+            rect.min.y.to_bits(),
+        )),
+        egui::Sense::hover(),
+    );
     if !rect.intersects(ui.clip_rect()) {
         return response;
     }
@@ -193,7 +135,6 @@ pub(crate) fn text_cell_font(
     response
 }
 
-/// 测量与绘制完全同一套 `FontId`、行高与折行规则。
 pub(crate) fn measure_cell_height(
     ui: &egui::Ui,
     text: &str,
@@ -284,27 +225,6 @@ pub(crate) fn scaled_cols_min(cols: &[Col], available: f32, minimums: &[f32]) ->
             center: col.center,
         })
         .collect()
-}
-
-pub(crate) fn measure_height(
-    ui: &egui::Ui,
-    text: &str,
-    cell_width: f32,
-    wrap: bool,
-    base: f32,
-) -> f32 {
-    measure_cell_height(ui, text, cell_width, &default_cell_font(false), wrap, base)
-}
-
-/// 与 [`measure_height`] 相同，但按黑体表头/任务名字体估算，和 `bold=true` 绘制一致。
-pub(crate) fn measure_height_bold(
-    ui: &egui::Ui,
-    text: &str,
-    cell_width: f32,
-    wrap: bool,
-    base: f32,
-) -> f32 {
-    measure_cell_height(ui, text, cell_width, &default_cell_font(true), wrap, base)
 }
 
 #[derive(Clone, Default)]
@@ -445,7 +365,6 @@ pub(crate) fn frozen_header_table<R>(
     out.inner
 }
 
-/// 绘制固定宽度的表头：黑体字、深一档底线与数据行明确分层（暗色下不融进首行）。
 pub(crate) fn header_row(ui: &mut egui::Ui, cols: &[Col], height: f32) {
     let width = total_width(cols);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
@@ -522,7 +441,6 @@ pub(crate) fn row_background_hover(
     } else if hovered {
         theme::surface_hover()
     } else if zebra && !theme::smartisan::active() {
-        // 纸面主题不铺条纹；其它主题用极浅混色代替重 `surface_sunk` 斑马块。
         mix_color(surface, theme::surface_sunk(), 0.30)
     } else {
         surface

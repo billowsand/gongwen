@@ -129,13 +129,7 @@ pub(super) fn bucket_width_for(
     (timeline_view_w / n).max(min_bucket_width(unit))
 }
 
-/// 解析当前视野起止日期 `[start, end)` 与提示。
-///
-/// - 显式 `granularity == Day`：优先采用筛选起止日期（不足时按最早节点或参考日期所在月起算），
-///   窗口跨度限在 [`MAX_DAY_WINDOW_DAYS`] 天内；`shift` 为按月平移步数。
-/// - 显式 1/3/5 年档对齐起点所在公历年 1 月，固定 12/36/60 个月，`shift` 为平移月数。
-/// - 自动期限优先采用合法的起止筛选边界，否则取筛选后到期日 min/max 所在整月（不足 12 月铺 12 个月，
-///   超过 [`MAX_WINDOW_MONTHS`] 截断并返回提示）。
+/// 解析当前视野起止日期 `[start, end)` 与提示：日刻度窗口限制跨度，自动期限优先取合法起止筛选并受最大窗口月数约束。
 pub(super) fn resolve_window(
     filter: &RoadmapFilter,
     horizon: HorizonPreset,
@@ -155,6 +149,21 @@ pub(super) fn resolve_window(
     } else {
         None
     };
+
+    let fixed_months = match horizon {
+        HorizonPreset::Year1 => Some(12),
+        HorizonPreset::Year3 => Some(36),
+        HorizonPreset::Year5 => Some(60),
+        HorizonPreset::Auto => None,
+    };
+    if let Some(months) = fixed_months {
+        let base_start = from
+            .map(first_of_month)
+            .or_else(|| refs_due_minmax.map(|(min, _)| first_of_month(min)))
+            .unwrap_or_else(|| first_of_month(reference));
+        let start = add_months_date(base_start, shift);
+        return (start, add_months_date(start, months), None);
+    }
 
     if granularity == TimelineGranularity::Day {
         let mut notice = if !valid_filter_range
@@ -196,22 +205,6 @@ pub(super) fn resolve_window(
         };
         let shifted = add_months_date(base_start, shift);
         return (shifted, shifted + Duration::days(span_days), notice);
-    }
-
-    let fixed_months = match horizon {
-        HorizonPreset::Year1 => Some(12),
-        HorizonPreset::Year3 => Some(36),
-        HorizonPreset::Year5 => Some(60),
-        HorizonPreset::Auto => None,
-    };
-    if let Some(months) = fixed_months {
-        let start_year = from
-            .map(|d| d.year())
-            .or_else(|| refs_due_minmax.map(|(min, _)| min.year()))
-            .unwrap_or_else(|| reference.year());
-        let base_start = NaiveDate::from_ymd_opt(start_year, 1, 1).unwrap_or(reference);
-        let start = add_months_date(base_start, shift);
-        return (start, add_months_date(start, months), None);
     }
 
     // Auto（月为单位）
@@ -628,7 +621,6 @@ pub(super) fn layout_gantt_clusters(points: &[(f32, usize)]) -> Vec<GanttCluster
         .collect()
 }
 
-/// 节点严重度（用于聚合徽标外框/顶条颜色）：延期 > 推进 > 未开始 > 未评 > 完成。
 pub(super) fn severity_rank(status: crate::work_plan::NodeStatus) -> u8 {
     use crate::work_plan::NodeStatus;
     match status {
@@ -638,6 +630,97 @@ pub(super) fn severity_rank(status: crate::work_plan::NodeStatus) -> u8 {
         NodeStatus::None => 2,
         NodeStatus::Done => 1,
     }
+}
+
+pub(super) const GANTT_LABEL_H: f32 = 18.0;
+pub(super) const GANTT_LABEL_GAP: f32 = 6.0;
+
+pub(super) fn gantt_label_lane_tops(row_top: f32, row_h: f32) -> [f32; 2] {
+    [row_top + 4.0, row_top + row_h - GANTT_LABEL_H - 6.0]
+}
+
+pub(super) fn layout_gantt_labels(
+    items: &[(f32, String, String)],
+    origin_x: f32,
+    lane_tops: [f32; 2],
+    left_bound: f32,
+    right_bound: f32,
+    measure: impl Fn(&str) -> f32,
+) -> Vec<(egui::Rect, String)> {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&a, &b| items[a].0.total_cmp(&items[b].0).then_with(|| a.cmp(&b)));
+    let mut intervals: [Vec<(f32, f32)>; 2] = [Vec::new(), Vec::new()];
+    let mut out = vec![(egui::Rect::NOTHING, String::new()); items.len()];
+
+    let conflicts =
+        |x: f32, w: f32, a: f32, b: f32| x < b + GANTT_LABEL_GAP && x + w + GANTT_LABEL_GAP > a;
+    let push_right = |iv: &[(f32, f32)], mut x: f32, w: f32| -> f32 {
+        loop {
+            let mut next_x = x;
+            for &(a, b) in iv {
+                if conflicts(x, w, a, b) && b + GANTT_LABEL_GAP > next_x {
+                    next_x = b + GANTT_LABEL_GAP;
+                }
+            }
+            if next_x <= x {
+                return x;
+            }
+            x = next_x;
+        }
+    };
+    let push_left = |iv: &[(f32, f32)], mut x: f32, w: f32| -> f32 {
+        loop {
+            let mut next_x = x;
+            for &(a, b) in iv {
+                if conflicts(x, w, a, b) {
+                    let cand = a - GANTT_LABEL_GAP - w;
+                    if cand < next_x {
+                        next_x = cand;
+                    }
+                }
+            }
+            if next_x >= x {
+                return x;
+            }
+            x = next_x;
+        }
+    };
+
+    for (rank, &idx) in order.iter().enumerate() {
+        let cx = origin_x + items[idx].0;
+        let pref = rank % 2;
+        let other = 1 - pref;
+        for text in [&items[idx].1, &items[idx].2] {
+            if text.is_empty() {
+                continue;
+            }
+            let w = measure(text) + 10.0;
+            if w > right_bound - left_bound {
+                continue;
+            }
+            let candidates = [
+                (pref, push_right(&intervals[pref], cx + 10.0, w)),
+                (other, push_right(&intervals[other], cx + 10.0, w)),
+                (pref, push_left(&intervals[pref], cx - 10.0 - w, w)),
+                (other, push_left(&intervals[other], cx - 10.0 - w, w)),
+            ];
+            if let Some(&(lane, x)) = candidates
+                .iter()
+                .find(|(_, x)| *x >= left_bound - 0.01 && *x + w <= right_bound + 0.01)
+            {
+                intervals[lane].push((x, x + w));
+                out[idx] = (
+                    egui::Rect::from_min_size(
+                        egui::pos2(x, lane_tops[lane]),
+                        egui::vec2(w, GANTT_LABEL_H),
+                    ),
+                    text.clone(),
+                );
+                break;
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -952,5 +1035,148 @@ mod tests {
                 && severity_rank(NodeStatus::Todo) > severity_rank(NodeStatus::None)
                 && severity_rank(NodeStatus::None) > severity_rank(NodeStatus::Done)
         );
+    }
+
+    #[test]
+    fn fixed_horizon_overrides_day_and_anchors_to_filter_start_month() {
+        let filter = RoadmapFilter {
+            due_from: "2026-11-05".into(),
+            due_to: "2027-10-20".into(),
+            ..Default::default()
+        };
+        let (s, e, notice) = resolve_window(
+            &filter,
+            HorizonPreset::Year1,
+            TimelineGranularity::Day,
+            None,
+            reference(),
+            0,
+        );
+        assert_eq!((s, e), (d(2026, 11, 1), d(2027, 11, 1)));
+        assert!(notice.is_none());
+        let m = TimelineModel::new(s, e, TimelineGranularity::Month, 960.0);
+        assert_eq!(m.bucket_index_of(d(2026, 11, 15)), Some(0));
+        assert_eq!(m.bucket_index_of(d(2027, 10, 20)), Some(11));
+
+        let (s_auto, e_auto, _) = resolve_window(
+            &filter,
+            HorizonPreset::Year1,
+            TimelineGranularity::Auto,
+            None,
+            reference(),
+            0,
+        );
+        assert_eq!((s_auto, e_auto), (d(2026, 11, 1), d(2027, 11, 1)));
+        assert!(s_auto > d(2026, 1, 1), "不得回退到筛选年份 1 月 1 日");
+
+        let (s3, e3, _) = resolve_window(
+            &RoadmapFilter::default(),
+            HorizonPreset::Year3,
+            TimelineGranularity::Day,
+            Some((d(2026, 4, 12), d(2027, 2, 1))),
+            reference(),
+            0,
+        );
+        assert_eq!((s3, e3), (d(2026, 4, 1), d(2029, 4, 1)));
+        let (s_shift, _, _) = resolve_window(
+            &filter,
+            HorizonPreset::Year1,
+            TimelineGranularity::Month,
+            None,
+            reference(),
+            1,
+        );
+        assert_eq!(s_shift, d(2026, 12, 1), "shift 按月平移月锚点");
+    }
+
+    #[test]
+    fn gantt_labels_never_overlap_and_stay_clear_of_diamond_and_neighbor_rows() {
+        let row_top = 162.0;
+        let row_h = 84.0;
+        let center_y = row_top + row_h * 0.5;
+        let lanes = gantt_label_lane_tops(row_top, row_h);
+        assert!(lanes[0] + GANTT_LABEL_H < center_y - 7.5);
+        assert!(lanes[1] > center_y + 7.5);
+        assert!(lanes[1] + GANTT_LABEL_H <= row_top + row_h - 6.0 + 0.01);
+
+        let realistic: Vec<(f32, String, String)> = (0..12)
+            .map(|i| {
+                let m = i + 1;
+                (
+                    i as f32 * 78.0 + 10.0,
+                    format!("{m}月·节点简称{i}"),
+                    format!("{m}月"),
+                )
+            })
+            .collect();
+        let placed = layout_gantt_labels(&realistic, 100.0, lanes, 100.0, 1060.0, |s| {
+            s.chars().count() as f32 * 11.5
+        });
+        assert_eq!(placed.len(), realistic.len());
+        for i in 0..placed.len() {
+            let (rect, text) = &placed[i];
+            assert!(
+                rect.is_positive() && !text.is_empty(),
+                "常规 1 年视野 {i} 号标签不应被丢弃"
+            );
+            assert!(
+                rect.left() >= 99.5 && rect.right() <= 1060.5,
+                "常规视野标签应留在画布左右界内：{rect:?}"
+            );
+            assert!(
+                rect.top() >= row_top - 0.01 && rect.bottom() <= row_top + row_h - 5.9,
+                "标签必须留在任务行内且不压底部分隔线：{rect:?}"
+            );
+            assert!(
+                rect.bottom() <= center_y - 8.0 || rect.top() >= center_y + 8.0,
+                "标签不得压住菱形：{rect:?}"
+            );
+            for (j, (other_rect, _)) in placed.iter().enumerate().skip(i + 1) {
+                let other = *other_rect;
+                assert!(
+                    !rect.intersects(other),
+                    "标签 {i} 与 {j} 重叠：{rect:?} vs {other:?}"
+                );
+                if (rect.top() - other.top()).abs() < 0.1 {
+                    let gap = if rect.left() >= other.left() {
+                        rect.left() - other.right()
+                    } else {
+                        other.left() - rect.right()
+                    };
+                    assert!(
+                        gap >= GANTT_LABEL_GAP - 0.05,
+                        "同泳道标签 {i} 与 {j} 间距不足：{gap}"
+                    );
+                }
+            }
+        }
+
+        let dense: Vec<(f32, String, String)> = (0..24)
+            .map(|i| {
+                (
+                    260.0 + (i % 4) as f32 * 8.0,
+                    format!("12月·密集验收节点标签{i}"),
+                    "12月".to_string(),
+                )
+            })
+            .collect();
+        let dense_placed = layout_gantt_labels(&dense, 0.0, lanes, 0.0, 300.0, |s| {
+            s.chars().count() as f32 * 11.5
+        });
+        let valid: Vec<egui::Rect> = dense_placed
+            .iter()
+            .map(|(r, _)| *r)
+            .filter(|r| r.is_positive())
+            .collect();
+        assert!(!valid.is_empty(), "拥挤场景仍应尽量放下部分紧凑标签");
+        for (i, rect) in valid.iter().enumerate() {
+            assert!(rect.left() >= -0.01 && rect.right() <= 300.01);
+            for other in &valid[i + 1..] {
+                assert!(
+                    !rect.intersects(*other),
+                    "拥挤场景标签重叠：{rect:?} vs {other:?}"
+                );
+            }
+        }
     }
 }
