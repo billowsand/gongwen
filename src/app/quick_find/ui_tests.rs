@@ -2,6 +2,7 @@
 use super::super::index::Entry;
 use super::*;
 use crate::app::NavPage;
+use crate::models::TemplateKind;
 use crate::test_support::{harness_ui, harness_ui_state};
 use egui_kittest::kittest::Queryable;
 
@@ -426,4 +427,196 @@ fn app_palette_under_upper_modal_does_not_run_command() {
         "命令未被执行，正文不变"
     );
     assert!(app.draft_actions.is_empty(), "没有推动任何命令动作");
+}
+
+fn toc_marker_fixture(kind: TemplateKind) -> crate::app::GongwenApp {
+    let mut app = crate::app::management_samples::fixture();
+    app.docs[0].draft.kind = kind;
+    app.docs[0].draft.profile = app.config.profile(kind);
+    app.docs[0].generated_markdown = "正文。".into();
+    app
+}
+
+/// 跑一帧真实的命令面板窗口（与用户按 Ctrl+K 时同一条 `quick_find_window` 路径）。
+fn toc_marker_palette_frame(
+    ctx: &egui::Context,
+    events: Vec<egui::Event>,
+    app: &mut crate::app::GongwenApp,
+) {
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        )),
+        events,
+        ..Default::default()
+    };
+    crate::test_support::run_ui(ctx, raw, |ui| app.quick_find_window(ui.ctx()));
+}
+
+/// 打开命令面板、把「目录标记」像打字一样送进检索框，返回当前选中的条目。
+/// 输入事件、排序（`refresh_results`）与选中项都由真实 UI 帧产生，不手改 `query`。
+fn toc_marker_palette_search(
+    ctx: &egui::Context,
+    app: &mut crate::app::GongwenApp,
+) -> Option<Target> {
+    app.open_quick_find();
+    // 首帧请求检索框焦点，随后几帧让焦点落定，文字事件才能被 TextEdit 接住。
+    for _ in 0..3 {
+        toc_marker_palette_frame(ctx, vec![], app);
+    }
+    toc_marker_palette_frame(ctx, vec![egui::Event::Text("目录标记".into())], app);
+    toc_marker_palette_frame(ctx, vec![], app);
+    let state = app
+        .quick_find
+        .as_ref()
+        .expect("检索框有输入时命令面板应保持打开");
+    assert_eq!(
+        state.query, "目录标记",
+        "文字事件应真正写进检索框，而不是由测试直接改 query"
+    );
+    state.selected_target()
+}
+
+fn toc_marker_palette_ctx() -> egui::Context {
+    let ctx = egui::Context::default();
+    crate::theme::configure_icons(&ctx);
+    crate::theme::configure_fonts(&ctx, &crate::models::FontConfig::default());
+    ctx
+}
+
+/// 命令面板输入「目录标记」→ 回车执行：真实插入一次；再搜再回车不重复插入。
+#[test]
+fn toc_marker_command_palette_search_and_enter_inserts_once() {
+    let mut app = toc_marker_fixture(TemplateKind::ResearchReport);
+    let ctx = toc_marker_palette_ctx();
+
+    let selected = toc_marker_palette_search(&ctx, &mut app);
+    assert_eq!(
+        selected,
+        Some(Target::Command(commands::CommandId::InsertTocMarker)),
+        "搜「目录标记」应选中目录标记命令；实际结果：{:?}",
+        app.quick_find
+            .as_ref()
+            .map(|state| {
+                state
+                    .results
+                    .iter()
+                    .map(|&i| state.entries[i].title.as_str())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    );
+
+    toc_marker_palette_frame(&ctx, vec![key_event(egui::Key::Enter)], &mut app);
+    assert!(
+        app.quick_find.is_none(),
+        "回车执行目录标记命令后命令面板应关闭"
+    );
+    let markdown = app.docs[0].generated_markdown.clone();
+    assert!(
+        markdown.contains("<!-- [目录] -->"),
+        "命令面板回车应插入目录标记：{markdown}"
+    );
+    assert_eq!(
+        markdown.matches("<!-- [目录] -->").count(),
+        1,
+        "首次执行只插入一个目录标记：{markdown}"
+    );
+    assert!(
+        app.status.contains("已插入目录标记"),
+        "状态栏应确认插入：{}",
+        app.status
+    );
+
+    // 再搜一次、再回车：入口还在，但目录标记不得重复插入。
+    let selected = toc_marker_palette_search(&ctx, &mut app);
+    assert_eq!(
+        selected,
+        Some(Target::Command(commands::CommandId::InsertTocMarker)),
+        "第二次搜索「目录标记」仍应选中同一条命令"
+    );
+    toc_marker_palette_frame(&ctx, vec![key_event(egui::Key::Enter)], &mut app);
+    assert!(
+        app.quick_find.is_none(),
+        "第二次回车同样应执行并关闭命令面板"
+    );
+    let markdown = app.docs[0].generated_markdown.clone();
+    assert_eq!(
+        markdown.matches("<!-- [目录] -->").count(),
+        1,
+        "重复执行不得重复插入：{markdown}"
+    );
+    assert!(
+        app.status.contains("不重复插入"),
+        "状态栏应说明目录标记已在稿中：{}",
+        app.status
+    );
+}
+
+/// 公文里搜「目录标记」：命令仍可搜到但被禁用并写明原因，回车只给提示、不写正文。
+#[test]
+fn toc_marker_command_palette_refuses_non_research_report() {
+    let mut app = toc_marker_fixture(TemplateKind::OfficialLetter);
+    let ctx = toc_marker_palette_ctx();
+
+    let selected = toc_marker_palette_search(&ctx, &mut app);
+    {
+        let state = app.quick_find.as_ref().unwrap();
+        assert!(
+            state.entries.iter().any(|entry| matches!(
+                entry.target,
+                Target::Command(commands::CommandId::InsertTocMarker)
+            )),
+            "命令面板应登记目录标记命令，才能在公文里说明它只用于研究报告"
+        );
+        let toc = state
+            .entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    entry.target,
+                    Target::Command(commands::CommandId::InsertTocMarker)
+                )
+            })
+            .unwrap();
+        assert!(
+            !state.entries[toc].enabled,
+            "公文里目录标记命令应为禁用状态"
+        );
+        assert!(
+            state.entries[toc].subtitle.contains("研究报告"),
+            "禁用原因应写明只用于研究报告：{}",
+            state.entries[toc].subtitle
+        );
+    }
+    assert_eq!(
+        selected,
+        Some(Target::Command(commands::CommandId::InsertTocMarker)),
+        "被禁用的目录标记命令仍应被搜到并选中，回车才能看到原因"
+    );
+
+    toc_marker_palette_frame(&ctx, vec![key_event(egui::Key::Enter)], &mut app);
+    let state = app
+        .quick_find
+        .as_ref()
+        .expect("禁用命令回车后命令面板应保持打开");
+    assert!(
+        state
+            .command_notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("研究报告")),
+        "命令面板应显示只用于研究报告的原因：{:?}",
+        state.command_notice
+    );
+    assert_eq!(state.query, "目录标记", "回车被拒后查询保持不变");
+    assert_eq!(
+        app.docs[0]
+            .generated_markdown
+            .matches("<!-- [目录] -->")
+            .count(),
+        0,
+        "公文正文不得插入目录标记：{}",
+        app.docs[0].generated_markdown
+    );
 }
