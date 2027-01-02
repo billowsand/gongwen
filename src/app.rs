@@ -2664,6 +2664,8 @@ mod tests {
 #[cfg(test)]
 mod management_samples;
 #[cfg(test)]
+mod toc_marker_ui_tests;
+#[cfg(test)]
 pub(crate) use management_samples::fixture as ui_fixture;
 
 #[cfg(test)]
